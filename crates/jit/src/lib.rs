@@ -414,10 +414,11 @@ pub struct Jit {
     key_ctx: u64,
     /// Flat code's VEPOCH and GEPOCH while the state holds a segmented context's.
     flat_epochs: (u32, u32),
-    /// The epoch of each segmented context (by `epoch_key`) since the last
-    /// bump; it serves as both VEPOCH and GEPOCH while the context runs.
-    seg_epochs: HashMap<u64, u32>,
-    seg_epoch_next: u32,
+    /// A small index for each segmented context (by `epoch_key`): its epoch,
+    /// both VEPOCH and GEPOCH while it runs, is `seg_gen` plus the index.
+    seg_index: HashMap<u64, u32>,
+    /// The first epoch of the current generation; each bump starts a new one.
+    seg_gen: u32,
     /// The segmented context whose epoch the state holds, or None for flat code.
     epoch_ctx: Option<u64>,
     /// Declared last so it is dropped after the vCPU.
@@ -610,6 +611,8 @@ fn ctx_slot(base: u32) -> usize {
 
 /// First epoch of segmented contexts; flat code's stay below it.
 const SEG_EPOCH0: u32 = 1 << 29;
+/// Segmented contexts per generation of epochs.
+const SEG_STRIDE: u32 = 1 << 13;
 
 impl Jit {
     /// Creates the VM with `ram` (the board's RAM, at guest physical 0) mapped in.
@@ -684,8 +687,8 @@ impl Jit {
             seg: None,
             key_ctx: 0,
             flat_epochs: (0, 0),
-            seg_epochs: HashMap::default(),
-            seg_epoch_next: SEG_EPOCH0,
+            seg_index: HashMap::default(),
+            seg_gen: SEG_EPOCH0,
             epoch_ctx: None,
             vm_fill: std::env::var_os("PCSLOP_JIT_NO_VM_FILL").is_none(),
             afp: false,
@@ -1131,7 +1134,7 @@ impl Jit {
         };
         self.seg = seg;
         self.key_ctx = seg.map_or(0, |g| seg_key(&g));
-        let key_ctx = self.key_ctx;
+        let (key_ctx, seg_gen) = (self.key_ctx, self.seg_gen);
         let limits: [(u64, u64, u64); 6] = std::array::from_fn(|i| seg_limits(cpu, i));
         // The verifier's interpreter reads the timer later than translated code would.
         let pm_timer = self.pm_timer.filter(|_| !self.verify);
@@ -1177,6 +1180,7 @@ impl Jit {
         (s.ldt_base, s.ldt_limit) = if ldt { (cpu.ldtr.base, cpu.ldtr.limit) } else { (0, 0) };
         s.ekey_mode = seg.map_or(0, |g| epoch_key(&g, cpu.cpl() == 3) & !0xffff_ffff);
         (s.idt_base, s.idt_limit) = (cpu.idtr.base, cpu.idtr.limit as u32);
+        s.seg_gen = seg_gen;
         {
             use x86::cpu::{cr0, cr4};
             let mut f = 0;
@@ -1268,46 +1272,51 @@ impl Jit {
         (s.vepoch, s.gepoch) = (v, g);
     }
 
-    /// The epoch of segmented context `c`, which also goes into
+    /// The epoch of segmented context `c`, whose index also goes into
     /// `layout::CTX_TABLE` for far transfers in the VM.
     fn seg_epoch(&mut self, c: u64) -> u32 {
-        let e = match self.seg_epochs.get(&c) {
-            Some(&e) => e,
+        let i = match self.seg_index.get(&c) {
+            Some(&i) => i,
             None => {
-                if self.seg_epoch_next >= 1 << 30 {
-                    self.recycle_epochs();
+                if self.seg_index.len() as u32 == SEG_STRIDE {
+                    self.seg_index.clear();
+                    self.mem.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
+                    self.new_seg_generation();
                 }
-                let e = self.seg_epoch_next;
-                self.seg_epoch_next += 1;
-                self.seg_epochs.insert(c, e);
-                e
+                let i = self.seg_index.len() as u32;
+                self.seg_index.insert(c, i);
+                i
             }
         };
         let at = layout::CTX_TABLE + ctx_slot(c as u32) * 16;
         let m = self.mem.as_mut_slice();
         m[at..at + 8].copy_from_slice(&c.to_le_bytes());
-        m[at + 8..at + 12].copy_from_slice(&e.to_le_bytes());
-        e
+        m[at + 8..at + 12].copy_from_slice(&i.to_le_bytes());
+        self.seg_gen + i
     }
 
-    /// Clears the dispatcher cache and the return predictions, so segmented
-    /// epochs can start over.
+    /// Clears the dispatcher cache and the return predictions, so epochs can start over.
     fn recycle_epochs(&mut self) {
         let m = self.mem.as_mut_slice();
         m[layout::VLOOKUP..layout::VLOOKUP + layout::VLOOKUP_ENTRIES * 16].fill(0xff);
         m[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
-        m[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
-        self.seg_epochs.clear();
-        self.seg_epoch_next = SEG_EPOCH0;
+        self.seg_gen = SEG_EPOCH0;
+        self.state().seg_gen = SEG_EPOCH0;
+    }
+
+    /// Moves every segmented context to epochs no cache entry carries yet.
+    fn new_seg_generation(&mut self) {
+        self.seg_gen += SEG_STRIDE;
+        if self.seg_gen + SEG_STRIDE > 1 << 30 {
+            self.recycle_epochs();
+        }
+        self.state().seg_gen = self.seg_gen;
     }
 
     /// Gives every segmented context a new epoch after a bump, since their
     /// code may sit on any page.
     fn forget_seg_epochs(&mut self) {
-        if !self.seg_epochs.is_empty() {
-            self.mem.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
-        }
-        self.seg_epochs.clear();
+        self.new_seg_generation();
         if let Some(c) = self.epoch_ctx {
             let e = self.seg_epoch(c);
             let s = self.state();

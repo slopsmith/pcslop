@@ -625,6 +625,8 @@ impl Emit {
         self.a.eor(Size::X, T_D, T_D, T_C);
         self.a.cbnz(Size::X, T_D, slow);
         self.a.ldr(Width::W, epoch, r(6), 8);
+        self.a.ldr(Width::W, T_D, STATE, state::SEG_GEN as i32);
+        self.a.add(Size::W, epoch, epoch, T_D);
     }
 
     /// Switches to the context with CS base x3 and epoch x5 and dispatches at `ip`.

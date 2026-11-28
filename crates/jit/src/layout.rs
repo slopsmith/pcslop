@@ -32,8 +32,8 @@ pub const RSTACK_BYTES: usize = 64 * 16;
 /// u32 per tree (CPL 0, then CPL 3), so a CR3 switch can clear them in the VM.
 pub const NONGLOBAL: usize = 0x19_0000;
 pub const NONGLOBAL_ENTRIES: usize = 8192;
-/// Dispatcher epochs of segmented contexts, for far transfers in the VM:
-/// `CTX_ENTRIES` of 16 bytes, an epoch key (see `Jit::seg_epoch`) and its epoch.
+/// Segmented contexts, for far transfers in the VM: `CTX_ENTRIES` of 16
+/// bytes, an epoch key (see `Jit::seg_epoch`) and the context's index.
 pub const CTX_TABLE: usize = 0x1a_0000;
 pub const CTX_ENTRIES: usize = 4096;
 pub const SHADOW_POOL: usize = 0x20_0000;

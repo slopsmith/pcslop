@@ -239,6 +239,8 @@ pub struct State {
     /// IDTR, for interrupts in real mode.
     pub idt_base: u32,
     pub idt_limit: u32,
+    /// Added to a `layout::CTX_TABLE` index to give the context's epoch.
+    pub seg_gen: u32,
 }
 
 pub const REGS: usize = offset_of!(State, regs);
@@ -335,6 +337,7 @@ pub const LDT_LIMIT: usize = offset_of!(State, ldt_limit);
 pub const EKEY_MODE: usize = offset_of!(State, ekey_mode);
 pub const IDT_BASE: usize = offset_of!(State, idt_base);
 pub const IDT_LIMIT: usize = offset_of!(State, idt_limit);
+pub const SEG_GEN: usize = offset_of!(State, seg_gen);
 pub const FSE: usize = offset_of!(State, fse);
 pub const FCW: usize = offset_of!(State, fcw);
 pub const FSW: usize = offset_of!(State, fsw);
