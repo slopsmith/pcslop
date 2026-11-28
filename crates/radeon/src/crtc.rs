@@ -172,11 +172,12 @@ fn expand6(v: u32) -> u32 {
 }
 
 impl Radeon {
-    /// Blends the 64x64 hardware cursor over `out`. Only the ARGB mode that
-    /// xf86-video-ati uses (CUR_MODE 2, premultiplied alpha) is drawn.
+    /// CUR_MODE 1 (Win9x driver): bit 31 keeps the screen pixel, then the low
+    /// 24 bits are XORed on. CUR_MODE 2: premultiplied ARGB.
     fn draw_cursor(&self, out: &mut [u32], m: &Mode) {
         let ctl = self.reg(CRTC_GEN_CNTL);
-        if ctl & CRTC_CUR_EN == 0 || (ctl >> 20) & 7 != 2 {
+        let mode = (ctl >> 20) & 7;
+        if ctl & CRTC_CUR_EN == 0 || !matches!(mode, 1 | 2) {
             return;
         }
         let posn = self.reg(CUR_HORZ_VERT_POSN);
@@ -197,9 +198,13 @@ impl Radeon {
                 }
                 let a = (base + j as usize * 256 + (skip_x + i) as usize * 4) % vram.len();
                 let src = u32::from_le_bytes(vram[a..a + 4].try_into().unwrap());
-                let alpha = src >> 24;
                 let dst = &mut out[(y * m.width + x) as usize];
-                *dst = blend(src, *dst, alpha);
+                *dst = if mode == 1 {
+                    let keep = if src >> 31 != 0 { 0xff_ffff } else { 0 };
+                    (*dst & keep) ^ (src & 0xff_ffff)
+                } else {
+                    blend(src, *dst, src >> 24)
+                };
             }
         }
     }

@@ -253,6 +253,27 @@ fn vga_crtc_writes_reach_the_extended_timings() {
 }
 
 #[test]
+fn and_xor_cursor_keeps_inverts_and_replaces_screen_pixels() {
+    let mut r = card();
+    set_640x480x16(&mut r);
+    r.mmio_write(CRTC_GEN_CNTL, 4, CRTC_EN | CRTC_EXT_DISP_EN | 6 << 8 | CRTC_CUR_EN | 1 << 20, &mut NoBus);
+    r.mmio_write(CUR_OFFSET, 4, 0x10_0000, &mut NoBus);
+    r.mmio_write(CUR_HORZ_VERT_POSN, 4, 0, &mut NoBus);
+    r.mmio_write(CUR_HORZ_VERT_OFF, 4, 32 << 16 | 32, &mut NoBus);
+    let vram = r.vram_mut();
+    vram[0x1000..0x1000 + 640 * 4 * 40].fill(0x40);
+    for (col, px) in [(32, 0x8000_0000u32), (33, 0x80ff_ffff), (34, 0x0012_3456)] {
+        vram[0x10_0000 + col * 4..][..4].copy_from_slice(&px.to_le_bytes());
+    }
+    vram[0x10_0000 + 32 * 256 + 32 * 4..][..4].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+    let mut out = Vec::new();
+    r.render(&mut out);
+    assert_eq!(out[..3], [0x40_4040, 0xbf_bfbf, 0x12_3456]);
+    assert_eq!(out[640], 0, "an opaque zero pixel is black");
+    assert_eq!(out[32 * 640], 0x40_4040, "a vertical offset of 32 shows 32 lines");
+}
+
+#[test]
 fn scanout_counts_from_display_base_addr() {
     let mut r = card();
     set_640x480x16(&mut r);
