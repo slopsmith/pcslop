@@ -30,6 +30,10 @@ SeaBIOS's debug output (port 0x402) goes to stdout. `pcslop --help` lists every 
 
 The board always has a CD-ROM drive, empty unless `--cdrom ISO` is given. Swap discs while the guest runs through the control socket (`--control SOCKET`, driven by `scripts/ctl SOCKET COMMAND`): `cdrom ISO` inserts one, `cdrom` alone shows the current one and `eject` empties the drive. The guest sees a medium change, as on a real drive.
 
+`--fda IMG` and `--fdb IMG` add floppy drives A: and B: with a raw 160 KB to 2.88 MB image in each; `--fda` alone adds an empty drive. The control socket's `fda IMG` / `fdb IMG` swap disks and `eject fda` takes one out. An image you cannot write to is write-protected.
+
+`--boot ORDER` sets the boot order with QEMU's letters: `a`/`b` for the floppy drives, `c`/`e` for the primary master/slave disks and `d` for the CD-ROM, e.g. `--boot dc`. Drives left out come after. `--boot-menu` has SeaBIOS offer its boot menu (Esc) for three seconds.
+
 `save DIR` on the control socket snapshots the running machine into a directory, with an APFS clone of the disk image; `load DIR` goes back to it, and `--load DIR` starts from it instead of booting. Start with the same `--ram`, sound, network and firmware options as when saving. See [Save states](docs/architecture.md#save-states).
 
 By default the guest runs translated code in the VM and gets an AC'97 sound card, an RTL8139 network card and a battery that mirrors the Mac's. Turn them off with `--no-jit`, `--no-audio`, `--no-net` and `--no-battery`. Sound plays on the Mac's default output device; `--audio-wav out.wav` also records it and `--audio-silent` plays nothing.

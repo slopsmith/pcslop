@@ -42,7 +42,7 @@ scripts/vm stop xp
 - `shot PATH`, `type TEXT`, `serial LINE`, `key NAME[+NAME]`, `down NAME`, `up NAME` (hold a key between them)
 - `mouse DX DY [BUTTONS]`, `tablet X Y [BUTTONS [WHEEL]]`
 - `power`, `battery [host|off|PERCENT[:ac]]`
-- `cdrom [ISO]`, `eject`, `save DIR`, `load DIR`, `quit`
+- `cdrom [ISO]`, `fda [IMG]`, `fdb [IMG]`, `eject [cdrom|fda|fdb]`, `save DIR`, `load DIR`, `quit`
 - `stall MS EVERY_MS` (`stall 0` stops): sleeps the emulation thread, to test devices under load
 
 **Rules that bit agents before:**
