@@ -33,6 +33,8 @@ struct Args {
     cdrom: Option<String>,
     hda: Option<String>,
     hdb: Option<String>,
+    /// Floppy drives A: and B:, with the image in each (an empty string for no disk).
+    floppies: [Option<String>; 2],
     serial: Option<String>,
     ram_mb: u32,
     max_instructions: Option<u64>,
@@ -138,6 +140,12 @@ struct Cli {
     /// Raw disk image on the primary master.
     #[arg(long, value_name = "IMG")]
     hda: Option<String>,
+    /// Floppy drive A: with this disk image in it, or empty without IMG.
+    #[arg(long, value_name = "IMG", num_args = 0..=1, default_missing_value = "")]
+    fda: Option<String>,
+    /// Floppy drive B: with this disk image in it, or empty without IMG.
+    #[arg(long, value_name = "IMG", num_args = 0..=1, default_missing_value = "")]
+    fdb: Option<String>,
     /// Raw disk image on the primary slave.
     #[arg(long, value_name = "IMG", conflicts_with = "load")]
     hdb: Option<String>,
@@ -249,6 +257,7 @@ fn parse_args() -> Result<Args, String> {
         cdrom: cli.cdrom,
         hda: cli.hda,
         hdb: cli.hdb,
+        floppies: [cli.fda, cli.fdb],
         serial: cli.serial,
         ram_mb,
         max_instructions: cli.max_instructions,
@@ -517,6 +526,14 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             Err(e) => eprintln!("no sound card: {e}"),
         }
     }
+    for (n, floppy) in args.floppies.iter().enumerate() {
+        if let Some(path) = floppy
+            && let Err(e) = board.add_floppy_drive(n, Some(path.as_str()).filter(|p| !p.is_empty()))
+        {
+            eprintln!("cannot open {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     for (slot, disk) in [&args.hda, &args.hdb].into_iter().enumerate() {
         if let Some(path) = disk
             && let Err(e) = board.attach_disk_at(path, slot)
@@ -781,10 +798,28 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             Ok(()) => "ok".into(),
                             Err(e) => format!("cannot open {}: {e}", rest.trim()),
                         },
-                        "eject" => {
-                            let _ = board.change_cdrom(None);
-                            "ok".into()
+                        "fda" | "fdb" => {
+                            let n = (cmd == "fdb") as usize;
+                            match rest.trim() {
+                                "" if board.has_floppy_drive(n) => board.floppy(n).unwrap_or("empty").to_string(),
+                                "" => "no such drive".into(),
+                                path => match board.change_floppy(n, Some(path)) {
+                                    Ok(()) => "ok".into(),
+                                    Err(e) => format!("cannot open {path}: {e}"),
+                                },
+                            }
                         }
+                        "eject" => match rest.trim() {
+                            "" | "cdrom" => {
+                                let _ = board.change_cdrom(None);
+                                "ok".into()
+                            }
+                            "fda" | "fdb" => match board.change_floppy((rest.trim() == "fdb") as usize, None) {
+                                Ok(()) => "ok".into(),
+                                Err(e) => e.to_string(),
+                            },
+                            other => format!("no drive called {other}"),
+                        },
                         "regs" => format_regs(&cpu),
                         "battery" => {
                             let source = if mirror_host { "mirroring the host" } else { "fixed" };
@@ -1218,7 +1253,7 @@ fn address_space(cpu: &Cpu, cr3: Option<u32>) -> Option<Cpu> {
 fn run_command(line: &str, tx: &Sender<Event>) -> Option<String> {
     let cmd = line.split_whitespace().next().unwrap_or("");
     let battery_query = cmd == "battery" && line.split_whitespace().nth(1).is_none();
-    if battery_query || matches!(cmd, "screen" | "regs" | "status" | "capture" | "pause" | "resume" | "mem" | "poke" | "dump" | "profile" | "cdrom" | "eject" | "save" | "load" | "stall") {
+    if battery_query || matches!(cmd, "screen" | "regs" | "status" | "capture" | "pause" | "resume" | "mem" | "poke" | "dump" | "profile" | "cdrom" | "fda" | "fdb" | "eject" | "save" | "load" | "stall") {
         let (rtx, rrx) = channel();
         tx.send(Event::Query(line.to_string(), rtx)).ok()?;
         let wait = Duration::from_secs(if matches!(cmd, "save" | "load") { 120 } else { 10 });
@@ -1277,7 +1312,7 @@ fn command_event(line: &str) -> Result<Vec<Event>, String> {
         "battery" => vec![Event::Battery(parse_battery(rest.trim())?)],
         "quit" => vec![Event::Quit],
         _ => {
-            return Err("commands: screen | status | regs | mem HEXADDR [LEN [CR3]] | dump HEXADDR HEXLEN PATH [CR3] | poke HEXADDR HEXBYTES [CR3] | profile [on|off] | pause | resume | save DIR | load DIR | shot PATH | type TEXT | serial LINE | key NAME[+NAME] | down NAME | up NAME | mouse DX DY [BUTTONS [WHEEL]] | tablet X Y [BUTTONS [WHEEL]] | capture [on|off|toggle] | power | battery [host|off|PERCENT[:ac]] | cdrom [ISO] | eject | stall MS EVERY_MS | quit\n\
+            return Err("commands: screen | status | regs | mem HEXADDR [LEN [CR3]] | dump HEXADDR HEXLEN PATH [CR3] | poke HEXADDR HEXBYTES [CR3] | profile [on|off] | pause | resume | save DIR | load DIR | shot PATH | type TEXT | serial LINE | key NAME[+NAME] | down NAME | up NAME | mouse DX DY [BUTTONS [WHEEL]] | tablet X Y [BUTTONS [WHEEL]] | capture [on|off|toggle] | power | battery [host|off|PERCENT[:ac]] | cdrom [ISO] | fda [IMG] | fdb [IMG] | eject [cdrom|fda|fdb] | stall MS EVERY_MS | quit\n\
                  down and up press or release one key and hold it in between;\n\
                  mouse sends relative PS/2 motion; tablet moves the USB tablet to guest screen pixel (X, Y);\n\
                  capture sends the window's mouse as PS/2 motion only and drops tablet input;\n\

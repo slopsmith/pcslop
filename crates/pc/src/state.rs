@@ -74,7 +74,7 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
 );
 
 /// The schema of everything `save_more_devices` writes.
-const MORE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"more board devices v1"), &[crate::dma::Dma::SCHEMA]);
+const MORE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"more board devices v1"), &[crate::dma::Dma::SCHEMA, crate::fdc::State::SCHEMA]);
 
 fn put_opt<T: Snap>(w: &mut Writer, v: Option<&T>) {
     w.put(&v.is_some());
@@ -126,6 +126,7 @@ impl Board {
     /// fixed, so snapshots without them still load.
     pub fn save_more_devices(&mut self, w: &mut Writer) {
         w.put(&self.dma);
+        w.put(self.fdc.state_mut());
     }
 
     /// Loads what `save_more_devices` wrote, or with `None`, the power-on
@@ -133,9 +134,11 @@ impl Board {
     pub fn load_more_devices(&mut self, r: Option<&mut Reader<'_>>) -> Result<()> {
         let Some(r) = r else {
             self.dma = crate::dma::Dma::new();
+            *self.fdc.state_mut() = Default::default();
             return Ok(());
         };
         r.get(&mut self.dma)?;
+        r.get(self.fdc.state_mut())?;
         if !r.is_empty() {
             return Err(Error::new("device state has trailing data"));
         }
@@ -265,7 +268,8 @@ impl Board {
 
     /// Writes buffered disk data to the image files.
     pub fn flush_disks(&mut self) -> std::io::Result<()> {
-        self.ide.flush()
+        self.ide.flush()?;
+        self.fdc.flush()
     }
 
     /// Cables the network card to another backend, dropping the old one first.

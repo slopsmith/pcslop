@@ -141,6 +141,8 @@ pub struct Board {
     pub post_code: u8,
     /// The ISO in the CD-ROM drive.
     cdrom: Option<String>,
+    /// The image in each floppy drive.
+    floppies: [Option<String>; fdc::DRIVES],
     /// Set while the Radeon runs its command processor on a thread of its own.
     gpu_bus: Option<Arc<GpuBusState>>,
     /// Counts host bridge configuration writes, which may flush the GTLB or
@@ -234,6 +236,7 @@ impl Board {
             reset_requested: false,
             post_code: 0,
             cdrom: None,
+            floppies: Default::default(),
             gpu_bus: None,
             gtlb_epoch: 0,
             aperture_accesses: 0,
@@ -905,7 +908,8 @@ impl Board {
             }
             0x70 | 0x71 => self.rtc.write(port, v),
             0x3f0..=0x3f5 | 0x3f7 => {
-                self.fdc.write(port, v);
+                let mut mem = RamDma(&mut self.ram[..], &mut self.code_watch);
+                self.fdc.write(port, v, &mut self.dma, &mut mem);
                 self.set_irq(6, self.fdc.irq());
             }
             0x80 => self.post_code = v,
@@ -1002,6 +1006,51 @@ impl Board {
     /// The ISO in the CD-ROM drive, if any.
     pub fn cdrom(&self) -> Option<&str> {
         self.cdrom.as_deref()
+    }
+
+    /// Connects floppy drive `n` (0 is A:, 1 is B:), of a kind that reads
+    /// `image` or a 1.44 MB drive without one, and inserts `image`.
+    pub fn add_floppy_drive(&mut self, n: usize, image: Option<&str>) -> std::io::Result<()> {
+        self.fdc.add_drive(n);
+        self.change_floppy(n, image)?;
+        let geometry = self.floppies[n].as_deref().map(|p| std::fs::metadata(p).map(|m| fdc::Geometry::for_size(m.len())));
+        let drive_type = match geometry.transpose()?.flatten() {
+            Some(g) => g.drive_type,
+            None => fdc::DEFAULT_DRIVE_TYPE,
+        };
+        let r = &mut self.rtc.ram;
+        let shift = if n == 0 { 4 } else { 0 };
+        r[0x10] = r[0x10] & !(0xf << shift) | drive_type << shift;
+        let drives = (r[0x10] >> 4 != 0) as u8 + (r[0x10] & 0xf != 0) as u8;
+        r[0x14] = r[0x14] & 0x3e | (drives - 1) << 6 | 1;
+        Ok(())
+    }
+
+    /// Puts the floppy image at `path` in drive `n`, or takes the disk out
+    /// with `None`. An image the user cannot write is write-protected.
+    pub fn change_floppy(&mut self, n: usize, path: Option<&str>) -> std::io::Result<()> {
+        if !self.fdc.has_drive(n) {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "this machine has no such floppy drive"));
+        }
+        let image = match path {
+            Some(p) => Some(match ide::FileBackend::open(p, false) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => ide::FileBackend::open(p, true)?,
+                other => other?,
+            }),
+            None => None,
+        };
+        self.fdc.insert(n, image.map(|i| Box::new(i) as Box<dyn ide::BlockBackend>))?;
+        self.floppies[n] = path.map(str::to_string);
+        Ok(())
+    }
+
+    /// The image in floppy drive `n`, if any.
+    pub fn floppy(&self, n: usize) -> Option<&str> {
+        self.floppies[n].as_deref()
+    }
+
+    pub fn has_floppy_drive(&self, n: usize) -> bool {
+        self.fdc.has_drive(n)
     }
 
     /// Attaches a raw disk image as the primary master.
@@ -1147,7 +1196,7 @@ impl Board {
         self.sci = false;
         self.pci[PM].1 = pm::config_space();
         self.pit = pit::Pit::default();
-        self.fdc = fdc::Fdc::default();
+        self.fdc.power_on();
         self.dma = dma::Dma::new();
         self.com1.reset();
         self.irq0_backlog = 0;
