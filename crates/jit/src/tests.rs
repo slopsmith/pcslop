@@ -1538,6 +1538,61 @@ fn paged(cpu: &mut Cpu, bus: &mut FlatBus, big: bool) {
     cpu.cr0 |= x86::cpu::cr0::PG | x86::cpu::cr0::WP;
 }
 
+/// Identity-maps the first 4 MiB through PAE tables: the PDPT at 0x10000, the
+/// directory at 0x11000 and, without `big`, page tables at 0x12000 and 0x13000.
+fn paged_pae(cpu: &mut Cpu, bus: &mut FlatBus, big: bool) {
+    let mem = bus.ram.as_mut_slice();
+    let put = |mem: &mut [u8], at: usize, v: u64| mem[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    put(mem, 0x10000, 0x11001);
+    for d in 0..2u64 {
+        let pde = if big { d << 21 | 0x87 } else { (0x12000 + (d << 12)) | 7 };
+        put(mem, 0x11000 + 8 * d as usize, pde);
+        for i in 0..512u64 {
+            put(mem, 0x12000 + (d as usize) * 0x1000 + 8 * i as usize, (d << 21 | i << 12) | 7);
+        }
+    }
+    cpu.model = x86::cpuid::Model::Core2;
+    cpu.cr3 = 0x10000;
+    cpu.cr4 |= x86::cpu::cr4::PAE | x86::cpu::cr4::OSFXSR;
+    cpu.cr0 |= x86::cpu::cr0::PG | x86::cpu::cr0::WP;
+}
+
+#[test]
+fn pae_fills_in_the_vm_follow_every_level_and_2m_pages() {
+    let code = [
+        0xa1, 0x00, 0x30, 0x12, 0x40, // mov eax, [0x4012_3000]: PDPTE 1, PTE 0x123
+        0x8b, 0x1d, 0x20, 0x43, 0x65, 0x00, // mov ebx, [0x0065_4320]: a 2 MiB page at PDE 3
+        0x8b, 0x0d, 0x00, 0xf0, 0x1f, 0x00, // mov ecx, [0x001f_f000]: PTE 0x1ff
+        0xc7, 0x05, 0x04, 0x30, 0x12, 0x40, 0xaa, 0x55, 0, 0, // mov dword [0x4012_3004], 0x55aa
+        0xf4, // hlt
+    ];
+    let setup = |cpu: &mut Cpu, bus: &mut FlatBus| {
+        paged_pae(cpu, bus, false);
+        let mem = bus.ram.as_mut_slice();
+        let put = |mem: &mut [u8], at: usize, v: u64| mem[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        put(mem, 0x10008, 0x14001);
+        put(mem, 0x14000, 0x15007);
+        put(mem, 0x15000 + 0x123 * 8, 0x5_0007);
+        put(mem, 0x11000 + 3 * 8, 0x20_0087);
+        for (at, v) in [(0x5_0000usize, 0x1111_1111u32), (0x25_4320, 0x2222_2222), (0x1f_f000, 0x3333_3333)] {
+            mem[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    let mut a = flat_cpu(0x1000, 0x8000);
+    let mut b = a.clone();
+    let mut bus_a = bus_with(0x1000, &code);
+    let mut bus_b = bus_with(0x1000, &code);
+    setup(&mut a, &mut bus_a);
+    setup(&mut b, &mut bus_b);
+    run_interp(&mut a, &mut bus_a);
+    let stats = run_jit(&mut b, &mut bus_b);
+    assert_eq!((a.regs[0], a.regs[3], a.regs[1]), (0x1111_1111, 0x2222_2222, 0x3333_3333));
+    assert_eq!(a.regs, b.regs);
+    assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "memory or Accessed/Dirty bits differ");
+    // The first access to each new 2 MiB region makes a shadow table on the host.
+    assert!(stats.vm_fills >= 2, "only {} fills ran in the VM", stats.vm_fills);
+}
+
 #[test]
 fn cr3_switches_in_the_vm_drop_the_old_non_global_mappings() {
     let code = [
@@ -1723,7 +1778,16 @@ fn blocks_do_not_move_to_a_page_with_other_code() {
 
 #[test]
 fn random_programs_match_the_interpreter_with_paging() {
-    let mut rng = Rng(0x5ad0_77);
+    fuzz_paged(0x5ad0_77, paged);
+}
+
+#[test]
+fn random_programs_match_the_interpreter_with_pae_paging() {
+    fuzz_paged(0x5ad0_78, paged_pae);
+}
+
+fn fuzz_paged(seed: u64, paged: fn(&mut Cpu, &mut FlatBus, bool)) {
+    let mut rng = Rng(seed);
     let mut fills = 0;
     for round in 0..200 {
         let mut code = Vec::new();

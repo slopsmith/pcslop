@@ -30,8 +30,10 @@ pub mod walk {
     pub const PSE: u32 = 1;
     pub const PGE: u32 = 2;
     pub const WP: u32 = 4;
-    /// Non-PAE paging is on, so the in-VM fill may run.
+    /// Paging is on, so the in-VM fill may run.
     pub const ON: u32 = 8;
+    /// The x86 page tables have the three PAE levels.
+    pub const PAE: u32 = 16;
 }
 
 /// Bits in the third word of a fill log entry, next to the physical page.

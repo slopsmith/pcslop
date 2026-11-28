@@ -199,7 +199,13 @@ fn try_fill(a: &mut Asm, fail: Label) {
 
     a.mov_imm(Size::X, phys_va, layout::PHYS_VA);
     a.ldr(Width::W, ram, STATE, state::RAM_SIZE as i32);
+    a.ldr(Width::W, user, STATE, state::USER as i32);
+    a.ubfx(Size::X, write, esr, 6, 1);
+    a.mov(Size::W, pte, ZR);
+    let (pae, have_eff) = (a.label(), a.label());
+    a.tbnz(flags, walk::PAE.trailing_zeros(), pae);
     a.ldr(Width::W, t6, STATE, state::WALK_CR3 as i32);
+    logic(a, Logic::And, Size::W, t6, t6, 0xffff_f000);
     a.lsr_imm(Size::W, t7, far, 22);
     a.add_shift(Size::W, t6, t6, t7, Shift::Lsl, 2);
     a.subs(Size::W, ZR, t6, ram);
@@ -207,12 +213,8 @@ fn try_fill(a: &mut Asm, fail: Label) {
     a.addsub_ext(Size::X, false, false, pde_va, phys_va, t6, Extend::Uxtw, 0);
     a.ldr(Width::W, pde, pde_va, 0);
     a.tbz(pde, 0, fail);
-    a.ldr(Width::W, user, STATE, state::USER as i32);
-    a.ubfx(Size::X, write, esr, 6, 1);
-    a.mov(Size::W, pte, ZR);
 
     let small = a.label();
-    let have_eff = a.label();
     let big = a.label();
     a.tbz(flags, walk::PSE.trailing_zeros(), small);
     a.tbz(pde, 7, small);
@@ -229,6 +231,43 @@ fn try_fill(a: &mut Asm, fail: Label) {
     a.tbz(pte, 0, fail);
     a.and(Size::W, eff, pde, pte);
     a.b(have_eff);
+
+    // PAE: 64-bit entries whose high halves must be zero, as physical
+    // addresses have 32 bits and there is no XD; anything else goes to the host.
+    a.bind(pae);
+    let entry = |a: &mut Asm, va: Reg, dst: Reg| {
+        a.subs(Size::W, ZR, t6, ram);
+        a.b_cond(Cond::Hs, fail);
+        a.addsub_ext(Size::X, false, false, va, phys_va, t6, Extend::Uxtw, 0);
+        a.ldr(Width::X, dst, va, 0);
+        a.tbz(dst, 0, fail);
+        a.lsr_imm(Size::X, t7, dst, 32);
+        a.cbnz(Size::X, t7, fail);
+    };
+    a.ldr(Width::W, t6, STATE, state::WALK_CR3 as i32);
+    a.lsr_imm(Size::W, t7, far, 30);
+    a.add_shift(Size::W, t6, t6, t7, Shift::Lsl, 3);
+    entry(a, pte_va, eff);
+    for reserved in [0x1e0, 0x6] {
+        logic(a, Logic::And, Size::W, t7, eff, reserved);
+        a.cbnz(Size::W, t7, fail);
+    }
+    logic(a, Logic::And, Size::W, t6, eff, 0xffff_f000);
+    a.ubfx(Size::W, t7, far, 21, 9);
+    a.add_shift(Size::W, t6, t6, t7, Shift::Lsl, 3);
+    entry(a, pde_va, pde);
+    let pae_small = a.label();
+    a.tbz(pde, 7, pae_small);
+    logic(a, Logic::And, Size::W, t7, pde, 0x1f_e000);
+    a.cbnz(Size::W, t7, fail);
+    a.mov(Size::W, eff, pde);
+    a.b(have_eff);
+    a.bind(pae_small);
+    logic(a, Logic::And, Size::W, t6, pde, 0xffff_f000);
+    a.ubfx(Size::W, t7, far, 12, 9);
+    a.add_shift(Size::W, t6, t6, t7, Shift::Lsl, 3);
+    entry(a, pte_va, pte);
+    a.and(Size::W, eff, pde, pte);
     a.bind(big);
     a.bind(have_eff);
 
@@ -249,8 +288,15 @@ fn try_fill(a: &mut Asm, fail: Label) {
     let is_small = a.label();
     let bits_done = a.label();
     a.cbnz(Size::W, pte, is_small);
+    let (pae_big, big_phys) = (a.label(), a.label());
+    a.tbnz(flags, walk::PAE.trailing_zeros(), pae_big);
     logic(a, Logic::And, Size::W, phys, pde, 0xffc0_0000);
     a.ubfx(Size::W, t6, far, 12, 10);
+    a.b(big_phys);
+    a.bind(pae_big);
+    logic(a, Logic::And, Size::W, phys, pde, 0xffe0_0000);
+    a.ubfx(Size::W, t6, far, 12, 9);
+    a.bind(big_phys);
     a.add_shift(Size::W, phys, phys, t6, Shift::Lsl, 12);
     logic(a, Logic::Orr, Size::W, t6, pde, 0x20);
     a.logic_shift(Logic::Orr, false, Size::W, t6, t6, write, Shift::Lsl, 6);
@@ -707,6 +753,7 @@ fn desc_walk(a: &mut Asm, done: Label, fail: Label) {
     a.ldr(Width::W, cr4, STATE, state::CR4 as i32);
     a.tbnz(cr4, x86::cpu::cr4::PAE.trailing_zeros(), failed);
     a.ldr(Width::W, at, STATE, state::WALK_CR3 as i32);
+    logic(a, Logic::And, at, at, 0xffff_f000);
     a.lsr_imm(Size::W, t, lin, 22);
     a.add_shift(Size::W, at, at, t, Shift::Lsl, 2);
     a.subs(Size::W, ZR, at, ram);

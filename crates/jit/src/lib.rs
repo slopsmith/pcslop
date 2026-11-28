@@ -1085,8 +1085,11 @@ impl Jit {
         {
             use x86::cpu::{cr0, cr4};
             let mut f = 0;
-            if vm_fill && cpu.cr0 & cr0::PG != 0 && cpu.cr4 & cr4::PAE == 0 {
+            if vm_fill && cpu.cr0 & cr0::PG != 0 {
                 f |= state::walk::ON;
+            }
+            if cpu.cr4 & cr4::PAE != 0 {
+                f |= state::walk::PAE;
             }
             if cpu.cr4 & cr4::PSE != 0 {
                 f |= state::walk::PSE;
@@ -1098,7 +1101,7 @@ impl Jit {
                 f |= state::walk::WP;
             }
             s.walk_flags = f;
-            s.walk_cr3 = cpu.cr3 & !0xfff;
+            s.walk_cr3 = cpu.cr3 & !0x1f;
         }
         let ts_em = x86::cpu::cr0::TS | x86::cpu::cr0::EM;
         s.mm = std::array::from_fn(|i| cpu.fpu.mm(i));

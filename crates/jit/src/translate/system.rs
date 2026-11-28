@@ -239,7 +239,7 @@ impl Emit {
         self.a.cbz(Size::W, T_A, slow);
         self.a.bind(apic_ok);
         self.a.str(Width::W, src, STATE, (state::CR0 + 8) as i32);
-        self.and_imm32(T_A, src, 0xffff_f000);
+        self.and_imm32(T_A, src, 0xffff_ffe0);
         self.a.str(Width::W, T_A, STATE, state::WALK_CR3 as i32);
         self.a.mov_imm(Size::X, T_D, layout::RUNTIME_VA);
         for r in 0..2 {
