@@ -49,6 +49,7 @@ struct Args {
     control: Option<PathBuf>,
     vnc: Option<String>,
     audio: bool,
+    sound: Sound,
     /// The user asked for sound explicitly, so failing to start it is an error.
     audio_asked: bool,
     audio_wav: Option<PathBuf>,
@@ -199,9 +200,13 @@ struct Cli {
     /// Serve the screen over VNC.
     #[arg(long, value_name = "[ADDR:]PORT", value_parser = vnc::parse_addr)]
     vnc: Option<String>,
-    /// Leave out the AC'97 sound card.
+    /// Leave out the sound card.
     #[arg(long, conflicts_with_all = ["audio_wav", "audio_silent"])]
     no_audio: bool,
+    /// Sound card: ac97 (an ICH AC'97 controller) or hda (an ICH7 HD Audio controller with
+    /// the SigmaTel codec of the first Intel Macs, for guests without AC'97 drivers)
+    #[arg(long, value_name = "ac97|hda", default_value = "ac97", value_parser = parse_sound)]
+    sound: Sound,
     #[arg(long, hide = true, value_parser = ["ac97"])]
     audio: Option<String>,
     /// Also record what the guest plays to a WAV file.
@@ -278,6 +283,20 @@ fn parse_ac97(v: &str) -> Result<pc::Ac97Model, String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Sound {
+    Ac97,
+    Hda,
+}
+
+fn parse_sound(v: &str) -> Result<Sound, String> {
+    match v {
+        "ac97" => Ok(Sound::Ac97),
+        "hda" => Ok(Sound::Hda),
+        _ => Err("expected ac97 or hda".into()),
+    }
+}
+
 fn parse_board(v: &str) -> Result<pc::Chipset, String> {
     match v {
         "fx" => Ok(pc::Chipset::I440fx),
@@ -334,6 +353,7 @@ fn parse_args() -> Result<Args, String> {
         control: cli.control,
         vnc: cli.vnc,
         audio: !cli.no_audio,
+        sound: cli.sound,
         audio_asked: cli.audio.is_some() || cli.audio_wav.is_some() || cli.audio_silent,
         audio_wav: cli.audio_wav,
         audio_silent: cli.audio_silent,
@@ -591,7 +611,10 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     }
     if args.audio {
         match audio::HostAudio::new(!args.audio_silent, args.audio_wav.as_deref(), args.audio_latency) {
-            Ok(out) => board.add_ac97(args.ac97, Box::new(out)),
+            Ok(out) => match args.sound {
+                Sound::Ac97 => board.add_ac97(args.ac97, Box::new(out)),
+                Sound::Hda => board.add_hda(Box::new(out)),
+            },
             Err(e) if args.audio_asked => {
                 eprintln!("cannot start audio: {e}");
                 return ExitCode::FAILURE;

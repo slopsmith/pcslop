@@ -10,6 +10,7 @@ publish.workspace = true
 snapshot = { path = "../snapshot" }
 ac97 = { path = "../ac97" }
 sound = { path = "../sound" }
+hda = { path = "../hda" }
 ide = { path = "../ide" }
 radeon = { path = "../radeon" }
 net = { path = "../net" }

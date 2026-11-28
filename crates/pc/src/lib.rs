@@ -155,8 +155,8 @@ pub struct Board {
     pub ide: ide::Ide,
     pub uhci: usb::Uhci,
     pub pm: pm::Pm,
-    /// The AC'97 controller and its index in `pci`, when the board has one.
-    ac97: Option<(usize, audio::Audio)>,
+    /// The sound card and its index in `pci`, when the board has one.
+    sound: Option<(usize, audio::Audio)>,
     /// The network card and its index in `pci`, if one is plugged in.
     nic: Option<(usize, net::Rtl8139)>,
     power: battery::PowerDevice,
@@ -256,7 +256,7 @@ impl Board {
             ide: ide::Ide::new(),
             uhci: usb::Uhci::new(),
             pm: pm::Pm::default(),
-            ac97: None,
+            sound: None,
             nic: None,
             power: battery::PowerDevice::new(cfg.power),
             vgabios: Vec::new(),
@@ -339,7 +339,23 @@ impl Board {
         c.writable[0x04] |= 0x04;
         c.data[pci::INTERRUPT_PIN] = 1;
         self.pci.push((Bdf::new(0, 4, 0), c));
-        self.ac97 = Some((self.pci.len() - 1, audio::Audio::new(ac97::Ac97::new(out))));
+        self.sound = Some((self.pci.len() - 1, audio::Audio::new(audio::Card::Ac97(ac97::Ac97::new(out)))));
+    }
+
+    /// Adds an ICH7 HD Audio controller at 00:04.0 that plays into `out`.
+    pub fn add_hda(&mut self, out: Box<dyn sound::AudioOut>) {
+        let mut c = ConfigSpace::new(hda::PCI_VENDOR, hda::PCI_DEVICE, hda::PCI_CLASS_CODE, hda::PCI_REVISION, 0x00);
+        // The Core Duo Mac mini's controller carries its codec's ID as subsystem,
+        // which Linux's quirk tables key on.
+        c.set32(0x2c, hda::codec::VENDOR_ID.rotate_left(16));
+        c.add_bar(0, pci::BarKind::Mem, hda::MMIO_LEN);
+        c.writable[0x04] |= 0x04;
+        c.data[pci::INTERRUPT_PIN] = 1;
+        c.data[hda::PCI_HDCTL] = 1;
+        c.writable[hda::PCI_HDCTL] = 1;
+        c.writable[hda::PCI_TCSEL] = 7;
+        self.pci.push((Bdf::new(0, 4, 0), c));
+        self.sound = Some((self.pci.len() - 1, audio::Audio::new(audio::Card::Hda(hda::Hda::new(out)))));
     }
 
     /// Moves the sound card's bus masters onto a thread of their own, so they
@@ -347,14 +363,14 @@ impl Board {
     /// raises its interrupt and should get the CPU to call [`Board::tick`].
     pub fn start_audio_thread(&mut self, wake: Box<dyn Fn() + Send>) {
         let ram = (self.ram.as_mut_ptr(), self.ram.len());
-        if let Some((_, a)) = self.ac97.as_mut() {
+        if let Some((_, a)) = self.sound.as_mut() {
             a.start_thread(ram, self.shared_clock.clone(), wake);
         }
     }
 
     /// The sound card's state, for debugging.
     pub fn describe_audio(&self) -> Option<String> {
-        self.ac97.as_ref().map(|(_, a)| a.shared.lock().describe())
+        self.sound.as_ref().map(|(_, a)| a.shared.lock().describe())
     }
 
     pub fn describe_gpu(&self) -> Option<String> {
@@ -366,7 +382,14 @@ impl Board {
 
     /// I/O BAR `bar` of the AC'97 controller, if the guest has it decoded.
     fn ac97_bar(&self, bar: usize) -> Option<u16> {
-        self.ac97.as_ref().and_then(|(i, _)| self.pci[*i].1.io_bar(bar))
+        self.sound.as_ref().and_then(|(i, _)| self.pci[*i].1.io_bar(bar))
+    }
+
+    /// Offset of `addr` in the HD Audio controller's memory BAR, if it falls there.
+    fn hda_mmio(&self, addr: u32) -> Option<u32> {
+        let (i, a) = self.sound.as_ref()?;
+        let off = addr.wrapping_sub(self.pci[*i].1.mem_bar(0)?);
+        (off < hda::MMIO_LEN && a.is_hda()).then_some(off)
     }
 
     /// Plugs an RTL8139 into slot 3, cabled to `backend`. Call it before the
@@ -481,7 +504,7 @@ impl Board {
         if self.pci[UHCI].1.bus_master() {
             self.uhci.run(now, &mut RamDma(&mut self.ram[..], &mut self.code_watch));
         }
-        if let Some((i, a)) = self.ac97.as_ref() {
+        if let Some((i, a)) = self.sound.as_ref() {
             let master = self.pci[*i].1.bus_master();
             a.shared.set_bus_master(master);
             if a.threaded() {
@@ -489,7 +512,7 @@ impl Board {
                     self.code_watch.note_write(addr);
                 }
             } else if master {
-                a.shared.with(|a| a.run(now, &mut RamDma(&mut self.ram[..], &mut self.code_watch)));
+                a.shared.with(|a| sound::Card::run(a, now, &mut RamDma(&mut self.ram[..], &mut self.code_watch)));
             }
         }
         if let Some((i, nic)) = self.nic.as_mut() {
@@ -745,6 +768,10 @@ impl Board {
         if let Some(off) = self.nic_mmio(addr) {
             return self.nic_read(off, size);
         }
+        if let Some(off) = self.hda_mmio(addr) {
+            let now = self.now_ns();
+            return self.sound.as_ref().unwrap().1.shared.with(|a| a.hda().mmio_read(off, size, now));
+        }
         let now = self.now_ns();
         let c = &self.pci[DISPLAY].1;
         let (fb, regs, rom) = (c.mem_bar(0), c.mem_bar(2), c.rom_bar());
@@ -803,6 +830,12 @@ impl Board {
         }
         if let Some(off) = self.nic_mmio(addr) {
             return self.nic_write(off, size, v);
+        }
+        if let Some(off) = self.hda_mmio(addr) {
+            let dma = &mut RamDma(&mut self.ram[..], &mut self.code_watch);
+            self.sound.as_ref().unwrap().1.shared.with(|a| a.hda().mmio_write(off, size, v, dma));
+            self.sync_pci_irqs();
+            return;
         }
         let now = self.now_ns();
         let c = &self.pci[DISPLAY].1;
@@ -1165,7 +1198,7 @@ impl Board {
         {
             return r.irq();
         }
-        if let Some((i, a)) = &self.ac97
+        if let Some((i, a)) = &self.sound
             && *i == function
         {
             return a.shared.irq();
@@ -1247,7 +1280,7 @@ impl Board {
         }
         self.enable_agp();
         self.uhci.reset();
-        if let Some((_, a)) = self.ac97.as_ref() {
+        if let Some((_, a)) = self.sound.as_ref() {
             a.shared.with(|a| a.reset());
         }
         if let Some((_, nic)) = self.nic.as_mut() {
@@ -1268,7 +1301,7 @@ impl Board {
 
 impl Drop for Board {
     fn drop(&mut self) {
-        if let Some((_, a)) = self.ac97.as_mut() {
+        if let Some((_, a)) = self.sound.as_mut() {
             a.stop_thread();
         }
         if let Display::Radeon(r) = &mut self.display {
@@ -1453,7 +1486,7 @@ impl ide::DmaMemory for RamDma<'_> {
     }
 }
 
-impl ac97::DmaMemory for RamDma<'_> {
+impl sound::DmaMemory for RamDma<'_> {
     fn read_phys(&mut self, addr: u32, buf: &mut [u8]) {
         ide::DmaMemory::read_phys(self, addr, buf)
     }
@@ -1614,12 +1647,12 @@ impl Bus for Board {
         if let Some(base) = self.ac97_bar(0)
             && (base..base + ac97::NAM_LEN).contains(&port)
         {
-            return self.ac97.as_ref().unwrap().1.shared.with(|a| a.nam_read(port - base, size));
+            return self.sound.as_ref().unwrap().1.shared.with(|a| a.ac97().nam_read(port - base, size));
         }
         if let Some(base) = self.ac97_bar(1)
             && (base..base + ac97::NABM_LEN).contains(&port)
         {
-            return self.ac97.as_ref().unwrap().1.shared.with(|a| a.nabm_read(port - base, size));
+            return self.sound.as_ref().unwrap().1.shared.with(|a| a.ac97().nabm_read(port - base, size));
         }
         if let Some(base) = pm::io_base(&self.pci[PM].1)
             && (base..base + pm::IO_LEN).contains(&port)
@@ -1695,14 +1728,14 @@ impl Bus for Board {
         if let Some(base) = self.ac97_bar(0)
             && (base..base + ac97::NAM_LEN).contains(&port)
         {
-            self.ac97.as_ref().unwrap().1.shared.with(|a| a.nam_write(port - base, size, value));
+            self.sound.as_ref().unwrap().1.shared.with(|a| a.ac97().nam_write(port - base, size, value));
             return;
         }
         if let Some(base) = self.ac97_bar(1)
             && (base..base + ac97::NABM_LEN).contains(&port)
         {
             let dma = &mut RamDma(&mut self.ram[..], &mut self.code_watch);
-            self.ac97.as_ref().unwrap().1.shared.with(|a| a.nabm_write(port - base, size, value, dma));
+            self.sound.as_ref().unwrap().1.shared.with(|a| a.ac97().nabm_write(port - base, size, value, dma));
             self.sync_pci_irqs();
             return;
         }
@@ -2028,6 +2061,84 @@ mod tests {
         assert_eq!(b.io_read(0xcfc, 4), u32::MAX);
         b.add_ac97(Ac97Model::Ich, Box::new(ac97::NullOut));
         assert_eq!(b.io_read(0xcfc, 4), 0x2415_8086);
+    }
+
+    const HDA_BAR: u32 = 0xfebf_0000;
+
+    /// A board whose HD Audio controller is playing a two-frame buffer
+    /// marked for an interrupt, with PIRQD routed to IRQ 11. It finishes on
+    /// the first tick after a millisecond.
+    fn hda_playing_short_buffer() -> Board {
+        let mut b = board();
+        b.add_hda(Box::new(sound::NullOut));
+        pci_write(&mut b, 4, 0x10, HDA_BAR);
+        pci_write(&mut b, 4, 0x04, 6);
+        b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | pci::PIRQRC as u32);
+        b.io_write(0xcfc + 3, 1, 11);
+        let sd4 = HDA_BAR + hda::reg::SD0 + 4 * hda::reg::SD_LEN;
+        b.write32(HDA_BAR + hda::reg::GCTL, hda::GCTL_CRST);
+        b.write32(HDA_BAR + hda::reg::INTCTL, hda::INT_GIE | 1 << 4);
+        b.write32(HDA_BAR + hda::reg::ICOI, 0x02 << 20 | hda::codec::verb::SET_CONVERTER_STREAM << 8 | 1 << 4);
+        b.write32(HDA_BAR + hda::reg::ICIS, hda::ICIS_ICB as u32);
+        b.write32(0x1000, 0x2000);
+        b.write32(0x1008, 8);
+        b.write32(0x100c, hda::BD_IOC);
+        b.write32(sd4 + hda::sd::BDPL, 0x1000);
+        b.write32(sd4 + hda::sd::CBL, 8);
+        b.write32(sd4 + hda::sd::FIFOS, 0x0011 << 16);
+        b.write32(sd4 + hda::sd::CTL, 1 << hda::ctl::STRM_SHIFT | hda::ctl::IOCE | hda::ctl::RUN);
+        b.tick();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        b
+    }
+
+    #[test]
+    fn hda_sits_in_the_sound_slot_as_an_audio_device_with_a_memory_bar() {
+        let mut b = board();
+        b.add_hda(Box::new(sound::NullOut));
+        assert_eq!(pci_read(&mut b, 4, 0), 0x27d8_8086);
+        assert_eq!(pci_read(&mut b, 4, 0x08) >> 8, 0x04_03_00);
+        pci_write(&mut b, 4, 0x10, u32::MAX);
+        assert_eq!(pci_read(&mut b, 4, 0x10), !(hda::MMIO_LEN - 1));
+    }
+
+    #[test]
+    fn hda_registers_answer_through_the_memory_bar() {
+        let mut b = hda_playing_short_buffer();
+        assert_eq!(b.read32(HDA_BAR + hda::reg::GCAP) & 0xffff, 0x4401);
+        assert_eq!(b.read32(HDA_BAR + hda::reg::IRII), 0, "the converter verb answered");
+    }
+
+    #[test]
+    fn hda_interrupt_reaches_the_8259_through_its_pirq() {
+        let mut b = hda_playing_short_buffer();
+        let slave_irr = |b: &Board| b.pic.registers()[1].0;
+        assert_eq!(slave_irr(&b), 0);
+        b.tick();
+        assert_eq!(slave_irr(&b), 1 << (11 - 8));
+    }
+
+    #[test]
+    fn an_hda_snapshot_restores_the_finished_buffer() {
+        let mut b = hda_playing_short_buffer();
+        b.tick();
+        let mut w = snapshot::Writer::new();
+        b.save_devices(&mut w).unwrap();
+        let saved = w.buf;
+        let mut c = hda_playing_short_buffer();
+        c.load_devices(&mut snapshot::Reader::new(&saved)).unwrap();
+        c.tick();
+        assert_eq!(c.pic.registers()[1].0, 1 << (11 - 8));
+    }
+
+    #[test]
+    fn an_ac97_snapshot_does_not_load_into_an_hda_board() {
+        let mut b = ac97_playing_short_buffer();
+        let mut w = snapshot::Writer::new();
+        b.save_devices(&mut w).unwrap();
+        let saved = w.buf;
+        let mut c = hda_playing_short_buffer();
+        assert!(c.load_devices(&mut snapshot::Reader::new(&saved)).is_err());
     }
 
     struct Silent;

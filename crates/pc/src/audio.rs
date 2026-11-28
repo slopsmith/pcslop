@@ -1,5 +1,5 @@
-//! The board's side of the AC'97 controller: the lock it shares with the
-//! sound card thread, and what that thread sees of guest RAM and the clock.
+//! The board's side of the sound card: the lock it shares with the sound
+//! card thread, and what that thread sees of guest RAM and the clock.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -65,14 +65,108 @@ impl sound::DmaMemory for ThreadDma {
     }
 }
 
+pub(crate) enum Card {
+    Ac97(ac97::Ac97),
+    Hda(hda::Hda),
+}
+
+impl sound::Card for Card {
+    fn run(&mut self, now_ns: u64, mem: &mut dyn sound::DmaMemory) {
+        match self {
+            Card::Ac97(a) => a.run(now_ns, mem),
+            Card::Hda(h) => h.run(now_ns, mem),
+        }
+    }
+
+    fn irq(&self) -> bool {
+        match self {
+            Card::Ac97(a) => a.irq(),
+            Card::Hda(h) => h.irq(),
+        }
+    }
+}
+
+impl Card {
+    pub(crate) fn reset(&mut self) {
+        match self {
+            Card::Ac97(a) => a.reset(),
+            Card::Hda(h) => h.reset(),
+        }
+    }
+
+    pub(crate) fn resync(&mut self) {
+        match self {
+            Card::Ac97(a) => a.resync(),
+            Card::Hda(h) => h.resync(),
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Card::Ac97(a) => a.describe(),
+            Card::Hda(h) => h.describe(),
+        }
+    }
+
+    /// The AC'97 controller; the board only calls this for an AC'97 BAR.
+    pub(crate) fn ac97(&mut self) -> &mut ac97::Ac97 {
+        match self {
+            Card::Ac97(a) => a,
+            Card::Hda(_) => unreachable!("the HD Audio controller has no AC'97 BARs"),
+        }
+    }
+
+    /// The HD Audio controller; the board only calls this for its BAR.
+    pub(crate) fn hda(&mut self) -> &mut hda::Hda {
+        match self {
+            Card::Hda(h) => h,
+            Card::Ac97(_) => unreachable!("the AC'97 controller has no memory BAR"),
+        }
+    }
+}
+
+/// The AC'97 controller saves as it always did; the HD Audio controller
+/// leads with its schema, which the board's device schema does not cover.
+impl snapshot::Snap for Card {
+    const SCHEMA: u64 = ac97::Ac97::SCHEMA;
+
+    fn save(&self, w: &mut snapshot::Writer) {
+        match self {
+            Card::Ac97(a) => a.save(w),
+            Card::Hda(h) => {
+                w.u64(hda::Hda::SCHEMA);
+                h.save(w);
+            }
+        }
+    }
+
+    fn load(&mut self, r: &mut snapshot::Reader<'_>) -> snapshot::Result<()> {
+        match self {
+            Card::Ac97(a) => a.load(r),
+            Card::Hda(h) => {
+                if r.u64()? != hda::Hda::SCHEMA {
+                    return Err(snapshot::Error::new("the snapshot's HD Audio controller is from another build"));
+                }
+                h.load(r)
+            }
+        }
+    }
+}
+
 pub(crate) struct Audio {
-    pub(crate) shared: Arc<sound::Shared<ac97::Ac97>>,
-    thread: Option<(sound::Worker<ac97::Ac97>, Arc<Mutex<Vec<u32>>>)>,
+    pub(crate) shared: Arc<sound::Shared<Card>>,
+    hda: bool,
+    thread: Option<(sound::Worker<Card>, Arc<Mutex<Vec<u32>>>)>,
 }
 
 impl Audio {
-    pub(crate) fn new(dev: ac97::Ac97) -> Audio {
-        Audio { shared: sound::Shared::new(dev), thread: None }
+    pub(crate) fn new(dev: Card) -> Audio {
+        let hda = matches!(dev, Card::Hda(_));
+        Audio { shared: sound::Shared::new(dev), hda, thread: None }
+    }
+
+    pub(crate) fn is_hda(&self) -> bool {
+        self.hda
     }
 
     pub(crate) fn threaded(&self) -> bool {

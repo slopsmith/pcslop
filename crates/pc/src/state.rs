@@ -109,7 +109,7 @@ impl Board {
             pci: self.pci.iter().map(|(b, c)| ((b.bus as u32) << 16 | (b.dev as u32) << 8 | b.func as u32, c.read(0, 4))).collect(),
             bios_hash: snapshot::fnv(&self.bios),
             vgabios_hash: snapshot::fnv(&self.vgabios),
-            sound: self.ac97.is_some(),
+            sound: self.sound.is_some(),
             nic: self.nic.is_some(),
         }
     }
@@ -175,7 +175,7 @@ impl Board {
         w.put(&self.uhci);
         put_opt(w, self.uhci.device::<usb::Tablet>(0));
         w.put(&self.pm);
-        let audio = self.ac97.as_ref().map(|(_, a)| a.shared.lock());
+        let audio = self.sound.as_ref().map(|(_, a)| a.shared.lock());
         put_opt(w, audio.as_deref());
         drop(audio);
         put_opt(w, self.nic.as_ref().map(|(_, n)| n));
@@ -189,7 +189,7 @@ impl Board {
     /// on from the snapshot's time, so timers neither fire early nor late.
     pub fn load_devices(&mut self, r: &mut Reader<'_>) -> Result<()> {
         // The sound card thread waits until the clock has been rebased too.
-        let audio = self.ac97.as_ref().map(|(_, a)| a.shared.clone());
+        let audio = self.sound.as_ref().map(|(_, a)| a.shared.clone());
         let mut audio_dev = audio.as_ref().map(|a| a.lock());
         let now = r.u64()?;
         r.get(&mut self.a20)?;
