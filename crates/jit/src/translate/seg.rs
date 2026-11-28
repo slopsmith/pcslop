@@ -268,6 +268,14 @@ impl Emit {
                 Step::Next
             }
             0x9d => return Some(self.seg_popf(insn, eip, next)),
+            0xcd if seg.kind == SegKind::Real => {
+                self.real_int(insn, eip, next);
+                Step::End
+            }
+            0xcf if seg.kind == SegKind::Real && !insn.op32 => {
+                self.real_iret(eip);
+                Step::End
+            }
             0xfa | 0xfb => {
                 if seg.kind == SegKind::V86 || (seg.kind == SegKind::Pm && self.user) {
                     self.need_iopl3(eip);
@@ -536,7 +544,7 @@ impl Emit {
                 self.load(Width::H, sel);
             }
         }
-        let (base, epoch) = (r(3), r(5));
+        let base = r(3);
         if seg.kind == SegKind::Pm {
             let cpl = if self.user { 3 } else { 0 };
             self.andw(T_B, sel, 0xfffc);
@@ -568,18 +576,7 @@ impl Emit {
             }
             self.a.lsl_imm(Size::W, base, sel, 4);
         }
-        // The new context's epoch, if the host gave it one.
-        self.a.lsr_imm(Size::W, epoch, base, 4);
-        self.a.logic_shift(Logic::Eor, false, Size::W, epoch, epoch, base, Shift::Lsr, 16);
-        self.andw(epoch, epoch, layout::CTX_ENTRIES as u32 - 1);
-        self.a.add_imm(Size::X, r(6), STATE, (layout::CTX_TABLE - layout::STATE) as u32);
-        self.a.add_shift(Size::X, r(6), r(6), epoch, Shift::Lsl, 4);
-        self.a.ldr(Width::X, T_C, STATE, state::EKEY_MODE as i32);
-        self.a.orr(Size::X, T_C, T_C, base);
-        self.a.ldr(Width::X, T_D, r(6), 0);
-        self.a.eor(Size::X, T_D, T_D, T_C);
-        self.a.cbnz(Size::X, T_D, slow);
-        self.a.ldr(Width::W, epoch, r(6), 8);
+        self.ctx_epoch(slow);
         if call {
             self.a.ldr(Width::W, T_B, STATE, state::CS_SEL as i32);
             self.push_n(T_B, Width::H);
@@ -608,6 +605,31 @@ impl Emit {
         } else {
             self.a.str(Width::W, sel, STATE, state::CS_SEL as i32);
         }
+        self.enter_ctx(off);
+        self.a.bind(slow);
+        self.exit_interp(eip);
+    }
+
+    /// x5 = the dispatcher epoch of the context with CS base x3 (and the
+    /// current mode), or a branch to `slow` when the host gave it none. Uses T_C, T_D and x6.
+    fn ctx_epoch(&mut self, slow: Label) {
+        let (base, epoch) = (r(3), r(5));
+        self.a.lsr_imm(Size::W, epoch, base, 4);
+        self.a.logic_shift(Logic::Eor, false, Size::W, epoch, epoch, base, Shift::Lsr, 16);
+        self.andw(epoch, epoch, layout::CTX_ENTRIES as u32 - 1);
+        self.a.add_imm(Size::X, r(6), STATE, (layout::CTX_TABLE - layout::STATE) as u32);
+        self.a.add_shift(Size::X, r(6), r(6), epoch, Shift::Lsl, 4);
+        self.a.ldr(Width::X, T_C, STATE, state::EKEY_MODE as i32);
+        self.a.orr(Size::X, T_C, T_C, base);
+        self.a.ldr(Width::X, T_D, r(6), 0);
+        self.a.eor(Size::X, T_D, T_D, T_C);
+        self.a.cbnz(Size::X, T_D, slow);
+        self.a.ldr(Width::W, epoch, r(6), 8);
+    }
+
+    /// Switches to the context with CS base x3 and epoch x5 and dispatches at `ip`.
+    fn enter_ctx(&mut self, ip: Reg) {
+        let (base, epoch) = (r(3), r(5));
         self.a.str(Width::W, base, STATE, state::CS_BASE as i32);
         self.a.str(Width::W, base, STATE, state::seg_base(CS) as i32);
         self.a.ldr(Width::X, T_C, STATE, state::KEY_CTX as i32);
@@ -616,7 +638,65 @@ impl Emit {
         self.a.str(Width::W, epoch, STATE, state::VEPOCH as i32);
         self.a.str(Width::W, epoch, STATE, state::GEPOCH as i32);
         self.mark_loaded(CS);
-        self.goto_reg(off);
+        self.goto_reg(ip);
+    }
+
+    /// INT n in real mode, through the interrupt vector table.
+    fn real_int(&mut self, insn: &Insn, eip: u32, next: u32) {
+        use x86::cpu::flags;
+        let n = insn.imm & 0xff;
+        let (slow, sel, off, base) = (self.a.label(), T_A, T_RES, r(3));
+        self.a.ldr(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
+        self.a.tbnz(T_B, flags::TF.trailing_zeros(), slow);
+        self.a.ldr(Width::W, T_D, STATE, state::IDT_LIMIT as i32);
+        self.a.sub_imm(Size::W, T_D, T_D, n * 4 + 3);
+        self.a.tbnz(T_D, 31, slow);
+        self.a.ldr(Width::W, T_C, STATE, state::IDT_BASE as i32);
+        self.add_const(T_ADDR, T_C, n * 4);
+        self.a.ldr(Width::W, T_C, T_ADDR, 0);
+        self.a.lsr_imm(Size::W, sel, T_C, 16);
+        self.a.uxth(off, T_C);
+        self.a.lsl_imm(Size::W, base, sel, 4);
+        self.ctx_epoch(slow);
+        self.flags_image(T_D);
+        self.push_n(T_D, Width::H);
+        self.a.ldr(Width::W, T_D, STATE, state::CS_SEL as i32);
+        self.push_n(T_D, Width::H);
+        self.a.mov_imm(Size::W, T_D, next as u64);
+        self.push_n(T_D, Width::H);
+        self.a.str(Width::W, ZR, STATE, state::IF_FLAG as i32);
+        self.a.ldr(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
+        self.andw(T_B, T_B, !flags::AC);
+        self.a.str(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
+        self.a.str(Width::W, sel, STATE, state::CS_SEL as i32);
+        self.enter_ctx(off);
+        self.a.bind(slow);
+        self.exit_interp(eip);
+    }
+
+    /// A 16-bit IRET in real mode.
+    fn real_iret(&mut self, eip: u32) {
+        use x86::cpu::flags;
+        let (slow, sel, off, base, fl) = (self.a.label(), T_A, T_RES, r(3), r(4));
+        self.stack_at(0);
+        self.load(Width::H, off);
+        self.stack_at(2);
+        self.load(Width::H, sel);
+        self.stack_at(4);
+        self.load(Width::H, fl);
+        self.a.ldr(Width::X, T_D, STATE, (state::SEG_RLIM + 8 * CS) as i32);
+        self.a.add_imm(Size::X, T_C, off, 1);
+        self.a.sub(Size::X, T_C, T_D, T_C);
+        self.a.tbnz(T_C, 63, slow);
+        self.a.lsl_imm(Size::W, base, sel, 4);
+        self.ctx_epoch(slow);
+        self.apply_flags(fl, flags::NT | flags::IOPL, slow);
+        self.a.ubfx(Size::W, T_B, fl, 9, 1);
+        self.a.str(Width::W, T_B, STATE, state::IF_FLAG as i32);
+        self.a.add_imm(Size::W, T_B, guest_reg(4), 6);
+        self.set_sp(T_B);
+        self.a.str(Width::W, sel, STATE, state::CS_SEL as i32);
+        self.enter_ctx(off);
         self.a.bind(slow);
         self.exit_interp(eip);
     }
@@ -706,31 +786,7 @@ impl Emit {
         if insn.op32 {
             rest |= flags::RF | flags::AC | flags::ID;
         }
-        self.a.ldr(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
-        self.a.eor(Size::W, T_C, T_B, T_A);
-        self.a.tbnz(T_C, flags::TF.trailing_zeros(), slow);
-        self.a.mov_imm(Size::W, T_C, rest as u64);
-        self.a.bic(Size::W, T_B, T_B, T_C);
-        self.a.and(Size::W, T_C, T_A, T_C);
-        self.a.orr(Size::W, T_B, T_B, T_C);
-        self.a.str(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
-        self.a.ubfx(Size::W, T_C, T_A, 7, 1);
-        self.a.ubfx(Size::W, T_B, T_A, 6, 1);
-        self.a.logic_shift(Logic::Orr, false, Size::W, T_C, T_B, T_C, Shift::Lsl, 1);
-        self.a.ubfx(Size::W, T_B, T_A, 0, 1);
-        let ok = self.a.logic_imm(Logic::Eor, Size::W, T_B, T_B, 1);
-        assert!(ok);
-        self.a.logic_shift(Logic::Orr, false, Size::W, T_C, T_B, T_C, Shift::Lsl, 1);
-        self.a.ubfx(Size::W, T_B, T_A, 11, 1);
-        self.a.logic_shift(Logic::Orr, false, Size::W, T_C, T_B, T_C, Shift::Lsl, 1);
-        self.a.rmif(T_C, 0, 0b1111);
-        self.a.ubfx(Size::W, T_B, T_A, 2, 1);
-        let ok = self.a.logic_imm(Logic::Eor, Size::W, PF_RESULT, T_B, 1);
-        assert!(ok);
-        let ok = self.a.logic_imm(Logic::And, Size::W, AF_AUX, T_A, flags::AF as u64);
-        assert!(ok);
-        self.a.ubfx(Size::W, T_B, T_A, 10, 1);
-        self.a.str(Width::W, T_B, STATE, state::DF as i32);
+        self.apply_flags(T_A, rest, slow);
         if !cpl0 && seg.kind == SegKind::Pm {
             iopl_not3(self, keep_if);
         }
@@ -743,6 +799,38 @@ impl Emit {
         self.a.bind(slow);
         self.exit_interp(eip);
         Step::End
+    }
+
+    /// Loads the flags POPF and IRET take from `v` but IF: the arithmetic
+    /// flags, DF, and the bits of `rest` into `State::eflags_rest`; branches to
+    /// `slow` first if TF would change. Uses T_B and T_C.
+    fn apply_flags(&mut self, v: Reg, rest: u32, slow: Label) {
+        use x86::cpu::flags;
+        self.a.ldr(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
+        self.a.eor(Size::W, T_C, T_B, v);
+        self.a.tbnz(T_C, flags::TF.trailing_zeros(), slow);
+        self.a.mov_imm(Size::W, T_C, rest as u64);
+        self.a.bic(Size::W, T_B, T_B, T_C);
+        self.a.and(Size::W, T_C, v, T_C);
+        self.a.orr(Size::W, T_B, T_B, T_C);
+        self.a.str(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
+        self.a.ubfx(Size::W, T_C, v, 7, 1);
+        self.a.ubfx(Size::W, T_B, v, 6, 1);
+        self.a.logic_shift(Logic::Orr, false, Size::W, T_C, T_B, T_C, Shift::Lsl, 1);
+        self.a.ubfx(Size::W, T_B, v, 0, 1);
+        let ok = self.a.logic_imm(Logic::Eor, Size::W, T_B, T_B, 1);
+        assert!(ok);
+        self.a.logic_shift(Logic::Orr, false, Size::W, T_C, T_B, T_C, Shift::Lsl, 1);
+        self.a.ubfx(Size::W, T_B, v, 11, 1);
+        self.a.logic_shift(Logic::Orr, false, Size::W, T_C, T_B, T_C, Shift::Lsl, 1);
+        self.a.rmif(T_C, 0, 0b1111);
+        self.a.ubfx(Size::W, T_B, v, 2, 1);
+        let ok = self.a.logic_imm(Logic::Eor, Size::W, PF_RESULT, T_B, 1);
+        assert!(ok);
+        let ok = self.a.logic_imm(Logic::And, Size::W, AF_AUX, v, flags::AF as u64);
+        assert!(ok);
+        self.a.ubfx(Size::W, T_B, v, 10, 1);
+        self.a.str(Width::W, T_B, STATE, state::DF as i32);
     }
 
     /// LAR and LSL: the access rights or limit of a visible code or data

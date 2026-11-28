@@ -236,6 +236,9 @@ pub struct State {
     pub ldt_limit: u32,
     /// The current segmented context's epoch key without its CS base.
     pub ekey_mode: u64,
+    /// IDTR, for interrupts in real mode.
+    pub idt_base: u32,
+    pub idt_limit: u32,
 }
 
 pub const REGS: usize = offset_of!(State, regs);
@@ -330,6 +333,8 @@ pub const SEG_LOADED: usize = offset_of!(State, seg_loaded);
 pub const LDT_BASE: usize = offset_of!(State, ldt_base);
 pub const LDT_LIMIT: usize = offset_of!(State, ldt_limit);
 pub const EKEY_MODE: usize = offset_of!(State, ekey_mode);
+pub const IDT_BASE: usize = offset_of!(State, idt_base);
+pub const IDT_LIMIT: usize = offset_of!(State, idt_limit);
 pub const FSE: usize = offset_of!(State, fse);
 pub const FCW: usize = offset_of!(State, fcw);
 pub const FSW: usize = offset_of!(State, fsw);

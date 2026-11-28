@@ -394,6 +394,8 @@ pub struct Jit {
     audit_seen: HashSet<(usize, u32, u32)>,
     /// Interpreter exits by opcode, when profiling is on.
     interp_profile: Option<HashMap<u16, u64>>,
+    /// Interpreter exits by `Mode`, when profiling is on.
+    interp_modes: [u64; 5],
     /// Interpreter exits by (opcode key, EIP), when profiling is on.
     /// Interpreter exits and the nanoseconds their first instruction took, by (opcode key, site).
     interp_sites: HashMap<(u16, u32), (u64, u64)>,
@@ -672,6 +674,7 @@ impl Jit {
             chain_in: HashMap::default(),
             stats: Stats::default(),
             interp_profile: std::env::var_os("PCSLOP_JIT_PROFILE").map(|_| HashMap::default()),
+            interp_modes: [0; 5],
             interp_sites: HashMap::default(),
             translated_at: HashMap::default(),
             pc_samples: HashMap::default(),
@@ -799,6 +802,7 @@ impl Jit {
     pub fn set_profiling(&mut self, on: bool) {
         self.timing = on;
         self.interp_profile = on.then(HashMap::default);
+        self.interp_modes = [0; 5];
         self.interp_sites.clear();
         self.translated_at.clear();
         self.pc_samples.clear();
@@ -838,13 +842,14 @@ impl Jit {
             .map(|(k, n)| if **k < 0 { format!("rt+{:#x}:{n}", -**k - 1) } else { format!("{:#x}:{n}", **k) })
             .collect();
         format!(
-            "ms in vm {:.0} miss {:.0} interp {:.0} fault {:.0} mmio {:.0} (shadow flushes {:.0})\ninterpreter exits by opcode: {}\nby site: {}\nby time in the exiting instruction: {}\n{} translations, {retranslated} of blocks translated before; most often: {}\n{total} samples, {runtime} in the runtime; hottest: {}",
+            "ms in vm {:.0} miss {:.0} interp {:.0} fault {:.0} mmio {:.0} (shadow flushes {:.0})\ninterpreter exits by mode: {}\ninterpreter exits by opcode: {}\nby site: {}\nby time in the exiting instruction: {}\n{} translations, {retranslated} of blocks translated before; most often: {}\n{total} samples, {runtime} in the runtime; hottest: {}",
             ms(s.vm_ns),
             ms(s.miss_ns),
             ms(s.interp_ns),
             ms(s.fault_ns),
             ms(s.mmio_ns),
             ms(s.shadow_ns),
+            Mode::ALL.iter().map(|&m| format!("{} {}", m.name(), self.interp_modes[m as usize])).collect::<Vec<_>>().join(" "),
             top.join(" "),
             by_count.join(" "),
             by_time.join(" "),
@@ -1171,6 +1176,7 @@ impl Jit {
         let ldt = cpu.ldtr.present() && cpu.ldtr.attr & 0x1f == 2;
         (s.ldt_base, s.ldt_limit) = if ldt { (cpu.ldtr.base, cpu.ldtr.limit) } else { (0, 0) };
         s.ekey_mode = seg.map_or(0, |g| epoch_key(&g, cpu.cpl() == 3) & !0xffff_ffff);
+        (s.idt_base, s.idt_limit) = (cpu.idtr.base, cpu.idtr.limit as u32);
         {
             use x86::cpu::{cr0, cr4};
             let mut f = 0;
@@ -2420,6 +2426,7 @@ impl Jit {
 
     fn profile_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Option<(u16, u32)> {
         let eip = cpu.eip;
+        self.interp_modes[mode(cpu) as usize] += 1;
         let Ok(phys) = interp::translate(cpu, bus, cpu.segs[CS].base.wrapping_add(eip), false) else { return None };
         let insn = x86::decode::decode::<()>(cpu.segs[CS].big(), |i| Ok(bus.read8(phys.wrapping_add(i))));
         if let (Ok(i), Some(p)) = (insn, self.interp_profile.as_mut()) {

@@ -3769,3 +3769,32 @@ fn random_programs_match_the_interpreter_on_segmented_data() {
         assert!(translated > 300 * 30, "only {translated} instructions were translated");
     }
 }
+
+#[test]
+fn real_mode_interrupts_and_iret_stay_in_the_vm() {
+    let code = [
+        0xb9, 0x04, 0x00, // mov cx, 4
+        0xcd, 0x21, // loop: int 0x21
+        0xe2, 0xfc, // loop loop
+        0xfb, // sti
+        0xcd, 0x22, // int 0x22: its handler returns with IF set
+        0x9c, // pushf
+        0x5a, // pop dx
+        0xf4, // hlt
+    ];
+    let handler = [
+        0x40, // inc ax
+        0x9c, // pushf
+        0x5b, // pop bx: IF is clear in the handler
+        0xcf, // iret
+    ];
+    let mut cpu = real_cpu(0x100, 0);
+    cpu.segs[SS] = Segment::real(0x800);
+    cpu.regs[4] = 0x100;
+    cpu.eflags |= x86::cpu::flags::IF;
+    let ivt = [0x00u8, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03];
+    let (stats, cpu) = compare_seg(&cpu, &[(0x1000, &code), (0x3000, &handler), (0x84, &ivt)]);
+    assert_eq!(cpu.regs[0] & 0xffff, 5);
+    assert_eq!(cpu.regs[3] & 0x200, 0, "IF stayed set in the handler");
+    assert!(stats.interp_exits <= 3, "INT or IRET left the VM: {stats:?}");
+}
