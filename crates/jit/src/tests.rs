@@ -3831,3 +3831,38 @@ fn descriptor_reads_walk_the_page_tables_when_the_vm_does_not_fill() {
     assert_eq!(cpu.regs[3] & 0xffff, 0x1234);
     assert!(stats.interp_exits <= 1, "the segment load left the VM: {stats:?}");
 }
+
+#[test]
+fn rep_movs_and_stos_match_the_interpreter_for_any_count_and_overlap() {
+    for op in [0xa4u8, 0xa5, 0xaa, 0xab] {
+        for prefix in [None, Some(0x66u8)] {
+            for df in [false, true] {
+                for count in [0u32, 1, 3, 4, 5, 15, 16, 17, 31, 32, 33, 64, 100] {
+                    for gap in [-40i32, -17, -16, -9, -8, -4, -1, 0, 1, 2, 4, 8, 9, 15, 16, 17, 40] {
+                        let mut code = vec![];
+                        if df {
+                            code.push(0xfd);
+                        }
+                        code.extend([0xbe]);
+                        code.extend(0x5000u32.to_le_bytes());
+                        code.extend([0xbf]);
+                        code.extend((0x5000i32 + gap).to_le_bytes());
+                        code.extend([0xb9]);
+                        code.extend(count.to_le_bytes());
+                        code.extend([0xb8, 0x11, 0x22, 0x33, 0x44]);
+                        if let Some(p) = prefix {
+                            code.push(p);
+                        }
+                        code.extend([0xf3, op, 0xfc, 0xf4]);
+                        let data: Vec<u8> = (0..0x400u32).map(|i| (i * 7 + 3) as u8).collect();
+                        let cpu = flat_cpu(0x1000, 0x8000);
+                        let result = std::panic::catch_unwind(|| compare_seg(&cpu, &[(0x1000, &code), (0x4e00, &data)]));
+                        if let Err(e) = result {
+                            panic!("op {op:#x} prefix {prefix:?} df {df} count {count} gap {gap}: {:?}", e.downcast_ref::<String>());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

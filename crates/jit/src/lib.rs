@@ -1388,13 +1388,19 @@ impl Jit {
             let s = self.state();
             (s.user, s.cs_sel, s.fs_sel, s.gs_sel, s.fs_base, s.gs_base)
         };
-        if std::mem::take(&mut self.state().invlpgs) != 0 {
+        // Flat code dropped mappings in the VM and moved its own epochs on;
+        // segmented contexts' epochs must move too.
+        let invlpgs = std::mem::take(&mut self.state().invlpgs);
+        let switches = std::mem::take(&mut self.state().cr3_switched);
+        if invlpgs != 0 || switches != 0 {
+            self.new_seg_generation();
+        }
+        if invlpgs != 0 {
             // The VM already dropped the pages from the shadow trees.
             cpu.tlb.flush();
             cpu.tlb.take_ops();
             self.shadow_key = Some(cpu.tlb.generation);
         }
-        let switches = std::mem::take(&mut self.state().cr3_switched);
         if switches != 0 {
             // The VM already cleared the non-global shadow leaves.
             cpu.cr3 = self.state().cr3;
