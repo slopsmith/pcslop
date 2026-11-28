@@ -2039,7 +2039,7 @@ impl Emit {
                 self.inc_dec_narrow(insn.reg() == 1, a, 16);
                 self.write_rm(insn, Ow::H, T_RES);
             }
-            0x1c0 | 0x1c1 if op == 0x1c0 || op32 => {
+            0x1c0 | 0x1c1 => {
                 let w = Ow::of(op, op32);
                 let Some(a) = self.rm_w(insn, w, true) else { return Step::Unsupported };
                 self.a.mov(Size::W, T_E, a);
@@ -2054,7 +2054,7 @@ impl Emit {
                     self.write_rm(insn, w, T_RES);
                 }
             }
-            0x1b0 | 0x1b1 if op == 0x1b0 || op32 => {
+            0x1b0 | 0x1b1 => {
                 let w = Ow::of(op, op32);
                 let Some(a) = self.rm_w(insn, w, true) else { return Step::Unsupported };
                 self.a.mov(Size::W, T_E, a);
