@@ -40,6 +40,16 @@ pub struct Config {
     pub power: battery::Power,
 }
 
+/// The PCI identity of the AC'97 function; drivers pick it by ID.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Ac97Model {
+    /// The ICH's AC'97 function (8086:2415).
+    #[default]
+    Ich,
+    /// The ICH2's (8086:2445), which Mac OS X's AppleAC97AudioIntelICH drives.
+    Ich2,
+}
+
 /// The PCI identity of the IDE function. Both are the same controller with
 /// bus master DMA; drivers pick it by ID.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -316,8 +326,12 @@ impl Board {
     }
 
     /// Adds an AC'97 audio controller at 00:04.0 that plays into `out`.
-    pub fn add_ac97(&mut self, out: Box<dyn ac97::AudioOut>) {
-        let mut c = ConfigSpace::new(ac97::PCI_VENDOR, ac97::PCI_DEVICE, ac97::PCI_CLASS_CODE, 0x01, 0x00);
+    pub fn add_ac97(&mut self, model: Ac97Model, out: Box<dyn ac97::AudioOut>) {
+        let device = match model {
+            Ac97Model::Ich => ac97::PCI_DEVICE,
+            Ac97Model::Ich2 => ac97::ICH2_PCI_DEVICE,
+        };
+        let mut c = ConfigSpace::new(ac97::PCI_VENDOR, device, ac97::PCI_CLASS_CODE, 0x01, 0x00);
         c.set16(0x2c, 0x1af4);
         c.set16(0x2e, 0x1100);
         c.add_bar(0, pci::BarKind::Io, ac97::NAM_LEN as u32);
@@ -1930,12 +1944,19 @@ mod tests {
         b.io_write(0xcfc, 4, v);
     }
 
-    /// A board whose AC'97 controller is playing a two-frame buffer marked
-    /// for an interrupt, with PIRQD routed to IRQ 11. It finishes on the
-    /// first tick after a millisecond.
+    #[test]
+    fn ich2_ac97_model_reports_the_ich2_id() {
+        let mut b = board();
+        b.add_ac97(Ac97Model::Ich2, Box::new(ac97::NullOut));
+        b.io_write(0xcf8, 4, 0x8000_0000 | 4 << 11);
+        assert_eq!(b.io_read(0xcfc, 4), 0x2445_8086);
+    }
+
+    /// AC'97 playing a two-frame buffer that interrupts on PIRQD (IRQ 11);
+    /// it finishes on the first tick after a millisecond.
     fn ac97_playing_short_buffer() -> Board {
         let mut b = board();
-        b.add_ac97(Box::new(ac97::NullOut));
+        b.add_ac97(Ac97Model::Ich, Box::new(ac97::NullOut));
         pci_write(&mut b, 4, 0x10, 0xc000);
         pci_write(&mut b, 4, 0x14, 0xc100);
         pci_write(&mut b, 4, 0x04, 5);
@@ -2005,7 +2026,7 @@ mod tests {
         let mut b = board();
         b.io_write(0xcf8, 4, 0x8000_0000 | 4 << 11);
         assert_eq!(b.io_read(0xcfc, 4), u32::MAX);
-        b.add_ac97(Box::new(ac97::NullOut));
+        b.add_ac97(Ac97Model::Ich, Box::new(ac97::NullOut));
         assert_eq!(b.io_read(0xcfc, 4), 0x2415_8086);
     }
 

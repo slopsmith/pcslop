@@ -25,6 +25,7 @@ struct Args {
     bios: String,
     cpu: x86::cpuid::Model,
     ide: pc::IdeModel,
+    ac97: pc::Ac97Model,
     vgabios: Option<String>,
     board: Option<pc::Chipset>,
     radeon: bool,
@@ -130,6 +131,10 @@ struct Cli {
     /// controller, which Mac OS X drives with DMA instead of word-by-word PIO)
     #[arg(long, value_name = "piix3|ich", default_value = "piix3", value_parser = parse_ide)]
     ide: pc::IdeModel,
+    /// AC'97 controller the guest sees: ich (82801AA) or ich2 (82801BA, which Mac OS X's
+    /// AppleAC97Audio drives)
+    #[arg(long, value_name = "ich|ich2", default_value = "ich", value_parser = parse_ac97)]
+    ac97: pc::Ac97Model,
     /// Display card: stdvga or radeon (a Radeon 9700 Pro on the 440BX's AGP bus).
     #[arg(long, value_name = "stdvga|radeon", default_value = "stdvga", value_parser = ["stdvga", "radeon"])]
     gpu: String,
@@ -265,6 +270,14 @@ fn parse_ide(v: &str) -> Result<pc::IdeModel, String> {
     }
 }
 
+fn parse_ac97(v: &str) -> Result<pc::Ac97Model, String> {
+    match v {
+        "ich" => Ok(pc::Ac97Model::Ich),
+        "ich2" => Ok(pc::Ac97Model::Ich2),
+        _ => Err("expected ich or ich2".into()),
+    }
+}
+
 fn parse_board(v: &str) -> Result<pc::Chipset, String> {
     match v {
         "fx" => Ok(pc::Chipset::I440fx),
@@ -298,6 +311,7 @@ fn parse_args() -> Result<Args, String> {
         bios: cli.bios,
         cpu: cli.cpu,
         ide: cli.ide,
+        ac97: cli.ac97,
         vgabios: cli.vgabios,
         board: cli.board,
         radeon,
@@ -577,7 +591,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     }
     if args.audio {
         match audio::HostAudio::new(!args.audio_silent, args.audio_wav.as_deref(), args.audio_latency) {
-            Ok(out) => board.add_ac97(Box::new(out)),
+            Ok(out) => board.add_ac97(args.ac97, Box::new(out)),
             Err(e) if args.audio_asked => {
                 eprintln!("cannot start audio: {e}");
                 return ExitCode::FAILURE;

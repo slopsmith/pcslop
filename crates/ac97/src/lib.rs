@@ -16,6 +16,8 @@ pub use worker::{Shared, Worker};
 
 pub const PCI_VENDOR: u16 = 0x8086;
 pub const PCI_DEVICE: u16 = 0x2415;
+/// The ICH2's AC'97 function (82801BA), register-compatible with the ICH through its I/O BARs.
+pub const ICH2_PCI_DEVICE: u16 = 0x2445;
 /// Multimedia device, audio.
 pub const PCI_CLASS_CODE: u32 = 0x04_01_00;
 /// Size of the mixer (NAM) I/O BAR, BAR 0.

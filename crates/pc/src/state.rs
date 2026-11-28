@@ -314,7 +314,7 @@ mod tests {
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
         });
-        b.add_ac97(Box::new(ac97::NullOut));
+        b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
         b
     }
@@ -396,7 +396,7 @@ mod tests {
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
         });
-        b.add_ac97(Box::new(ac97::NullOut));
+        b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         assert!(b.load_devices(&mut Reader::new(&saved)).is_err());
         assert!(!a.machine().differences(&b.machine()).is_empty());
     }
@@ -413,7 +413,7 @@ mod tests {
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
         });
-        b.add_ac97(Box::new(ac97::NullOut));
+        b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
         assert_eq!(a.machine().differences(&b.machine()).len(), 2);
         assert!(a.machine().differences(&board().machine()).is_empty());
