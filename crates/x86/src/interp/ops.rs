@@ -924,6 +924,15 @@ impl<B: Bus> Ctx<'_, B> {
                 }
             }
             0x01 => match insn.reg() {
+                1 if insn.modrm == 0xc8 && self.cpu.model == Model::Core2 => self.require_cpl0()?,
+                1 if insn.modrm == 0xc9 && self.cpu.model == Model::Core2 => {
+                    self.require_cpl0()?;
+                    // Wakes on the next interrupt, or returns at once when interrupts are off:
+                    // the SDM lets MWAIT return early, and nothing here watches the monitored line.
+                    if self.cpu.eflags & flags::IF != 0 {
+                        self.cpu.halted = true;
+                    }
+                }
                 0 | 1 => {
                     let (seg, off) = self.require_mem()?;
                     let t = if insn.reg() == 0 { self.cpu.gdtr } else { self.cpu.idtr };
@@ -1275,6 +1284,7 @@ impl<B: Bus> Ctx<'_, B> {
             0xcd if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_FSB_FREQ,
             0x198 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS,
             0x199 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS & 0xffff,
+            0xe2 if self.cpu.model == Model::Core2 => 0,
             0x2c => crate::cpuid::EBC_FREQUENCY_ID,
             0x1a0 => crate::cpuid::MISC_ENABLE,
             0x174 => self.cpu.sysenter_cs as u64,
@@ -1291,7 +1301,7 @@ impl<B: Bus> Ctx<'_, B> {
         match msr {
             0x10 => self.cpu.write_tsc(v),
             0x8b | 0x1a0 => {}
-            0x199 if self.cpu.model == Model::Core2 => {}
+            0xe2 | 0x199 if self.cpu.model == Model::Core2 => {}
             0x174 => self.cpu.sysenter_cs = v as u32,
             0x175 => self.cpu.sysenter_esp = v as u32,
             0x176 => self.cpu.sysenter_eip = v as u32,

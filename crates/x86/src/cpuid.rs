@@ -7,7 +7,7 @@ pub enum Model {
     #[default]
     Pentium4,
     /// Core 2 Duo E6700 "Conroe" (family 6, model 15, stepping 6) at 2.66 GHz,
-    /// without long mode, XD, VMX, MONITOR or EIST.
+    /// without long mode, XD, VMX or EIST.
     Core2,
 }
 
@@ -46,13 +46,14 @@ impl Model {
     fn features_ecx(self) -> u32 {
         match self {
             Model::Pentium4 => 0,
-            Model::Core2 => ecx::SSE3 | ecx::SSSE3,
+            Model::Core2 => ecx::SSE3 | ecx::MONITOR | ecx::SSSE3,
         }
     }
 }
 
 pub mod ecx {
     pub const SSE3: u32 = 1 << 0;
+    pub const MONITOR: u32 = 1 << 3;
     pub const SSSE3: u32 = 1 << 9;
 }
 
@@ -162,6 +163,8 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
                 2 => [0x0000_0143, 0x03c0_003f, 0xfff, 1],
                 _ => [0; 4],
             },
+            // MONITOR/MWAIT: 64-byte lines, interrupts break MWAIT, two C1 and two C2 sub-states.
+            5 => [0x40, 0x40, 3, 0x220],
             0x8000_0000 => [0x8000_0008, 0, 0, 0],
             0x8000_0002..=0x8000_0004 => brand_regs(model, (leaf - 0x8000_0002) as usize),
             0x8000_0006 => [0, 0, 0x1000_8040, 0],
