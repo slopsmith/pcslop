@@ -738,6 +738,16 @@ impl Radeon {
 
     /// A type-3 2D packet: its SETTINGS become register writes, then its
     /// DATA_BLOCK draws.
+    /// Blits (source X,Y; destination X,Y; width,height) triples with the current settings.
+    /// Mac OS X's ATIRadeon9700 sends these after the BITBLT_MULTI that set them up.
+    pub(crate) fn bitblt_rects(&mut self, mem: &mut dyn BusMemory, body: &[u32]) {
+        for t in body.chunks_exact(3) {
+            let (s, d, size) = (t[0], t[1], t[2]);
+            let rect = Rect { x: sext16(d >> 16), y: sext16(d), w: (size >> 16 & 0x3fff) as i32, h: (size & 0x3fff) as i32 };
+            self.blit(rect, (sext16(s >> 16), sext16(s)), mem);
+        }
+    }
+
     pub(crate) fn packet_2d(&mut self, mem: &mut dyn BusMemory, opcode: u8, body: &[u32]) {
         let Some(start) = self.packet_settings(mem, body) else {
             return;

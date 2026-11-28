@@ -16,6 +16,8 @@ const MAX_IB_DWORDS: u32 = 1 << 20;
 pub(crate) mod op {
     pub const NOP: u8 = 0x10;
     pub const NEXTCHAR: u8 = 0x19;
+    /// Undocumented: BITBLT_MULTI's rectangles with the engine's current settings.
+    pub const BITBLT_RECTS: u8 = 0x1b;
     pub const SET_SCISSORS: u8 = 0x1e;
     /// Undocumented, seen from Vista's WDDM driver: [slot, address].
     pub const SET_BASE: u8 = 0x24;
@@ -284,6 +286,7 @@ impl Radeon {
             | op::PAINT_MULTI
             | op::BITBLT_MULTI
             | op::TRANS_BITBLT => self.packet_2d(mem, opcode, body),
+            op::BITBLT_RECTS => self.bitblt_rects(mem, body),
             _ if self.packet_3d(mem, opcode, body) => {}
             _ => {
                 let (word, bit) = (opcode as usize / 64, 1u64 << (opcode % 64));

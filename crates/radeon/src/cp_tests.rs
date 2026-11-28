@@ -324,6 +324,21 @@ fn trans_bitblt_packets_skip_the_source_reference_colour() {
 }
 
 #[test]
+fn bitblt_rects_packets_blit_with_the_settings_bitblt_multi_left() {
+    let mut ram = Ram::new();
+    let mut r = card_with_ring(&mut ram);
+    r.vram_mut()[..8].copy_from_slice(&[7, 0, 0, 0, 8, 0, 0, 0]);
+    let gmc = GMC_SRC_PITCH_OFFSET_CNTL | GMC_DST_PITCH_OFFSET_CNTL | 15 << 4 | 6 << 8 | 3 << 12 | 0xcc << 16 | 2 << 24;
+    let po = (256 / 64) << 22 | 0xf000_0000 >> 10;
+    submit(
+        &mut r,
+        &mut ram,
+        &[pkt3(cp::op::BITBLT_MULTI, 6), gmc, po, po, 0, 1, 1 << 16 | 1, pkt3(cp::op::BITBLT_RECTS, 3), 1 << 16, 1 << 16 | 1, 1 << 16 | 1],
+    );
+    assert_eq!([px32(&r, 0, 1), px32(&r, 1, 1)], [7, 8]);
+}
+
+#[test]
 fn nextchar_packets_draw_a_glyph_with_the_current_colours() {
     let mut ram = Ram::new();
     let mut r = card_with_ring(&mut ram);
