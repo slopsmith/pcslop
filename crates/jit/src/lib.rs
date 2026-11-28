@@ -642,7 +642,7 @@ impl Jit {
     /// Compares every shadow mapping with the x86 page tables and reports
     /// mappings that disagree (PCSLOP_JIT_AUDIT).
     fn audit<B: Bus>(&mut self, cpu: &Cpu, bus: &mut B) {
-        if cpu.cr0 & x86::cpu::cr0::PG == 0 {
+        if cpu.cr0 & x86::cpu::cr0::PG == 0 || cpu.cr4 & x86::cpu::cr4::PAE != 0 {
             return;
         }
         self.audit_tick += 1;

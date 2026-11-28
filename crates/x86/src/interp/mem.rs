@@ -190,23 +190,16 @@ impl<B: Bus> Ctx<'_, B> {
             Err(Exception::with_error(vector::PF, err | present as u32).into())
         };
 
-        let pde_addr = (self.cpu.cr3 & !0xfff) | (lin >> 22) << 2;
-        let mut pde = self.bus.read32(pde_addr);
-        if pde & 1 == 0 {
+        let Some(w) = (if self.cpu.cr4 & cr4::PAE != 0 { self.tables_pae(lin) } else { self.tables(lin) }) else {
             return pf(self.cpu, false);
-        }
-        let big = pde & 0x80 != 0 && self.cpu.cr4 & cr4::PSE != 0;
-        let (phys, perms, entry_addr, mut entry) = if big {
-            ((pde & 0xffc0_0000) | (lin & 0x3f_ffff), pde, pde_addr, pde)
-        } else {
-            let pte_addr = (pde & !0xfff) | ((lin >> 12) & 0x3ff) << 2;
-            let pte = self.bus.read32(pte_addr);
-            if pte & 1 == 0 {
-                return pf(self.cpu, false);
-            }
-            ((pte & !0xfff) | (lin & 0xfff), pde & pte, pte_addr, pte)
         };
-
+        let Walked { phys, perms, dir, entry_addr, mut entry } = match w {
+            Ok(w) => w,
+            Err(()) => {
+                self.cpu.cr2 = lin;
+                return Err(Exception::with_error(vector::PF, err | 1 | 8).into());
+            }
+        };
         let writable = perms & 2 != 0;
         let user_ok = perms & 4 != 0;
         if user && !user_ok {
@@ -216,9 +209,10 @@ impl<B: Bus> Ctx<'_, B> {
             return pf(self.cpu, true);
         }
 
-        if !big && pde & 0x20 == 0 {
-            pde |= 0x20;
-            self.bus.write32(pde_addr, pde);
+        if let Some((dir_addr, dir)) = dir
+            && dir & 0x20 == 0
+        {
+            self.bus.write32(dir_addr, dir | 0x20);
         }
         let wanted = entry | 0x20 | if write { 0x40 } else { 0 };
         if wanted != entry {
@@ -241,6 +235,61 @@ impl<B: Bus> Ctx<'_, B> {
             }
         }
         Ok((phys, perms))
+    }
+
+    /// None means a not-present entry.
+    fn tables(&mut self, lin: u32) -> Option<Result<Walked, ()>> {
+        let pde_addr = (self.cpu.cr3 & !0xfff) | (lin >> 22) << 2;
+        let pde = self.bus.read32(pde_addr);
+        if pde & 1 == 0 {
+            return None;
+        }
+        if pde & 0x80 != 0 && self.cpu.cr4 & cr4::PSE != 0 {
+            let phys = (pde & 0xffc0_0000) | (lin & 0x3f_ffff);
+            return Some(Ok(Walked { phys, perms: pde, dir: None, entry_addr: pde_addr, entry: pde }));
+        }
+        let pte_addr = (pde & !0xfff) | ((lin >> 12) & 0x3ff) << 2;
+        let pte = self.bus.read32(pte_addr);
+        if pte & 1 == 0 {
+            return None;
+        }
+        let phys = (pte & !0xfff) | (lin & 0xfff);
+        Some(Ok(Walked { phys, perms: pde & pte, dir: Some((pde_addr, pde)), entry_addr: pte_addr, entry: pte }))
+    }
+
+    /// PDPTEs are read on every walk, not cached at MOV CR3. With 32-bit
+    /// physical addresses and no XD, any high-dword bit is reserved: Err(()).
+    fn tables_pae(&mut self, lin: u32) -> Option<Result<Walked, ()>> {
+        let mut entry = |addr: u32, reserved: u32| -> Option<Result<u32, ()>> {
+            let lo = self.bus.read32(addr);
+            if lo & 1 == 0 {
+                return None;
+            }
+            Some(if self.bus.read32(addr + 4) != 0 || lo & reserved != 0 { Err(()) } else { Ok(lo) })
+        };
+        let pdpte = match entry((self.cpu.cr3 & !0x1f) | (lin >> 30) << 3, 0x1e6)? {
+            Ok(e) => e,
+            Err(()) => return Some(Err(())),
+        };
+        let pde_addr = (pdpte & !0xfff) | ((lin >> 21) & 0x1ff) << 3;
+        let pde = match entry(pde_addr, 0)? {
+            Ok(e) => e,
+            Err(()) => return Some(Err(())),
+        };
+        if pde & 0x80 != 0 {
+            if pde & 0x1f_e000 != 0 {
+                return Some(Err(()));
+            }
+            let phys = (pde & 0xffe0_0000) | (lin & 0x1f_ffff);
+            return Some(Ok(Walked { phys, perms: pde, dir: None, entry_addr: pde_addr, entry: pde }));
+        }
+        let pte_addr = (pde & !0xfff) | ((lin >> 12) & 0x1ff) << 3;
+        let pte = match entry(pte_addr, 0)? {
+            Ok(e) => e,
+            Err(()) => return Some(Err(())),
+        };
+        let phys = (pte & !0xfff) | (lin & 0xfff);
+        Some(Ok(Walked { phys, perms: pde & pte, dir: Some((pde_addr, pde)), entry_addr: pte_addr, entry: pte }))
     }
 
     /// Translates the first and last byte of an access; returns both physical
@@ -367,4 +416,15 @@ impl<B: Bus> Ctx<'_, B> {
         }
         Ok(())
     }
+}
+
+/// The low 32 bits of the entries a page walk found.
+struct Walked {
+    phys: u32,
+    /// The AND of the directory and leaf entries, for their R/W and U/S bits.
+    perms: u32,
+    /// The page directory entry above a 4 KiB leaf, to set its Accessed bit.
+    dir: Option<(u32, u32)>,
+    entry_addr: u32,
+    entry: u32,
 }

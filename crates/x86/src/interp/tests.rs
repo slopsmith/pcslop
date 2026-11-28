@@ -747,13 +747,13 @@ fn cpuid_reports_pat() {
 }
 
 #[test]
-fn core2_reports_sse3_ssse3_and_one_core_without_long_mode() {
+fn core2_reports_sse3_ssse3_pae_and_one_core_without_long_mode() {
     use crate::cpuid::{Model, cpuid, ecx, edx};
     let [sig, ebx, c, d] = cpuid(Model::Core2, 1, 0);
     assert_eq!(sig, 0x6f6);
     assert_eq!((ebx >> 16) & 0xff, 1, "one logical processor");
     assert_eq!(c & (ecx::SSE3 | ecx::SSSE3), ecx::SSE3 | ecx::SSSE3);
-    assert_ne!(d & edx::MCE, 0);
+    assert_eq!(d & (edx::MCE | edx::PAE), edx::MCE | edx::PAE);
     assert_eq!(cpuid(Model::Core2, 4, 0)[0] >> 26, 0, "one core per package");
     assert_eq!(cpuid(Model::Core2, 0x8000_0001, 0), [0; 4], "no long mode, XD or SYSCALL");
 }
@@ -1014,4 +1014,116 @@ fn call_through_a_gate_more_privileged_than_the_caller_faults() {
     mc.put(0x3000 + 0x30, &call_gate(0x08, 0x6000, 4, 0, 0));
     mc.put(0x5000, &[0x9a, 0x00, 0x00, 0x33, 0x00]);
     assert_eq!(mc.run_at(0x5000), Err(Exception::with_error(vector::GP, 0x30)));
+}
+
+const PDPT: u32 = 0x10000;
+const PD: u32 = 0x11000;
+const PT: u32 = 0x12000;
+
+/// PAE paging on a Core 2 with CR3 at PDPT, and nothing mapped yet.
+fn pae_machine() -> Machine {
+    let mut mc = Machine::new();
+    mc.cpu.model = crate::cpuid::Model::Core2;
+    mc.cpu.cr0 |= cr0::PG | cr0::WP;
+    mc.cpu.cr4 |= cr4::PAE;
+    mc.cpu.cr3 = PDPT;
+    mc
+}
+
+fn put64(mc: &mut Machine, addr: u32, v: u64) {
+    mc.ram.0[addr as usize..addr as usize + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn get32(mc: &Machine, addr: u32) -> u32 {
+    u32::from_le_bytes(mc.ram.0[addr as usize..addr as usize + 4].try_into().unwrap())
+}
+
+fn translate(mc: &mut Machine, lin: u32, write: bool, user: bool) -> Result<u32, Exception> {
+    let acc = if write { super::mem::Access::Write } else { super::mem::Access::Read };
+    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0 };
+    ctx.translate(lin, acc, user).map_err(|t| match t {
+        Trap::Fault(e) => e,
+        Trap::Unimplemented(w) => panic!("{w}"),
+    })
+}
+
+/// Maps 0x4012_3000 to 0x5000 with a 4 KiB page through PDPTE 1, PDE 0, PTE 0x123.
+fn map_4k(mc: &mut Machine, pte_flags: u64) {
+    put64(mc, PDPT + 8, PD as u64 | 1);
+    put64(mc, PD, PT as u64 | 7);
+    put64(mc, PT + 0x123 * 8, 0x5000 | pte_flags);
+}
+
+#[test]
+fn pae_maps_a_4k_page_through_three_levels_and_sets_accessed_and_dirty() {
+    let mut mc = pae_machine();
+    map_4k(&mut mc, 7);
+    assert_eq!(translate(&mut mc, 0x4012_3456, true, false), Ok(0x5456));
+    assert_ne!(get32(&mc, PD) & 0x20, 0, "PDE accessed");
+    assert_eq!(get32(&mc, PT + 0x123 * 8) & 0x60, 0x60, "PTE accessed and dirty");
+}
+
+#[test]
+fn pae_honours_2m_pages_without_cr4_pse() {
+    let mut mc = pae_machine();
+    put64(&mut mc, PDPT, PD as u64 | 1);
+    put64(&mut mc, PD + 8, 0x0060_0000 | 0x80 | 3);
+    assert_eq!(translate(&mut mc, 0x0034_5678, false, false), Ok(0x0074_5678));
+}
+
+#[test]
+fn pae_uses_cr3_bits_above_the_low_five() {
+    let mut mc = pae_machine();
+    mc.cpu.cr3 = PDPT + 0x20;
+    put64(&mut mc, PDPT + 0x20, PD as u64 | 1);
+    put64(&mut mc, PD, 0x0020_0000 | 0x80 | 3);
+    assert_eq!(translate(&mut mc, 0x1234, false, false), Ok(0x0020_1234));
+}
+
+#[test]
+fn pae_not_present_pdpte_faults_without_the_present_bit() {
+    let mut mc = pae_machine();
+    let e = translate(&mut mc, 0x4012_3456, false, false).unwrap_err();
+    assert_eq!((e.vector, e.error, mc.cpu.cr2), (vector::PF, Some(0), 0x4012_3456));
+}
+
+#[test]
+fn pae_entry_with_a_physical_address_above_4g_faults_as_reserved() {
+    let mut mc = pae_machine();
+    map_4k(&mut mc, 7 | 1 << 32);
+    let e = translate(&mut mc, 0x4012_3000, true, true).unwrap_err();
+    assert_eq!((e.vector, e.error), (vector::PF, Some(1 | 2 | 4 | 8)));
+}
+
+#[test]
+fn pae_xd_bit_is_reserved_without_xd_support() {
+    let mut mc = pae_machine();
+    map_4k(&mut mc, 7 | 1 << 63);
+    assert_eq!(translate(&mut mc, 0x4012_3000, false, false).unwrap_err().error, Some(1 | 8));
+}
+
+#[test]
+fn pae_reserved_pdpte_flag_bits_fault() {
+    let mut mc = pae_machine();
+    map_4k(&mut mc, 7);
+    put64(&mut mc, PDPT + 8, PD as u64 | 1 | 2);
+    assert_eq!(translate(&mut mc, 0x4012_3000, false, false).unwrap_err().error, Some(1 | 8));
+}
+
+#[test]
+fn pae_checks_user_and_write_permissions_of_both_levels() {
+    let mut mc = pae_machine();
+    map_4k(&mut mc, 1 | 4);
+    assert_eq!(translate(&mut mc, 0x4012_3000, true, false).unwrap_err().error, Some(1 | 2), "read-only with CR0.WP");
+    put64(&mut mc, PD, PT as u64 | 3);
+    put64(&mut mc, PT + 0x123 * 8, 0x5000 | 7);
+    assert_eq!(translate(&mut mc, 0x4012_3000, false, true).unwrap_err().error, Some(1 | 4), "supervisor PDE");
+}
+
+#[test]
+fn pentium4_rejects_cr4_pae() {
+    use crate::cpu::EAX;
+    let mut mc = Machine::new();
+    mc.cpu.regs[EAX] = cr4::PAE;
+    assert_eq!(mc.run(&[0x0f, 0x22, 0xe0]).unwrap_err().vector, vector::GP);
 }

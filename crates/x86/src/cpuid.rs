@@ -32,14 +32,14 @@ impl Model {
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
             Model::Pentium4 => base,
-            Model::Core2 => base | cr4::MCE,
+            Model::Core2 => base | cr4::MCE | cr4::PAE,
         }
     }
 
     fn features_edx(self) -> u32 {
         match self {
             Model::Pentium4 => FEATURES_EDX,
-            Model::Core2 => FEATURES_EDX | edx::MCE,
+            Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
         }
     }
 
@@ -165,7 +165,7 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             0x8000_0000 => [0x8000_0008, 0, 0, 0],
             0x8000_0002..=0x8000_0004 => brand_regs(model, (leaf - 0x8000_0002) as usize),
             0x8000_0006 => [0, 0, 0x1000_8040, 0],
-            0x8000_0008 => [0x2024, 0, 0, 0],
+            0x8000_0008 => [0x2020, 0, 0, 0],
             0x4000_0000..=0x7fff_ffff => [0; 4],
             _ if leaf < 0x8000_0000 => [0; 4],
             _ => [0; 4],
