@@ -157,6 +157,13 @@ struct MachineSettings: View {
     private var system: some View {
         Group {
             Section {
+                Picker("Processor", selection: $machine.config.cpu) {
+                    ForEach(CPUModel.allCases, id: \.self) { Text($0.name).tag($0) }
+                }
+            } footer: {
+                Text("Mac OS X needs the Core 2 Duo: it uses PAE, SSE3 and SSSE3.")
+            }
+            Section {
                 Picker("Board", selection: boardBinding) {
                     Text("Intel 440FX").tag(Board.fx)
                     Text("Intel 440BX with AGP").tag(Board.bx)

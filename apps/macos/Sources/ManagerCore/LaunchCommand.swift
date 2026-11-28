@@ -19,6 +19,7 @@ public enum LaunchCommand {
         for config: MachineConfig, firmware: Firmware, control: String, load: URL? = nil
     ) throws(ShellWordsError) -> [String] {
         var args = ["--bios", firmware.bios]
+        if config.cpu != .p4 { args += ["--cpu", config.cpu.rawValue] }
         switch config.gpu {
         case .stdvga:
             args += ["--board", config.board.rawValue]

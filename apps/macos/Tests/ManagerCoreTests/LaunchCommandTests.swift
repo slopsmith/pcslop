@@ -31,6 +31,12 @@ struct LaunchCommandTests {
             ]))
     }
 
+    @Test func core2CPUBecomesAFlag() throws {
+        var config = MachineConfig()
+        config.cpu = .core2
+        #expect(try args(config).contains(sequence: ["--cpu", "core2"]))
+    }
+
     @Test func drivesBecomeFlags() throws {
         var config = MachineConfig()
         config.hda = "/d/xp.img"

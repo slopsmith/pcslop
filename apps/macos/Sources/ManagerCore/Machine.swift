@@ -37,6 +37,17 @@ public enum Board: String, Sendable, Hashable, Codable, CaseIterable {
     case fx, bx
 }
 
+public enum CPUModel: String, Sendable, Hashable, Codable, CaseIterable {
+    case p4, core2
+
+    public var name: String {
+        switch self {
+        case .p4: "Intel Pentium 4"
+        case .core2: "Intel Core 2 Duo E6700, one core"
+        }
+    }
+}
+
 public enum GPU: String, Sendable, Hashable, Codable, CaseIterable {
     case stdvga, radeon
 }
@@ -83,6 +94,7 @@ public enum BatteryMode: Sendable, Hashable, Codable {
 }
 
 public struct MachineConfig: Sendable, Hashable, Codable {
+    public var cpu: CPUModel = .p4
     public var board: Board = .fx
     public var gpu: GPU = .stdvga
     public var renderer: Renderer = .metal
@@ -107,6 +119,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = MachineConfig()
+        cpu = try c.decodeIfPresent(CPUModel.self, forKey: .cpu) ?? d.cpu
         board = try c.decodeIfPresent(Board.self, forKey: .board) ?? d.board
         gpu = try c.decodeIfPresent(GPU.self, forKey: .gpu) ?? d.gpu
         renderer = try c.decodeIfPresent(Renderer.self, forKey: .renderer) ?? d.renderer
