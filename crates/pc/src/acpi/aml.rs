@@ -242,6 +242,14 @@ pub mod res {
         vec![0x22, lo, hi]
     }
 
+    /// A read-only fixed 32-bit memory range.
+    pub fn memory32_fixed(base: u32, len: u32) -> Aml {
+        let mut out = vec![0x86, 0x09, 0x00, 0x00];
+        out.extend(base.to_le_bytes());
+        out.extend(len.to_le_bytes());
+        out
+    }
+
     /// A compatibility-timing, 8-bit, non-bus-master DMA channel.
     pub fn dma(channel: u8) -> Aml {
         vec![0x2a, 1 << channel, 0x00]

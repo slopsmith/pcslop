@@ -62,6 +62,7 @@ struct Args {
     capture_mode: capture::CaptureMode,
     boot: Vec<pc::BootDevice>,
     boot_menu: bool,
+    hpet: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -230,6 +231,9 @@ struct Cli {
     /// No battery: the guest runs on AC power.
     #[arg(long)]
     no_battery: bool,
+    /// Add an HPET, which Mac OS X 10.5 and later need.
+    #[arg(long)]
+    hpet: bool,
     /// Start from the snapshot in DIR (made with the control socket's save) instead of booting.
     #[arg(long, value_name = "DIR", conflicts_with = "hda")]
     load: Option<PathBuf>,
@@ -369,6 +373,7 @@ fn parse_args() -> Result<Args, String> {
         capture_mode: cli.capture_mouse,
         boot: cli.boot.as_deref().map(parse_boot).transpose()?.unwrap_or_default(),
         boot_menu: cli.boot_menu,
+        hpet: cli.hpet,
     })
 }
 
@@ -1513,7 +1518,7 @@ fn main() -> ExitCode {
         BatterySource::Host => host_power::read(),
         BatterySource::Fixed(p) => p,
     };
-    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, ide: args.ide, gpu, power };
+    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, ide: args.ide, gpu, power, hpet: args.hpet };
     let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
     let headless = args.headless || !cfg!(feature = "window");

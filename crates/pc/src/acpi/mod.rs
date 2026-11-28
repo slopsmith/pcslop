@@ -32,15 +32,16 @@ const RTC_CENTURY: u8 = 0x32;
 const CPU_ID: u8 = 0;
 
 /// Where the board's PCI functions sit: the PIIX3's slot, and whether an
-/// AGP bridge occupies slot 1.
+/// AGP bridge occupies slot 1. `hpet` adds the HPET's table and device.
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub piix: u8,
     pub agp: bool,
+    pub hpet: bool,
 }
 
 impl Layout {
-    pub const I440FX: Layout = Layout { piix: 1, agp: false };
+    pub const I440FX: Layout = Layout { piix: 1, agp: false, hpet: false };
 }
 
 pub struct Files {
@@ -204,6 +205,20 @@ fn madt() -> Vec<u8> {
     t
 }
 
+// Laid out as QEMU's `build_hpet` (hw/acpi/aml-build.c, the QEMU authors).
+fn hpet_table() -> Vec<u8> {
+    let mut t = header(b"HPET", 1, HEADER_LEN);
+    t.extend(0x8086_a201u32.to_le_bytes());
+    t.extend([0, 0, 0, 0]);
+    t.extend((crate::hpet::BASE as u64).to_le_bytes());
+    t.push(0);
+    t.extend(0x80u16.to_le_bytes());
+    t.push(0);
+    let len = t.len() as u32;
+    t[4..8].copy_from_slice(&len.to_le_bytes());
+    t
+}
+
 /// Builds the ACPI fw_cfg files for a board with `ram_bytes` of RAM below
 /// 4 GiB, with a MADT when it has a local APIC and an I/O APIC.
 pub fn build(ram_bytes: u32, apic: bool, layout: Layout) -> Files {
@@ -214,6 +229,9 @@ pub fn build(ram_bytes: u32, apic: bool, layout: Layout) -> Files {
     b.add_table(fadt(), &[(FADT_FIRMWARE_CTRL, facs), (FADT_DSDT, dsdt)]);
     if apic {
         b.add_table(madt(), &[]);
+    }
+    if layout.hpet {
+        b.add_table(hpet_table(), &[]);
     }
     b.finish()
 }
@@ -320,6 +338,33 @@ mod tests {
     }
 
     #[test]
+    fn hpet_table_points_at_the_hpet_registers() {
+        let f = build(512 << 20, true, Layout { hpet: true, ..Layout::I440FX });
+        let files = [(TABLES_FILE, f.tables), (RSDP_FILE, f.rsdp)];
+        let mem = loader::execute(&f.loader, &files, |name, _, _| if name == TABLES_FILE { TABLES_AT } else { RSDP_AT });
+        let tables = rsdt_tables(&mem);
+        let hpet = *tables.iter().find(|t| &t[..4] == b"HPET").expect("Windows and Linux find the HPET by this table");
+        assert_eq!(sum(hpet), 0);
+        assert_eq!(hpet.len(), 56);
+        assert_eq!(u32_at(hpet, 44), 0xfed0_0000);
+    }
+
+    #[test]
+    fn hpet_device_takes_over_irq_0_and_8_from_the_pit_and_rtc() {
+        let t = dsdt(512 << 20, Layout { hpet: true, ..Layout::I440FX });
+        let has = |needle: &[u8]| t.windows(needle.len()).any(|w| w == needle);
+        assert!(has(&aml::name("_HID", aml::eisaid("PNP0103"))));
+        let mem = aml::res::memory32_fixed(0xfed0_0000, 0x400);
+        assert!(has(&aml::res::template([aml::res::irq_no_flags(0), aml::res::irq_no_flags(8), mem])));
+        assert!(!has(&aml::res::template([aml::res::io(0x40, 4), aml::res::irq_no_flags(0)])));
+    }
+
+    #[test]
+    fn a_board_without_an_hpet_gets_no_hpet_table() {
+        assert!(rsdt_tables(&load()).iter().all(|t| &t[..4] != b"HPET"));
+    }
+
+    #[test]
     fn a_board_without_apics_gets_no_madt() {
         assert!(rsdt_tables(&load()).iter().all(|t| &t[..4] != b"APIC"));
     }
@@ -351,7 +396,7 @@ mod tests {
 
     #[test]
     fn on_the_440bx_the_isa_bridge_moves_and_the_agp_slot_gets_routes() {
-        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true });
+        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true, hpet: false });
         let has = |needle: &[u8]| bx.windows(needle.len()).any(|w| w == needle);
         assert!(has(&aml::name("_ADR", aml::int(0x0007_0000))), "the link registers live in the PIIX3's config space");
         let card_inta = aml::package([aml::int(0xffff), aml::int(0), aml::path("LNKA"), aml::int(0)]);

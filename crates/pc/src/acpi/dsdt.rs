@@ -64,7 +64,7 @@ fn pci_root(ram_bytes: u32, layout: super::Layout) -> Aml {
             aml::name("_UID", aml::int(0)),
             aml::name("_CRS", crs),
             aml::method("_PRT", 0, false, [aml::ret(routing_table(layout.piix))]),
-            isa_bridge(layout.piix),
+            isa_bridge(layout.piix, layout.hpet),
         ]
         .into_iter()
         .chain(layout.agp.then(agp_bridge)),
@@ -96,7 +96,9 @@ fn isa_device(name: &str, hid: &str, extra: Vec<Aml>, crs: Vec<Aml>) -> Aml {
     aml::device(name, body)
 }
 
-fn isa_bridge(piix: u8) -> Aml {
+fn isa_bridge(piix: u8, hpet: bool) -> Aml {
+    let irq = |n: u8| if hpet { vec![] } else { vec![res::irq_no_flags(n)] };
+    let hpet_crs = vec![res::irq_no_flags(0), res::irq_no_flags(8), res::memory32_fixed(crate::hpet::BASE, crate::hpet::SIZE)];
     aml::device(
         "ISA",
         [
@@ -105,8 +107,8 @@ fn isa_bridge(piix: u8) -> Aml {
             isa_device("KBD", "PNP0303", vec![], vec![res::io(0x60, 1), res::io(0x64, 1), res::irq_no_flags(1)]),
             isa_device("MOU", "PNP0F13", vec![], vec![res::irq_no_flags(12)]),
             isa_device("PIC", "PNP0000", vec![], vec![res::io(0x20, 2), res::io(0xa0, 2), res::io(0x4d0, 2), res::irq_no_flags(2)]),
-            isa_device("TMR", "PNP0100", vec![], vec![res::io(0x40, 4), res::irq_no_flags(0)]),
-            isa_device("RTC", "PNP0B00", vec![], vec![res::io(0x70, 2), res::irq_no_flags(8)]),
+            isa_device("TMR", "PNP0100", vec![], [vec![res::io(0x40, 4)], irq(0)].concat()),
+            isa_device("RTC", "PNP0B00", vec![], [vec![res::io(0x70, 2)], irq(8)].concat()),
             isa_device(
                 "COM1",
                 "PNP0501",
@@ -119,7 +121,9 @@ fn isa_bridge(piix: u8) -> Aml {
                 vec![],
                 vec![res::io(0x3f2, 4), res::io(0x3f7, 1), res::irq_no_flags(6), res::dma(2)],
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(hpet.then(|| isa_device("HPET", "PNP0103", vec![], hpet_crs))),
     )
 }
 

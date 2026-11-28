@@ -7,6 +7,7 @@ pub mod battery;
 pub mod dma;
 pub mod fdc;
 pub mod fw_cfg;
+pub mod hpet;
 pub mod i8042;
 pub mod ioapic;
 pub mod pci;
@@ -38,6 +39,8 @@ pub struct Config {
     pub ide: IdeModel,
     pub gpu: Gpu,
     pub power: battery::Power,
+    /// Adds an HPET at 0xFED00000 with its ACPI table and device.
+    pub hpet: bool,
 }
 
 /// The PCI identity of the AC'97 function; drivers pick it by ID.
@@ -140,6 +143,7 @@ pub struct Board {
     pub lapic: Option<apic::LocalApic>,
     pub ioapic: ioapic::IoApic,
     pub pit: pit::Pit,
+    pub hpet: Option<hpet::Hpet>,
     fdc: fdc::Fdc,
     dma: dma::Dma,
     /// Timer interrupts owed to the guest: Windows counts them to keep time,
@@ -244,6 +248,7 @@ impl Board {
             lapic: cfg.apic.then(apic::LocalApic::default),
             ioapic: ioapic::IoApic::default(),
             pit: pit::Pit::default(),
+            hpet: cfg.hpet.then(hpet::Hpet::default),
             fdc: fdc::Fdc::default(),
             dma: dma::Dma::new(),
             irq0_backlog: 0,
@@ -315,7 +320,7 @@ impl Board {
         let e820 = fw_cfg::e820(&[(0, ram_bytes as u64, 1)]);
         b.fw_cfg.add_file("etc/e820", e820);
         b.fw_cfg.set(fw_cfg::key::SMBIOS_ENTRIES, fw_cfg::smbios_fields(SMBIOS));
-        let acpi = acpi::build(ram_bytes, cfg.apic, acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx });
+        let acpi = acpi::build(ram_bytes, cfg.apic, acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx, hpet: cfg.hpet });
         b.fw_cfg.add_file(acpi::TABLES_FILE, acpi.tables);
         b.fw_cfg.add_file(acpi::RSDP_FILE, acpi.rsdp);
         b.fw_cfg.add_file(acpi::LOADER_FILE, acpi.loader);
@@ -490,14 +495,21 @@ impl Board {
     /// Advances timers and raises their interrupts.
     pub fn tick(&mut self) {
         let now = self.now_ns();
-        self.irq0_backlog = (self.irq0_backlog + self.pit.poll_irq0(now)).min(pit::MAX_BACKLOG);
+        let legacy = self.hpet.as_ref().is_some_and(|h| h.legacy());
+        let pit_ticks = self.pit.poll_irq0(now);
+        if legacy {
+            self.irq0_backlog = 0;
+        } else {
+            self.irq0_backlog = (self.irq0_backlog + pit_ticks).min(pit::MAX_BACKLOG);
+        }
         if self.irq0_backlog > 0 && !self.irq0_waiting() {
             self.irq0_backlog -= 1;
             self.pulse_irq(0);
         }
-        if self.rtc.poll(now) {
+        if self.rtc.poll(now) && !legacy {
             self.pulse_irq(8);
         }
+        self.poll_hpet(now);
         if let Some(l) = self.lapic.as_mut() {
             l.poll(now);
         }
@@ -580,7 +592,8 @@ impl Board {
             Display::Std(_) => None,
         };
         let rtc = self.rtc.next_event_ns(now);
-        let others = usb.unwrap_or(u64::MAX).min(lapic.unwrap_or(u64::MAX)).min(nic.unwrap_or(u64::MAX)).min(gpu.unwrap_or(u64::MAX)).min(rtc.unwrap_or(u64::MAX));
+        let hpet = self.hpet.as_ref().and_then(|h| h.next_event_ns(now));
+        let others = usb.unwrap_or(u64::MAX).min(lapic.unwrap_or(u64::MAX)).min(nic.unwrap_or(u64::MAX)).min(gpu.unwrap_or(u64::MAX)).min(rtc.unwrap_or(u64::MAX)).min(hpet.unwrap_or(u64::MAX));
         self.pit.next_irq0_ns(now).unwrap_or(1_000_000).min(others).min(1_000_000)
     }
 
@@ -606,6 +619,43 @@ impl Board {
     fn pulse_irq(&mut self, irq: u8) {
         self.set_irq(irq, true);
         self.set_irq(irq, false);
+    }
+
+    fn drive_hpet(&mut self, route: hpet::Route, level: bool) {
+        match route {
+            hpet::Route::Isa(irq) => self.set_irq(irq, level),
+            hpet::Route::Gsi(pin) if self.lapic.is_some() => {
+                self.ioapic.set_irq(pin, level);
+                self.service_ioapic();
+            }
+            hpet::Route::Gsi(_) => {}
+        }
+    }
+
+    fn poll_hpet(&mut self, now: u64) {
+        let Some(h) = self.hpet.as_mut() else { return };
+        let fired = h.poll(now);
+        for t in (0..3).filter(|t| fired & 1 << t != 0) {
+            let h = self.hpet.as_ref().unwrap();
+            let (route, level) = (h.route(t), h.level_triggered(t));
+            self.drive_hpet(route, true);
+            if !level {
+                self.drive_hpet(route, false);
+            }
+        }
+    }
+
+    fn hpet_write(&mut self, off: u32, size: u8, v: u32) {
+        let now = self.now_ns();
+        let Some(h) = self.hpet.as_mut() else { return };
+        let before: Vec<_> = (0..3).map(|t| (h.route(t), h.line(t))).collect();
+        h.write(off, size, v, now);
+        for (t, (route, was)) in before.into_iter().enumerate() {
+            let h = self.hpet.as_ref().unwrap();
+            if was && (!h.line(t) || h.route(t) != route) {
+                self.drive_hpet(route, false);
+            }
+        }
     }
 
     fn service_ioapic(&mut self) {
@@ -765,6 +815,11 @@ impl Board {
         if let Some(v) = self.apic_read(addr & !3) {
             return (v >> (8 * (addr & 3))) & (u32::MAX >> (32 - 8 * size as u32));
         }
+        if let Some(h) = self.hpet.as_ref()
+            && addr.wrapping_sub(hpet::BASE) < hpet::SIZE
+        {
+            return h.read(addr - hpet::BASE, size, self.now_ns());
+        }
         if let Some(off) = self.nic_mmio(addr) {
             return self.nic_read(off, size);
         }
@@ -827,6 +882,9 @@ impl Board {
         }
         if self.apic_write(addr, v, size) {
             return;
+        }
+        if self.hpet.is_some() && addr.wrapping_sub(hpet::BASE) < hpet::SIZE {
+            return self.hpet_write(addr - hpet::BASE, size, v);
         }
         if let Some(off) = self.nic_mmio(addr) {
             return self.nic_write(off, size, v);
@@ -1291,6 +1349,9 @@ impl Board {
         self.sci = false;
         self.pci[PM].1 = pm::config_space();
         self.pit = pit::Pit::default();
+        if let Some(h) = self.hpet.as_mut() {
+            *h = hpet::Hpet::default();
+        }
         self.fdc.power_on();
         self.dma = dma::Dma::new();
         self.com1.reset();
@@ -1892,7 +1953,7 @@ mod tests {
     use super::*;
 
     fn board() -> Board {
-        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, ide: IdeModel::Piix3, gpu: Gpu::StdVga, power: battery::Power::default() })
+        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, ide: IdeModel::Piix3, gpu: Gpu::StdVga, power: battery::Power::default(), hpet: false })
     }
 
     #[test]
@@ -2271,6 +2332,7 @@ mod tests {
             power: battery::Power::default(),
             chipset: Chipset::I440bx, ide: IdeModel::Piix3,
             gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
+            hpet: false,
         })
     }
 
@@ -2285,6 +2347,7 @@ mod tests {
             ide: IdeModel::Ich7,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
+            hpet: false,
         });
         let mut read = |off: u32| {
             b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | off);

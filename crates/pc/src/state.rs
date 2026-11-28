@@ -76,6 +76,9 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
 /// The schema of everything `save_more_devices` writes.
 const MORE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"more board devices v1"), &[crate::dma::Dma::SCHEMA, crate::fdc::State::SCHEMA]);
 
+/// The schema of everything `save_timers` writes.
+const TIMERS_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"board timers v1"), &[crate::hpet::Hpet::SCHEMA]);
+
 fn put_opt<T: Snap>(w: &mut Writer, v: Option<&T>) {
     w.put(&v.is_some());
     if let Some(v) = v {
@@ -120,6 +123,30 @@ impl Board {
 
     pub fn more_devices_schema() -> u64 {
         MORE_DEVICES_SCHEMA
+    }
+
+    pub fn timers_schema() -> u64 {
+        TIMERS_SCHEMA
+    }
+
+    /// Writes the HPET, which snapshots from before it existed lack.
+    pub fn save_timers(&mut self, w: &mut Writer) {
+        put_opt(w, self.hpet.as_ref());
+    }
+
+    /// Loads what `save_timers` wrote, or with `None`, the power-on state.
+    pub fn load_timers(&mut self, r: Option<&mut Reader<'_>>) -> Result<()> {
+        let Some(r) = r else {
+            if let Some(h) = self.hpet.as_mut() {
+                *h = crate::hpet::Hpet::default();
+            }
+            return Ok(());
+        };
+        get_opt(r, self.hpet.as_mut(), "HPET")?;
+        if !r.is_empty() {
+            return Err(Error::new("timer state has trailing data"));
+        }
+        Ok(())
     }
 
     /// Writes the state of devices added after `save_devices`' layout was
@@ -313,6 +340,7 @@ mod tests {
             chipset: Chipset::I440fx, ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
+            hpet: false,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
@@ -395,6 +423,7 @@ mod tests {
             chipset: Chipset::I440fx, ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
+            hpet: false,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         assert!(b.load_devices(&mut Reader::new(&saved)).is_err());
@@ -412,6 +441,7 @@ mod tests {
             chipset: Chipset::I440fx, ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
+            hpet: false,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
@@ -430,6 +460,7 @@ mod tests {
                 power: battery::Power::default(),
                 chipset: Chipset::I440bx, ide: IdeModel::Piix3,
                 gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
+                hpet: false,
             })
         };
         let mut a = radeon();
