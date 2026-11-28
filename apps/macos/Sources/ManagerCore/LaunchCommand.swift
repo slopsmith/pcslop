@@ -52,8 +52,13 @@ public enum LaunchCommand {
                 args += ["--net", (["user"] + rules.map { "hostfwd=\($0)" }).joined(separator: ",")]
             }
         }
-        if !config.audio { args.append("--no-audio") }
-        if config.audio && config.ac97 != .ich { args += ["--ac97", config.ac97.rawValue] }
+        if !config.audio {
+            args.append("--no-audio")
+        } else if config.sound != .ac97 {
+            args += ["--sound", config.sound.rawValue]
+        } else if config.ac97 != .ich {
+            args += ["--ac97", config.ac97.rawValue]
+        }
         switch config.battery.argument {
         case nil: args.append("--no-battery")
         case "host": break

@@ -165,7 +165,7 @@ struct MachineDetail: View {
                     c.network
                         ? (c.hostForwards.isEmpty ? "User mode" : "User mode, \(c.hostForwards.joined(separator: ", "))")
                         : "Off")
-                InfoRow("speaker.wave.2", "Sound", c.audio ? "AC'97 (\(c.ac97.name))" : "Off", last: true)
+                InfoRow("speaker.wave.2", "Sound", !c.audio ? "Off" : c.sound == .ac97 ? "AC'97 (\(c.ac97.name))" : c.sound.name, last: true)
             }
         }
     }

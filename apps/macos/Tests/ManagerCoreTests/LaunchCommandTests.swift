@@ -51,6 +51,21 @@ struct LaunchCommandTests {
         #expect(!(try args(config).contains("--ac97")))
     }
 
+    @Test func hdAudioBecomesAFlag() throws {
+        var config = MachineConfig()
+        config.sound = .hda
+        #expect(try args(config).contains(sequence: ["--sound", "hda"]))
+    }
+
+    @Test func noSoundCardLeavesTheModelOut() throws {
+        var config = MachineConfig()
+        config.audio = false
+        config.sound = .hda
+        let argv = try args(config)
+        #expect(argv.contains("--no-audio"))
+        #expect(!argv.contains("--sound"))
+    }
+
     @Test func drivesBecomeFlags() throws {
         var config = MachineConfig()
         config.hda = "/d/xp.img"

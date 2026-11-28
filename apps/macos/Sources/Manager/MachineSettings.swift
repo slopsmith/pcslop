@@ -243,13 +243,17 @@ struct MachineSettings: View {
 
     private var sound: some View {
         Section {
-            Toggle("AC'97 sound card", isOn: $machine.config.audio)
+            Toggle("Sound card", isOn: $machine.config.audio)
+            Picker("Model", selection: $machine.config.sound) {
+                ForEach(SoundCard.allCases, id: \.self) { Text($0.name).tag($0) }
+            }
+            .disabled(!machine.config.audio)
             Picker("AC'97 controller", selection: $machine.config.ac97) {
                 ForEach(AC97Controller.allCases, id: \.self) { Text($0.name).tag($0) }
             }
-            .disabled(!machine.config.audio)
+            .disabled(!machine.config.audio || machine.config.sound != .ac97)
         } footer: {
-            Text("Plays through this Mac's default output. Mac OS X's AC'97 driver needs the ICH2.")
+            Text("Plays through this Mac's default output. HD Audio is an ICH7 controller with the SigmaTel codec of the first Intel Macs, for guests without AC'97 drivers. Mac OS X's AC'97 driver needs the ICH2.")
         }
     }
 

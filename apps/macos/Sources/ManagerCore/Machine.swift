@@ -70,6 +70,17 @@ public enum AC97Controller: String, Sendable, Hashable, Codable, CaseIterable {
     }
 }
 
+public enum SoundCard: String, Sendable, Hashable, Codable, CaseIterable {
+    case ac97, hda
+
+    public var name: String {
+        switch self {
+        case .ac97: "AC'97"
+        case .hda: "HD Audio"
+        }
+    }
+}
+
 public enum GPU: String, Sendable, Hashable, Codable, CaseIterable {
     case stdvga, radeon
 }
@@ -133,6 +144,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
     public var hostForwards: [String] = []
     public var audio = true
     public var ac97: AC97Controller = .ich
+    public var sound: SoundCard = .ac97
     public var battery: BatteryMode = .host
     public var jit = true
     public var captureMouse: CaptureMode = .key
@@ -160,6 +172,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         hostForwards = try c.decodeIfPresent([String].self, forKey: .hostForwards) ?? d.hostForwards
         audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? d.audio
         ac97 = try c.decodeIfPresent(AC97Controller.self, forKey: .ac97) ?? d.ac97
+        sound = try c.decodeIfPresent(SoundCard.self, forKey: .sound) ?? d.sound
         battery = try c.decodeIfPresent(BatteryMode.self, forKey: .battery) ?? d.battery
         jit = try c.decodeIfPresent(Bool.self, forKey: .jit) ?? d.jit
         captureMouse = try c.decodeIfPresent(CaptureMode.self, forKey: .captureMouse) ?? d.captureMouse
