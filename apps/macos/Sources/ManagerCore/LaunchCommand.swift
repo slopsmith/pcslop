@@ -53,6 +53,7 @@ public enum LaunchCommand {
             }
         }
         if !config.audio { args.append("--no-audio") }
+        if config.audio && config.ac97 != .ich { args += ["--ac97", config.ac97.rawValue] }
         switch config.battery.argument {
         case nil: args.append("--no-battery")
         case "host": break

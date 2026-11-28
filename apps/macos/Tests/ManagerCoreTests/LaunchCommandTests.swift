@@ -43,6 +43,14 @@ struct LaunchCommandTests {
         #expect(try args(config).contains(sequence: ["--ide", "ich"]))
     }
 
+    @Test func ich2AC97ControllerBecomesAFlag() throws {
+        var config = MachineConfig()
+        config.ac97 = .ich2
+        #expect(try args(config).contains(sequence: ["--ac97", "ich2"]))
+        config.audio = false
+        #expect(!(try args(config).contains("--ac97")))
+    }
+
     @Test func drivesBecomeFlags() throws {
         var config = MachineConfig()
         config.hda = "/d/xp.img"

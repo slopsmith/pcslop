@@ -244,8 +244,12 @@ struct MachineSettings: View {
     private var sound: some View {
         Section {
             Toggle("AC'97 sound card", isOn: $machine.config.audio)
+            Picker("AC'97 controller", selection: $machine.config.ac97) {
+                ForEach(AC97Controller.allCases, id: \.self) { Text($0.name).tag($0) }
+            }
+            .disabled(!machine.config.audio)
         } footer: {
-            Text("Plays through this Mac's default output.")
+            Text("Plays through this Mac's default output. Mac OS X's AC'97 driver needs the ICH2.")
         }
     }
 

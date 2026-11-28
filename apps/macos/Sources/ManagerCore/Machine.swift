@@ -59,6 +59,17 @@ public enum IDEController: String, Sendable, Hashable, Codable, CaseIterable {
     }
 }
 
+public enum AC97Controller: String, Sendable, Hashable, Codable, CaseIterable {
+    case ich, ich2
+
+    public var name: String {
+        switch self {
+        case .ich: "Intel ICH"
+        case .ich2: "Intel ICH2"
+        }
+    }
+}
+
 public enum GPU: String, Sendable, Hashable, Codable, CaseIterable {
     case stdvga, radeon
 }
@@ -121,6 +132,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
     public var network = true
     public var hostForwards: [String] = []
     public var audio = true
+    public var ac97: AC97Controller = .ich
     public var battery: BatteryMode = .host
     public var jit = true
     public var captureMouse: CaptureMode = .key
@@ -147,6 +159,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         network = try c.decodeIfPresent(Bool.self, forKey: .network) ?? d.network
         hostForwards = try c.decodeIfPresent([String].self, forKey: .hostForwards) ?? d.hostForwards
         audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? d.audio
+        ac97 = try c.decodeIfPresent(AC97Controller.self, forKey: .ac97) ?? d.ac97
         battery = try c.decodeIfPresent(BatteryMode.self, forKey: .battery) ?? d.battery
         jit = try c.decodeIfPresent(Bool.self, forKey: .jit) ?? d.jit
         captureMouse = try c.decodeIfPresent(CaptureMode.self, forKey: .captureMouse) ?? d.captureMouse
