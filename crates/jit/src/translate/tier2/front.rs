@@ -95,7 +95,7 @@ pub fn build(entry: u32, byte: &mut dyn FnMut(u32) -> Option<u8>, x87: Option<(u
     }
     for b in &mut f.blocks {
         if let Term::Exit(t) = b.term {
-            b.exit_flags = super::super::live_in(t, &mut |a| byte(a), page);
+            b.exit_flags = super::super::live_in(t, &mut |a| byte(a), page, None);
         }
     }
     Some(f)

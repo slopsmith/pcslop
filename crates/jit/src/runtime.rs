@@ -120,12 +120,12 @@ fn global_tag(a: &mut Asm, dst: Reg, base: Reg) {
     assert!(ok);
 }
 
-/// x1 = the current shadow tree's leaf for the page of EIP (x0), or a branch
-/// to `absent`. Clobbers x2 and x4.
-fn shadow_leaf(a: &mut Asm, absent: Label) {
+/// x1 = the current shadow tree's leaf for the page of linear address `lin`,
+/// or a branch to `absent`. Clobbers x2 and x4.
+fn shadow_leaf(a: &mut Asm, lin: Reg, absent: Label) {
     a.ldr(Width::X, r(1), STATE, state::SHADOW_ROOT as i32);
     for (shift, bits) in [(30, 2), (21, 9)] {
-        a.ubfx(Size::X, r(2), r(0), shift, bits);
+        a.ubfx(Size::X, r(2), lin, shift, bits);
         a.add_shift(Size::X, r(1), r(1), r(2), Shift::Lsl, 3);
         a.ldr(Width::X, r(2), r(1), 0);
         a.tbz(r(2), 0, absent);
@@ -134,7 +134,7 @@ fn shadow_leaf(a: &mut Asm, absent: Label) {
         a.mov_imm(Size::X, r(4), layout::RUNTIME_VA.wrapping_sub(layout::RUNTIME_IPA));
         a.add(Size::X, r(1), r(2), r(4));
     }
-    a.ubfx(Size::X, r(2), r(0), 12, 9);
+    a.ubfx(Size::X, r(2), lin, 12, 9);
     a.add_shift(Size::X, r(1), r(1), r(2), Shift::Lsl, 3);
     a.ldr(Width::X, r(1), r(1), 0);
     a.tbz(r(1), 0, absent);
@@ -544,13 +544,16 @@ pub fn build() -> (Vec<u32>, Entries) {
     a.br(r(5));
     a.bind(translate);
     let (probe, translated, nonglobal, tagged) = (a.label(), a.label(), a.label(), a.label());
-    shadow_leaf(&mut a, probe);
+    let lin = r(8);
+    a.ldr(Width::W, lin, STATE, state::CS_BASE as i32);
+    a.add(Size::W, lin, r(0), lin);
+    shadow_leaf(&mut a, lin, probe);
     a.b(translated);
     // The code page is not in the shadow tree: a load from it lets the fault
     // handler fill it, or resume at `miss` when the x86 page tables lack it.
     a.bind(probe);
-    a.ldr(Width::B, ZR, r(0), 0);
-    shadow_leaf(&mut a, miss);
+    a.ldr(Width::B, ZR, lin, 0);
+    shadow_leaf(&mut a, lin, miss);
     a.bind(translated);
     a.tbz(r(1), crate::shadow::LEAF_GLOBAL.trailing_zeros(), nonglobal);
     global_tag(&mut a, base, base);
@@ -560,11 +563,13 @@ pub fn build() -> (Vec<u32>, Entries) {
     a.bind(tagged);
     let ok = a.logic_imm(Logic::And, Size::X, r(1), r(1), 0xffff_f000);
     assert!(ok);
-    a.bfxil(Size::X, r(1), r(0), 0, 12);
+    a.bfxil(Size::X, r(1), lin, 0, 12);
     a.ldr(Width::W, r(2), STATE, state::USER as i32);
     a.logic_shift(Logic::Orr, false, Size::X, r(1), r(1), r(2), Shift::Lsl, 32);
     a.ubfx(Size::X, r(2), r(0), 12, 20);
     a.logic_shift(Logic::Orr, false, Size::X, r(1), r(1), r(2), Shift::Lsl, 33);
+    a.ldr(Width::X, r(2), STATE, state::KEY_CTX as i32);
+    a.orr(Size::X, r(1), r(1), r(2));
     a.ldr(Width::X, r(2), STATE, state::LOOKUP as i32);
     a.mov_imm(Size::X, r(3), HASH_MUL);
     a.mul(Size::X, r(3), r(1), r(3));

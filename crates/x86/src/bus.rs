@@ -99,4 +99,10 @@ pub trait Bus {
     fn aperture_epoch(&self) -> u64 {
         0
     }
+
+    /// Whether address line 20 is enabled; when it is not, the read and
+    /// write methods wrap physical addresses at 1 MiB.
+    fn a20(&self) -> bool {
+        true
+    }
 }

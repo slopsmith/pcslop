@@ -50,6 +50,8 @@ pub fn compile_region(eip: u32, byte: &mut dyn FnMut(u32) -> Option<u8>, block_v
         exits: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
+        seg: None,
+        mseg: None,
     };
     if std::env::var_os("PCSLOP_TIER2_DUMP").is_some() {
         eprintln!("{f}");

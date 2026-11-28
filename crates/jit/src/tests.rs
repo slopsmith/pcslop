@@ -782,7 +782,7 @@ fn a_run_of_sse_instructions_checks_once_and_keeps_xmm_in_registers() {
     }
     code.push(0xf4);
     let (_, entries) = runtime::build();
-    let c = translate::compile(0x1000, |a| code.get(a.wrapping_sub(0x1000) as usize).copied(), 0x4010_0000, 0x4000_0000, &entries, true, true, false, false, None);
+    let c = translate::compile(0x1000, |a| code.get(a.wrapping_sub(0x1000) as usize).copied(), 0x4010_0000, 0x4000_0000, &entries, true, true, false, false, None, None);
     let (first, last) = (c.boundaries[0].0 as usize, c.boundaries[8].0 as usize);
     let words = &c.code[first..last];
     let ldr_state = |off: usize| 0xb940_0000 | ((off / 4) as u32) << 10 | 28 << 5;
@@ -809,7 +809,7 @@ fn sse_code_between_x87_instructions_keeps_the_x87_state_in_registers() {
         0xf4, // hlt
     ];
     let (_, entries) = runtime::build();
-    let c = translate::compile(0x1000, |a| code.get(a.wrapping_sub(0x1000) as usize).copied(), 0x4010_0000, 0x4000_0000, &entries, true, true, false, false, None);
+    let c = translate::compile(0x1000, |a| code.get(a.wrapping_sub(0x1000) as usize).copied(), 0x4010_0000, 0x4000_0000, &entries, true, true, false, false, None, None);
     let (first, last) = (c.boundaries[0].0 as usize, c.boundaries[6].0 as usize);
     let x87_entries = c.code[first..last].iter().filter(|&&w| w & !0x1f == 0xb940_0000 | ((state::X87_OK / 4) as u32) << 10 | 28 << 5).count();
     assert_eq!(x87_entries, 1, "SSE instructions must not make the x87 code after them enter x87 mode again");
@@ -3251,3 +3251,258 @@ fn dump_runtime_code() {
     std::fs::write(std::env::var("RT_OUT").unwrap(), bytes).unwrap();
     eprintln!("resume {:#x} dispatch {:#x} exit {:#x}", e.resume, e.dispatch, e.exit);
 }
+
+fn real_cpu(cs: u16, ip: u16) -> Cpu {
+    let mut cpu = Cpu::new();
+    cpu.reset();
+    cpu.segs = [Segment::real(0); 6];
+    cpu.segs[CS] = Segment { attr: Segment::real(cs).attr | attr::CODE, ..Segment::real(cs) };
+    cpu.eip = ip as u32;
+    cpu
+}
+
+/// Runs the same state in the interpreter and the JIT over RAM holding
+/// `chunks` (linear address, bytes) and checks they end alike, segment
+/// registers included.
+fn compare_seg(cpu: &Cpu, chunks: &[(u32, &[u8])]) -> (Stats, Cpu) {
+    let bus = || {
+        let mut bus = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None };
+        for &(at, bytes) in chunks {
+            bus.ram.as_mut_slice()[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+        }
+        bus
+    };
+    let (mut a, mut b) = (cpu.clone(), cpu.clone());
+    let (mut bus_a, mut bus_b) = (bus(), bus());
+    run_interp(&mut a, &mut bus_a);
+    let stats = run_jit(&mut b, &mut bus_b);
+    assert_eq!(a.regs, b.regs, "registers");
+    assert_eq!((a.segs[CS].selector, a.eip), (b.segs[CS].selector, b.eip), "CS:EIP");
+    assert_eq!(a.eflags, b.eflags, "flags {:#x} vs {:#x}", a.eflags, b.eflags);
+    for s in 0..6 {
+        assert_eq!((a.segs[s].selector, a.segs[s].base), (b.segs[s].selector, b.segs[s].base), "segment register {s}");
+    }
+    let (ma, mb) = (bus_a.ram.as_slice(), bus_b.ram.as_slice());
+    if let Some(at) = (0..RAM).find(|&i| ma[i] != mb[i]) {
+        panic!("memory differs at {at:#x}: interpreter {:#04x}, JIT {:#04x}", ma[at], mb[at]);
+    }
+    (stats, b)
+}
+
+#[test]
+fn real_mode_code_runs_translated_with_segment_bases() {
+    let code = [
+        0xb8, 0x34, 0x12, // mov ax, 0x1234
+        0xa3, 0x10, 0x00, // mov [0x10], ax
+        0x26, 0x89, 0x06, 0x20, 0x00, // mov [es:0x20], ax
+        0x50, // push ax
+        0x5b, // pop bx
+        0x83, 0xc3, 0x05, // add bx, 5
+        0xbe, 0x08, 0x00, // mov si, 8
+        0x89, 0x58, 0x03, // mov [bx+si+3], bx
+        0xb9, 0x05, 0x00, // mov cx, 5
+        0x01, 0xc8, // loop: add ax, cx
+        0xe8, 0x03, 0x00, // call sub
+        0xe2, 0xf9, // loop loop
+        0xf4, // hlt
+        0x40, // sub: inc ax
+        0xc3, // ret
+    ];
+    // CS 0x123 puts the code at a linear address that is not page-aligned.
+    let mut cpu = real_cpu(0x123, 0x10);
+    for (s, sel) in [(DS, 0x200), (ES, 0x300), (SS, 0x400)] {
+        cpu.segs[s] = Segment::real(sel);
+    }
+    cpu.regs[4] = 0x100;
+    let (stats, cpu) = compare_seg(&cpu, &[(0x1240, &code)]);
+    assert_eq!(cpu.regs[0] & 0xffff, 0x1234 + 15 + 5);
+    assert!(stats.translated_insns >= 10 && stats.interp_exits <= 1, "real-mode code left translated code: {stats:?}");
+}
+
+#[test]
+fn sixteen_bit_operations_match_the_interpreter() {
+    let code = [
+        0xb8, 0x85, 0xff, // mov ax, 0xff85
+        0x98, // cbw
+        0x99, // cwd
+        0x93, // xchg ax, bx
+        0xb8, 0x10, 0x27, // mov ax, 10000
+        0xb9, 0x07, 0x00, // mov cx, 7
+        0xf7, 0xe1, // mul cx
+        0xf7, 0xf1, // div cx
+        0xf7, 0xe9, // imul cx
+        0xf6, 0xe1, // mul cl
+        0xf6, 0xf1, // div cl
+        0x60, // pusha
+        0x31, 0xc0, // xor ax, ax
+        0x61, // popa
+        0x8d, 0x70, 0x05, // lea si, [bx+si+5]
+        0x8c, 0xda, // mov dx, ds
+        0xc8, 0x00, 0x00, 0x00, // not translated: enter 0, 0
+        0xc9, // leave
+        0x9c, // pushf
+        0x58, // pop ax
+        0x2e, 0xd7, // xlat cs:
+        0xfa, // cli
+        0xfb, // sti
+        0xf4, // hlt
+    ];
+    let mut cpu = real_cpu(0x100, 0);
+    cpu.segs[DS] = Segment::real(0x234);
+    cpu.segs[SS] = Segment::real(0x300);
+    cpu.regs[4] = 0x800;
+    cpu.regs[5] = 0x1234;
+    cpu.regs[6] = 0xfff0;
+    let (stats, _) = compare_seg(&cpu, &[(0x1000, &code)]);
+    assert!(stats.interp_exits <= 3, "16-bit operations left translated code: {stats:?}");
+}
+
+#[test]
+fn ip_sp_and_addresses_wrap_at_64_kib() {
+    let code = [
+        0xbb, 0xf0, 0xff, // mov bx, 0xfff0
+        0xbe, 0x20, 0x00, // mov si, 0x20
+        0xc6, 0x00, 0x5a, // mov byte [bx+si], 0x5a: offset 0x10
+        0x8a, 0x40, 0x11, // mov al, [bx+si+0x11]: offset 0x21
+        0x68, 0x99, 0x88, // push 0x8899: SP 0 wraps to 0xfffe
+        0xe9, 0xe5, 0xff, // jmp 0xfffd
+    ];
+    let wrap = [
+        0xeb, 0x0f, // jmp short 0x000e, past IP 0xffff
+    ];
+    let end = [0x5a, 0xf4]; // pop dx; hlt
+    let mut cpu = real_cpu(0x1000, 0x15);
+    cpu.segs[DS] = Segment::real(0x2000);
+    cpu.segs[SS] = Segment::real(0x3000);
+    let (stats, cpu) = compare_seg(&cpu, &[(0x10015, &code), (0x1fffd, &wrap), (0x1000e, &end), (0x20021, &[0x66])]);
+    assert_eq!((cpu.regs[0] & 0xff, cpu.regs[2] & 0xffff, cpu.regs[4]), (0x66, 0x8899, 0));
+    assert!(stats.interp_exits <= 1, "wrapping code left translated code: {stats:?}");
+}
+
+#[test]
+fn real_mode_segment_loads_change_bases() {
+    let code = [
+        0xb8, 0x00, 0x05, // mov ax, 0x500
+        0x8e, 0xd8, // mov ds, ax
+        0xc6, 0x06, 0x00, 0x00, 0x77, // mov byte [0], 0x77
+        0x1e, // push ds
+        0x07, // pop es
+        0x26, 0xa0, 0x00, 0x00, // mov al, [es:0]
+        0xc4, 0x1e, 0x10, 0x00, // les bx, [0x10]
+        0x26, 0xc6, 0x07, 0x55, // mov byte [es:bx], 0x55
+        0x8c, 0xc2, // mov dx, es
+        0x8e, 0xd2, // mov ss, dx
+        0xbc, 0x00, 0x20, // mov sp, 0x2000
+        0x6a, 0x42, // push 0x42
+        0x0f, 0xa1, // pop fs
+        0x64, 0x8a, 0x26, 0x02, 0x00, // mov ah, [fs:2]
+        0xf4, // hlt
+    ];
+    let cpu = real_cpu(0x100, 0);
+    let (stats, cpu) = compare_seg(&cpu, &[(0x1000, &code), (0x5010, &[0x11, 0x11, 0x00, 0x06]), (0x422, &[0x33])]);
+    assert_eq!((cpu.segs[ES].base, cpu.segs[SS].base, cpu.segs[FS].base), (0x6000, 0x6000, 0x420));
+    assert_eq!(cpu.regs[0] & 0xffff, 0x3377);
+    assert!(stats.interp_exits <= 1, "segment loads left translated code: {stats:?}");
+}
+
+#[test]
+fn the_same_offsets_in_two_code_segments_run_their_own_code() {
+    // Both segments start at IP 0 with different code, and far jumps (run by
+    // the interpreter) switch between them, so the dispatcher sees the same
+    // EIPs in two contexts.
+    let a = [
+        0x40, // inc ax
+        0x83, 0xf8, 0x0a, // cmp ax, 10
+        0x73, 0x05, // jae done
+        0xea, 0x00, 0x00, 0x00, 0x02, // jmp 0x200:0
+        0xf4, // done: hlt
+    ];
+    let b = [
+        0x83, 0xc3, 0x03, // add bx, 3
+        0xea, 0x00, 0x00, 0x00, 0x01, // jmp 0x100:0
+    ];
+    let cpu = real_cpu(0x100, 0);
+    let (_, cpu) = compare_seg(&cpu, &[(0x1000, &a), (0x2000, &b)]);
+    assert_eq!((cpu.regs[0], cpu.regs[3]), (10, 27));
+}
+
+#[test]
+fn code_reached_through_two_code_segments_pushes_its_own_offsets() {
+    // The code at linear 0x2010 runs as 0x200:0x10 and as 0x100:0x1010.
+    let shared = [
+        0xe8, 0x00, 0x00, // call next
+        0x5a, // next: pop dx
+        0x01, 0xd6, // add si, dx
+        0x47, // inc di
+        0x83, 0xff, 0x04, // cmp di, 4
+        0x73, 0x0a, // jae done
+        0xf7, 0xc7, 0x01, 0x00, // test di, 1
+        0x75, 0x05, // jnz other
+        0xea, 0x10, 0x00, 0x00, 0x02, // jmp 0x200:0x10
+        0xea, 0x10, 0x10, 0x00, 0x01, // other: jmp 0x100:0x1010
+        0xf4, // done: hlt
+    ];
+    let mut shared = shared.to_vec();
+    shared[11] = 0x10; // jae done, past both far jumps
+    let cpu = real_cpu(0x200, 0x10);
+    let (_, cpu) = compare_seg(&cpu, &[(0x2010, &shared)]);
+    assert_eq!(cpu.regs[6], 0x13 + 0x1013 + 0x13 + 0x1013);
+}
+
+/// A 16-bit protected-mode CPU at CPL 0 with byte-granular limits: CS 0x08 at
+/// 0x21230, DS 0x10 at 0x30010 (limit 0xfff), SS 0x18 at 0x40000, and #GP
+/// sent through a 16-bit interrupt gate to CS:0x40.
+fn pm16_setup() -> (Cpu, Vec<(u32, Vec<u8>)>) {
+    let gdt: [u64; 4] = [0, 0x0000_9b02_1230_ffff, 0x0000_9303_0010_0fff, 0x0000_9304_0000_ffff];
+    let gdt: Vec<u8> = gdt.iter().flat_map(|d| d.to_le_bytes()).collect();
+    let gate: u64 = 0x40 | 0x08 << 16 | 0x86 << 40;
+    let mut cpu = Cpu::new();
+    cpu.cr0 = cr0::PE | cr0::ET;
+    cpu.eflags = x86::cpu::flags::FIXED1;
+    cpu.gdtr = x86::cpu::DescriptorTable { base: 0x500, limit: 0x1f };
+    cpu.idtr = x86::cpu::DescriptorTable { base: 0x800, limit: 0x7ff };
+    let data = |sel: u16, base: u32, limit: u32| Segment { selector: sel, attr: attr::P | attr::S | attr::RW | attr::ACCESSED, base, limit };
+    cpu.segs = [Segment::default(); 6];
+    cpu.segs[CS] = Segment { attr: data(0, 0, 0).attr | attr::CODE, ..data(0x08, 0x21230, 0xffff) };
+    cpu.segs[DS] = data(0x10, 0x30010, 0xfff);
+    cpu.segs[ES] = data(0x10, 0x30010, 0xfff);
+    cpu.segs[SS] = data(0x18, 0x40000, 0xffff);
+    cpu.regs[4] = 0x1000;
+    cpu.eip = 0;
+    (cpu, vec![(0x500, gdt), (0x800 + 13 * 8, gate.to_le_bytes().to_vec()), (0x21270, vec![0xf4])])
+}
+
+#[test]
+fn protected_mode_16_bit_code_checks_segment_limits() {
+    let code = [
+        0xb8, 0xcd, 0xab, // mov ax, 0xabcd
+        0xa3, 0xfe, 0x0f, // mov [0xffe], ax: the last word inside the limit
+        0x8b, 0x1e, 0xfe, 0x0f, // mov bx, [0xffe]
+        0x50, // push ax
+        0x5a, // pop dx
+        0x81, 0xc3, 0x01, 0x00, // add bx, 1
+        0xa1, 0xff, 0x0f, // mov ax, [0xfff]: crosses the limit, #GP
+        0xf4, // hlt
+    ];
+    let (cpu, mut chunks) = pm16_setup();
+    chunks.push((0x21230, code.to_vec()));
+    let chunks: Vec<(u32, &[u8])> = chunks.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    let (stats, cpu) = compare_seg(&cpu, &chunks);
+    assert_eq!((cpu.eip, cpu.regs[0] & 0xffff), (0x41, 0xabcd), "the access past the limit did not raise #GP");
+    assert!(stats.translated_insns >= 7, "16-bit protected-mode code was not translated: {stats:?}");
+}
+
+#[test]
+fn protected_mode_writes_to_a_code_segment_fault() {
+    let code = [
+        0x2e, 0xa1, 0x00, 0x00, // mov ax, [cs:0]: code segments are readable
+        0x2e, 0xa3, 0x02, 0x00, // mov [cs:2], ax: but not writable, #GP
+        0xf4, // hlt
+    ];
+    let (cpu, mut chunks) = pm16_setup();
+    chunks.push((0x21230, code.to_vec()));
+    let chunks: Vec<(u32, &[u8])> = chunks.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    let (_, cpu) = compare_seg(&cpu, &chunks);
+    assert_eq!((cpu.eip, cpu.regs[0] & 0xffff), (0x41, 0xa12e));
+}
+

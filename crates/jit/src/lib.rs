@@ -404,6 +404,18 @@ pub struct Jit {
     block_samples: HashMap<u64, u64>,
     /// Profile samples per host PC in the code cache.
     host_samples: HashMap<u64, u64>,
+    /// What the state loaded into the VM translates for: None for flat code.
+    seg: Option<translate::Seg>,
+    /// `seg_key` of `seg`, or 0.
+    key_ctx: u64,
+    /// Flat code's VEPOCH and GEPOCH while the state holds a segmented context's.
+    flat_epochs: (u32, u32),
+    /// The epoch of each segmented context (by `epoch_key`) since the last
+    /// bump; it serves as both VEPOCH and GEPOCH while the context runs.
+    seg_epochs: HashMap<u64, u32>,
+    seg_epoch_next: u32,
+    /// The segmented context whose epoch the state holds, or None for flat code.
+    epoch_ctx: Option<u64>,
     /// Declared last so it is dropped after the vCPU.
     vm: Vm,
     fb: Option<Framebuffer>,
@@ -433,10 +445,10 @@ impl Framebuffer {
     }
 }
 
-/// Blocks are looked up by physical address, linear page (their code embeds
-/// linear EIPs) and whether they run at CPL 3.
-fn block_key(phys: u32, lin: u32, user: bool) -> u64 {
-    phys as u64 | (user as u64) << 32 | ((lin >> 12) as u64) << 33
+/// Blocks are looked up by physical address, EIP page (their code embeds
+/// EIPs) and whether they run at CPL 3; segmented blocks OR in `seg_key`.
+fn block_key(phys: u32, eip: u32, user: bool) -> u64 {
+    phys as u64 | (user as u64) << 32 | ((eip >> 12) as u64) << 33
 }
 
 /// How `interp_run` treats the instruction at an address; REP string ops Stop,
@@ -452,17 +464,141 @@ const INTERP_RUN_MAX: usize = 4096;
 const INTERP_RUN_TAIL: usize = 12;
 const INTERP_RUN_SHORT: usize = 4;
 
-/// True for CPU states whose code the translator can run: 32-bit protected
-/// mode at CPL 0 or 3 with flat CS, SS, DS and ES.
-pub fn supported(cpu: &Cpu) -> bool {
-    if !cpu.protected_mode() || cpu.v86_mode() || !matches!(cpu.cpl(), 0 | 3) || !cpu.segs[CS].big() {
-        return false;
-    }
-    [CS, SS, DS, ES].iter().all(|&s| {
-        let seg = &cpu.segs[s];
-        seg.base == 0 && seg.limit == 0xffff_ffff
-    })
+/// CPU modes, as the emulator reports where interpreted time goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// 32-bit protected mode with flat CS, SS, DS and ES.
+    Flat,
+    Real,
+    V86,
+    /// Protected mode with a 16-bit code segment.
+    Pm16,
+    /// Any other 32-bit protected mode state: segment bases or limits, or CPL 1 or 2.
+    Seg32,
 }
+
+impl Mode {
+    pub const ALL: [Mode; 5] = [Mode::Real, Mode::V86, Mode::Pm16, Mode::Seg32, Mode::Flat];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Flat => "flat",
+            Mode::Real => "real",
+            Mode::V86 => "v86",
+            Mode::Pm16 => "pm16",
+            Mode::Seg32 => "seg32",
+        }
+    }
+}
+
+pub fn mode(cpu: &Cpu) -> Mode {
+    if !cpu.protected_mode() {
+        Mode::Real
+    } else if cpu.v86_mode() {
+        Mode::V86
+    } else if !cpu.segs[CS].big() {
+        Mode::Pm16
+    } else if [CS, SS, DS, ES].iter().all(|&s| cpu.segs[s].base == 0 && cpu.segs[s].limit == 0xffff_ffff) && matches!(cpu.cpl(), 0 | 3) {
+        Mode::Flat
+    } else {
+        Mode::Seg32
+    }
+}
+
+/// What the translator makes of the code at CS:EIP.
+enum Ctx {
+    /// 32-bit protected mode at CPL 0 or 3 with flat CS, SS, DS and ES.
+    Flat,
+    Seg(translate::Seg),
+    Unsupported,
+}
+
+/// Whether segmented code runs translated; PCSLOP_JIT_SEG=off leaves it to the interpreter.
+fn seg_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("PCSLOP_JIT_SEG").is_ok_and(|v| v == "off"))
+}
+
+fn ctx(cpu: &Cpu) -> Ctx {
+    use translate::SegKind;
+    let cs = &cpu.segs[CS];
+    let flat = |s: usize| cpu.segs[s].base == 0 && cpu.segs[s].limit == 0xffff_ffff;
+    let pm = cpu.protected_mode() && !cpu.v86_mode();
+    if pm && matches!(cpu.cpl(), 0 | 3) && cs.big() && [CS, SS, DS, ES].iter().all(|&s| flat(s)) {
+        return Ctx::Flat;
+    }
+    if !seg_enabled() {
+        return Ctx::Unsupported;
+    }
+    let kind = if !cpu.protected_mode() {
+        SegKind::Real
+    } else if cpu.v86_mode() {
+        SegKind::V86
+    } else if matches!(cpu.cpl(), 0 | 3) {
+        SegKind::Pm
+    } else {
+        return Ctx::Unsupported;
+    };
+    let code16 = !cs.big();
+    // 32-bit segmented code keeps EIP's page in its lookup key, and so needs
+    // a page-aligned CS base.
+    if !code16 && (kind != SegKind::Pm || cs.base & 0xfff != 0) {
+        return Ctx::Unsupported;
+    }
+    Ctx::Seg(translate::Seg { kind, code16, stack16: !cpu.segs[SS].big(), cs_base: cs.base })
+}
+
+/// True for CPU states whose code the translator can run.
+pub fn supported(cpu: &Cpu) -> bool {
+    !matches!(ctx(cpu), Ctx::Unsupported)
+}
+
+/// The bits a segmented block's lookup key adds to `block_key`: bit 63, the
+/// kind and sizes, and for 16-bit code (whose EIP page fits in 4 bits) the low
+/// bits of the CS base, so the key determines EIP from the physical address.
+fn seg_key(s: &translate::Seg) -> u64 {
+    let low = if s.code16 { ((s.cs_base & 0xfff) as u64) << 37 } else { 0 };
+    1 << 63 | (s.kind as u64) << 53 | (s.code16 as u64) << 55 | (s.stack16 as u64) << 56 | low
+}
+
+/// Identifies a segmented context for dispatcher epochs: everything the code
+/// at an EIP depends on.
+fn epoch_key(s: &translate::Seg, user: bool) -> u64 {
+    s.cs_base as u64 | (s.kind as u64) << 32 | (s.code16 as u64) << 34 | (s.stack16 as u64) << 35 | (user as u64) << 36
+}
+
+/// The EIP of the block with lookup key `key`.
+fn key_eip(key: u64) -> u32 {
+    let phys = key as u32;
+    if key >> 63 != 0 && key >> 55 & 1 != 0 {
+        let cs_low = (key >> 37) as u32 & 0xfff;
+        ((key >> 33) as u32 & 0xf) << 12 | (phys.wrapping_sub(cs_low) & 0xfff)
+    } else {
+        ((key >> 33) as u32 & 0xf_ffff) << 12 | (phys & 0xfff)
+    }
+}
+
+/// The limits plus one that reads and writes through segment register `seg`
+/// must stay below, as `State::seg_rlim` and `seg_wlim` hold them.
+fn seg_limits(cpu: &Cpu, seg: usize) -> (u64, u64) {
+    use x86::cpu::attr;
+    let s = &cpu.segs[seg];
+    if s.attr & (attr::CODE | attr::DC) == attr::DC {
+        return (0, 0);
+    }
+    let lim = s.limit as u64 + 1;
+    if !cpu.protected_mode() || cpu.v86_mode() {
+        return (lim, lim);
+    }
+    if !s.present() || s.attr & attr::S == 0 {
+        return (0, 0);
+    }
+    let (code, rw) = (s.attr & attr::CODE != 0, s.attr & attr::RW != 0);
+    (if code && !rw { 0 } else { lim }, if code || !rw { 0 } else { lim })
+}
+
+/// First epoch of segmented contexts; flat code's stay below it.
+const SEG_EPOCH0: u32 = 1 << 29;
 
 impl Jit {
     /// Creates the VM with `ram` (the board's RAM, at guest physical 0) mapped in.
@@ -532,6 +668,12 @@ impl Jit {
             block_samples: HashMap::default(),
             host_samples: HashMap::default(),
             verify: std::env::var_os("PCSLOP_JIT_VERIFY").is_some(),
+            seg: None,
+            key_ctx: 0,
+            flat_epochs: (0, 0),
+            seg_epochs: HashMap::default(),
+            seg_epoch_next: SEG_EPOCH0,
+            epoch_ctx: None,
             vm_fill: std::env::var_os("PCSLOP_JIT_NO_VM_FILL").is_none(),
             afp: false,
             fpcr: 0,
@@ -862,7 +1004,7 @@ impl Jit {
             self.tier2_samples.remove(&key);
             let Some(x87) = self.blocks.get(&key).map(|b| b.x87_entry) else { continue };
             let (phys, user) = (key as u32, key >> 32 & 1 != 0);
-            let eip = (key >> 33 << 12) as u32 | (phys & 0xfff);
+            let eip = key_eip(key);
             self.remove_block(key);
             self.translate_block_as(cpu, bus, eip, phys, user, Some(x87));
         }
@@ -967,6 +1109,14 @@ impl Jit {
     }
 
     fn load_state(&mut self, cpu: &Cpu) {
+        let seg = match ctx(cpu) {
+            Ctx::Seg(g) => Some(g),
+            _ => None,
+        };
+        self.seg = seg;
+        self.key_ctx = seg.map_or(0, |g| seg_key(&g));
+        let key_ctx = self.key_ctx;
+        let limits: [(u64, u64); 6] = std::array::from_fn(|i| seg_limits(cpu, i));
         let pm_timer = self.pm_timer;
         let vm_fill = self.vm_fill;
         let afp = self.afp;
@@ -999,6 +1149,11 @@ impl Jit {
         s.fs_base = cpu.segs[FS].base;
         s.cs_sel = cpu.segs[CS].selector as u32;
         s.gs_base = cpu.segs[GS].base;
+        s.cs_base = seg.map_or(0, |g| g.cs_base);
+        s.key_ctx = key_ctx;
+        s.seg_base = [ES, CS, SS, DS].map(|i| cpu.segs[i].base);
+        s.seg_rlim = limits.map(|l| l.0);
+        s.seg_wlim = limits.map(|l| l.1);
         {
             use x86::cpu::{cr0, cr4};
             let mut f = 0;
@@ -1065,6 +1220,68 @@ impl Jit {
         s.dr = cpu.dr;
         s.ldtr_nulled = 0;
         s.sse_fp_ok = (sse_ok && afp && cpu.mxcsr & 0x1f80 == 0x1f80) as u32;
+        self.set_epoch_ctx(seg.map(|g| epoch_key(&g, cpu.cpl() == 3)));
+    }
+
+    /// Puts the dispatcher epochs of segmented context `ctx` (an `epoch_key`),
+    /// or flat code's for None, in the state.
+    fn set_epoch_ctx(&mut self, ctx: Option<u64>) {
+        if self.epoch_ctx == ctx {
+            return;
+        }
+        if self.epoch_ctx.is_none() {
+            let s = self.state();
+            self.flat_epochs = (s.vepoch, s.gepoch);
+        }
+        self.epoch_ctx = ctx;
+        let (v, g) = match ctx {
+            Some(c) => {
+                let e = self.seg_epoch(c);
+                (e, e)
+            }
+            None => self.flat_epochs,
+        };
+        let s = self.state();
+        (s.vepoch, s.gepoch) = (v, g);
+    }
+
+    fn seg_epoch(&mut self, c: u64) -> u32 {
+        if let Some(&e) = self.seg_epochs.get(&c) {
+            return e;
+        }
+        if self.seg_epoch_next >= 1 << 30 {
+            self.recycle_epochs();
+        }
+        let e = self.seg_epoch_next;
+        self.seg_epoch_next += 1;
+        self.seg_epochs.insert(c, e);
+        e
+    }
+
+    /// Clears the dispatcher cache and the return predictions, so segmented
+    /// epochs can start over.
+    fn recycle_epochs(&mut self) {
+        let m = self.mem.as_mut_slice();
+        m[layout::VLOOKUP..layout::VLOOKUP + layout::VLOOKUP_ENTRIES * 16].fill(0xff);
+        m[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
+        self.seg_epochs.clear();
+        self.seg_epoch_next = SEG_EPOCH0;
+    }
+
+    /// Gives every segmented context a new epoch after a bump, since their
+    /// code may sit on any page.
+    fn forget_seg_epochs(&mut self) {
+        self.seg_epochs.clear();
+        if let Some(c) = self.epoch_ctx {
+            let e = self.seg_epoch(c);
+            let s = self.state();
+            (s.vepoch, s.gepoch) = (e, e);
+        }
+    }
+
+    /// The linear address of `eip` in the context the state was loaded for.
+    fn lin(&self, eip: u32) -> u32 {
+        eip.wrapping_add(self.seg.map_or(0, |g| g.cs_base))
     }
 
     fn store_state(&mut self, cpu: &mut Cpu) {
@@ -1155,6 +1372,20 @@ impl Jit {
             cpu.segs[CS] = Segment { selector: cs_sel, attr: flat | attr::CODE | dpl, base: 0, limit: 0xffff_ffff };
             cpu.segs[SS] = Segment { selector: ss_sel, attr: flat | dpl, base: 0, limit: 0xffff_ffff };
         }
+        if self.seg.is_some_and(|g| g.kind != translate::SegKind::Pm) {
+            let sels = {
+                let s = self.state();
+                [(ES, s.es_sel), (SS, s.ss_sel), (DS, s.ds_sel)]
+            };
+            for (seg, sel) in sels {
+                let sel = sel as u16;
+                if sel != cpu.segs[seg].selector {
+                    let s = &mut cpu.segs[seg];
+                    s.selector = sel;
+                    s.base = (sel as u32) << 4;
+                }
+            }
+        }
         // XP and Linux rewrite these descriptors per thread; when the GDT entry
         // changed again since the load, keep what the load cached.
         for (seg, sel, base) in [(FS, fs, fs_base), (GS, gs, gs_base)] {
@@ -1183,17 +1414,36 @@ impl Jit {
 
     /// Invalidates every dispatcher cache entry.
     fn bump_vcache(&mut self) {
-        self.stats.vcache_bumps += 1;
-        let s = self.state();
-        s.vepoch = s.vepoch.wrapping_add(1);
-        s.gepoch = s.gepoch.wrapping_add(1);
+        self.bump_epochs(true);
     }
 
     /// Invalidates the dispatcher cache entries for code on non-global pages.
     fn bump_vcache_nonglobal(&mut self) {
+        self.bump_epochs(false);
+    }
+
+    fn bump_epochs(&mut self, global: bool) {
         self.stats.vcache_bumps += 1;
-        let s = self.state();
-        s.vepoch = s.vepoch.wrapping_add(1);
+        let (mut v, mut g) = match self.epoch_ctx {
+            None => (self.state().vepoch, self.state().gepoch),
+            Some(_) => self.flat_epochs,
+        };
+        v = v.wrapping_add(1);
+        if global {
+            g = g.wrapping_add(1);
+        }
+        if v.max(g) >= SEG_EPOCH0 {
+            self.recycle_epochs();
+            (v, g) = (0, 0);
+        }
+        match self.epoch_ctx {
+            None => {
+                let s = self.state();
+                (s.vepoch, s.gepoch) = (v, g);
+            }
+            Some(_) => self.flat_epochs = (v, g),
+        }
+        self.forget_seg_epochs();
     }
 
     /// Records a shadow leaf of a non-global x86 page in `layout::NONGLOBAL`.
@@ -1478,7 +1728,7 @@ impl Jit {
         self.set_code_bit(page, false);
         let mut dead: HashMap<(u32, bool), Vec<(u32, BlockInfo)>> = HashMap::default();
         for key in keys {
-            let start = (key >> 33 << 12) as u32 | (key as u32 & 0xfff);
+            let start = key_eip(key);
             let slot = (start & !0xfff, key >> 32 & 1 != 0);
             if let Some(pages) = self.code_by_lin.get_mut(&slot) {
                 pages.retain(|&p| p != page);
@@ -1514,8 +1764,7 @@ impl Jit {
         let info = self.blocks.remove(&key);
         if let Some(b) = &info {
             self.by_va.remove(&b.va);
-            let start = (key >> 33 << 12) as u32 | (key as u32 & 0xfff);
-            self.forget_dispatch(start, b.va);
+            self.forget_dispatch(key_eip(key), b.va);
         }
         self.clear_lookup(key);
         info
@@ -1572,19 +1821,20 @@ impl Jit {
         if self.code_next + MAX_BLOCK_BYTES > layout::CODE_CACHE_END {
             self.reset_code_cache();
         }
-        let key = block_key(phys, eip, user);
+        let key = block_key(phys, eip, user) | self.key_ctx;
+        let seg = self.seg;
         if self.interp_profile.is_some() {
             *self.translated_at.entry(eip).or_default() += 1;
         }
         let page = phys & !0xfff;
-        let lin_page = eip & !0xfff;
+        let lin_page = self.lin(eip) & !0xfff;
         let block_va = layout::va(self.code_next);
         let rt_va = layout::RUNTIME_VA;
         let entries = self.entries;
         let next_lin = lin_page.wrapping_add(0x1000);
         let mut next_phys: Option<Option<u32>> = None;
         let self_check = self.self_check.contains(&page);
-        if !self.verify && !self_check && tier2.is_none() && self.revive(bus, eip, page, user) {
+        if !self.verify && !self_check && tier2.is_none() && seg.is_none() && self.revive(bus, eip, page, user) {
             return;
         }
         const MAX_COUNTERS: usize = 1024;
@@ -1599,7 +1849,8 @@ impl Jit {
             let rel = (0..8).fold(0u8, |m, s| m | (((st.ftags >> ((top + s) & 7)) & 1) as u8) << s);
             (!exact_x87).then_some((st.fcw as u16, rel))
         };
-        let mut source = Some(Vec::new());
+        // Only flat blocks are revived or go to tier 2, which need their source.
+        let mut source = seg.is_none().then(Vec::new);
         let mut byte = |a: u32| {
             if a & !0xfff == lin_page {
                 let b = bus.read8(page | (a & 0xfff));
@@ -1619,7 +1870,7 @@ impl Jit {
             Some(x) => (true, x),
             None => (self.tier2_eager, x87_entry),
         };
-        let tier2 = (want_tier2 && !self.verify && !self_check)
+        let tier2 = (want_tier2 && !self.verify && !self_check && seg.is_none())
             .then(|| translate::tier2::compile_region(eip, &mut byte, block_va, rt_va, &entries, user, tier2_x87))
             .flatten();
         let tier2_done = tier2.is_some();
@@ -1628,7 +1879,7 @@ impl Jit {
         let compiled = match tier2 {
             Some(c) => {
                 let tail_va = block_va + 4 * c.code.len() as u64;
-                let tail = translate::compile(eip, byte, tail_va, rt_va, &entries, true, user, false, false, None);
+                let tail = translate::compile(eip, byte, tail_va, rt_va, &entries, true, user, false, false, None, None);
                 c.append(tail)
             }
             None => translate::compile(
@@ -1642,6 +1893,7 @@ impl Jit {
                 self_check,
                 self.verify,
                 counter_base.map(|n| layout::va(layout::COUNTERS + 4 * n)),
+                seg,
             ),
         };
         assert!(compiled.exits.len() < MAX_COUNTERS, "a block has more exits than counters were set aside for");
@@ -1704,9 +1956,11 @@ impl Jit {
     /// watched for writes if it is the page's first.
     fn add_code_page(&mut self, bus: &mut impl Bus, key: u64, phys: u32) {
         let page = phys & !0xfff;
-        let by_lin = self.code_by_lin.entry(((key >> 33 << 12) as u32, key >> 32 & 1 != 0)).or_default();
-        if !by_lin.contains(&page) {
-            by_lin.push(page);
+        if key >> 63 == 0 {
+            let by_lin = self.code_by_lin.entry(((key >> 33 << 12) as u32, key >> 32 & 1 != 0)).or_default();
+            if !by_lin.contains(&page) {
+                by_lin.push(page);
+            }
         }
         let pages = self.code_pages.entry(page).or_default();
         let new_page = pages.is_empty();
@@ -1730,8 +1984,16 @@ impl Jit {
     /// them until those exist, and points waiting sites at the block.
     fn link_chains(&mut self, key: u64, block_va: u64, page: u32, user: bool, chains: &[(u32, u32)]) {
         let code_off = (block_va - layout::RUNTIME_VA) as usize;
+        // Chains stay within a block's context, whose bits its key carries.
+        let (ctx_bits, cs_low) = if key >> 63 == 0 {
+            (0, 0)
+        } else if key >> 55 & 1 != 0 {
+            (key & (1 << 63 | 0xf << 53 | 0xfff << 37), (key >> 37) as u32 & 0xfff)
+        } else {
+            (key & (1 << 63 | 0xf << 53), 0)
+        };
         for &(word, target) in chains {
-            let target = block_key(page | (target & 0xfff), target, user);
+            let target = block_key(page | (target.wrapping_add(cs_low) & 0xfff), target, user) | ctx_bits;
             let site = code_off + word as usize * 4;
             match self.blocks.get(&target).map(|b| b.va) {
                 Some(va) if target != key => {
@@ -1841,6 +2103,19 @@ impl Jit {
     /// Runs translated code until the CPU needs the interpreter for more than
     /// single instructions, or until the vCPU is kicked.
     pub fn run<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> hvf::Result<RunExit> {
+        if !bus.a20() {
+            // The shadow tables map physical addresses without the A20 wrap.
+            for _ in 0..INTERP_RUN_MAX {
+                let e = self.step_interp(cpu, bus);
+                if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
+                    return Ok(RunExit::Interp(e));
+                }
+                if bus.a20() || (cpu.flag(x86::cpu::flags::IF) && bus.intr()) {
+                    break;
+                }
+            }
+            return Ok(RunExit::Kicked);
+        }
         if cpu.interrupt_shadow {
             let e = self.step_interp(cpu, bus);
             if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
@@ -1978,8 +2253,8 @@ impl Jit {
                         reason::STALE => {
                             self.stats.stale_blocks += 1;
                             let eip = self.state().eip;
-                            if let Ok(phys) = interp::translate(cpu, bus, eip, false) {
-                                self.remove_block(block_key(phys, eip, cpu.cpl() == 3));
+                            if let Ok(phys) = interp::translate(cpu, bus, self.lin(eip), false) {
+                                self.remove_block(block_key(phys, eip, cpu.cpl() == 3) | self.key_ctx);
                             }
                         }
                         reason::FAULT => {
@@ -2008,8 +2283,8 @@ impl Jit {
         }
         let mut c = cpu.clone();
         self.store_state(&mut c);
-        let phys = interp::translate(&mut c.clone(), bus, c.eip, false).ok()?;
-        let key = block_key(phys, c.eip, cpu.cpl() == 3);
+        let phys = interp::translate(&mut c.clone(), bus, self.lin(c.eip), false).ok()?;
+        let key = block_key(phys, c.eip, cpu.cpl() == 3) | self.key_ctx;
         let block = self.blocks.get(&key)?;
         if block.verified >= VERIFY_RUNS {
             return None;
@@ -2067,7 +2342,7 @@ impl Jit {
             return;
         }
         let mut c = cpu.clone();
-        let bytes = match interp::translate(&mut c, bus, exp.eip, false) {
+        let bytes = match interp::translate(&mut c, bus, self.lin(exp.eip), false) {
             Ok(p) => (0..48).map(|i| format!("{:02x}", bus.read8(p + i))).collect::<Vec<_>>().join(" "),
             Err(_) => String::from("?"),
         };
@@ -2076,8 +2351,8 @@ impl Jit {
 
     fn profile_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Option<(u16, u32)> {
         let eip = cpu.eip;
-        let Ok(phys) = interp::translate(cpu, bus, eip, false) else { return None };
-        let insn = x86::decode::decode::<()>(true, |i| Ok(bus.read8(phys.wrapping_add(i))));
+        let Ok(phys) = interp::translate(cpu, bus, cpu.segs[CS].base.wrapping_add(eip), false) else { return None };
+        let insn = x86::decode::decode::<()>(cpu.segs[CS].big(), |i| Ok(bus.read8(phys.wrapping_add(i))));
         if let (Ok(i), Some(p)) = (insn, self.interp_profile.as_mut()) {
             let key = if matches!(i.op, 0xd8..=0xdf) && i.mem.is_none() {
                 i.op << 8 | i.modrm as u16
@@ -2150,8 +2425,8 @@ impl Jit {
         if self.retry.is_empty() {
             return;
         }
-        let Ok(phys) = interp::translate(&mut cpu.clone(), bus, cpu.eip, false) else { return };
-        let key = block_key(phys, cpu.eip, cpu.cpl() == 3);
+        let Ok(phys) = interp::translate(&mut cpu.clone(), bus, self.lin(cpu.eip), false) else { return };
+        let key = block_key(phys, cpu.eip, cpu.cpl() == 3) | self.key_ctx;
         if self.retry.contains(&key) {
             self.remove_block(key);
         }
@@ -2159,16 +2434,23 @@ impl Jit {
 
     /// What the code at EIP would do in the translator.
     fn ahead<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Ahead {
-        let Ok(phys) = interp::translate(cpu, bus, cpu.eip, false) else { return Ahead::Stop };
+        let seg = match ctx(cpu) {
+            Ctx::Flat => None,
+            Ctx::Seg(g) => Some(g),
+            Ctx::Unsupported => return Ahead::Stop,
+        };
+        let lin = cpu.eip.wrapping_add(seg.map_or(0, |g| g.cs_base));
+        let Ok(phys) = interp::translate(cpu, bus, lin, false) else { return Ahead::Stop };
         let user = cpu.cpl() == 3;
-        let key = block_key(phys, cpu.eip, user);
+        let key = block_key(phys, cpu.eip, user) | seg.map_or(0, |g| seg_key(&g));
         let insn = match self.ahead_cache.get(&key) {
             Some(&a) => a,
             None => {
-                let Ok(insn) = x86::decode::decode::<()>(true, |i| Ok(bus.read8(phys.wrapping_add(i)))) else { return Ahead::Stop };
+                let code32 = seg.is_none_or(|g| !g.code16);
+                let Ok(insn) = x86::decode::decode::<()>(code32, |i| Ok(bus.read8(phys.wrapping_add(i)))) else { return Ahead::Stop };
                 let a = if insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf) {
                     Ahead::Stop
-                } else if translate::translatable(&insn, cpu.eip, user) {
+                } else if translate::translatable(&insn, cpu.eip, user, seg) {
                     Ahead::Runs
                 } else {
                     Ahead::Exits
@@ -2204,11 +2486,12 @@ impl Jit {
             eprintln!("AUDIT miss with root {root} at cpl {} eip {eip:#x}", cpu.cpl());
         }
         let eip = self.state().eip;
-        match interp::translate_global(cpu, bus, eip, false) {
+        let lin = self.lin(eip);
+        match interp::translate_global(cpu, bus, lin, false) {
             Ok((phys, global)) => {
-                self.map_shadow(bus, cpu, eip, phys, false, global);
+                self.map_shadow(bus, cpu, lin, phys, false, global);
                 let user = cpu.cpl() == 3;
-                let key = block_key(phys, eip, user);
+                let key = block_key(phys, eip, user) | self.key_ctx;
                 match self.blocks.get(&key) {
                     Some(b) => {
                         self.stats.lookup_misses += 1;

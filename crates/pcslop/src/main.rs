@@ -728,6 +728,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             }
         } else {
             let t = Instant::now();
+            let mode = jit::mode(&cpu) as usize;
             for _ in 0..1024 {
                 let e = step(&mut cpu, &mut board);
                 if e != Exit::Continue {
@@ -740,6 +741,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                 }
             }
             time.interp += t.elapsed();
+            time.interp_by_mode[mode] += t.elapsed();
         }
         match outcome {
             Some(Exit::Halted) => {
@@ -871,6 +873,12 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 pct(time.interp, last_time.interp),
                                 pct(time.halted, last_time.halted)
                             );
+                            let by_mode = jit::Mode::ALL
+                                .iter()
+                                .map(|&m| format!("{} {:.0}%", m.name(), pct(time.interp_by_mode[m as usize], last_time.interp_by_mode[m as usize])))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let host = format!("{host} (interp {by_mode})");
                             last_time = time;
                             let mode = if jit.is_some() && jit::supported(&cpu) { "jit" } else { "interp" };
                             let mut out = format!(
@@ -1191,6 +1199,8 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
 struct HostTime {
     jit: Duration,
     interp: Duration,
+    /// `interp` by `jit::Mode`.
+    interp_by_mode: [Duration; 5],
     halted: Duration,
 }
 

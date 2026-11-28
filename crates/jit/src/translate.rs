@@ -1,4 +1,6 @@
-//! Translates basic blocks of 32-bit flat-mode x86 code to ARM64.
+//! Translates basic blocks of x86 code to ARM64: 32-bit flat-mode code, and
+//! segmented code (real mode, V86 mode and protected mode with segment bases),
+//! whose memory accesses add segment bases and check limits.
 //!
 //! Every x86 instruction finishes its memory accesses before it writes guest
 //! registers, so a fault on any access leaves the x86 state of the
@@ -10,8 +12,10 @@ use x86::decode::{Insn, MemOperand, NO_REG, Rep, decode};
 use crate::runtime::{AF_AUX, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
 use crate::layout;
 use crate::state::{self, reason};
+use seg::seg_shared;
 
 mod flags;
+mod seg;
 mod sse;
 mod system;
 pub mod tier2;
@@ -31,6 +35,45 @@ const T_E: Reg = Reg(15);
 const CHAIN_TMP: Reg = Reg(16);
 /// The AArch64 link register: a guest CALL's `bl` leaves its return path here.
 const RA: Reg = Reg(30);
+/// The linear address of a segmented access, and a scratch register for its
+/// check. Segmented blocks have no x87 code, whose registers these are.
+const T_LIN: Reg = Reg(8);
+const T_LIM: Reg = Reg(7);
+
+const SS: usize = 2;
+
+/// How segmented code forms addresses and loads segment registers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegKind {
+    /// Real mode: a segment's base is its selector times 16.
+    Real,
+    /// Virtual-8086 mode: as real mode, at CPL 3.
+    V86,
+    /// Protected mode: segment registers load descriptors.
+    Pm,
+}
+
+/// What a block of segmented code is translated for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Seg {
+    pub kind: SegKind,
+    /// 16-bit default operand and address size.
+    pub code16: bool,
+    /// The stack is addressed with SP rather than ESP.
+    pub stack16: bool,
+    /// CS base when translating; it turns EIPs into linear addresses.
+    pub cs_base: u32,
+}
+
+/// Where a branch to `next + rel` goes, or None when its operand size is not
+/// the code's default (a 16-bit branch in 32-bit code or the reverse).
+fn rel_target(code16: bool, insn: &Insn, next: u32, rel: u32) -> Option<u32> {
+    if insn.op32 == code16 {
+        return None;
+    }
+    let t = next.wrapping_add(rel);
+    Some(if code16 { t & 0xffff } else { t })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ow {
@@ -138,6 +181,10 @@ struct Emit {
     /// EIP of the instruction being translated.
     at: u32,
     lp: X87Loop,
+    /// Set for segmented code.
+    seg: Option<Seg>,
+    /// The segment register of the offset in T_ADDR, for segmented code.
+    mseg: Option<usize>,
     /// Address of the block's first execution counter, when counting.
     counters: Option<u64>,
     /// Targets of the exits counted after the entry counter, in counter order.
@@ -207,6 +254,14 @@ fn x86_cond(cc: u16) -> Option<Cond> {
 }
 
 impl Emit {
+    fn lin(&self, eip: u32) -> u32 {
+        eip.wrapping_add(self.seg.map_or(0, |s| s.cs_base))
+    }
+
+    fn stack16(&self) -> bool {
+        self.seg.is_some_and(|s| s.stack16)
+    }
+
     fn branch_offset(&self, target_va: u64) -> i32 {
         ((target_va as i64 - (self.block_va + self.a.pos() as u64 * 4) as i64) / 4) as i32
     }
@@ -247,7 +302,7 @@ impl Emit {
             }
         }
         self.x87_flush();
-        if self.page == Some(eip & !0xfff) {
+        if self.page == Some(self.lin(eip) & !0xfff) {
             let slow = self.a.label();
             // Only a backward jump can close a loop of chained blocks.
             if eip <= self.at {
@@ -585,9 +640,18 @@ impl Emit {
         self.a.ldst(load, w, false, load && w == Width::X, rt, b, d);
     }
 
-    /// Computes the effective (linear) address of `m` into T_ADDR.
+    /// Computes the effective (linear) address of `m` into T_ADDR; for
+    /// segmented code, the offset, which `load` and `store` check and relocate.
     fn ea(&mut self, insn: &Insn, m: &MemOperand) -> bool {
         self.fold = None;
+        if self.seg.is_some() {
+            self.mseg = Some(insn.seg(m));
+            self.offset(m);
+            if !insn.addr32 {
+                self.a.uxth(T_ADDR, T_ADDR);
+            }
+            return true;
+        }
         if !insn.addr32 {
             return false;
         }
@@ -615,7 +679,49 @@ impl Emit {
         true
     }
 
+    /// `base + (index << scale) + disp` of `m` into T_ADDR.
+    fn offset(&mut self, m: &MemOperand) {
+        match (m.base, m.index) {
+            (NO_REG, NO_REG) => self.a.mov_imm(Size::W, T_ADDR, m.disp as u64),
+            (b, NO_REG) => self.add_const(T_ADDR, guest_reg(b as usize), m.disp),
+            (NO_REG, i) => {
+                self.a.mov_imm(Size::W, T_ADDR, m.disp as u64);
+                self.a.add_shift(Size::W, T_ADDR, T_ADDR, guest_reg(i as usize), Shift::Lsl, m.scale as u32);
+            }
+            (b, i) => {
+                self.a.add_shift(Size::W, T_ADDR, guest_reg(b as usize), guest_reg(i as usize), Shift::Lsl, m.scale as u32);
+                self.add_const(T_ADDR, T_ADDR, m.disp);
+            }
+        }
+    }
+
+    /// Puts the linear address of a `w`-sized access at offset T_ADDR in
+    /// segment `mseg` into T_LIN, leaving for the interpreter, which raises the
+    /// fault, when the segment's limit or type does not allow it. NZCV stays.
+    fn seg_lin(&mut self, w: Width, write: bool) {
+        let seg = self.mseg.expect("a segmented access without a segment");
+        let size = match w {
+            Width::B => 1,
+            Width::H => 2,
+            Width::W => 4,
+            Width::X => 8,
+        };
+        let lim = if write { state::SEG_WLIM } else { state::SEG_RLIM } + 8 * seg;
+        let slow = self.a.label();
+        self.a.add_imm(Size::X, T_LIN, T_ADDR, size);
+        self.a.ldr(Width::X, T_LIM, STATE, lim as i32);
+        self.a.sub(Size::X, T_LIM, T_LIM, T_LIN);
+        self.a.tbnz(T_LIM, 63, slow);
+        self.a.ldr(Width::W, T_LIM, STATE, state::seg_base(seg) as i32);
+        self.a.add(Size::W, T_LIN, T_ADDR, T_LIM);
+        self.cold_exit(slow, self.at);
+    }
+
     fn load(&mut self, w: Width, dst: Reg) {
+        if self.seg.is_some() {
+            self.seg_lin(w, false);
+            return self.a.ldr(w, dst, T_LIN, 0);
+        }
         match self.folded(w) {
             Some(f) => self.ldst_folded(true, w, dst, f),
             None => self.a.ldr(w, dst, T_ADDR, 0),
@@ -624,6 +730,10 @@ impl Emit {
 
     /// A sign-extending 8- or 16-bit load into a W register.
     fn load_signed(&mut self, w: Width, dst: Reg) {
+        if self.seg.is_some() {
+            self.seg_lin(w, false);
+            return self.a.ldrs(w, Size::W, dst, T_LIN, 0);
+        }
         match self.folded(w) {
             Some(Fold(b, d)) => self.a.ldst(true, w, true, false, dst, b, d),
             None => self.a.ldrs(w, Size::W, dst, T_ADDR, 0),
@@ -632,6 +742,10 @@ impl Emit {
 
     fn store(&mut self, w: Width, src: Reg) {
         self.stored = true;
+        if self.seg.is_some() {
+            self.seg_lin(w, true);
+            return self.a.str(w, src, T_LIN, 0);
+        }
         match self.folded(w) {
             Some(f) => self.ldst_folded(false, w, src, f),
             None => self.a.str(w, src, T_ADDR, 0),
@@ -837,10 +951,42 @@ impl Emit {
     }
 
     fn push(&mut self, value: Reg) {
+        self.push_n(value, Width::W);
+    }
+
+    /// Pushes the low `w` bytes of `value`.
+    fn push_n(&mut self, value: Reg, w: Width) {
         let esp = guest_reg(4);
-        self.a.sub_imm(Size::W, T_ADDR, esp, 4);
-        self.store(Width::W, value);
-        self.a.mov(Size::W, esp, T_ADDR);
+        self.a.sub_imm(Size::W, T_ADDR, esp, if w == Width::H { 2 } else { 4 });
+        if self.stack16() {
+            self.a.uxth(T_ADDR, T_ADDR);
+        }
+        self.mseg = Some(SS);
+        self.store(w, value);
+        self.set_sp(T_ADDR);
+    }
+
+    /// Pops `w` bytes into `dst`, which must not be T_ADDR.
+    fn pop_n(&mut self, dst: Reg, w: Width) {
+        let esp = guest_reg(4);
+        if self.stack16() {
+            self.a.uxth(T_ADDR, esp);
+        } else {
+            self.a.mov(Size::W, T_ADDR, esp);
+        }
+        self.mseg = Some(SS);
+        self.load(w, dst);
+        self.a.add_imm(Size::W, T_ADDR, T_ADDR, if w == Width::H { 2 } else { 4 });
+        self.set_sp(T_ADDR);
+    }
+
+    /// Sets ESP, or only SP for a 16-bit stack, from `v`.
+    fn set_sp(&mut self, v: Reg) {
+        if self.stack16() {
+            self.a.bfi(Size::W, guest_reg(4), v, 0, 16);
+        } else {
+            self.a.mov(Size::W, guest_reg(4), v);
+        }
     }
 
     /// Reads the r/m32 operand into a register (T_A for memory).
@@ -1246,11 +1392,57 @@ impl Emit {
         true
     }
 
+    /// A conditional branch on condition `op & 15` to `target`, else to `next`.
+    fn jcc(&mut self, op: u16, next: u32, target: u32) -> Step {
+        if self.superblock {
+            let not_taken = self.a.label();
+            match x86_cond(op) {
+                Some(c) => self.a.b_cond(c.invert(), not_taken),
+                None => {
+                    self.parity_odd(T_B);
+                    if op & 1 == 0 {
+                        self.a.tbnz(T_B, 0, not_taken);
+                    } else {
+                        self.a.tbz(T_B, 0, not_taken);
+                    }
+                }
+            }
+            self.goto(target);
+            self.a.bind(not_taken);
+            return Step::Branch;
+        }
+        let taken = self.a.label();
+        match x86_cond(op) {
+            Some(c) => self.a.b_cond(c, taken),
+            None => {
+                self.parity_odd(T_B);
+                if op & 1 == 0 {
+                    self.a.tbz(T_B, 0, taken);
+                } else {
+                    self.a.tbnz(T_B, 0, taken);
+                }
+            }
+        }
+        self.goto(next);
+        self.a.bind(taken);
+        self.goto(target);
+        Step::End
+    }
+
     fn insn(&mut self, insn: &Insn, eip: u32) -> Step {
         self.fold = None;
+        self.mseg = None;
         let next = eip.wrapping_add(insn.len as u32);
         let op = insn.op;
         let op32 = insn.op32;
+        if self.seg.is_some() {
+            if let Some(step) = self.seg_insn(insn, eip) {
+                return step;
+            }
+            if !seg_shared(insn) {
+                return Step::Unsupported;
+            }
+        }
         if sse::is_sse(insn) {
             return if self.sse(insn, eip) { Step::Next } else { Step::Unsupported };
         }
@@ -1349,40 +1541,7 @@ impl Emit {
                 if !op32 {
                     return Step::Unsupported;
                 }
-                let target = next.wrapping_add(rel);
-                if self.superblock {
-                    let not_taken = self.a.label();
-                    match x86_cond(op) {
-                        Some(c) => self.a.b_cond(c.invert(), not_taken),
-                        None => {
-                            self.parity_odd(T_B);
-                            if op & 1 == 0 {
-                                self.a.tbnz(T_B, 0, not_taken);
-                            } else {
-                                self.a.tbz(T_B, 0, not_taken);
-                            }
-                        }
-                    }
-                    self.goto(target);
-                    self.a.bind(not_taken);
-                    return Step::Branch;
-                }
-                let taken = self.a.label();
-                match x86_cond(op) {
-                    Some(c) => self.a.b_cond(c, taken),
-                    None => {
-                        self.parity_odd(T_B);
-                        if op & 1 == 0 {
-                            self.a.tbz(T_B, 0, taken);
-                        } else {
-                            self.a.tbnz(T_B, 0, taken);
-                        }
-                    }
-                }
-                self.goto(next);
-                self.a.bind(taken);
-                self.goto(target);
-                return Step::End;
+                return self.jcc(op, next, next.wrapping_add(rel));
             }
             0x80..=0x83 => {
                 let aop = insn.reg();
@@ -1416,7 +1575,7 @@ impl Emit {
                 self.write_rm(insn, w, b);
                 self.write_gpr(w, insn.reg(), T_C);
             }
-            0x89 | 0x8b | 0xa1 | 0xa3 if self.tpr_mov(insn) => {}
+            0x89 | 0x8b | 0xa1 | 0xa3 if self.seg.is_none() && self.tpr_mov(insn) => {}
             0x88 | 0x89 => {
                 let w = Ow::of(op, op32);
                 let v = self.read_gpr(w, insn.reg(), T_B);
@@ -1442,13 +1601,13 @@ impl Emit {
                 let Some(v) = self.rm_w(insn, w, false) else { return Step::Unsupported };
                 self.write_gpr(w, insn.reg(), v);
             }
-            0x8d if op32 => {
+            0x8d => {
                 let Some(m) = insn.mem else { return Step::Unsupported };
                 let plain = Insn { seg_override: None, ..*insn };
                 if !self.ea(&plain, &m) {
                     return Step::Unsupported;
                 }
-                self.a.mov(Size::W, guest_reg(insn.reg()), T_ADDR);
+                self.write_gpr(if op32 { Ow::D } else { Ow::H }, insn.reg(), T_ADDR);
             }
             0xa4..=0xa7 | 0xaa..=0xaf => {
                 if !self.string_op(insn, eip) {
@@ -1530,7 +1689,7 @@ impl Emit {
                 self.a.lsr_imm(Size::X, guest_reg(2), T_A, 32);
             }
             0xa0..=0xa3 => {
-                if !insn.addr32 {
+                if !insn.addr32 && self.seg.is_none() {
                     return Step::Unsupported;
                 }
                 let w = Ow::of(op, op32);
@@ -2880,7 +3039,7 @@ fn is_recent(insn: &Insn) -> bool {
 /// a linear address on the block's page or the next one, or `None` where it
 /// cannot. Only an instruction that straddles the page end reads the next page.
 /// Whether the translator handles this instruction rather than exiting to the interpreter.
-pub fn translatable(insn: &Insn, pc: u32, user: bool) -> bool {
+pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool {
     let mut e = Emit {
         a: Asm::new(),
         block_va: 0,
@@ -2906,46 +3065,52 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool) -> bool {
         exits: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
+        seg,
+        mseg: None,
     };
     !matches!(e.insn(insn, pc), Step::Unsupported)
 }
 
 /// The flags each instruction of the block at `eip` must produce, `superblock`
 /// meaning conditional branches leave through side exits. `exact` is verify mode.
-fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, exact: bool, superblock: bool) -> Vec<u8> {
-    let page = eip & !0xfff;
+fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, exact: bool, superblock: bool, seg: Option<Seg>) -> Vec<u8> {
+    let base = seg.map_or(0, |s| s.cs_base);
+    let code16 = seg.is_some_and(|s| s.code16);
+    let page = eip.wrapping_add(base) & !0xfff;
     let mut effects = Vec::new();
     let mut pc = eip;
     let mut stop_after_next = false;
     let mut live_out = None;
     while effects.len() < MAX_INSNS {
-        let Ok(insn) = decode::<()>(true, |i| byte(pc.wrapping_add(i)).ok_or(())) else { break };
+        let Ok(insn) = decode::<()>(!code16, |i| fetch(byte, seg, pc, i).ok_or(())) else { break };
         let end = pc.wrapping_add(insn.len as u32);
-        if end.wrapping_sub(1) & !0xfff != page {
+        if end.wrapping_sub(1).wrapping_add(base) & !0xfff != page {
             break;
         }
         let mut e = flags::effect(&insn);
-        if exact && e.flow != flags::Flow::End && !translatable(&insn, pc, user) {
+        if exact && e.flow != flags::Flow::End && !translatable(&insn, pc, user, seg) {
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };
         }
-        if e.flow == flags::Flow::Branch && !insn.op32 {
+        let rel = if insn.op < 0x100 { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
+        let target = rel_target(code16, &insn, end, rel);
+        if e.flow == flags::Flow::Branch && target.is_none() {
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };
         }
-        if e.flow == flags::Flow::Branch {
-            let rel = if insn.op < 0x100 { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
-            let taken = if exact { flags::ALL } else { live_in(end.wrapping_add(rel), byte, page) };
+        if let (flags::Flow::Branch, Some(target)) = (e.flow, target) {
+            let taken = if exact { flags::ALL } else { live_in(target, byte, page, seg) };
             e.reads |= taken;
             e.flow = if superblock && !stop_after_next { flags::Flow::Next } else { flags::Flow::End };
             if e.flow == flags::Flow::End {
-                live_out = Some(if exact { flags::ALL } else { live_in(end, byte, page) });
+                live_out = Some(if exact { flags::ALL } else { live_in(end, byte, page, seg) });
             }
         }
         effects.push(e);
         pc = end;
         if stop_after_next || e.flow == flags::Flow::End {
-            if live_out.is_none() && !exact && insn.op32 && matches!(insn.op, 0xe9 | 0xeb) {
-                let rel = if insn.op == 0xeb { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
-                live_out = Some(live_in(end.wrapping_add(rel), byte, page));
+            if live_out.is_none() && !exact && matches!(insn.op, 0xe9 | 0xeb)
+                && let Some(target) = target
+            {
+                live_out = Some(live_in(target, byte, page, seg));
             }
             break;
         }
@@ -2954,23 +3119,36 @@ fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, ex
     let live_out = live_out.unwrap_or(if exact || effects.last().is_some_and(|e| e.flow == flags::Flow::End) {
         flags::ALL
     } else {
-        live_in(pc, byte, page)
+        live_in(pc, byte, page, seg)
     });
     flags::needed(&effects, live_out)
 }
 
-/// Flags code at `at` may read before writing them. Stays on `page`, whose
-/// code cannot change without dropping the block that asked.
-pub(super) fn live_in(at: u32, byte: &mut impl FnMut(u32) -> Option<u8>, page: u32) -> u8 {
+/// Byte `i` of the instruction at EIP `pc`, read at its linear address; None
+/// past the end of a 16-bit code segment, where IP would wrap.
+fn fetch(byte: &mut impl FnMut(u32) -> Option<u8>, seg: Option<Seg>, pc: u32, i: u32) -> Option<u8> {
+    let at = pc.wrapping_add(i);
+    match seg {
+        None => byte(at),
+        Some(s) if s.code16 && at > 0xffff => None,
+        Some(s) => byte(at.wrapping_add(s.cs_base)),
+    }
+}
+
+/// Flags code at EIP `at` may read before writing them. Stays on the linear
+/// `page`, whose code cannot change without dropping the block that asked.
+pub(super) fn live_in(at: u32, byte: &mut impl FnMut(u32) -> Option<u8>, page: u32, seg: Option<Seg>) -> u8 {
+    let base = seg.map_or(0, |s| s.cs_base);
+    let code16 = seg.is_some_and(|s| s.code16);
     let (mut live, mut written) = (0, 0);
     let mut pc = at;
     for _ in 0..16 {
-        if pc & !0xfff != page {
+        if pc.wrapping_add(base) & !0xfff != page {
             break;
         }
-        let Ok(insn) = decode::<()>(true, |i| byte(pc.wrapping_add(i)).ok_or(())) else { break };
+        let Ok(insn) = decode::<()>(!code16, |i| fetch(byte, seg, pc, i).ok_or(())) else { break };
         let end = pc.wrapping_add(insn.len as u32);
-        if end.wrapping_sub(1) & !0xfff != page {
+        if end.wrapping_sub(1).wrapping_add(base) & !0xfff != page {
             break;
         }
         let e = flags::effect(&insn);
@@ -2987,6 +3165,8 @@ pub(super) fn live_in(at: u32, byte: &mut impl FnMut(u32) -> Option<u8>, page: u
     live | (flags::ALL & !written)
 }
 
+/// Translates the block at `eip`; `byte` reads code at linear addresses.
+#[allow(clippy::too_many_arguments)]
 pub fn compile(
     eip: u32,
     mut byte: impl FnMut(u32) -> Option<u8>,
@@ -2998,10 +3178,11 @@ pub fn compile(
     self_check: bool,
     exact_flags: bool,
     counters: Option<u64>,
+    seg: Option<Seg>,
 ) -> Compiled {
     let superblock = chain;
-    let need = if self_check { Vec::new() } else { flag_needs(eip, &mut byte, user, exact_flags, superblock) };
-    let mut pass = |head| compile_pass(eip, &mut byte, block_va, rt_va, rt, chain, user, self_check, &need, head, counters);
+    let need = if self_check { Vec::new() } else { flag_needs(eip, &mut byte, user, exact_flags, superblock, seg) };
+    let mut pass = |head| compile_pass(eip, &mut byte, block_va, rt_va, rt, chain, user, self_check, &need, head, counters, seg);
     let (mut out, mut seen) = pass(None);
     // A loop of x87 code: translate it again assuming at its start the x87
     // state its back edge has, until the back edge matches.
@@ -3030,14 +3211,17 @@ fn compile_pass(
     need: &[u8],
     head: Option<x87::X87Block>,
     counters: Option<u64>,
+    seg: Option<Seg>,
 ) -> (Compiled, Option<x87::X87Block>) {
+    let base = seg.map_or(0, |s| s.cs_base);
+    let lin = |pc: u32| pc.wrapping_add(base);
     let mut e = Emit {
         a: Asm::new(),
         block_va,
         dispatch_va: rt_va + rt.dispatch as u64,
         exit_va: rt_va + rt.exit as u64,
         unstale_va: rt_va + rt.unstale as u64,
-        page: chain.then_some(eip & !0xfff),
+        page: chain.then_some(lin(eip) & !0xfff),
         chains: Vec::new(),
         user,
         stored: false,
@@ -3056,9 +3240,11 @@ fn compile_pass(
         exits: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
+        seg,
+        mseg: None,
     };
     let superblock = chain;
-    e.fold_ok = !self_check;
+    e.fold_ok = !self_check && seg.is_none();
     e.lp.start = eip;
     e.counters = counters;
     let mut boundaries = Vec::new();
@@ -3066,8 +3252,8 @@ fn compile_pass(
     let mut insns = 0;
     let mut has_rep = false;
     let mut sti: Option<(usize, u32, usize, usize)> = None;
-    let page = eip & !0xfff;
-    let on_page = |pc: u32| pc & !0xfff == page;
+    let page = lin(eip) & !0xfff;
+    let on_page = |pc: u32| lin(pc) & !0xfff == page;
     e.a.nop();
     let check = e.a.label();
     let body = e.a.label();
@@ -3092,8 +3278,8 @@ fn compile_pass(
     let mut count_sites = vec![(0usize, 0usize)];
     loop {
         let mut missing = false;
-        let insn = decode::<()>(true, |i| {
-            let b = byte(pc.wrapping_add(i));
+        let insn = decode::<()>(seg.is_none_or(|s| !s.code16), |i| {
+            let b = fetch(&mut byte, seg, pc, i);
             missing |= b.is_none();
             b.ok_or(())
         });
@@ -3128,7 +3314,7 @@ fn compile_pass(
                 e.back_to_sti(at, &mut pc, &mut insns, &mut boundaries);
                 break;
             }
-            let tail: Vec<u8> = (page.wrapping_add(0x1000)..end).map(|a| byte(a).unwrap_or(0)).collect();
+            let tail: Vec<u8> = (page.wrapping_add(0x1000)..lin(end)).map(|a| byte(a).unwrap_or(0)).collect();
             let slow = e.a.label();
             e.check_code_bytes(page.wrapping_add(0x1000), &tail, slow);
             e.need = flags::ALL;
@@ -3164,7 +3350,7 @@ fn compile_pass(
             let next = pc.wrapping_add(insn.len as u32);
             let same = e.a.label();
             let cont = e.a.label();
-            e.a.lsr_imm(Size::W, T_B, T_ADDR, 12);
+            e.a.lsr_imm(Size::W, T_B, if seg.is_some() { T_LIN } else { T_ADDR }, 12);
             e.a.mov_imm(Size::W, T_C, (page >> 12) as u64);
             e.a.eor(Size::W, T_B, T_B, T_C);
             e.a.cbz(Size::W, T_B, same);
@@ -3231,10 +3417,11 @@ fn compile_pass(
     if self_check {
         e.a.bind(check);
         let page_end = page.wrapping_add(0x1000);
-        let last = if code_end > page_end || code_end < eip { page_end } else { code_end };
-        let bytes: Vec<u8> = (eip..last).map(|a| byte(a).unwrap_or(0)).collect();
+        let (start, code_end) = (lin(eip), lin(code_end));
+        let last = if code_end > page_end || code_end < start { page_end } else { code_end };
+        let bytes: Vec<u8> = (start..last).map(|a| byte(a).unwrap_or(0)).collect();
         let stale = e.a.label();
-        e.check_bytes_in_page(eip, &bytes, stale);
+        e.check_bytes_in_page(start, &bytes, stale);
         e.a.b(body);
         e.a.bind(stale);
         e.x87 = x87::X87Block::default();

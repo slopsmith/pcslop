@@ -1803,6 +1803,10 @@ impl Bus for Board {
         self.gtlb_epoch
     }
 
+    fn a20(&self) -> bool {
+        self.a20_enabled()
+    }
+
     fn take_written_code_pages(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.code_watch.written)
     }

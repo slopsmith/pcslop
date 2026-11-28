@@ -214,6 +214,17 @@ pub struct State {
     pub tpr_fast: u64,
     /// SYSENTERs translated code ran.
     pub syscalls: u64,
+    /// CS base, which the dispatcher adds to EIP to find the code's linear address.
+    pub cs_base: u32,
+    /// ORed into block lookup keys: zero for flat code, or what else segmented
+    /// code was translated for (see `seg_key`).
+    pub key_ctx: u64,
+    /// Bases of ES, CS, SS and DS for segmented code; FS and GS use `fs_base` and `gs_base`.
+    pub seg_base: [u32; 4],
+    /// Per segment register, the limit plus one that an access's last byte
+    /// must stay below for reads and for writes; 0 when such accesses always fault.
+    pub seg_rlim: [u64; 6],
+    pub seg_wlim: [u64; 6],
 }
 
 pub const REGS: usize = offset_of!(State, regs);
@@ -297,6 +308,11 @@ pub const TPR: usize = offset_of!(State, tpr);
 pub const TPR_THRESHOLD: usize = offset_of!(State, tpr_threshold);
 pub const TPR_FAST: usize = offset_of!(State, tpr_fast);
 pub const SYSCALLS: usize = offset_of!(State, syscalls);
+pub const CS_BASE: usize = offset_of!(State, cs_base);
+pub const KEY_CTX: usize = offset_of!(State, key_ctx);
+pub const SEG_BASE: usize = offset_of!(State, seg_base);
+pub const SEG_RLIM: usize = offset_of!(State, seg_rlim);
+pub const SEG_WLIM: usize = offset_of!(State, seg_wlim);
 pub const FSE: usize = offset_of!(State, fse);
 pub const FCW: usize = offset_of!(State, fcw);
 pub const FSW: usize = offset_of!(State, fsw);
@@ -308,6 +324,15 @@ pub const FDP: usize = offset_of!(State, fdp);
 pub const FNOTE: usize = offset_of!(State, fnote);
 pub const FDSEG: usize = offset_of!(State, fdseg);
 pub const FINIT: usize = offset_of!(State, finit);
+
+/// Offset of segment register `seg`'s base.
+pub fn seg_base(seg: usize) -> usize {
+    match seg {
+        4 => FS_BASE,
+        5 => GS_BASE,
+        _ => SEG_BASE + 4 * seg,
+    }
+}
 
 /// FPCR for SSE arithmetic under `mxcsr` (with FEAT_AFP): AH for x86 NaN and
 /// MIN/MAX rules, FIZ for DAZ, FZ for FTZ with underflow masked, RMode from RC.
