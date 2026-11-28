@@ -1,0 +1,11 @@
+[package]
+name = "hda"
+description = "Intel ICH7 High Definition Audio controller and its codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+snapshot = { path = "../snapshot" }
+sound = { path = "../sound" }
