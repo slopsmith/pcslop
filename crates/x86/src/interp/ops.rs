@@ -1133,6 +1133,12 @@ impl<B: Bus> Ctx<'_, B> {
                 self.cpu.regs[ECX] = c;
                 self.cpu.regs[EDX] = d;
             }
+            0xaa => {
+                if !self.cpu.smm {
+                    return ud();
+                }
+                crate::smm::rsm(self.cpu, self.bus);
+            }
             0xa3 => self.bit_op(0, true)?,
             0xab => self.bit_op(1, true)?,
             0xb3 => self.bit_op(2, true)?,
@@ -1297,7 +1303,7 @@ impl<B: Bus> Ctx<'_, B> {
             0x198 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS,
             0x199 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS & 0xffff,
             0xe2 if self.cpu.model == Model::Core2 => 0,
-            0x2c => crate::cpuid::EBC_FREQUENCY_ID,
+            0x2c => self.cpu.model.ebc_frequency_id(),
             0x1a0 => crate::cpuid::MISC_ENABLE,
             0x174 => self.cpu.sysenter_cs as u64,
             0x175 => self.cpu.sysenter_esp as u64,

@@ -6,6 +6,9 @@ pub enum Model {
     /// Pentium 4 "Northwood" 2.8 GHz (family 15, model 2, stepping 7).
     #[default]
     Pentium4,
+    /// Pentium 4 "Northwood" 2.4 GHz on a 400 MT/s bus (24 x 100 MHz), for
+    /// boards like the Intel 845 ones that only run that bus.
+    Pentium4Fsb400,
     /// Core 2 Duo E6700 "Conroe" (family 6, model 15, stepping 6) at 2.66 GHz,
     /// without long mode, XD, VMX or EIST.
     Core2,
@@ -14,7 +17,7 @@ pub enum Model {
 impl Model {
     pub fn signature(self) -> u32 {
         match self {
-            Model::Pentium4 => 0x0000_0f27,
+            Model::Pentium4 | Model::Pentium4Fsb400 => 0x0000_0f27,
             Model::Core2 => 0x0000_06f6,
         }
     }
@@ -22,6 +25,7 @@ impl Model {
     pub fn tsc_hz(self) -> f64 {
         match self {
             Model::Pentium4 => 2.8e9,
+            Model::Pentium4Fsb400 => 2.4e9,
             Model::Core2 => CORE2_BUS_HZ * CORE2_RATIO as f64,
         }
     }
@@ -31,21 +35,21 @@ impl Model {
         use crate::cpu::cr4;
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
-            Model::Pentium4 => base,
+            Model::Pentium4 | Model::Pentium4Fsb400 => base,
             Model::Core2 => base | cr4::MCE | cr4::PAE,
         }
     }
 
     fn features_edx(self) -> u32 {
         match self {
-            Model::Pentium4 => FEATURES_EDX,
+            Model::Pentium4 | Model::Pentium4Fsb400 => FEATURES_EDX,
             Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
         }
     }
 
     fn features_ecx(self) -> u32 {
         match self {
-            Model::Pentium4 => 0,
+            Model::Pentium4 | Model::Pentium4Fsb400 => 0,
             Model::Core2 => ecx::SSE3 | ecx::MONITOR | ecx::SSSE3,
         }
     }
@@ -97,9 +101,17 @@ pub const FEATURES_EDX: u32 = edx::FPU
     | edx::SSE
     | edx::SSE2;
 
-/// MSR_EBC_FREQUENCY_ID (0x2C) of a 2.8 GHz Northwood: a 133 MHz bus and a core ratio of 21.
-/// XP's intelppm.sys reads it on every family 15 CPU.
-pub const EBC_FREQUENCY_ID: u64 = 21 << 24 | 1 << 16;
+impl Model {
+    /// MSR_EBC_FREQUENCY_ID (0x2C): the core ratio in bits 31:24 and the bus
+    /// in bits 18:16, 0 for 100 MHz and 1 for 133 MHz. XP's intelppm.sys
+    /// reads it on every family 15 CPU, board firmware to pick the bus speed.
+    pub fn ebc_frequency_id(self) -> u64 {
+        match self {
+            Model::Pentium4Fsb400 => 24 << 24,
+            _ => 21 << 24 | 1 << 16,
+        }
+    }
+}
 
 /// IA32_PAT's power-on value: WB, WT, UC-, UC in both halves (SDM vol. 3, 13.12.4).
 pub const PAT_RESET: u64 = 0x0007_0406_0007_0406;
@@ -123,6 +135,7 @@ pub const CORE2_EBL_CR_POWERON: u64 = CORE2_RATIO << 22;
 fn brand(model: Model) -> &'static [u8; 48] {
     match model {
         Model::Pentium4 => b"              Intel(R) Pentium(R) 4 CPU 2.80GHz\0",
+        Model::Pentium4Fsb400 => b"              Intel(R) Pentium(R) 4 CPU 2.40GHz\0",
         Model::Core2 => b"Intel(R) Core(TM)2 CPU          6700  @ 2.66GHz\0",
     }
 }
@@ -141,7 +154,7 @@ fn brand_regs(model: Model, part: usize) -> [u32; 4] {
 pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
     let vendor = [u32::from_le_bytes(*b"Genu"), u32::from_le_bytes(*b"ntel"), u32::from_le_bytes(*b"ineI")];
     match model {
-        Model::Pentium4 => match leaf {
+        Model::Pentium4 | Model::Pentium4Fsb400 => match leaf {
             0 => [2, vendor[0], vendor[1], vendor[2]],
             1 => [model.signature(), 8 << 8 | 1 << 16, model.features_ecx(), model.features_edx()],
             2 => [0x665b_5001, 0, 0, 0x007a_7040],

@@ -95,6 +95,15 @@ pub trait Bus {
         0
     }
 
+    /// Takes a pending SMI request.
+    fn take_smi(&mut self) -> bool {
+        false
+    }
+
+    /// Tells the chipset whether the CPU runs in SMM, which decides where
+    /// SMRAM accesses go.
+    fn set_smm(&mut self, _smm: bool) {}
+
     /// Whether address line 20 is enabled; when it is not, the read and
     /// write methods wrap physical addresses at 1 MiB.
     fn a20(&self) -> bool {

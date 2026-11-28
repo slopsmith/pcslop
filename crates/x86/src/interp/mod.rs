@@ -148,9 +148,24 @@ impl<B: Bus> Ctx<'_, B> {
         }
 
         self.start_eip = self.cpu.eip;
+        if let Some((lo, hi)) = exec_trace() {
+            let lin = self.cpu.segs[1].base.wrapping_add(self.cpu.eip);
+            if (lo..hi).contains(&lin) {
+                let c = &*self.cpu;
+                eprintln!(
+                    "exec {:04x}:{:04x} eax {:08x} ebx {:08x} ecx {:08x} edx {:08x} esi {:08x} fl {:04x}",
+                    c.segs[1].selector, c.eip, c.regs[0], c.regs[3], c.regs[1], c.regs[2], c.regs[6], c.eflags & 0xfff
+                );
+            }
+        }
         let single_step = self.cpu.flag(flags::TF);
         match self.exec() {
             Ok(()) => {
+                // Port writes raise SMIs, and firmware relies on the handler having run by the next instruction.
+                if !self.cpu.smm && self.bus.take_smi() {
+                    crate::smm::enter(self.cpu, self.bus);
+                    return Exit::Continue;
+                }
                 if single_step {
                     self.cpu.dr[6] |= 1 << 14;
                     return self.deliver(Exception::new(vector::DB), Source::External);
@@ -197,6 +212,18 @@ fn trace_modes() -> (u8, bool) {
             Err(_) => 0,
         };
         (faults, std::env::var_os("PCSLOP_TRACE_INTS").is_some())
+    })
+}
+
+/// `PCSLOP_TRACE_EXEC=LO-HI` (hex linear addresses) logs every instruction
+/// the interpreter runs in that range, with a few registers, to follow
+/// firmware's branches.
+fn exec_trace() -> Option<(u32, u32)> {
+    static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let v = std::env::var("PCSLOP_TRACE_EXEC").ok()?;
+        let (lo, hi) = v.split_once('-')?;
+        Some((u32::from_str_radix(lo, 16).ok()?, u32::from_str_radix(hi, 16).ok()?))
     })
 }
 

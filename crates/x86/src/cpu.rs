@@ -278,6 +278,10 @@ pub struct Cpu {
     /// saved: it is part of the machine's configuration.
     #[snap(skip)]
     pub model: crate::cpuid::Model,
+    /// In system management mode.
+    pub smm: bool,
+    /// SMRAM base; a hardware reset sets it, firmware may relocate it.
+    pub smbase: u32,
 }
 
 impl Default for Cpu {
@@ -318,6 +322,8 @@ impl Cpu {
             ferr_pending: false,
             tlb: Tlb::default(),
             model: crate::cpuid::Model::default(),
+            smm: false,
+            smbase: crate::smm::SMBASE_RESET,
         };
         cpu.reset();
         cpu
@@ -352,6 +358,8 @@ impl Cpu {
         self.xmm = [0; 8];
         self.mxcsr = mxcsr::RESET;
         self.ferr_pending = false;
+        self.smm = false;
+        self.smbase = crate::smm::SMBASE_RESET;
     }
 
     /// Runs the TSC from the host clock at about the model's clock rate.

@@ -428,6 +428,10 @@ fn seg_enabled() -> bool {
 
 fn ctx(cpu: &Cpu) -> Ctx {
     use translate::SegKind;
+    // SMRAM decodes only in SMM, which translated code knows nothing about.
+    if cpu.smm {
+        return Ctx::Unsupported;
+    }
     let cs = &cpu.segs[CS];
     let flat = |s: usize| cpu.segs[s].base == 0 && cpu.segs[s].limit == 0xffff_ffff;
     let pm = cpu.protected_mode() && !cpu.v86_mode();
