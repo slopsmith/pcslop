@@ -3727,3 +3727,45 @@ fn flat_loop_instructions_stay_in_the_vm() {
     let stats = compare(&code, |c| c.regs[3] = 4);
     assert!(stats.interp_exits <= 1, "LOOP left translated code: {stats:?}");
 }
+
+/// The random 32-bit programs, run with DS, ES and SS on an expand-down
+/// segment above 4 KiB (as Windows 98 runs Win32 code), and on a based
+/// expand-up one, so every access takes the segmented path.
+#[test]
+fn random_programs_match_the_interpreter_on_segmented_data() {
+    let ed = Segment { selector: 0x10, attr: attr::P | attr::S | attr::RW | attr::DC | attr::ACCESSED | attr::DB, base: 0, limit: 0xfff };
+    let based = Segment { selector: 0x18, attr: attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB, base: 0x10000, limit: 0xffff };
+    for (n, data) in [ed, based].into_iter().enumerate() {
+        let mut rng = Rng(0x5e6_0000 + n as u64);
+        let mut translated = 0;
+        for round in 0..300 {
+            let mut code = Vec::new();
+            for _ in 0..40 {
+                random_insn(&mut rng, &mut code);
+            }
+            code.push(0xf4);
+            let regs: Vec<u32> = (0..8).map(|_| rng.next()).collect();
+            let flags = rng.next() & ARITH_MASK;
+            let mut cpu = flat_cpu(0x1000, 0x8000);
+            for (i, v) in regs.iter().enumerate() {
+                if i != 4 {
+                    cpu.regs[i] = *v;
+                }
+            }
+            cpu.eflags |= flags;
+            cpu.cr4 |= x86::cpu::cr4::OSFXSR;
+            for s in [DS, ES, SS] {
+                cpu.segs[s] = data;
+            }
+            let result = std::panic::catch_unwind(|| compare_seg(&cpu, &[(0x1000, &code)]));
+            match result {
+                Ok((stats, _)) => translated += stats.translated_insns,
+                Err(e) => {
+                    let hex: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+                    panic!("data segment {n}, round {round} differs: {:?}\ncode: {}", e.downcast_ref::<String>(), hex.join(" "));
+                }
+            }
+        }
+        assert!(translated > 300 * 30, "only {translated} instructions were translated");
+    }
+}
