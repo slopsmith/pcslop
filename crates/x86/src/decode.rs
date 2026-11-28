@@ -1,4 +1,4 @@
-//! x86-32 instruction decoder (one-byte and `0F` maps of a Pentium 4).
+//! x86-32 instruction decoder (one-byte, `0F`, `0F 38` and `0F 3A` maps).
 
 pub const MAX_LEN: usize = 15;
 
@@ -28,7 +28,8 @@ pub struct MemOperand {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Insn {
-    /// `0x000..=0x0ff` for the one-byte map, `0x100..=0x1ff` for `0F xx`.
+    /// `0x000..=0x0ff` for the one-byte map, `0x100..=0x1ff` for `0F xx`,
+    /// `0x200..=0x2ff` for `0F 38 xx` and `0x300..=0x3ff` for `0F 3A xx`.
     pub op: u16,
     pub len: u8,
     pub op32: bool,
@@ -176,17 +177,26 @@ pub fn decode<E>(code32: bool, mut fetch: impl FnMut(u32) -> Result<u8, E>) -> R
     let two_byte = op == 0x0f;
     if two_byte {
         op = 0x100 | next(&mut pos)? as u16;
+        match op {
+            0x138 => op = 0x200 | next(&mut pos)? as u16,
+            0x13a => op = 0x300 | next(&mut pos)? as u16,
+            _ => {}
+        }
     }
     insn.op = op;
 
-    insn.has_modrm = if two_byte { has_modrm_0f(op as u8) } else { has_modrm_1(op as u8) };
+    insn.has_modrm = match op >> 8 {
+        0 => has_modrm_1(op as u8),
+        1 => has_modrm_0f(op as u8),
+        _ => true,
+    };
     if insn.has_modrm {
         let modrm = next(&mut pos)?;
         insn.modrm = modrm;
         let md = modrm >> 6;
         let rm = modrm & 7;
         // MOV to/from control and debug registers ignores `mod` and always uses a register.
-        let forced_reg = two_byte && (0x20..=0x23).contains(&(op as u8));
+        let forced_reg = (0x120..=0x123).contains(&op);
         if md != 3 && !forced_reg {
             insn.mem = Some(if insn.addr32 {
                 decode_mem32(md, rm, &mut || next(&mut pos))?
@@ -196,7 +206,12 @@ pub fn decode<E>(code32: bool, mut fetch: impl FnMut(u32) -> Result<u8, E>) -> R
         }
     }
 
-    let kind = if two_byte { imm_0f(op as u8) } else { imm_1(op as u8, insn.reg() as u8) };
+    let kind = match op >> 8 {
+        0 => imm_1(op as u8, insn.reg() as u8),
+        1 => imm_0f(op as u8),
+        2 => Imm::None,
+        _ => Imm::B,
+    };
     let mut read = |n: u32, pos: &mut u32| -> Result<u32, DecodeError<E>> {
         let mut v = 0u32;
         for i in 0..n {
@@ -340,6 +355,18 @@ mod tests {
         assert!(i.opsize_prefix);
         let i = dec(true, &[0x66, 0xf3, 0x0f, 0x6f, 0xc1]);
         assert_eq!((i.opsize_prefix, i.rep), (true, Rep::Rep));
+    }
+
+    #[test]
+    fn three_byte_maps_take_modrm_and_0f3a_takes_imm8() {
+        let i = dec(true, &[0x66, 0x0f, 0x38, 0x00, 0x44, 0x24, 0x08]);
+        assert_eq!((i.op, i.len, i.mem.is_some()), (0x200, 7, true));
+        let i = dec(true, &[0x0f, 0x38, 0x1c, 0xc1]);
+        assert_eq!((i.op, i.len, i.mem), (0x21c, 4, None));
+        let i = dec(true, &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x05]);
+        assert_eq!((i.op, i.len, i.imm), (0x30f, 6, 5));
+        let i = dec(false, &[0x0f, 0x3a, 0x0f, 0x06, 0x34, 0x12, 0x09]);
+        assert_eq!((i.op, i.len, i.imm), (0x30f, 7, 9));
     }
 
     #[test]

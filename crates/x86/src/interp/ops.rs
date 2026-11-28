@@ -170,7 +170,11 @@ impl<B: Bus> Ctx<'_, B> {
         if insn.lock && !(lockable(insn.op, insn.reg()) && insn.mem.is_some()) {
             return ud();
         }
-        if insn.op >= 0x100 { self.exec_0f() } else { self.exec_1() }
+        match insn.op >> 8 {
+            0 => self.exec_1(),
+            1 => self.exec_0f(),
+            _ => ud(),
+        }
     }
 
     fn exec_1(&mut self) -> Res<()> {
