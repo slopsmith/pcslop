@@ -32,9 +32,8 @@ pub struct Entries {
     /// Called with BL: rebuilds the 80-bit form of every x87 register held
     /// only as a double, as MMX code needs. Uses x10..x15.
     pub unstale: usize,
-    /// Called with BL: x15 = the 8 bytes at linear address x9, or 0 when the
-    /// current shadow tree cannot map them, as at CPL 3 for a supervisor page.
-    /// Uses x16.
+    /// Called with BL: x15 = the 8 bytes at linear address x9 read as a
+    /// supervisor would, or 0 when they are not present or not in RAM. Uses x16.
     pub desc_read: usize,
 }
 
@@ -548,7 +547,7 @@ pub fn build() -> (Vec<u32>, Entries) {
     a.br(r(5));
     a.bind(translate);
     let (probe, translated, nonglobal, tagged) = (a.label(), a.label(), a.label(), a.label());
-    let (desc_load, desc_fail) = (a.label(), a.label());
+    let (desc_load, desc_done, desc_fail) = (a.label(), a.label(), a.label());
     let lin = r(8);
     a.ldr(Width::W, lin, STATE, state::CS_BASE as i32);
     a.add(Size::W, lin, r(0), lin);
@@ -623,17 +622,21 @@ pub fn build() -> (Vec<u32>, Entries) {
             a.eret();
             a.bind(slow);
             a.mrs(r(2), sysreg::ELR_EL1);
-            for (at, to) in [(probe, miss), (desc_load, desc_fail)] {
-                let other = a.label();
-                a.adr(r(3), at);
-                a.cmp(Size::X, r(2), r(3));
-                a.b_cond(Cond::Ne, other);
-                a.adr(r(2), to);
-                a.msr(sysreg::ELR_EL1, r(2));
-                restore_scratch(&mut a);
-                a.eret();
-                a.bind(other);
-            }
+            let other = a.label();
+            a.adr(r(3), desc_load);
+            a.cmp(Size::X, r(2), r(3));
+            a.b_cond(Cond::Ne, other);
+            desc_walk(&mut a, desc_done, desc_fail);
+            a.bind(other);
+            let other = a.label();
+            a.adr(r(3), probe);
+            a.cmp(Size::X, r(2), r(3));
+            a.b_cond(Cond::Ne, other);
+            a.adr(r(2), miss);
+            a.msr(sysreg::ELR_EL1, r(2));
+            restore_scratch(&mut a);
+            a.eret();
+            a.bind(other);
         }
         a.mrs(r(0), sysreg::ESR_EL1);
         a.mrs(r(1), sysreg::FAR_EL1);
@@ -670,6 +673,7 @@ pub fn build() -> (Vec<u32>, Entries) {
     a.mov(Size::X, r(16), r(30));
     a.bind(desc_load);
     a.ldr(Width::X, r(15), r(9), 0);
+    a.bind(desc_done);
     a.ret_to(r(16));
     a.bind(desc_fail);
     a.movz(Size::X, r(15), 0, 0);
@@ -678,6 +682,72 @@ pub fn build() -> (Vec<u32>, Entries) {
     let code = a.finish();
     let entries = Entries { resume: resume_pos * 4, dispatch: dispatch_pos * 4, exit: exit_pos * 4, unstale: unstale_pos * 4, desc_read: desc_read_pos * 4 };
     (code, entries)
+}
+
+/// Finishes a faulting descriptor read (x9 holds the linear address) at EL1,
+/// as the supervisor access it is on x86: walks the x86 page tables, puts the
+/// 8 bytes in the saved x15 and resumes at `done`, or at `fail` when they are
+/// not present or not in RAM. x0..x17 are saved in `State::scratch`.
+fn desc_walk(a: &mut Asm, done: Label, fail: Label) {
+    let (phys_va, ram, flags, at, t, entry, lin) = (r(2), r(4), r(3), r(6), r(7), r(8), r(9));
+    let logic = |a: &mut Asm, op: Logic, rd: Reg, rn: Reg, imm: u64| {
+        let ok = a.logic_imm(op, Size::W, rd, rn, imm);
+        assert!(ok);
+    };
+    let (failed, nopaging, small, have) = (a.label(), a.label(), a.label(), a.label());
+    a.ldr(Width::X, lin, STATE, (state::SCRATCH + 9 * 8) as i32);
+    a.mov_imm(Size::X, phys_va, layout::PHYS_VA);
+    a.ldr(Width::W, ram, STATE, state::RAM_SIZE as i32);
+    a.ldr(Width::W, flags, STATE, state::WALK_FLAGS as i32);
+    logic(a, Logic::And, t, lin, 0xfff);
+    a.cmp_imm(Size::W, t, 0xff8);
+    a.b_cond(Cond::Hi, failed);
+    a.tbz(flags, walk::ON.trailing_zeros(), nopaging);
+    a.ldr(Width::W, at, STATE, state::WALK_CR3 as i32);
+    a.lsr_imm(Size::W, t, lin, 22);
+    a.add_shift(Size::W, at, at, t, Shift::Lsl, 2);
+    a.subs(Size::W, ZR, at, ram);
+    a.b_cond(Cond::Hs, failed);
+    a.addsub_ext(Size::X, false, false, t, phys_va, at, Extend::Uxtw, 0);
+    a.ldr(Width::W, entry, t, 0);
+    a.tbz(entry, 0, failed);
+    a.tbz(flags, walk::PSE.trailing_zeros(), small);
+    a.tbz(entry, 7, small);
+    logic(a, Logic::And, at, entry, 0xffc0_0000);
+    a.ubfx(Size::W, t, lin, 0, 22);
+    a.orr(Size::W, at, at, t);
+    a.b(have);
+    a.bind(small);
+    logic(a, Logic::And, at, entry, 0xffff_f000);
+    a.ubfx(Size::W, t, lin, 12, 10);
+    a.add_shift(Size::W, at, at, t, Shift::Lsl, 2);
+    a.subs(Size::W, ZR, at, ram);
+    a.b_cond(Cond::Hs, failed);
+    a.addsub_ext(Size::X, false, false, t, phys_va, at, Extend::Uxtw, 0);
+    a.ldr(Width::W, entry, t, 0);
+    a.tbz(entry, 0, failed);
+    logic(a, Logic::And, at, entry, 0xffff_f000);
+    a.ubfx(Size::W, t, lin, 0, 12);
+    a.orr(Size::W, at, at, t);
+    a.b(have);
+    a.bind(nopaging);
+    a.mov(Size::W, at, lin);
+    a.bind(have);
+    a.add_imm(Size::W, t, at, 8);
+    a.subs(Size::W, ZR, ram, t);
+    a.b_cond(Cond::Lo, failed);
+    a.addsub_ext(Size::X, false, false, t, phys_va, at, Extend::Uxtw, 0);
+    a.ldr(Width::X, entry, t, 0);
+    a.str(Width::X, entry, STATE, (state::SCRATCH + 15 * 8) as i32);
+    a.adr(t, done);
+    a.msr(sysreg::ELR_EL1, t);
+    restore_scratch(a);
+    a.eret();
+    a.bind(failed);
+    a.adr(t, fail);
+    a.msr(sysreg::ELR_EL1, t);
+    restore_scratch(a);
+    a.eret();
 }
 
 /// Only zeros and normal doubles are ever stale, so the 80-bit form is exact.

@@ -1750,6 +1750,10 @@ impl Emit {
                 self.goto(next.wrapping_add(rel));
                 return Step::End;
             }
+            0xe0..=0xe2 if insn.addr32 && op32 => {
+                self.loop_cx(insn, next, next.wrapping_add(insn.imm as u8 as i8 as i32 as u32));
+                return Step::End;
+            }
             0x69 | 0x6b if op32 => {
                 let Some(a) = self.rm_w(insn, Ow::D, false) else { return Step::Unsupported };
                 let imm = if op == 0x6b { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };

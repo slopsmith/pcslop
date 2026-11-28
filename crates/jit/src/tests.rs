@@ -3686,3 +3686,44 @@ fn flags_live_at_a_jmp_rel32_target_are_kept() {
     code[0x117..0x11d].copy_from_slice(&[0x74, 0x01, 0x41, 0x41, 0xf4, 0x90]); // jz +1; inc ecx; inc ecx; hlt
     compare(&code, |c| (c.regs[0], c.regs[3]) = (5, 5));
 }
+
+#[test]
+fn lar_and_lsl_read_descriptors_in_the_vm() {
+    let code = [
+        0xb8, 0x10, 0x00, // mov ax, 0x10
+        0x0f, 0x03, 0xd8, // lsl bx, ax
+        0x0f, 0x94, 0xc1, // setz cl
+        0x66, 0x0f, 0x02, 0xd0, // lar edx, ax
+        0x0f, 0x94, 0xc5, // setz ch
+        0xb8, 0x40, 0x00, // mov ax, 0x40: past the GDT's limit
+        0x0f, 0x03, 0xf0, // lsl si, ax
+        0x0f, 0x94, 0xc4, // setz ah
+        0x31, 0xc0, // xor ax, ax
+        0x0f, 0x03, 0xf8, // lsl di, ax: null
+        0x9c, // pushf
+        0x5d, // pop bp
+        0xf4, // hlt
+    ];
+    let (cpu, mut chunks) = pm16_setup();
+    chunks.push((0x21230, code.to_vec()));
+    let chunks: Vec<(u32, &[u8])> = chunks.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    let (stats, cpu) = compare_seg(&cpu, &chunks);
+    assert_eq!((cpu.regs[3] & 0xffff, cpu.regs[2], cpu.regs[1] & 0xffff), (0xfff, 0x9300, 0x0101));
+    assert!(stats.interp_exits <= 1, "LAR or LSL left the VM: {stats:?}");
+}
+
+#[test]
+fn flat_loop_instructions_stay_in_the_vm() {
+    let code = [
+        0xb9, 0x05, 0x00, 0x00, 0x00, // mov ecx, 5
+        0x40, // inc eax
+        0xe2, 0xfd, // loop -3
+        0xb9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
+        0x43, // inc ebx
+        0x39, 0xc3, // cmp ebx, eax
+        0xe1, 0xfb, // loope -5
+        0xf4, // hlt
+    ];
+    let stats = compare(&code, |c| c.regs[3] = 4);
+    assert!(stats.interp_exits <= 1, "LOOP left translated code: {stats:?}");
+}

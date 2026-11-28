@@ -345,14 +345,18 @@ impl Emit {
                 self.imul16(insn.reg());
                 Step::Next
             }
-            0x8f if insn.reg() == 0 && !insn.op32 && !insn.addr32 => {
+            0x8f if insn.reg() == 0 && insn.mem.is_some_and(|m| m.base != 4 && m.index != 4) => {
                 let m = insn.mem.unwrap();
                 self.stack_at(0);
-                self.load(Width::H, T_A);
+                self.load(w, T_A);
                 self.ea(insn, &m);
-                self.store(Width::H, T_A);
-                self.a.add_imm(Size::W, T_B, guest_reg(4), 2);
+                self.store(w, T_A);
+                self.a.add_imm(Size::W, T_B, guest_reg(4), if insn.op32 { 4 } else { 2 });
                 self.set_sp(T_B);
+                Step::Next
+            }
+            0x102 | 0x103 if seg.kind == SegKind::Pm => {
+                self.lar_lsl(insn, eip)?;
                 Step::Next
             }
             0xf7 if matches!(insn.reg(), 6 | 7) => {
@@ -684,12 +688,16 @@ impl Emit {
         let seg = self.seg.unwrap();
         let cpl0 = seg.kind == SegKind::Real || (seg.kind == SegKind::Pm && !self.user);
         let slow = self.a.label();
-        if !cpl0 {
-            self.a.ldr(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
-            self.a.ubfx(Size::W, T_B, T_B, 12, 2);
-            let ok = self.a.logic_imm(Logic::Eor, Size::W, T_B, T_B, 3);
-            assert!(ok);
-            self.a.cbnz(Size::W, T_B, slow);
+        // Below IOPL 3, V86 mode faults and protected mode keeps IF.
+        let keep_if = self.a.label();
+        let iopl_not3 = |e: &mut Self, to: Label| {
+            e.a.ldr(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
+            e.a.ubfx(Size::W, T_B, T_B, 12, 2);
+            e.eorw(T_B, T_B, 3);
+            e.a.cbnz(Size::W, T_B, to);
+        };
+        if seg.kind == SegKind::V86 {
+            iopl_not3(self, slow);
         }
         let w = if insn.op32 { Width::W } else { Width::H };
         self.stack_at(0);
@@ -723,14 +731,63 @@ impl Emit {
         assert!(ok);
         self.a.ubfx(Size::W, T_B, T_A, 10, 1);
         self.a.str(Width::W, T_B, STATE, state::DF as i32);
+        if !cpl0 && seg.kind == SegKind::Pm {
+            iopl_not3(self, keep_if);
+        }
         self.a.ubfx(Size::W, T_B, T_A, 9, 1);
         self.a.str(Width::W, T_B, STATE, state::IF_FLAG as i32);
+        self.a.bind(keep_if);
         self.a.add_imm(Size::W, T_B, guest_reg(4), if insn.op32 { 4 } else { 2 });
         self.set_sp(T_B);
         self.goto_dispatch(next);
         self.a.bind(slow);
         self.exit_interp(eip);
         Step::End
+    }
+
+    /// LAR and LSL: the access rights or limit of a visible code or data
+    /// segment with ZF set, or ZF clear; system descriptors go to the interpreter.
+    fn lar_lsl(&mut self, insn: &Insn, eip: u32) -> Option<()> {
+        let v = self.rm_w(insn, Ow::H, false)?;
+        if v != T_A {
+            self.a.uxth(T_A, v);
+        }
+        let (slow, fail, ok, check, done) = (self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label());
+        self.andw(T_B, T_A, 0xfffc);
+        self.a.cbz(Size::W, T_B, fail);
+        self.fetch_desc(T_A, fail);
+        self.a.ubfx(Size::X, T_B, T_E, 40, 8);
+        self.a.tbz(T_B, 4, slow);
+        self.a.tbz(T_B, 3, check);
+        self.a.tbnz(T_B, 2, ok);
+        self.a.bind(check);
+        self.a.ubfx(Size::W, T_C, T_B, 5, 2);
+        if self.user {
+            self.eorw(T_C, T_C, 3);
+            self.a.cbnz(Size::W, T_C, fail);
+        } else {
+            self.andw(T_D, T_A, 3);
+            self.a.sub(Size::W, T_C, T_C, T_D);
+            self.a.tbnz(T_C, 31, fail);
+        }
+        self.a.bind(ok);
+        if insn.op == 0x103 {
+            self.desc_limit(T_D);
+            self.a.sub_imm(Size::X, T_D, T_D, 1);
+        } else {
+            self.a.lsr_imm(Size::X, T_D, T_E, 32);
+            self.andw(T_D, T_D, 0x00f0_ff00);
+        }
+        self.write_gpr(if insn.op32 { Ow::D } else { Ow::H }, insn.reg(), T_D);
+        self.a.movz(Size::W, T_C, 4, 0);
+        self.a.rmif(T_C, 0, 0b0100);
+        self.a.b(done);
+        self.a.bind(fail);
+        self.a.movz(Size::W, T_C, 0, 0);
+        self.a.rmif(T_C, 0, 0b0100);
+        self.cold_exit(slow, eip);
+        self.a.bind(done);
+        Some(())
     }
 
     /// MOVS, STOS, LODS, CMPS and SCAS, with their REP loop, indexing with SI,
@@ -899,7 +956,7 @@ impl Emit {
     }
 
     /// LOOPNE, LOOPE, LOOP and JCXZ to `target`, counting CX or ECX by address size.
-    fn loop_cx(&mut self, insn: &Insn, next: u32, target: u32) {
+    pub(super) fn loop_cx(&mut self, insn: &Insn, next: u32, target: u32) {
         let ecx = guest_reg(1);
         let not_taken = self.a.label();
         let count = if insn.addr32 { ecx } else { T_B };
