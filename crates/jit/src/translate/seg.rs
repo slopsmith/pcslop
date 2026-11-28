@@ -268,7 +268,7 @@ impl Emit {
                 Step::Next
             }
             0x9d => return Some(self.seg_popf(insn, eip, next)),
-            0xcd if seg.kind == SegKind::Real => {
+            0xcd if seg.kind == SegKind::Real && !x86::interp::tracing_ints() => {
                 self.real_int(insn, eip, next);
                 Step::End
             }

@@ -515,6 +515,7 @@ impl<B: Bus> Ctx<'_, B> {
 
     /// Delivers an exception or interrupt through the IVT or IDT.
     pub(super) fn raise(&mut self, e: Exception, source: Source) -> Res<()> {
+        self.trace_raise(e, source);
         let ret_eip = if source == Source::Fault { self.start_eip } else { self.cpu.eip };
         let vec = e.vector as u32;
         if !self.cpu.protected_mode() {

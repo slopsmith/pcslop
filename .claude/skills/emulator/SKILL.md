@@ -97,6 +97,8 @@ scripts/vm stop xp
     - x87: `8d9x` = `D9 /x` with a memory operand; `d9c0`..`dfff` = the opcode byte and ModRM of a register form, e.g. `d9fe` = `fsin`.
   - **PC samples:** `rt+0x980` is the `hvc` at the end of the runtime's exit path, i.e. time spent in the host handling exits, not in guest code.
 - **Hangs:** sample `ctl NAME status` a few times. `regs` gives EIP and registers, and `mem ADDR LEN` dumps guest memory at linear addresses, enough to disassemble a busy loop. Add `--gpu-trace` for the Radeon, or `--serial` for Linux.
+- **Exceptions and interrupts:** `PCSLOP_TRACE_FAULTS=1` logs every exception but #PF to the run's log (`=all` adds #PF), with CS:EIP and registers; `PCSLOP_TRACE_INTS=1` logs IRQs and `INT n`. Both work under the JIT (tracing interrupts turns off its in-VM real-mode `INT`). A guest that dies with a blank screen usually shows its first fault here; the faults after it are often a broken handler chain.
+- **Resets:** every guest-requested reset is logged with registers. `PCSLOP_PAUSE_ON_RESET=1` pauses the machine there instead, so `mem`/`dump` can read the state before the BIOS overwrites it.
 - **JIT correctness:**
   - `PCSLOP_JIT_VERIFY=1` runs each block against the interpreter for its first executions and panics on the first difference; `=new` checks only recent translations, `=seg` only segmented (real, V86, 16-bit protected mode) blocks.
   - `PCSLOP_JIT_AUDIT=N` audits the shadow page tables every Nth run.
