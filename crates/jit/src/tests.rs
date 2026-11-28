@@ -3866,3 +3866,37 @@ fn rep_movs_and_stos_match_the_interpreter_for_any_count_and_overlap() {
         }
     }
 }
+
+#[test]
+fn a_page_remapped_after_a_full_flush_without_invlpg_reads_the_new_page() {
+    // Windows 98's pager points a window PTE at another page right after a
+    // full flush and reads through it without INVLPG.
+    let code = [
+        0xc7, 0x05, 0x1c, 0x10, 0x01, 0x00, 0x07, 0x50, 0x00, 0x00, // mov dword [0x1101c], 0x5007
+        0x0f, 0x01, 0x3d, 0x00, 0x70, 0x00, 0x00, // invlpg [0x7000]
+        0xa1, 0x00, 0x70, 0x00, 0x00, // mov eax, [0x7000]
+        0x0f, 0x20, 0xe1, // mov ecx, cr4
+        0x81, 0xf1, 0x80, 0x00, 0x00, 0x00, // xor ecx, PGE
+        0x0f, 0x22, 0xe1, // mov cr4, ecx: a full flush, in the interpreter
+        0x81, 0xf1, 0x80, 0x00, 0x00, 0x00, // xor ecx, PGE
+        0x0f, 0x22, 0xe1, // mov cr4, ecx
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // back to translated code
+        0xc7, 0x05, 0x1c, 0x10, 0x01, 0x00, 0x07, 0x60, 0x00, 0x00, // mov dword [0x1101c], 0x6007
+        0x8b, 0x1d, 0x00, 0x70, 0x00, 0x00, // mov ebx, [0x7000]
+        0xf4, // hlt
+    ];
+    let mut a = flat_cpu(0x1000, 0x8000);
+    let mut b = a.clone();
+    let mut bus_a = bus_with(0x1000, &code);
+    let mut bus_b = bus_with(0x1000, &code);
+    for (cpu, bus) in [(&mut a, &mut bus_a), (&mut b, &mut bus_b)] {
+        paged(cpu, bus, false);
+        let mem = bus.ram.as_mut_slice();
+        mem[0x5000..0x5004].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+        mem[0x6000..0x6004].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+    }
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    assert_eq!((a.regs[0], a.regs[3]), (0x1111_1111, 0x2222_2222));
+    assert_eq!((b.regs[0], b.regs[3]), (0x1111_1111, 0x2222_2222), "the read went through the mapping from before the flush");
+}

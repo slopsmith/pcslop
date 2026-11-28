@@ -145,102 +145,6 @@ impl Drop for ExitTimer {
     }
 }
 
-/// Snapshots of the x86 paging structures the shadow tables were built from,
-/// so a TLB flush can be skipped when nothing they depend on has changed.
-#[derive(Default)]
-struct PtWatch {
-    key: Option<(u32, u32, u32)>,
-    pages: HashMap<u32, Box<[u32; 1024]>>,
-    /// Set while shadow entries exist that no snapshot covers, so no flush may be skipped.
-    incomplete: bool,
-}
-
-/// Paging-structure pages watched before a full flush is cheaper than comparing.
-const PT_WATCH_LIMIT: usize = 256;
-
-impl PtWatch {
-    fn cr_key(cpu: &Cpu) -> (u32, u32, u32) {
-        use x86::cpu::{cr0, cr4};
-        (cpu.cr3 & !0xfff, cpu.cr0 & (cr0::PG | cr0::WP | cr0::PE), cpu.cr4 & (cr4::PSE | cr4::PGE | cr4::PAE))
-    }
-
-    /// For an empty shadow tree.
-    fn clear(&mut self) {
-        self.key = None;
-        self.pages.clear();
-        self.incomplete = false;
-    }
-
-    /// For a new address space whose shadow tree keeps entries from the old one.
-    fn forget(&mut self) {
-        self.key = None;
-        self.pages.clear();
-        self.incomplete = true;
-    }
-
-    fn snapshot<B: Bus>(&mut self, bus: &mut B, page: u32) -> bool {
-        if self.pages.contains_key(&page) {
-            return true;
-        }
-        if self.pages.len() >= PT_WATCH_LIMIT {
-            return false;
-        }
-        let mut copy = Box::new([0u32; 1024]);
-        for (i, w) in copy.iter_mut().enumerate() {
-            *w = bus.read32(page + i as u32 * 4);
-        }
-        self.pages.insert(page, copy);
-        true
-    }
-
-    /// Takes in the Accessed/Dirty bits our walk just set.
-    fn watch<B: Bus>(&mut self, cpu: &Cpu, bus: &mut B, lin: u32) {
-        let pde = bus.read32((cpu.cr3 & !0xfff) + (lin >> 22) * 4);
-        let big = pde & 0x80 != 0 && cpu.cr4 & x86::cpu::cr4::PSE != 0;
-        let pte = if pde & 1 != 0 && !big { bus.read32((pde & !0xfff) + ((lin >> 12) & 0x3ff) * 4) } else { 0 };
-        self.watch_logged(cpu, bus, lin, pde, pte, big || pde & 1 == 0);
-    }
-
-    /// Records that a shadow entry for `lin` was built from `pde` and `pte`
-    /// (unused for a big page).
-    fn watch_logged<B: Bus>(&mut self, cpu: &Cpu, bus: &mut B, lin: u32, pde: u32, pte: u32, big: bool) {
-        let key = Self::cr_key(cpu);
-        if self.key != Some(key) {
-            if self.key.is_some() {
-                self.forget();
-            }
-            self.key = Some(key);
-        }
-        let pd = cpu.cr3 & !0xfff;
-        if !self.snapshot(bus, pd) {
-            self.incomplete = true;
-            return;
-        }
-        if let Some(copy) = self.pages.get_mut(&pd) {
-            copy[(lin >> 22) as usize] = pde;
-        }
-        if !big {
-            let pt = pde & !0xfff;
-            if !self.snapshot(bus, pt) {
-                self.incomplete = true;
-                return;
-            }
-            if let Some(copy) = self.pages.get_mut(&pt) {
-                copy[((lin >> 12) & 0x3ff) as usize] = pte;
-            }
-        }
-    }
-
-    fn still_valid<B: Bus>(&self, cpu: &Cpu, bus: &mut B) -> bool {
-        if self.incomplete || self.key != Some(Self::cr_key(cpu)) {
-            return false;
-        }
-        self.pages.iter().all(|(&page, copy)| {
-            copy.iter().enumerate().all(|(i, &w)| bus.read32(page + i as u32 * 4) == w)
-        })
-    }
-}
-
 struct Expected {
     cpu: Cpu,
     writes: HashMap<u32, u8>,
@@ -271,14 +175,13 @@ pub struct Stats {
     pub nonglobal_flushes: u64,
     /// MOV CR3 done in the VM.
     pub vm_cr3_switches: u64,
-    pub flushes_avoided: u64,
     pub flush_single_all: u64,
     pub flush_multi: u64,
     /// Several interpreter TLB ops taken in without a full flush.
     pub flush_multi_avoided: u64,
-    /// Full TLB flushes that kept the shadow leaves still matching the page tables.
-    pub revalidations: u64,
-    pub revalidate_dropped: u64,
+    /// Full TLB flushes that dropped the shadow leaves and kept the tables.
+    pub leaf_flushes: u64,
+    pub leaves_dropped: u64,
     /// Blocks reused for an identical copy of their code page.
     pub revived_blocks: u64,
     /// Blocks that loop back to their start keeping x87 values in registers.
@@ -361,7 +264,6 @@ pub struct Jit {
     /// Pages written too often to write-protect: their blocks check their own
     /// code bytes on entry instead.
     self_check: HashSet<u32>,
-    pt_watch: PtWatch,
     /// Chain sites (code cache offsets) waiting for a block at a physical address.
     chain_wanted: HashMap<u64, Vec<usize>>,
     /// Chain sites patched to jump straight into the block at a physical address.
@@ -672,7 +574,6 @@ impl Jit {
             writable: [HashMap::default(), HashMap::default()],
             aperture_leaves: [HashSet::default(), HashSet::default()],
             aperture_epoch: 0,
-            pt_watch: PtWatch::default(),
             chain_wanted: HashMap::default(),
             chain_in: HashMap::default(),
             stats: Stats::default(),
@@ -1407,7 +1308,6 @@ impl Jit {
             cpu.tlb.flush_nonglobal();
             cpu.tlb.take_ops();
             self.shadow_key = Some(cpu.tlb.generation);
-            self.pt_watch.forget();
             self.stats.vm_cr3_switches += switches as u64;
         }
         if std::mem::take(&mut self.state().ldtr_nulled) != 0 {
@@ -1558,7 +1458,6 @@ impl Jit {
     fn flush_shadow(&mut self) {
         self.disarm_apic();
         self.bump_vcache();
-        self.pt_watch.clear();
         for t in &mut self.shadow {
             t.flush(self.mem.as_mut_slice());
         }
@@ -1589,10 +1488,6 @@ impl Jit {
         match self.shadow_key {
             Some(k) if k == key => {}
             Some(_) if !paged && !was_paged => self.shadow_key = Some(key),
-            Some(_) if paged && was_paged && self.pt_watch.still_valid(cpu, bus) => {
-                self.shadow_key = Some(key);
-                self.stats.flushes_avoided += 1;
-            }
             Some(k) if key - k == ops.count && !ops.all => {
                 self.shadow_key = Some(key);
                 if ops.nonglobal && !self.flush_nonglobal_shadow() {
@@ -1616,7 +1511,7 @@ impl Jit {
             }
             Some(_) if paged && was_paged => {
                 self.shadow_key = Some(key);
-                self.revalidate_shadow(cpu, bus);
+                self.flush_leaves();
             }
             Some(k) => {
                 if k + 1 == key {
@@ -1635,67 +1530,27 @@ impl Jit {
         }
     }
 
-    /// A full flush that keeps the leaves a fresh walk would rebuild unchanged,
-    /// without setting Accessed or Dirty bits the guest cleared.
-    fn revalidate_shadow<B: Bus>(&mut self, cpu: &Cpu, bus: &mut B) {
-        use x86::cpu::{cr0, cr4};
+    /// A full flush that drops every leaf but keeps the tables, so the
+    /// in-VM fill can map pages again. Leaves must go even when their x86
+    /// entry is unchanged: an OS may point an entry at another page without
+    /// INVLPG once a flush emptied the TLB and nothing touched the page since
+    /// (Windows 98's pager does).
+    fn flush_leaves(&mut self) {
         self.disarm_apic();
         self.bump_vcache();
-        self.pt_watch.forget();
         for r in 0..2 {
-            for off in std::mem::take(&mut self.aperture_leaves[r]) {
+            self.aperture_leaves[r].clear();
+            self.writable[r].clear();
+            let mut dead = Vec::new();
+            self.shadow[r].for_each_leaf(self.mem.as_slice(), |_, _, off| dead.push(off));
+            self.stats.leaves_dropped += dead.len() as u64;
+            for off in dead {
                 self.shadow[r].clear_leaf(self.mem.as_mut_slice(), off);
             }
         }
-        let pd = cpu.cr3 & !0xfff;
-        let pse = cpu.cr4 & cr4::PSE != 0;
-        let pge = cpu.cr4 & cr4::PGE != 0;
-        let wp = cpu.cr0 & cr0::WP != 0;
-        let ram = self.state().ram_size;
-        let base = self.ram;
-        let mut read = |addr: u32| {
-            if addr < ram & !3 {
-                // SAFETY: inside guest RAM, which outlives the Jit.
-                unsafe { ((base + addr as usize) as *const u32).read_unaligned() }
-            } else {
-                bus.read32(addr)
-            }
-        };
-        let mut dead = Vec::new();
-        for r in 0..2 {
-            let mut pde_at = (u32::MAX, 0);
-            self.shadow[r].for_each_leaf(self.mem.as_slice(), |lin, desc, off| {
-                if pde_at.0 != lin >> 22 {
-                    pde_at = (lin >> 22, read(pd + (lin >> 22) * 4));
-                }
-                let pde = pde_at.1;
-                let big = pde & 0x80 != 0 && pse;
-                let (frame, entry, perms) = if pde & 0x21 != 0x21 {
-                    (u32::MAX, 0, 0)
-                } else if big {
-                    ((pde & 0xffc0_0000) | (lin & 0x3f_f000), pde, pde)
-                } else {
-                    let pte = read((pde & !0xfff) + ((lin >> 12) & 0x3ff) * 4);
-                    if pte & 0x21 != 0x21 { (u32::MAX, 0, 0) } else { (pte & !0xfff, pte, pde & pte) }
-                };
-                let writable = desc & shadow::LEAF_RO == 0;
-                let keep = frame == (desc & 0xffff_f000) as u32
-                    && frame < ram
-                    && (r == 0 || perms & 4 != 0)
-                    && (entry & 0x100 != 0 && pge) == (desc & shadow::LEAF_GLOBAL != 0)
-                    && (!writable || entry & 0x40 != 0 && (perms & 2 != 0 || r == 0 && !wp));
-                if !keep {
-                    dead.push((r, off));
-                }
-            });
-        }
-        let dropped = dead.len() as u64;
-        for (r, off) in dead {
-            self.shadow[r].clear_leaf(self.mem.as_mut_slice(), off);
-        }
+        self.state().ng_count = [0; 2];
         self.state().ctl |= ctl::TLBI_ALL;
-        self.stats.revalidations += 1;
-        self.stats.revalidate_dropped += dropped;
+        self.stats.leaf_flushes += 1;
     }
 
     /// Clears the non-global shadow leaves, or flushes everything when the
@@ -1709,7 +1564,6 @@ impl Jit {
             return false;
         }
         self.bump_vcache_nonglobal();
-        self.pt_watch.forget();
         for r in 0..2 {
             for off in self.nonglobal_leaves(r) {
                 self.shadow[r].clear_leaf(self.mem.as_mut_slice(), off);
@@ -1751,10 +1605,7 @@ impl Jit {
         s.ctl |= ctl::TLBI_PAGE;
     }
 
-    fn map_shadow<B: Bus>(&mut self, bus: &mut B, cpu: &Cpu, lin: u32, phys: u32, writable: bool, global: bool) -> usize {
-        if cpu.cr0 & x86::cpu::cr0::PG != 0 {
-            self.pt_watch.watch(cpu, bus, lin);
-        }
+    fn map_shadow(&mut self, lin: u32, phys: u32, writable: bool, global: bool) -> usize {
         let r = self.root;
         // The TLB may hold the entry this replaces, possibly writable to a page
         // that is about to become code.
@@ -2242,7 +2093,7 @@ impl Jit {
             bus.set_apic_tpr(self.state().tpr as u8);
             self.stats.tpr_fast = self.state().tpr_fast;
             self.stats.syscalls = self.state().syscalls;
-            self.take_fill_log(cpu, bus);
+            self.take_fill_log();
             self.sync_mode(cpu, bus);
             let t1 = self.timing.then(std::time::Instant::now);
             if let (Some(a), Some(b)) = (t0, t1) {
@@ -2462,19 +2313,18 @@ impl Jit {
     }
 
     /// Takes in the shadow fills the runtime did inside the VM since the last exit.
-    fn take_fill_log<B: Bus>(&mut self, cpu: &Cpu, bus: &mut B) {
+    fn take_fill_log(&mut self) {
         let n = std::mem::take(&mut self.state().fill_count) as usize;
         for i in 0..n {
             let off = layout::FILL_LOG + i * 32;
             let word = |j: usize| u32::from_le_bytes(self.mem.as_slice()[off + 4 * j..off + 4 * j + 4].try_into().unwrap());
-            let (lin, phys_flags, pde, pte) = (word(1), word(2), word(3), word(4));
+            let (lin, phys_flags) = (word(1), word(2));
             let phys = phys_flags & !0xfff;
             let r = (phys_flags & state::fill::USER != 0) as usize;
             if phys_flags & state::fill::WRITABLE != 0 {
                 self.writable[r].entry(phys).or_default().push(lin & !0xfff);
             }
             self.stats.vm_fills += 1;
-            self.pt_watch.watch_logged(cpu, bus, lin, pde, pte, phys_flags & state::fill::BIG != 0);
         }
     }
 
@@ -2580,7 +2430,7 @@ impl Jit {
         let lin = self.lin(eip);
         match interp::translate_global(cpu, bus, lin, false) {
             Ok((phys, global)) => {
-                self.map_shadow(bus, cpu, lin, phys, false, global);
+                self.map_shadow(lin, phys, false, global);
                 let user = cpu.cpl() == 3;
                 let key = block_key(phys, eip, user) | self.key_ctx;
                 match self.blocks.get(&key) {
@@ -2636,7 +2486,7 @@ impl Jit {
                     let at = elr.wrapping_sub(layout::va(0)) as usize;
                     let insn = u32::from_le_bytes(self.mem.as_slice()[at..at + 4].try_into().unwrap());
                     if let Some(access) = decode_access(insn) {
-                        self.apic_access(cpu, bus, access, phys, global);
+                        self.apic_access(bus, access, phys, global);
                         return None;
                     }
                     self.disarm_apic();
@@ -2647,12 +2497,12 @@ impl Jit {
                     let eip = self.eip_at(elr).expect("fault outside any translated block");
                     self.deopt_at_fault(elr);
                     self.invalidate_code_page(page);
-                    let leaf = self.map_shadow(bus, cpu, lin, phys, write, global);
+                    let leaf = self.map_shadow(lin, phys, write, global);
                     self.note_aperture_leaf(leaf, above_ram, gart.is_some());
                     self.tlbi_page(lin);
                     return self.interpret_at_fault(cpu, bus, eip);
                 }
-                let leaf = self.map_shadow(bus, cpu, lin, phys, write, global);
+                let leaf = self.map_shadow(lin, phys, write, global);
                 self.note_aperture_leaf(leaf, above_ram, gart.is_some());
                 self.tlbi_page(lin);
                 self.state().resume = resume::RETRY;
@@ -2700,16 +2550,13 @@ impl Jit {
 
     /// Performs a faulting access to the APIC page from the syndrome and arms
     /// the in-VM TPR path for its linear page, which stays unmapped.
-    fn apic_access<B: Bus>(&mut self, cpu: &Cpu, bus: &mut B, access: Access, phys: u32, global: bool) {
+    fn apic_access<B: Bus>(&mut self, bus: &mut B, access: Access, phys: u32, global: bool) {
         let [_, far, elr, _] = self.state().info;
         let lin = far as u32;
         for t in &mut self.shadow {
             t.unmap(self.mem.as_mut_slice(), lin);
         }
         self.tlbi_page(lin);
-        if cpu.cr0 & x86::cpu::cr0::PG != 0 {
-            self.pt_watch.watch(cpu, bus, lin);
-        }
         self.apic = Some((phys & !0xfff, global));
         self.state().apic_global = global as u32;
         self.state().apic_va = u64::from(lin & !0xfff) | 1;
