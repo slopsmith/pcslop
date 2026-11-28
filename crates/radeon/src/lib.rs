@@ -536,6 +536,10 @@ impl Radeon {
                 return;
             }
             I2C_DATA => return self.i2c.push(new as u8),
+            AIC_PT_BASE_MAC => {
+                self.regs[AIC_PT_BASE as usize / 4] = new;
+                return;
+            }
             _ => {}
         }
         if self.cp_register_written(reg, mem)

@@ -205,6 +205,22 @@ fn the_pci_gart_maps_pages_through_its_table() {
 }
 
 #[test]
+fn the_mac_os_x_gart_table_register_sets_the_pci_gart_table() {
+    let mut ram = Ram::new();
+    let mut r = card_with_ring(&mut ram);
+    let table = 0x0020_0000;
+    ram.put(table, &[0x0030_0000]);
+    let mut w = |reg, v| r.mmio_write(reg, 4, v, &mut ram);
+    w(AIC_PT_BASE_MAC, table);
+    w(AIC_LO_ADDR, 0x0800_0000);
+    w(AIC_HI_ADDR, 0x0fff_ffff);
+    w(AIC_CNTL, PCIGART_TRANSLATE_EN);
+    w(SCRATCH_ADDR, 0x0800_0000);
+    w(SCRATCH_REG0, 0xaaaa);
+    assert_eq!(ram.get(0x0030_0000), 0xaaaa);
+}
+
+#[test]
 fn software_interrupts_raise_inta_until_acknowledged() {
     let mut ram = Ram::new();
     let mut r = card_with_ring(&mut ram);

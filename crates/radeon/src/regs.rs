@@ -83,6 +83,8 @@ pub const AGP_BASE: u32 = 0x0170;
 pub const AIC_CNTL: u32 = 0x01d0;
 pub const PCIGART_TRANSLATE_EN: u32 = 1 << 0;
 pub const AIC_PT_BASE: u32 = 0x01d8;
+/// The PCI GART table base as Mac OS X's ATIRadeon9700 writes it; it sets AIC_PT_BASE too.
+pub const AIC_PT_BASE_MAC: u32 = 0x0ab0;
 pub const AIC_LO_ADDR: u32 = 0x01dc;
 pub const AIC_HI_ADDR: u32 = 0x01e0;
 pub const CRTC_OFFSET_CNTL: u32 = 0x0228;
