@@ -649,6 +649,9 @@ impl Channel {
     }
 
     pub fn fail(&mut self, err: u8) {
+        if crate::trace() {
+            eprintln!("ide: command failed, error {err:#04x}");
+        }
         let d = &mut self.dev[self.sel];
         d.status = ST_DRDY | ST_ERR;
         d.error = err;

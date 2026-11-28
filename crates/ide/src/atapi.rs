@@ -278,6 +278,9 @@ impl Channel {
     }
 
     fn atapi_error(&mut self, s: Sense) {
+        if crate::trace() {
+            eprintln!("atapi: error sense key {:#x}", s.key);
+        }
         self.cd().sense = s;
         let d = &mut self.dev[self.sel];
         d.tf.nsector = (d.tf.nsector & !7) | REASON_IO | REASON_COD;
@@ -288,10 +291,16 @@ impl Channel {
     }
 
     /// Byte count limit for one DRQ block: even unless the whole remainder
-    /// fits, and 0xFFFF counts as 0xFFFE.
+    /// fits, and 0xFFFF counts as 0xFFFE. Like real drives (and QEMU's
+    /// hw/ide/atapi.c), a block that holds more than one sector holds whole
+    /// sectors: Award's INT 13h code counts on it.
     fn block_len(&mut self, left: usize) -> usize {
         let bcl = self.cd().bcl as usize;
-        if left <= bcl && bcl != 0xffff { left } else { left.min(bcl & !1) }
+        if left <= bcl && bcl != 0xffff {
+            return left;
+        }
+        let n = left.min(bcl & !1);
+        if n >= SECTOR { n / SECTOR * SECTOR } else { n }
     }
 
     fn reply(&mut self, mut data: Vec<u8>, alloc: usize, mem: &mut dyn DmaMemory) {
@@ -376,6 +385,10 @@ impl Channel {
     // hw/ide/atapi.c atapi_cmd_table (Fabrice Bellard et al.).
     pub fn atapi_packet(&mut self, cdb: &[u8; 12], mem: &mut dyn DmaMemory) {
         let op = cdb[0];
+        if crate::trace() {
+            let (dma, bcl) = (self.cd().packet_dma, self.cd().bcl);
+            eprintln!("atapi: packet {:02x?} dma {dma} bcl {bcl:#x}", cdb);
+        }
         let allow_ua = matches!(op, 0x03 | 0x12 | 0x46 | 0x4a);
         let needs_medium = matches!(op, 0x00 | 0x25 | 0x28 | 0xa8 | 0x2b | 0x43 | 0x42 | 0x51 | 0x52 | 0xad | 0xbe | 0xb9);
         self.dev[self.sel].status = ST_DRDY | ST_BSY;

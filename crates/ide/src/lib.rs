@@ -240,3 +240,9 @@ fn size_mask(size: u8) -> u32 {
         _ => u32::MAX,
     }
 }
+
+/// `PCSLOP_IDE_TRACE` logs ATAPI packets and failed commands.
+pub(crate) fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PCSLOP_IDE_TRACE").is_some_and(|v| !v.is_empty()))
+}

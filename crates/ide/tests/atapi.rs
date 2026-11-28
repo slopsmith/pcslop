@@ -134,6 +134,15 @@ fn read10_splits_data_at_the_byte_count_limit() {
 }
 
 #[test]
+fn a_byte_count_limit_between_sectors_sends_whole_sectors() {
+    let mut pc = pc_with_cd(64);
+    pc.clear_ua(SEC);
+    let (blocks, _) = pc.packet(SEC, &read10(0, 32), 0xfffe);
+    assert_eq!(blocks.iter().map(Vec::len).collect::<Vec<_>>(), [31 * 2048, 2048]);
+    assert_eq!(blocks.concat(), (0..32).map(cd_sector).collect::<Vec<_>>().concat());
+}
+
+#[test]
 fn odd_byte_count_limit_is_rounded_down_when_splitting() {
     let mut pc = pc_with_cd(64);
     pc.clear_ua(SEC);
