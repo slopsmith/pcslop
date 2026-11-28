@@ -229,6 +229,9 @@ impl Pic {
                 }
                 None => self.chips[1].vector_base | 7,
             };
+            // The slave drops INT during INTA, so a request still pending
+            // after it (special mask mode, auto-EOI) is a new edge on IR2.
+            self.chips[0].set_line(2, false);
             self.update_cascade();
             v
         } else {
@@ -315,6 +318,19 @@ mod tests {
         p.io_write(0xa0, 0x20);
         p.io_write(0x20, 0x20);
         assert!(!p.intr());
+    }
+
+    #[test]
+    fn slave_request_left_pending_after_inta_reaches_the_master() {
+        let mut p = Pic::default();
+        init(&mut p);
+        p.io_write(0xa0, 0x68);
+        p.pulse_irq(12);
+        p.pulse_irq(14);
+        assert_eq!(p.inta(), 0x74);
+        p.io_write(0x20, 0x20);
+        assert!(p.intr());
+        assert_eq!(p.inta(), 0x76);
     }
 
     #[test]
