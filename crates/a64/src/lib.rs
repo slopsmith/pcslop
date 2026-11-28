@@ -1317,6 +1317,16 @@ impl Asm {
         self.emit(0x0e00_1800 | (q as u32) << 30 | size << 22 | (rm.0 as u32) << 16 | (second as u32) << 14 | (rn.0 as u32) << 5 | rd.0 as u32);
     }
 
+    /// TBL with one table register: byte `i` of `rd` is byte `rm[i]` of `rn`, or 0 when that index is 16 or more.
+    pub fn tbl(&mut self, rd: V, rn: V, rm: V) {
+        self.emit(0x4e00_0000 | (rm.0 as u32) << 16 | (rn.0 as u32) << 5 | rd.0 as u32);
+    }
+
+    /// The "two-register misc" group: `opcode` and `u` pick ABS, NEG, CMLT #0, CMEQ #0, ...
+    pub fn vec2(&mut self, q: bool, u: bool, size: u32, opcode: u32, rd: V, rn: V) {
+        self.emit(0x0e20_0800 | (q as u32) << 30 | (u as u32) << 29 | size << 22 | opcode << 12 | (rn.0 as u32) << 5 | rd.0 as u32);
+    }
+
     /// EXT of 16 bytes: bytes `index`.. of `rn` followed by `rm`.
     pub fn ext(&mut self, rd: V, rn: V, rm: V, index: u32) {
         self.emit(0x6e00_0000 | (rm.0 as u32) << 16 | index << 11 | (rn.0 as u32) << 5 | rd.0 as u32);
