@@ -221,8 +221,10 @@ pub struct State {
     pub key_ctx: u64,
     /// Bases of ES, CS, SS and DS for segmented code; FS and GS use `fs_base` and `gs_base`.
     pub seg_base: [u32; 4],
-    /// Per segment register, the limit plus one that an access's last byte
-    /// must stay below for reads and for writes; 0 when such accesses always fault.
+    /// Per segment register, the lowest offset an access may start at, and
+    /// the end its last byte must stay below for reads and for writes (0 when
+    /// such accesses always fault).
+    pub seg_lo: [u64; 6],
     pub seg_rlim: [u64; 6],
     pub seg_wlim: [u64; 6],
     /// The descriptor each segment register was loaded from in the VM, 0 for null.
@@ -320,6 +322,7 @@ pub const SYSCALLS: usize = offset_of!(State, syscalls);
 pub const CS_BASE: usize = offset_of!(State, cs_base);
 pub const KEY_CTX: usize = offset_of!(State, key_ctx);
 pub const SEG_BASE: usize = offset_of!(State, seg_base);
+pub const SEG_LO: usize = offset_of!(State, seg_lo);
 pub const SEG_RLIM: usize = offset_of!(State, seg_rlim);
 pub const SEG_WLIM: usize = offset_of!(State, seg_wlim);
 pub const SEG_DESC: usize = offset_of!(State, seg_desc);

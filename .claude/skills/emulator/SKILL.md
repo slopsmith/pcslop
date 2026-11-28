@@ -98,7 +98,7 @@ scripts/vm stop xp
   - **PC samples:** `rt+0x980` is the `hvc` at the end of the runtime's exit path, i.e. time spent in the host handling exits, not in guest code.
 - **Hangs:** sample `ctl NAME status` a few times. `regs` gives EIP and registers, and `mem ADDR LEN` dumps guest memory at linear addresses, enough to disassemble a busy loop. Add `--gpu-trace` for the Radeon, or `--serial` for Linux.
 - **JIT correctness:**
-  - `PCSLOP_JIT_VERIFY=1` runs each block against the interpreter for its first executions and panics on the first difference; `=new` checks only recent translations.
+  - `PCSLOP_JIT_VERIFY=1` runs each block against the interpreter for its first executions and panics on the first difference; `=new` checks only recent translations, `=seg` only segmented (real, V86, 16-bit protected mode) blocks.
   - `PCSLOP_JIT_AUDIT=N` audits the shadow page tables every Nth run.
   - Both are slow, so run them on a short reproduction.
   - A JIT panic names FAR, ELR and ESR. ELR in the code cache means translated code faulted.

@@ -713,6 +713,9 @@ impl Emit {
         self.a.ldr(Width::X, T_LIM, STATE, lim as i32);
         self.a.sub(Size::X, T_LIM, T_LIM, T_LIN);
         self.a.tbnz(T_LIM, 63, slow);
+        self.a.ldr(Width::X, T_LIM, STATE, (state::SEG_LO + 8 * seg) as i32);
+        self.a.sub(Size::X, T_LIM, T_ADDR, T_LIM);
+        self.a.tbnz(T_LIM, 63, slow);
         self.a.ldr(Width::W, T_LIM, STATE, state::seg_base(seg) as i32);
         self.a.add(Size::W, T_LIN, T_ADDR, T_LIM);
         self.cold_exit(slow, self.at);
@@ -3090,10 +3093,10 @@ fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, ex
             break;
         }
         let mut e = flags::effect(&insn);
-        if exact && e.flow != flags::Flow::End && !translatable(&insn, pc, user, seg) {
+        if exact && !translatable(&insn, pc, user, seg) {
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };
         }
-        let rel = if insn.op < 0x100 { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
+        let rel = if matches!(insn.op, 0x70..=0x7f | 0xeb) { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
         let target = rel_target(code16, &insn, end, rel);
         if e.flow == flags::Flow::Branch && target.is_none() {
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };

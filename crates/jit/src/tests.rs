@@ -3644,3 +3644,45 @@ fn sixteen_bit_rotates_through_carry_imul_and_pop_to_memory_match_the_interprete
     let (stats, _) = compare_seg(&cpu, &[(0x1000, &code), (0x2010, &[0x55, 0xaa])]);
     assert!(stats.interp_exits <= 1, "rotates or multiplies left translated code: {stats:?}");
 }
+
+
+#[test]
+fn expand_down_data_segments_fault_below_their_limit() {
+    // Windows 98 runs Win32 code with DS, ES and SS at base 0, limit 0xffff,
+    // expand-down and 32-bit: every offset from 64 KiB up is valid.
+    let code = [
+        0xb8, 0x44, 0x33, 0x22, 0x11, // mov eax, 0x11223344
+        0xa3, 0x00, 0x30, 0x01, 0x00, // mov [0x13000], eax
+        0x8b, 0x1d, 0x00, 0x30, 0x01, 0x00, // mov ebx, [0x13000]
+        0x89, 0x1d, 0x00, 0x30, 0x00, 0x00, // mov [0x3000], ebx: below the limit, #GP
+        0xf4, // hlt
+    ];
+    let (mut cpu, mut chunks) = pm16_setup();
+    cpu.segs[CS] = Segment { attr: cpu.segs[CS].attr | attr::DB, ..cpu.segs[CS] };
+    let ed = Segment { selector: 0x10, attr: attr::P | attr::S | attr::RW | attr::DC | attr::ACCESSED | attr::DB, base: 0, limit: 0xffff };
+    cpu.segs[DS] = ed;
+    cpu.segs[ES] = ed;
+    let gate: u64 = 0x40 | 0x08 << 16 | 0x8e << 40;
+    cpu.segs[CS].base = 0x21000;
+    let gdt: [u64; 2] = [0, 0x0040_9b02_1000_ffff];
+    chunks[0] = (0x500, gdt.iter().flat_map(|d| d.to_le_bytes()).collect());
+    chunks[1] = (0x800 + 13 * 8, gate.to_le_bytes().to_vec());
+    chunks[2] = (0x21040, vec![0xf4]);
+    chunks.push((0x21000, code.to_vec()));
+    let chunks: Vec<(u32, &[u8])> = chunks.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    let (stats, cpu) = compare_seg(&cpu, &chunks);
+    assert_eq!((cpu.eip, cpu.regs[3]), (0x41, 0x1122_3344), "the access below the limit did not raise #GP");
+    assert!(stats.translated_insns >= 3, "expand-down accesses were not translated: {stats:?}");
+}
+
+#[test]
+fn flags_live_at_a_jmp_rel32_target_are_kept() {
+    let mut code = vec![0u8; 0x120];
+    code[..7].copy_from_slice(&[
+        0x39, 0xd8, // cmp eax, ebx
+        0xe9, 0x10, 0x01, 0x00, 0x00, // jmp 0x1117; read as a rel8, 0x1017
+    ]);
+    code[0x17..0x1a].copy_from_slice(&[0x31, 0xc9, 0xf4]); // xor ecx, ecx; hlt
+    code[0x117..0x11d].copy_from_slice(&[0x74, 0x01, 0x41, 0x41, 0xf4, 0x90]); // jz +1; inc ecx; inc ecx; hlt
+    compare(&code, |c| (c.regs[0], c.regs[3]) = (5, 5));
+}

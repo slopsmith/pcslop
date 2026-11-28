@@ -366,7 +366,7 @@ impl Emit {
     }
 
     /// Loads segment register `s` with the selector in T_A, or branches to
-    /// `slow` before changing anything. Uses T_A..T_E, T_RES excepted, and x3..x5.
+    /// `slow` before changing anything. Uses T_A..T_E, T_RES excepted, and x3..x6.
     fn seg_load(&mut self, s: usize, slow: Label) {
         if self.seg.unwrap().kind != SegKind::Pm {
             self.a.str(Width::W, T_A, STATE, SEL[s] as i32);
@@ -376,14 +376,15 @@ impl Emit {
         }
         let cpl = if self.user { 3 } else { 0 };
         let (null, store) = (self.a.label(), self.a.label());
-        let (lim, rlim, wlim) = (T_D, r(4), r(5));
+        let (lim, lo, rlim, wlim) = (T_D, r(6), r(4), r(5));
         self.andw(T_B, T_A, 0xfffc);
         self.a.cbz(Size::W, T_B, if s == SS { slow } else { null });
         self.fetch_desc(T_A, slow);
         self.a.ubfx(Size::X, T_B, T_E, 40, 8);
         if s == SS {
-            // A present, accessed, writable expand-up data segment at DPL = RPL = CPL, as wide as the stack translated for.
-            self.eorw(T_C, T_B, 0x93 | cpl << 5);
+            // A present, accessed, writable data segment at DPL = RPL = CPL, as wide as the stack translated for.
+            self.andw(T_C, T_B, !4 & 0xff);
+            self.eorw(T_C, T_C, 0x93 | cpl << 5);
             self.a.cbnz(Size::W, T_C, slow);
             self.andw(T_C, T_A, 3);
             self.eorw(T_C, T_C, cpl);
@@ -416,8 +417,9 @@ impl Emit {
         }
         self.desc_base(r(3));
         self.desc_limit(lim);
-        // Code is read-only, expand-down data always goes to the interpreter.
-        let (data, up, done) = (self.a.label(), self.a.label(), self.a.label());
+        // Code is read-only; expand-down data spans from past the limit to 64 KiB or 4 GiB.
+        let (data, up, small, done) = (self.a.label(), self.a.label(), self.a.label(), self.a.label());
+        self.a.mov(Size::X, lo, ZR);
         self.a.mov(Size::X, rlim, lim);
         self.a.mov(Size::X, wlim, lim);
         self.a.tbz(T_B, 3, data);
@@ -425,21 +427,25 @@ impl Emit {
         self.a.b(done);
         self.a.bind(data);
         self.a.tbz(T_B, 2, up);
-        self.a.mov(Size::X, rlim, ZR);
-        self.a.mov(Size::X, wlim, ZR);
-        self.a.b(done);
+        self.a.mov(Size::X, lo, lim);
+        self.a.movz(Size::X, rlim, 1, 1);
+        self.a.tbz(T_E, 54, small);
+        self.a.movz(Size::X, rlim, 1, 2);
+        self.a.bind(small);
+        self.a.mov(Size::X, wlim, rlim);
         self.a.bind(up);
         self.a.tbnz(T_B, 1, done);
         self.a.mov(Size::X, wlim, ZR);
         self.a.bind(done);
         self.a.b(store);
         self.a.bind(null);
-        for reg in [r(3), rlim, wlim, T_E] {
+        for reg in [r(3), lo, rlim, wlim, T_E] {
             self.a.mov(Size::X, reg, ZR);
         }
         self.a.bind(store);
         self.a.str(Width::W, T_A, STATE, SEL[s] as i32);
         self.a.str(Width::W, r(3), STATE, state::seg_base(s) as i32);
+        self.a.str(Width::X, lo, STATE, (state::SEG_LO + 8 * s) as i32);
         self.a.str(Width::X, rlim, STATE, (state::SEG_RLIM + 8 * s) as i32);
         self.a.str(Width::X, wlim, STATE, (state::SEG_WLIM + 8 * s) as i32);
         self.a.str(Width::X, T_E, STATE, (state::SEG_DESC + 8 * s) as i32);
@@ -593,6 +599,7 @@ impl Emit {
             self.a.and(Size::X, r(4), r(4), T_B);
             self.a.str(Width::X, r(4), STATE, (state::SEG_RLIM + 8 * CS) as i32);
             self.a.str(Width::X, ZR, STATE, (state::SEG_WLIM + 8 * CS) as i32);
+            self.a.str(Width::X, ZR, STATE, (state::SEG_LO + 8 * CS) as i32);
             self.a.str(Width::X, T_E, STATE, (state::SEG_DESC + 8 * CS) as i32);
         } else {
             self.a.str(Width::W, sel, STATE, state::CS_SEL as i32);

@@ -383,6 +383,8 @@ pub struct Jit {
     fpcr: u64,
     /// Verify only blocks with recent translations (PCSLOP_JIT_VERIFY=new).
     verify_recent_only: bool,
+    /// Verify only segmented blocks (PCSLOP_JIT_VERIFY=seg).
+    verify_seg_only: bool,
     /// Measures time spent in the VM and per exit kind (PCSLOP_JIT_PROFILE).
     timing: bool,
     audit: bool,
@@ -578,23 +580,24 @@ fn key_eip(key: u64) -> u32 {
     }
 }
 
-/// The limits plus one that reads and writes through segment register `seg`
-/// must stay below, as `State::seg_rlim` and `seg_wlim` hold them.
-fn seg_limits(cpu: &Cpu, seg: usize) -> (u64, u64) {
+/// The offsets accesses through segment register `seg` may use, as
+/// `State::seg_lo`, `seg_rlim` and `seg_wlim` hold them.
+fn seg_limits(cpu: &Cpu, seg: usize) -> (u64, u64, u64) {
     use x86::cpu::attr;
     let s = &cpu.segs[seg];
-    if s.attr & (attr::CODE | attr::DC) == attr::DC {
-        return (0, 0);
-    }
-    let lim = s.limit as u64 + 1;
+    let (lo, end) = if s.attr & (attr::CODE | attr::DC) == attr::DC {
+        (s.limit as u64 + 1, if s.big() { 1 << 32 } else { 1 << 16 })
+    } else {
+        (0, s.limit as u64 + 1)
+    };
     if !cpu.protected_mode() || cpu.v86_mode() {
-        return (lim, lim);
+        return (lo, end, end);
     }
     if !s.present() || s.attr & attr::S == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let (code, rw) = (s.attr & attr::CODE != 0, s.attr & attr::RW != 0);
-    (if code && !rw { 0 } else { lim }, if code || !rw { 0 } else { lim })
+    (lo, if code && !rw { 0 } else { end }, if code || !rw { 0 } else { end })
 }
 
 /// The `layout::CTX_TABLE` entry for contexts with CS base `base`; translated
@@ -685,6 +688,7 @@ impl Jit {
             afp: false,
             fpcr: 0,
             verify_recent_only: std::env::var("PCSLOP_JIT_VERIFY").is_ok_and(|v| v == "new"),
+            verify_seg_only: std::env::var("PCSLOP_JIT_VERIFY").is_ok_and(|v| v == "seg"),
             timing: std::env::var_os("PCSLOP_JIT_PROFILE").is_some(),
             audit: std::env::var_os("PCSLOP_JIT_AUDIT").is_some(),
             audit_every: std::env::var("PCSLOP_JIT_AUDIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1),
@@ -1123,8 +1127,9 @@ impl Jit {
         self.seg = seg;
         self.key_ctx = seg.map_or(0, |g| seg_key(&g));
         let key_ctx = self.key_ctx;
-        let limits: [(u64, u64); 6] = std::array::from_fn(|i| seg_limits(cpu, i));
-        let pm_timer = self.pm_timer;
+        let limits: [(u64, u64, u64); 6] = std::array::from_fn(|i| seg_limits(cpu, i));
+        // The verifier's interpreter reads the timer later than translated code would.
+        let pm_timer = self.pm_timer.filter(|_| !self.verify);
         let vm_fill = self.vm_fill;
         let afp = self.afp;
         let ttbr0 = [0, 1].map(|r| self.shadow[r].root_ipa() | (r as u64 + 1) << 48);
@@ -1159,8 +1164,9 @@ impl Jit {
         s.cs_base = seg.map_or(0, |g| g.cs_base);
         s.key_ctx = key_ctx;
         s.seg_base = [ES, CS, SS, DS].map(|i| cpu.segs[i].base);
-        s.seg_rlim = limits.map(|l| l.0);
-        s.seg_wlim = limits.map(|l| l.1);
+        s.seg_lo = limits.map(|l| l.0);
+        s.seg_rlim = limits.map(|l| l.1);
+        s.seg_wlim = limits.map(|l| l.2);
         s.seg_loaded = 0;
         let ldt = cpu.ldtr.present() && cpu.ldtr.attr & 0x1f == 2;
         (s.ldt_base, s.ldt_limit) = if ldt { (cpu.ldtr.base, cpu.ldtr.limit) } else { (0, 0) };
@@ -1971,7 +1977,7 @@ impl Jit {
         }
         // REP string ops can run for millions of iterations; replaying them on
         // the verifier's overlay is too slow, so those blocks are trusted.
-        let trusted = compiled.has_rep || (self.verify_recent_only && !compiled.recent);
+        let trusted = compiled.has_rep || (self.verify_recent_only && !compiled.recent) || (self.verify_seg_only && seg.is_none());
         let verified = if trusted { VERIFY_RUNS } else { 0 };
         if self.verify && trusted {
             self.insert_lookup(key, block_va);
@@ -2393,7 +2399,10 @@ impl Jit {
         }
         for (&a, &v) in &exp.writes {
             let real = bus.read8(a);
-            if real != v {
+            // The interpreter's page walks set Accessed and Dirty bits that
+            // translated code, with the page already in the shadow tree, does not.
+            let ad_only = (real ^ v) & !0x60 == 0 && v & 1 != 0;
+            if real != v && !ad_only {
                 diffs.push(format!("mem[{a:#x}] jit {real:#04x} interp {v:#04x}"));
             }
         }
@@ -2405,7 +2414,8 @@ impl Jit {
             Ok(p) => (0..48).map(|i| format!("{:02x}", bus.read8(p + i))).collect::<Vec<_>>().join(" "),
             Err(_) => String::from("?"),
         };
-        panic!("JIT block at {:#x} differs from the interpreter:\n{}\ncode: {}", exp.eip, diffs.join("\n"), bytes);
+        let segs: Vec<String> = cpu.segs.iter().map(|g| format!("{:04x} {:08x}/{:x}/{:x}", g.selector, g.base, g.limit, g.attr)).collect();
+        panic!("JIT block at {:#x} differs from the interpreter:\n{}\ncode: {}\nsegments: {}", exp.eip, diffs.join("\n"), bytes, segs.join(", "));
     }
 
     fn profile_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Option<(u16, u32)> {
