@@ -374,7 +374,7 @@ impl Hda {
             })
             .collect();
         format!(
-            "hda: gctl {:#x} intctl {:#x} intsts {:#x} corb {}/{} rirb {} | {} | playing {:?} | {}",
+            "hda: gctl {:#x} intctl {:#x} intsts {:#x} corb {}/{} rirb {} | {} | playing {:?} | {} | codec {}",
             self.gctl,
             self.intctl,
             self.intsts(),
@@ -383,7 +383,8 @@ impl Hda {
             self.rirb_wp,
             streams.join(", "),
             self.playing,
-            self.out.describe()
+            self.out.describe(),
+            self.codec.describe()
         )
     }
 

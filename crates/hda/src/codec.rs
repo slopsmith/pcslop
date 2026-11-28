@@ -392,6 +392,34 @@ impl Codec {
         }
     }
 
+    /// The widgets the driver has set up: pin controls, converter streams,
+    /// selected inputs and digital converter settings, for debugging.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        for (d, w) in WIDGETS.iter().zip(&self.widgets) {
+            let mut s = Vec::new();
+            if w.pin_control != 0 {
+                s.push(format!("pin {:#x}", w.pin_control));
+            }
+            if w.stream != 0 {
+                s.push(format!("stream {:#x} fmt {:#x}", w.stream, w.format));
+            }
+            if w.digital != 0 {
+                s.push(format!("dig {:#x}", w.digital));
+            }
+            if d.conn.len() > 1 && w.select != 0 {
+                s.push(format!("sel {}", w.select));
+            }
+            if w.amp_out != [0x7f; 2] {
+                s.push(format!("amp {:02x}/{:02x}", w.amp_out[0], w.amp_out[1]));
+            }
+            if !s.is_empty() {
+                parts.push(format!("{:02x}: {}", d.nid, s.join(" ")));
+            }
+        }
+        parts.join(", ")
+    }
+
     /// Per-channel gain of the analog DACs that carry stream `tag`, or None
     /// when no DAC plays it. With several, the loudest wins.
     pub fn output_gain(&self, tag: u8) -> Option<[f32; 2]> {
