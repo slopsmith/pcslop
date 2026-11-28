@@ -685,11 +685,12 @@ pub fn build() -> (Vec<u32>, Entries) {
 }
 
 /// Finishes a faulting descriptor read (x9 holds the linear address) at EL1,
-/// as the supervisor access it is on x86: walks the x86 page tables, puts the
-/// 8 bytes in the saved x15 and resumes at `done`, or at `fail` when they are
-/// not present or not in RAM. x0..x17 are saved in `State::scratch`.
+/// as the supervisor access it is on x86: walks the x86 page tables, setting
+/// Accessed bits, puts the 8 bytes in the saved x15 and resumes at `done`, or
+/// at `fail` when they are not present or not in RAM. x0..x17 are saved in
+/// `State::scratch`.
 fn desc_walk(a: &mut Asm, done: Label, fail: Label) {
-    let (phys_va, ram, flags, at, t, entry, lin) = (r(2), r(4), r(3), r(6), r(7), r(8), r(9));
+    let (phys_va, ram, cr4, at, t, entry, lin) = (r(2), r(4), r(3), r(6), r(7), r(8), r(9));
     let logic = |a: &mut Asm, op: Logic, rd: Reg, rn: Reg, imm: u64| {
         let ok = a.logic_imm(op, Size::W, rd, rn, imm);
         assert!(ok);
@@ -698,11 +699,13 @@ fn desc_walk(a: &mut Asm, done: Label, fail: Label) {
     a.ldr(Width::X, lin, STATE, (state::SCRATCH + 9 * 8) as i32);
     a.mov_imm(Size::X, phys_va, layout::PHYS_VA);
     a.ldr(Width::W, ram, STATE, state::RAM_SIZE as i32);
-    a.ldr(Width::W, flags, STATE, state::WALK_FLAGS as i32);
     logic(a, Logic::And, t, lin, 0xfff);
     a.cmp_imm(Size::W, t, 0xff8);
     a.b_cond(Cond::Hi, failed);
-    a.tbz(flags, walk::ON.trailing_zeros(), nopaging);
+    a.ldr(Width::W, t, STATE, state::CR0 as i32);
+    a.tbz(t, x86::cpu::cr0::PG.trailing_zeros(), nopaging);
+    a.ldr(Width::W, cr4, STATE, state::CR4 as i32);
+    a.tbnz(cr4, x86::cpu::cr4::PAE.trailing_zeros(), failed);
     a.ldr(Width::W, at, STATE, state::WALK_CR3 as i32);
     a.lsr_imm(Size::W, t, lin, 22);
     a.add_shift(Size::W, at, at, t, Shift::Lsl, 2);
@@ -711,7 +714,9 @@ fn desc_walk(a: &mut Asm, done: Label, fail: Label) {
     a.addsub_ext(Size::X, false, false, t, phys_va, at, Extend::Uxtw, 0);
     a.ldr(Width::W, entry, t, 0);
     a.tbz(entry, 0, failed);
-    a.tbz(flags, walk::PSE.trailing_zeros(), small);
+    logic(a, Logic::Orr, entry, entry, 0x20);
+    a.str(Width::W, entry, t, 0);
+    a.tbz(cr4, x86::cpu::cr4::PSE.trailing_zeros(), small);
     a.tbz(entry, 7, small);
     logic(a, Logic::And, at, entry, 0xffc0_0000);
     a.ubfx(Size::W, t, lin, 0, 22);
@@ -726,6 +731,8 @@ fn desc_walk(a: &mut Asm, done: Label, fail: Label) {
     a.addsub_ext(Size::X, false, false, t, phys_va, at, Extend::Uxtw, 0);
     a.ldr(Width::W, entry, t, 0);
     a.tbz(entry, 0, failed);
+    logic(a, Logic::Orr, entry, entry, 0x20);
+    a.str(Width::W, entry, t, 0);
     logic(a, Logic::And, at, entry, 0xffff_f000);
     a.ubfx(Size::W, t, lin, 0, 12);
     a.orr(Size::W, at, at, t);

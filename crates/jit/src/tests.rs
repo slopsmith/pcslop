@@ -3265,6 +3265,10 @@ fn real_cpu(cs: u16, ip: u16) -> Cpu {
 /// `chunks` (linear address, bytes) and checks they end alike, segment
 /// registers included.
 fn compare_seg(cpu: &Cpu, chunks: &[(u32, &[u8])]) -> (Stats, Cpu) {
+    compare_seg_with(cpu, chunks, |_| {})
+}
+
+fn compare_seg_with(cpu: &Cpu, chunks: &[(u32, &[u8])], before: impl FnOnce(&mut Jit)) -> (Stats, Cpu) {
     let bus = || {
         let mut bus = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None };
         for &(at, bytes) in chunks {
@@ -3275,7 +3279,7 @@ fn compare_seg(cpu: &Cpu, chunks: &[(u32, &[u8])]) -> (Stats, Cpu) {
     let (mut a, mut b) = (cpu.clone(), cpu.clone());
     let (mut bus_a, mut bus_b) = (bus(), bus());
     run_interp(&mut a, &mut bus_a);
-    let stats = run_jit(&mut b, &mut bus_b);
+    let stats = run_jit_with(&mut b, &mut bus_b, before, |_| {});
     assert_eq!(a.regs, b.regs, "registers");
     assert_eq!((a.segs[CS].selector, a.eip), (b.segs[CS].selector, b.eip), "CS:EIP");
     assert_eq!(a.eflags, b.eflags, "flags {:#x} vs {:#x}", a.eflags, b.eflags);
@@ -3797,4 +3801,33 @@ fn real_mode_interrupts_and_iret_stay_in_the_vm() {
     assert_eq!(cpu.regs[0] & 0xffff, 5);
     assert_eq!(cpu.regs[3] & 0x200, 0, "IF stayed set in the handler");
     assert!(stats.interp_exits <= 3, "INT or IRET left the VM: {stats:?}");
+}
+
+#[test]
+fn descriptor_reads_walk_the_page_tables_when_the_vm_does_not_fill() {
+    // The GDT sits on a page whose linear address is not its physical one,
+    // and the in-VM fill is off, so the descriptor read finishes in the walk.
+    let code = [
+        0xb8, 0x10, 0x00, // mov ax, 0x10
+        0x8e, 0xd8, // mov ds, ax
+        0x8b, 0x1e, 0x04, 0x00, // mov bx, [4]
+        0xf4, // hlt
+    ];
+    let (mut cpu, chunks) = pm16_setup();
+    let mut chunks: Vec<(u32, Vec<u8>)> = chunks.into_iter().filter(|(a, _)| *a != 0x500).collect();
+    let gdt: [u64; 4] = [0, 0x0000_9b02_1230_ffff, 0x0000_9303_0010_0fff, 0x0000_9304_0000_ffff];
+    chunks.push((0x7500, gdt.iter().flat_map(|d| d.to_le_bytes()).collect()));
+    let mut pt: Vec<u8> = (0..1024u32).flat_map(|i| ((i << 12) | 3).to_le_bytes()).collect();
+    pt[0x50 * 4..0x50 * 4 + 4].copy_from_slice(&0x7003u32.to_le_bytes());
+    chunks.push((0x11000, pt));
+    chunks.push((0x10000, 0x11003u32.to_le_bytes().to_vec()));
+    chunks.push((0x21230, code.to_vec()));
+    chunks.push((0x30014, vec![0x34, 0x12]));
+    cpu.gdtr.base = 0x50500;
+    cpu.cr3 = 0x10000;
+    cpu.cr0 |= cr0::PG;
+    let chunks: Vec<(u32, &[u8])> = chunks.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    let (stats, cpu) = compare_seg_with(&cpu, &chunks, |j| j.vm_fill = false);
+    assert_eq!(cpu.regs[3] & 0xffff, 0x1234);
+    assert!(stats.interp_exits <= 1, "the segment load left the VM: {stats:?}");
 }
