@@ -56,6 +56,8 @@ struct Args {
     battery: BatterySource,
     load: Option<savestate::Snapshot>,
     capture_mode: capture::CaptureMode,
+    boot: Vec<pc::BootDevice>,
+    boot_menu: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +68,7 @@ enum BatterySource {
 
 /// The version and the commit this binary was built from (see `build.rs`).
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SLOP_COMMIT"), ")");
+const BOOT_MENU_MS: u16 = 3000;
 const BATTERY_USAGE: &str = "host | off | PERCENT[:ac]";
 
 /// `host` mirrors the Mac, `off` has no battery on AC power, and `PERCENT`
@@ -214,6 +217,26 @@ struct Cli {
     /// (a click in the window) or auto (a click while the guest has no tablet driver).
     #[arg(long, value_name = "key|click|auto", default_value = "key", value_parser = capture::parse_mode)]
     capture_mouse: capture::CaptureMode,
+    /// Drives to boot from, in order: a and b are the floppy drives, c and e
+    /// the primary master and slave disks, d the CD-ROM [default: the BIOS's own order].
+    #[arg(long, value_name = "ORDER")]
+    boot: Option<String>,
+    /// Offer SeaBIOS's boot menu (Esc or F12) for a few seconds at startup.
+    #[arg(long)]
+    boot_menu: bool,
+}
+
+fn parse_boot(v: &str) -> Result<Vec<pc::BootDevice>, String> {
+    v.chars()
+        .map(|c| match c {
+            'a' => Ok(pc::BootDevice::Floppy(0)),
+            'b' => Ok(pc::BootDevice::Floppy(1)),
+            'c' => Ok(pc::BootDevice::Disk(0)),
+            'e' => Ok(pc::BootDevice::Disk(1)),
+            'd' => Ok(pc::BootDevice::Cdrom),
+            _ => Err(format!("unknown boot drive {c:?}; expected letters from a, b, c, d, e")),
+        })
+        .collect()
 }
 
 fn parse_board(v: &str) -> Result<pc::Chipset, String> {
@@ -282,6 +305,8 @@ fn parse_args() -> Result<Args, String> {
         },
         load,
         capture_mode: cli.capture_mouse,
+        boot: cli.boot.as_deref().map(parse_boot).transpose()?.unwrap_or_default(),
+        boot_menu: cli.boot_menu,
     })
 }
 
@@ -510,6 +535,12 @@ fn interactive_qos() {}
 
 fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: Arc<Shared>) -> ExitCode {
     let mut board = Board::new(board_cfg);
+    if !args.boot.is_empty() {
+        board.set_boot_order(&args.boot);
+    }
+    if args.boot_menu {
+        board.enable_boot_menu(BOOT_MENU_MS);
+    }
     if let Some(path) = args.cdrom.as_ref().filter(|_| args.load.is_none())
         && let Err(e) = board.attach_cdrom(path)
     {

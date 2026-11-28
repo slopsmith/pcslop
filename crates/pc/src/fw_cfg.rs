@@ -13,6 +13,7 @@ pub mod key {
     pub const RAM_SIZE: u16 = 0x03;
     pub const NOGRAPHIC: u16 = 0x04;
     pub const NB_CPUS: u16 = 0x05;
+    pub const BOOT_MENU: u16 = 0x0e;
     pub const MAX_CPUS: u16 = 0x0f;
     pub const FILE_DIR: u16 = 0x19;
     pub const FILE_FIRST: u16 = 0x20;

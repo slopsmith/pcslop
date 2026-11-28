@@ -48,6 +48,16 @@ pub enum Chipset {
     I440bx,
 }
 
+/// A drive SeaBIOS may boot from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BootDevice {
+    /// Floppy drive A: (0) or B: (1).
+    Floppy(u8),
+    /// The primary master (0) or slave (1) hard disk.
+    Disk(u8),
+    Cdrom,
+}
+
 #[derive(Default)]
 pub enum Gpu {
     /// QEMU's stdvga at 00:02, running `vgabios`.
@@ -1051,6 +1061,28 @@ impl Board {
 
     pub fn has_floppy_drive(&self, n: usize) -> bool {
         self.fdc.has_drive(n)
+    }
+
+    /// Makes SeaBIOS try `order` first, in that order, then the drives left out.
+    pub fn set_boot_order(&mut self, order: &[BootDevice]) {
+        let piix = self.pci[PIIX3_ISA].0.dev;
+        let mut list = String::new();
+        for dev in order {
+            let path = match *dev {
+                BootDevice::Floppy(n) => format!("/pci@i0cf8/isa@{piix:x}/fdc@03f0/floppy@{n}"),
+                BootDevice::Disk(n) => format!("/pci@i0cf8/*@{piix:x},1/drive@0/disk@{n}"),
+                BootDevice::Cdrom => format!("/pci@i0cf8/*@{piix:x},1/drive@1/disk@0"),
+            };
+            list += &path;
+            list.push('\n');
+        }
+        self.fw_cfg.add_file("bootorder", list.into_bytes());
+    }
+
+    /// Has SeaBIOS offer its boot menu (Esc or F12) for `wait_ms` before booting.
+    pub fn enable_boot_menu(&mut self, wait_ms: u16) {
+        self.fw_cfg.set(fw_cfg::key::BOOT_MENU, 1u16.to_le_bytes().to_vec());
+        self.fw_cfg.add_file("etc/boot-menu-wait", wait_ms.to_le_bytes().to_vec());
     }
 
     /// Attaches a raw disk image as the primary master.
