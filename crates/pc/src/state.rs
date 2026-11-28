@@ -73,6 +73,9 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
     ],
 );
 
+/// The schema of everything `save_more_devices` writes.
+const MORE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"more board devices v1"), &[crate::dma::Dma::SCHEMA]);
+
 fn put_opt<T: Snap>(w: &mut Writer, v: Option<&T>) {
     w.put(&v.is_some());
     if let Some(v) = v {
@@ -113,6 +116,30 @@ impl Board {
 
     pub fn devices_schema() -> u64 {
         DEVICES_SCHEMA
+    }
+
+    pub fn more_devices_schema() -> u64 {
+        MORE_DEVICES_SCHEMA
+    }
+
+    /// Writes the state of devices added after `save_devices`' layout was
+    /// fixed, so snapshots without them still load.
+    pub fn save_more_devices(&mut self, w: &mut Writer) {
+        w.put(&self.dma);
+    }
+
+    /// Loads what `save_more_devices` wrote, or with `None`, the power-on
+    /// state for a snapshot that predates these devices.
+    pub fn load_more_devices(&mut self, r: Option<&mut Reader<'_>>) -> Result<()> {
+        let Some(r) = r else {
+            self.dma = crate::dma::Dma::new();
+            return Ok(());
+        };
+        r.get(&mut self.dma)?;
+        if !r.is_empty() {
+            return Err(Error::new("device state has trailing data"));
+        }
+        Ok(())
     }
 
     /// Writes every device's state. Guest RAM and VRAM are left to the caller.

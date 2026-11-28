@@ -4,6 +4,7 @@ pub mod acpi;
 pub mod apic;
 mod audio;
 pub mod battery;
+pub mod dma;
 pub mod fdc;
 pub mod fw_cfg;
 pub mod i8042;
@@ -108,6 +109,7 @@ pub struct Board {
     pub ioapic: ioapic::IoApic,
     pub pit: pit::Pit,
     fdc: fdc::Fdc,
+    dma: dma::Dma,
     /// Timer interrupts owed to the guest: Windows counts them to keep time,
     /// so ticks that arrive while one is still pending are delivered later.
     irq0_backlog: u32,
@@ -209,6 +211,7 @@ impl Board {
             ioapic: ioapic::IoApic::default(),
             pit: pit::Pit::default(),
             fdc: fdc::Fdc::default(),
+            dma: dma::Dma::new(),
             irq0_backlog: 0,
             rtc: rtc::Rtc::default(),
             com1: uart::Uart::new(Box::new(std::io::sink())),
@@ -868,6 +871,7 @@ impl Board {
                 v
             }
             0x92 => (self.a20 as u8) << 1,
+            p if dma::Dma::claims(p) => self.dma.read(p),
             0x3f8..=0x3ff => {
                 let v = self.com1.read(port - 0x3f8);
                 self.set_irq(4, self.com1.irq());
@@ -905,6 +909,7 @@ impl Board {
                 self.set_irq(6, self.fdc.irq());
             }
             0x80 => self.post_code = v,
+            p if dma::Dma::claims(p) => self.dma.write(p, v),
             0x3f8..=0x3ff => {
                 self.com1.write(port - 0x3f8, v);
                 self.set_irq(4, self.com1.irq());
@@ -1143,6 +1148,7 @@ impl Board {
         self.pci[PM].1 = pm::config_space();
         self.pit = pit::Pit::default();
         self.fdc = fdc::Fdc::default();
+        self.dma = dma::Dma::new();
         self.com1.reset();
         self.irq0_backlog = 0;
         self.reset_requested = false;
