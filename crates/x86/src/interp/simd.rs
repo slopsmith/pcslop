@@ -1,4 +1,4 @@
-//! MMX, SSE, SSE2 and SSE3 instructions, plus the `0F AE` group (FXSAVE, FXRSTOR,
+//! MMX, SSE, SSE2, SSE3 and SSSE3 instructions, plus the `0F AE` group (FXSAVE, FXRSTOR,
 //! LDMXCSR, STMXCSR, fences, CLFLUSH).
 //!
 //! Approximations: RCPPS/RSQRTPS return exactly rounded results instead of
@@ -270,6 +270,75 @@ fn int_op(op: u8, a: u128, b: u128, w: u32) -> Option<u128> {
         0xf6 => m(64, &|x, y| (0..8).map(|i| ((x >> (8 * i)) as u8).abs_diff((y >> (8 * i)) as u8) as u64).sum()),
         _ => return None,
     })
+}
+
+/// Applies `f` to adjacent lane pairs: those of `a` fill the low half of the
+/// result, those of `b` the high half.
+fn hpairs(a: u128, b: u128, bits: u32, width: u32, f: &dyn Fn(u64, u64) -> u64) -> u128 {
+    let half = width / bits / 2;
+    let mut r = 0;
+    for i in 0..2 * half {
+        let (src, j) = if i < half { (a, 2 * i) } else { (b, 2 * (i - half)) };
+        set_lane(&mut r, i, bits, f(lane(src, j, bits), lane(src, j + 1, bits)));
+    }
+    r
+}
+
+/// `0F 38` SSSE3 ops shared by the MMX (`width` 64) and XMM (128) forms.
+fn ssse3_op(op: u8, a: u128, b: u128, w: u32) -> Option<u128> {
+    let m = |bits, f: &dyn Fn(u64, u64) -> u64| map2(a, b, bits, w, f);
+    Some(match op {
+        0x00 => {
+            let n = w / 8;
+            let mut r = 0;
+            for i in 0..n {
+                let sel = lane(b, i, 8);
+                if sel & 0x80 == 0 {
+                    set_lane(&mut r, i, 8, lane(a, sel as u32 & (n - 1), 8));
+                }
+            }
+            r
+        }
+        0x01 => hpairs(a, b, 16, w, &|x, y| x.wrapping_add(y)),
+        0x02 => hpairs(a, b, 32, w, &|x, y| x.wrapping_add(y)),
+        0x03 => hpairs(a, b, 16, w, &|x, y| sat_s(sx(x, 16) + sx(y, 16), 16)),
+        0x05 => hpairs(a, b, 16, w, &|x, y| x.wrapping_sub(y)),
+        0x06 => hpairs(a, b, 32, w, &|x, y| x.wrapping_sub(y)),
+        0x07 => hpairs(a, b, 16, w, &|x, y| sat_s(sx(x, 16) - sx(y, 16), 16)),
+        0x04 => m(16, &|x, y| {
+            let p = |s: u32| ((x >> s) & 0xff) as i64 * sx((y >> s) & 0xff, 8);
+            sat_s(p(0) + p(8), 16)
+        }),
+        0x08..=0x0a => {
+            let bits = 8 << (op - 0x08);
+            m(bits, &|x, y| match sx(y, bits).signum() {
+                -1 => x.wrapping_neg(),
+                0 => 0,
+                _ => x,
+            })
+        }
+        0x0b => m(16, &|x, y| ((((sx(x, 16) * sx(y, 16)) >> 14) + 1) >> 1) as u64),
+        0x1c..=0x1e => {
+            let bits = 8 << (op - 0x1c);
+            m(bits, &|_, y| sx(y, bits).unsigned_abs())
+        }
+        _ => return None,
+    })
+}
+
+/// PALIGNR: the `dst:src` concatenation shifted right by `count` bytes.
+fn palignr(dst: u128, src: u128, w: u32, count: u32) -> u128 {
+    let n = w / 8;
+    let byte = |i: u32| match i {
+        _ if i < n => lane(src, i, 8),
+        _ if i < 2 * n => lane(dst, i - n, 8),
+        _ => 0,
+    };
+    let mut r = 0;
+    for i in 0..n {
+        set_lane(&mut r, i, 8, byte(i + count));
+    }
+    r
 }
 
 macro_rules! fp_lanes {
@@ -967,6 +1036,45 @@ impl<B: Bus> Ctx<'_, B> {
                 self.cpu.xmm[reg] = int_op(op, a, b, 128).unwrap();
             }
             _ => return ud(),
+        }
+        Ok(())
+    }
+
+    /// The `0F 38` and `0F 3A` maps: SSSE3 in MMX (no prefix) and XMM (`66`)
+    /// forms.
+    pub(super) fn ssse3(&mut self) -> Res<()> {
+        let op = self.insn.op;
+        let w = match self.mand_prefix() {
+            NP => 64,
+            P66 => 128,
+            _ => return ud(),
+        };
+        let valid = match op {
+            0x30f => true,
+            0x200..=0x2ff => ssse3_op(op as u8, 0, 0, w).is_some(),
+            _ => false,
+        };
+        if !valid {
+            return ud();
+        }
+        let reg = self.insn.reg();
+        let (a, b) = if w == 64 {
+            self.mmx_enter()?;
+            let b = self.mm_rm()? as u128;
+            (self.cpu.fpu.mm(reg) as u128, b)
+        } else {
+            self.sse_enter()?;
+            let b = self.xmm_rm(16, true)?;
+            (self.cpu.xmm[reg], b)
+        };
+        let r = match op {
+            0x30f => palignr(a, b, w, self.insn.imm & 0xff),
+            _ => ssse3_op(op as u8, a, b, w).unwrap(),
+        };
+        if w == 64 {
+            self.cpu.fpu.set_mm(reg, r as u64);
+        } else {
+            self.cpu.xmm[reg] = r;
         }
         Ok(())
     }

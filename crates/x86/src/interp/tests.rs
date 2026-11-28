@@ -1292,3 +1292,172 @@ fn lddqu_loads_unaligned_memory_and_rejects_registers() {
     assert_eq!(mc.cpu.xmm[2], u128::from_le_bytes(bytes.try_into().unwrap()));
     assert_eq!(mc.run(&[0xf2, 0x0f, 0xf0, 0xc1]), Err(Exception::new(vector::UD)));
 }
+
+fn words(v: &[u16]) -> u128 {
+    v.iter().enumerate().fold(0, |a, (i, &x)| a | (x as u128) << (16 * i))
+}
+
+fn dwords(v: [u32; 4]) -> u128 {
+    v.iter().enumerate().fold(0, |a, (i, &x)| a | (x as u128) << (32 * i))
+}
+
+fn seq16(first: u8) -> u128 {
+    u128::from_le_bytes(std::array::from_fn(|i| first + i as u8))
+}
+
+#[test]
+fn pshufb_selects_bytes_and_zeroes_on_bit_7() {
+    let mut mc = Machine::new();
+    mc.cpu.xmm[0] = seq16(0x10);
+    mc.cpu.xmm[1] = u128::from_le_bytes([15, 0x80, 0, 0x11, 0xff, 0x7f, 2, 2, 8, 9, 10, 11, 12, 13, 14, 1]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x00, 0xc1]).unwrap();
+    let want = [0x1f, 0, 0x10, 0x11, 0, 0x1f, 0x12, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x11];
+    assert_eq!(mc.cpu.xmm[0], u128::from_le_bytes(want));
+    mc.cpu.fpu.set_mm(0, 0x0706_0504_0302_0100);
+    mc.cpu.fpu.set_mm(1, u64::from_le_bytes([0x0f, 0x80, 0x09, 3, 4, 5, 6, 0]));
+    mc.run(&[0x0f, 0x38, 0x00, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.fpu.mm(0), 0x0006_0504_0301_0007);
+}
+
+#[test]
+fn horizontal_integer_add_and_subtract() {
+    let mut mc = Machine::new();
+    let a = words(&[1, 2, 3, 0xffff]) as u64;
+    let b = words(&[0x7fff, 1, 10, 20]) as u64;
+    let run = |mc: &mut Machine, op: u8, a: u64, b: u64| {
+        mc.cpu.fpu.set_mm(0, a);
+        mc.cpu.fpu.set_mm(1, b);
+        mc.run(&[0x0f, 0x38, op, 0xc1]).unwrap();
+        mc.cpu.fpu.mm(0)
+    };
+    assert_eq!(run(&mut mc, 0x01, a, b), 0x001e_8000_0002_0003);
+    assert_eq!(run(&mut mc, 0x03, a, b), 0x001e_7fff_0002_0003);
+    let (a, b) = (words(&[5, 3, 0, 1]) as u64, words(&[1, 2, 3, 4]) as u64);
+    assert_eq!(run(&mut mc, 0x05, a, b), 0xffff_ffff_ffff_0002);
+    let (a, b) = (words(&[0x8000, 1, 5, 7]) as u64, words(&[0, 0, 0x7fff, 0xffff]) as u64);
+    assert_eq!(run(&mut mc, 0x07, a, b), 0x7fff_0000_fffe_8000);
+
+    mc.cpu.xmm[0] = dwords([1, 2, 3, 4]);
+    mc.cpu.xmm[1] = dwords([10, 20, 0xffff_ffff, 1]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x02, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], dwords([3, 7, 30, 0]));
+    mc.cpu.xmm[0] = dwords([1, 2, 3, 4]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x06, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], dwords([0xffff_ffff, 0xffff_ffff, 0xffff_fff6, 0xffff_fffe]));
+    mc.cpu.xmm[0] = words(&[1, 2, 3, 4, 5, 6, 0x7fff, 0x7fff]);
+    mc.cpu.xmm[1] = words(&[0x8000, 0xffff, 9, 1, 0, 0, 2, 2]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x03, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], words(&[3, 7, 11, 0x7fff, 0x8000, 10, 0, 4]));
+}
+
+#[test]
+fn pmaddubsw_multiplies_unsigned_by_signed_bytes_with_saturation() {
+    let mut mc = Machine::new();
+    mc.cpu.fpu.set_mm(0, u64::from_le_bytes([255, 255, 1, 2, 0xff, 0xff, 0, 0]));
+    mc.cpu.fpu.set_mm(1, u64::from_le_bytes([127, 127, 0xff, 3, 0x80, 0x80, 5, 5]));
+    mc.run(&[0x0f, 0x38, 0x04, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.fpu.mm(0), 0x0000_8000_0005_7fff);
+}
+
+#[test]
+fn psign_negates_zeroes_or_keeps_by_source_sign() {
+    let mut mc = Machine::new();
+    mc.cpu.fpu.set_mm(0, u64::from_le_bytes([5, 5, 5, 0x80, 7, 7, 7, 7]));
+    mc.cpu.fpu.set_mm(1, u64::from_le_bytes([0xff, 0, 1, 0xff, 0x80, 0x7f, 0, 1]));
+    mc.run(&[0x0f, 0x38, 0x08, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.fpu.mm(0), u64::from_le_bytes([0xfb, 0, 5, 0x80, 0xf9, 7, 0, 7]));
+    mc.cpu.xmm[0] = words(&[3, 3, 3, 3, 0, 0, 0, 0]);
+    mc.cpu.xmm[1] = words(&[0x8000, 0, 1, 0xffff, 0, 0, 0, 0]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x09, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], words(&[0xfffd, 0, 3, 0xfffd, 0, 0, 0, 0]));
+    mc.cpu.xmm[0] = dwords([10, 10, 10, 10]);
+    mc.cpu.xmm[1] = dwords([0xffff_ffff, 0, 1, 0x8000_0000]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x0a, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], dwords([(-10i32) as u32, 0, 10, (-10i32) as u32]));
+}
+
+#[test]
+fn pmulhrsw_rounds_the_scaled_product() {
+    let mut mc = Machine::new();
+    mc.cpu.xmm[0] = words(&[0x4000, 0x8000, 0x8000, 0x7fff, 1, 0xffff, 0x6000, 0]);
+    mc.cpu.xmm[1] = words(&[0x4000, 0x8000, 0x7fff, 0x7fff, 1, 1, 0x6000, 5]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x0b, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], words(&[0x2000, 0x8000, 0x8001, 0x7ffe, 0, 0, 0x4800, 0]));
+}
+
+#[test]
+fn pabs_takes_absolute_value_of_the_source() {
+    let mut mc = Machine::new();
+    mc.cpu.fpu.set_mm(1, u64::from_le_bytes([0x80, 0xff, 0x7f, 0, 1, 0xfe, 0x81, 0x10]));
+    mc.run(&[0x0f, 0x38, 0x1c, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.fpu.mm(0), u64::from_le_bytes([0x80, 1, 0x7f, 0, 1, 2, 0x7f, 0x10]));
+    mc.cpu.xmm[1] = words(&[0x8000, 0xffff, 0x7fff, 0, 0xfff0, 2, 0, 0]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x1d, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], words(&[0x8000, 1, 0x7fff, 0, 0x10, 2, 0, 0]));
+    mc.cpu.xmm[1] = dwords([0x8000_0000, (-5i32) as u32, 5, 0]);
+    mc.run(&[0x66, 0x0f, 0x38, 0x1e, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], dwords([0x8000_0000, 5, 5, 0]));
+}
+
+#[test]
+fn palignr_shifts_the_concatenation_and_zeroes_past_it() {
+    let mut mc = Machine::new();
+    let mut xmm = |imm: u8| {
+        mc.cpu.xmm[0] = seq16(0x10);
+        mc.cpu.xmm[1] = seq16(0);
+        mc.run(&[0x66, 0x0f, 0x3a, 0x0f, 0xc1, imm]).unwrap();
+        mc.cpu.xmm[0]
+    };
+    assert_eq!(xmm(5), seq16(5));
+    assert_eq!(xmm(20), seq16(0x14) & (u128::MAX >> 32));
+    assert_eq!(xmm(32), 0);
+    assert_eq!(xmm(255), 0);
+    let mut mmx = |imm: u8| {
+        mc.cpu.fpu.set_mm(0, 0x1716_1514_1312_1110);
+        mc.cpu.fpu.set_mm(1, 0x0706_0504_0302_0100);
+        mc.run(&[0x0f, 0x3a, 0x0f, 0xc1, imm]).unwrap();
+        mc.cpu.fpu.mm(0)
+    };
+    assert_eq!(mmx(3), 0x1211_1007_0605_0403);
+    assert_eq!(mmx(9), 0x0017_1615_1413_1211);
+    assert_eq!(mmx(16), 0);
+}
+
+#[test]
+fn ssse3_xmm_forms_fault_on_misaligned_memory_but_mmx_forms_do_not() {
+    let mut mc = Machine::new();
+    let c = code(&[&[0x66, 0x0f, 0x38, 0x00, m(0)], &addr(DATA + 8)]);
+    assert_eq!(mc.run(&c), Err(Exception::with_error(vector::GP, 0)));
+    let c = code(&[&[0x66, 0x0f, 0x3a, 0x0f, m(0)], &addr(DATA + 4), &[1]]);
+    assert_eq!(mc.run(&c), Err(Exception::with_error(vector::GP, 0)));
+    let c = code(&[&[0x0f, 0x38, 0x00, m(0)], &addr(DATA + 1)]);
+    assert_eq!(mc.run(&c), Ok(()));
+}
+
+#[test]
+fn undefined_three_byte_opcodes_and_prefixes_raise_ud() {
+    let mut mc = Machine::new();
+    for c in [
+        &[0x66, 0x0f, 0x38, 0x0c, 0xc1][..],
+        &[0x0f, 0x38, 0x1f, 0xc1],
+        &[0xf2, 0x0f, 0x38, 0xf0, 0xc1],
+        &[0x66, 0x0f, 0x38, 0x10, 0xc1],
+        &[0xf3, 0x0f, 0x38, 0x00, 0xc1],
+        &[0x66, 0x0f, 0x3a, 0x0e, 0xc1, 0x00],
+        &[0x0f, 0x3a, 0x0e, 0xc1, 0x00],
+    ] {
+        assert_eq!(mc.run(c), Err(Exception::new(vector::UD)), "{c:x?}");
+    }
+}
+
+#[test]
+fn ssse3_mmx_forms_switch_the_fpu_to_mmx_and_honour_cr0() {
+    let mut mc = Machine::new();
+    mc.run(&[0xd9, 0xe8, 0x0f, 0x38, 0x1c, 0xc1]).unwrap();
+    assert_eq!((mc.cpu.fpu.top(), mc.cpu.fpu.tags), (0, 0xff));
+    mc.cpu.cr0 |= cr0::TS;
+    assert_eq!(mc.run(&[0x0f, 0x38, 0x1c, 0xc1]), Err(Exception::new(vector::NM)));
+    assert_eq!(mc.run(&[0x66, 0x0f, 0x38, 0x1c, 0xc1]), Err(Exception::new(vector::NM)));
+    mc.cpu.cr0 |= cr0::EM;
+    assert_eq!(mc.run(&[0x0f, 0x38, 0x1c, 0xc1]), Err(Exception::new(vector::UD)));
+}

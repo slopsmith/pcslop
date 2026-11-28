@@ -173,7 +173,7 @@ impl<B: Bus> Ctx<'_, B> {
         match insn.op >> 8 {
             0 => self.exec_1(),
             1 => self.exec_0f(),
-            _ => ud(),
+            _ => self.ssse3(),
         }
     }
 
