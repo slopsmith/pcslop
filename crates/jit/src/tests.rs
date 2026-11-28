@@ -3900,3 +3900,86 @@ fn a_page_remapped_after_a_full_flush_without_invlpg_reads_the_new_page() {
     assert_eq!((a.regs[0], a.regs[3]), (0x1111_1111, 0x2222_2222));
     assert_eq!((b.regs[0], b.regs[3]), (0x1111_1111, 0x2222_2222), "the read went through the mapping from before the flush");
 }
+
+#[test]
+fn sse3_ssse3_and_fisttp_are_left_to_the_interpreter() {
+    let cases: [&[u8]; 12] = [
+        &[0xdb, 0x0d, 0x00, 0x30, 0, 0],
+        &[0xdd, 0x0d, 0x00, 0x30, 0, 0],
+        &[0xdf, 0x0d, 0x00, 0x30, 0, 0],
+        &[0xf2, 0x0f, 0x12, 0xc1],
+        &[0xf3, 0x0f, 0x16, 0xc1],
+        &[0x66, 0x0f, 0x7c, 0xc1],
+        &[0xf2, 0x0f, 0xd0, 0xc1],
+        &[0xf2, 0x0f, 0xf0, 0x05, 0x00, 0x30, 0, 0],
+        &[0x0f, 0x38, 0x00, 0xc1],
+        &[0x66, 0x0f, 0x38, 0x1e, 0x44, 0x1d, 0x10],
+        &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x05],
+        &[0x0f, 0x38, 0x0c, 0xc1],
+    ];
+    for bytes in cases {
+        let insn = x86::decode::decode::<()>(true, |i| Ok(bytes[i as usize])).unwrap();
+        assert_eq!(insn.len as usize, bytes.len(), "{bytes:x?}");
+        assert!(!translate::translatable(&insn, 0x1000, false, None), "{bytes:x?} must go to the interpreter");
+    }
+}
+
+#[test]
+fn blocks_with_sse3_and_ssse3_match_the_interpreter() {
+    let mut code = vec![
+        0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax, -1
+        0x05, 0x01, 0, 0, 0, // add eax, 1: CF set
+        0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0, xmm1
+        0x66, 0x0f, 0x3a, 0x0f, 0x54, 0x1d, 0x10, 0x05, // palignr xmm2, [ebp+ebx+0x10], 5
+        0x83, 0xd1, 0x00, // adc ecx, 0
+        0xf2, 0x0f, 0x7c, 0xdc, // haddps xmm3, xmm4
+        0xf2, 0x0f, 0x12, 0x2d, 0x20, 0x30, 0, 0, // movddup xmm5, [0x3020]
+        0xdd, 0x05, 0x28, 0x30, 0, 0, // fld qword [0x3028]
+        0xdb, 0x0d, 0x30, 0x30, 0, 0, // fisttp dword [0x3030]
+        0x0f, 0x38, 0x03, 0xc1, // phaddsw mm0, mm1
+        0x0f, 0x7f, 0x05, 0x40, 0x30, 0, 0, // movq [0x3040], mm0
+        0x0f, 0x77, // emms
+        0xf3, 0x0f, 0x7f, 0x05, 0x50, 0x30, 0, 0, // movdqu [0x3050], xmm0
+        0xf3, 0x0f, 0x7f, 0x15, 0x60, 0x30, 0, 0, // movdqu [0x3060], xmm2
+        0xf3, 0x0f, 0x7f, 0x1d, 0x70, 0x30, 0, 0, // movdqu [0x3070], xmm3
+        0xf3, 0x0f, 0x7f, 0x2d, 0x80, 0x30, 0, 0, // movdqu [0x3080], xmm5
+        0xf4, // hlt
+    ];
+    code.resize(0x2090, 0);
+    for (i, b) in code[0x2000..0x2030].iter_mut().enumerate() {
+        *b = 0x40 + i as u8;
+    }
+    code[0x2028..0x2030].copy_from_slice(&(-7.9f64).to_le_bytes());
+    let mut a = flat_cpu(0x1000, 0x8000);
+    {
+        let c = &mut a;
+        c.cr4 |= x86::cpu::cr4::OSFXSR;
+        c.regs[3] = 0x3000;
+        c.regs[5] = 0;
+        c.xmm[0] = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
+        c.xmm[1] = 0x8001_0203_8405_0607_0809_8a0b_0c0d_0e0f;
+        c.xmm[2] = 0x1f1e_1d1c_1b1a_1918_1716_1514_1312_1110;
+        c.xmm[3] = 0x4080_0000_4040_0000_4000_0000_3f80_0000;
+        c.xmm[4] = 0x4120_0000_4100_0000_40e0_0000_40c0_0000;
+        c.fpu.set_mm(0, 0x7fff_0001_0002_0003);
+        c.fpu.set_mm(1, 0x8000_ffff_0004_0005);
+    }
+    let mut b = a.clone();
+    let mut bus_a = bus_with(0x1000, &code);
+    let mut bus_b = bus_with(0x1000, &code);
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    let mem = |bus: &FlatBus, at: usize| u128::from_le_bytes(bus.ram.as_slice()[at..at + 16].try_into().unwrap());
+    assert_eq!(a.regs[1], 1, "ADC saw the carry from before the interpreted instructions");
+    assert_eq!(mem(&bus_a, 0x3030) as u32 as i32, -7);
+    assert_eq!(mem(&bus_a, 0x3040) as u64, 0x8000_0009_7fff_0005);
+    assert_eq!(mem(&bus_a, 0x3060), 0x1413_1211_105f_5e5d_5c5b_5a59_5857_5655);
+    assert_eq!(mem(&bus_a, 0x3080), 0x6766_6564_6362_6160_6766_6564_6362_6160);
+    assert_eq!((a.regs, a.eip, a.eflags & ARITH_MASK), (b.regs, b.eip, b.eflags & ARITH_MASK));
+    assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "memory differs");
+}
+
+#[test]
+fn blocks_with_sse3_and_ssse3_match_the_interpreter_in_tier_2() {
+    in_tier2(blocks_with_sse3_and_ssse3_match_the_interpreter);
+}
