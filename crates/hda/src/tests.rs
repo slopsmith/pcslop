@@ -425,6 +425,23 @@ fn an_unbound_output_stream_advances_but_plays_nothing() {
 }
 
 #[test]
+fn the_spdif_output_plays_pcm_but_not_compressed_audio() {
+    for (digital, plays) in [(0x15, true), (0x35, false), (0x14, false)] {
+        let mut r = Rig::new();
+        r.ask(0x08, verb::SET_CONVERTER_STREAM, TAG << 4);
+        r.ask(0x08, verb::SET_DIGITAL_1, digital);
+        r.buffer(0, 400, 0);
+        r.start(OUT0, 400, 0, FMT_48K_16_2, false);
+        r.play(100);
+        let played = r.sink.take();
+        assert_eq!(!played.is_empty(), plays, "digital control {digital:#x}");
+        if plays {
+            assert_eq!(&played[..100], &[[1, 1]; 100]);
+        }
+    }
+}
+
+#[test]
 fn a_muted_dac_plays_silence() {
     let mut r = Rig::new();
     r.bind_dac();

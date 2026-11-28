@@ -168,6 +168,13 @@ const WIDGETS: &[Def] = &[
 
 /// The analog DACs, whose stream the speaker and headphones play.
 const DACS: [u8; 4] = [0x02, 0x03, 0x04, 0x05];
+const SPDIF_OUT: u8 = 0x08;
+
+/// Digital converter control bits (SET_DIGITAL_1).
+mod dig {
+    pub const ENABLE: u16 = 1 << 0;
+    pub const NON_AUDIO: u16 = 1 << 5;
+}
 
 #[derive(Clone, Default, snapshot::Snap)]
 struct Widget {
@@ -420,17 +427,18 @@ impl Codec {
         parts.join(", ")
     }
 
-    /// Per-channel gain of the analog DACs that carry stream `tag`, or None
-    /// when no DAC plays it. With several, the loudest wins.
+    /// Per-channel gain of the converters that carry stream `tag`, or None
+    /// when none plays it. The analog DACs apply their amplifiers; the S/PDIF
+    /// output plays PCM at full scale. With several, the loudest wins.
     pub fn output_gain(&self, tag: u8) -> Option<[f32; 2]> {
         if tag == 0 {
             return None;
         }
-        DACS.iter()
-            .map(|&nid| &self.widgets[(nid - FIRST_WIDGET) as usize])
-            .filter(|w| w.stream >> 4 == tag)
-            .map(|w| [out_gain(w.amp_out[0]), out_gain(w.amp_out[1])])
-            .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])
+        let widget = |nid: u8| &self.widgets[(nid - FIRST_WIDGET) as usize];
+        let analog = DACS.iter().map(|&nid| widget(nid)).filter(|w| w.stream >> 4 == tag).map(|w| [out_gain(w.amp_out[0]), out_gain(w.amp_out[1])]);
+        let spdif = widget(SPDIF_OUT);
+        let digital = (spdif.stream >> 4 == tag && spdif.digital & (dig::ENABLE | dig::NON_AUDIO) == dig::ENABLE).then_some([1.0; 2]);
+        analog.chain(digital).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])
     }
 }
 
