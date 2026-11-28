@@ -683,6 +683,8 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let mut keyq = KeyQueue::default();
     let mut mirror_host = matches!(args.battery, BatterySource::Host);
     let mut paused = false;
+    let pause_on_reset = std::env::var_os("PCSLOP_PAUSE_ON_RESET").is_some();
+    let mut paused_for_reset = false;
     let mut last_status = (Instant::now(), 0u64);
     let mut time = HostTime::default();
     let mut last_time = HostTime::default();
@@ -774,6 +776,14 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             *next = Instant::now() + *every;
         }
         if board.reset_requested {
+            eprintln!("guest requested a reset after {executed} instructions");
+            dump(&cpu);
+            if pause_on_reset && !paused_for_reset {
+                paused_for_reset = true;
+                paused = true;
+                continue;
+            }
+            paused_for_reset = false;
             cpu.reset();
             board.reset();
         }
