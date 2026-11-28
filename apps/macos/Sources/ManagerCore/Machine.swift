@@ -48,6 +48,17 @@ public enum CPUModel: String, Sendable, Hashable, Codable, CaseIterable {
     }
 }
 
+public enum IDEController: String, Sendable, Hashable, Codable, CaseIterable {
+    case piix3, ich
+
+    public var name: String {
+        switch self {
+        case .piix3: "Intel PIIX3"
+        case .ich: "Intel ICH7"
+        }
+    }
+}
+
 public enum GPU: String, Sendable, Hashable, Codable, CaseIterable {
     case stdvga, radeon
 }
@@ -96,6 +107,7 @@ public enum BatteryMode: Sendable, Hashable, Codable {
 public struct MachineConfig: Sendable, Hashable, Codable {
     public var cpu: CPUModel = .p4
     public var board: Board = .fx
+    public var ide: IDEController = .piix3
     public var gpu: GPU = .stdvga
     public var renderer: Renderer = .metal
     public var ramMiB: Int = 256
@@ -121,6 +133,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         let d = MachineConfig()
         cpu = try c.decodeIfPresent(CPUModel.self, forKey: .cpu) ?? d.cpu
         board = try c.decodeIfPresent(Board.self, forKey: .board) ?? d.board
+        ide = try c.decodeIfPresent(IDEController.self, forKey: .ide) ?? d.ide
         gpu = try c.decodeIfPresent(GPU.self, forKey: .gpu) ?? d.gpu
         renderer = try c.decodeIfPresent(Renderer.self, forKey: .renderer) ?? d.renderer
         ramMiB = try c.decodeIfPresent(Int.self, forKey: .ramMiB) ?? d.ramMiB

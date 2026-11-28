@@ -20,6 +20,7 @@ public enum LaunchCommand {
     ) throws(ShellWordsError) -> [String] {
         var args = ["--bios", firmware.bios]
         if config.cpu != .p4 { args += ["--cpu", config.cpu.rawValue] }
+        if config.ide != .piix3 { args += ["--ide", config.ide.rawValue] }
         switch config.gpu {
         case .stdvga:
             args += ["--board", config.board.rawValue]

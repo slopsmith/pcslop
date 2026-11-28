@@ -149,6 +149,7 @@ struct MachineDetail: View {
             VStack(spacing: 0) {
                 InfoRow("cpu", "Processor", c.cpu.name)
                 InfoRow("cpu", "Board", c.gpu == .radeon || c.board == .bx ? "Intel 440BX with AGP" : "Intel 440FX")
+                InfoRow("internaldrive", "IDE controller", c.ide.name)
                 InfoRow("memorychip", "Memory", MachineConfig.memory(c.ramMiB))
                 InfoRow(
                     "display", "Display",

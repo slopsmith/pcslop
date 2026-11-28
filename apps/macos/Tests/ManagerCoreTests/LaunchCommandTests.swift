@@ -37,6 +37,12 @@ struct LaunchCommandTests {
         #expect(try args(config).contains(sequence: ["--cpu", "core2"]))
     }
 
+    @Test func ichIDEControllerBecomesAFlag() throws {
+        var config = MachineConfig()
+        config.ide = .ich
+        #expect(try args(config).contains(sequence: ["--ide", "ich"]))
+    }
+
     @Test func drivesBecomeFlags() throws {
         var config = MachineConfig()
         config.hda = "/d/xp.img"

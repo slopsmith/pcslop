@@ -164,6 +164,13 @@ struct MachineSettings: View {
                 Text("Mac OS X needs the Core 2 Duo: it uses PAE, SSE3 and SSSE3.")
             }
             Section {
+                Picker("IDE controller", selection: $machine.config.ide) {
+                    ForEach(IDEController.allCases, id: \.self) { Text($0.name).tag($0) }
+                }
+            } footer: {
+                Text("Mac OS X uses DMA only on the ICH7; on the PIIX3 its disk access is very slow.")
+            }
+            Section {
                 Picker("Board", selection: boardBinding) {
                     Text("Intel 440FX").tag(Board.fx)
                     Text("Intel 440BX with AGP").tag(Board.bx)
