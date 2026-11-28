@@ -277,8 +277,8 @@ struct MachineSettings: View {
     private var drives: some View {
         Group {
             Section("Hard disks") {
-                DiskField(title: "Primary", path: $machine.config.hda, machineName: machine.name)
-                DiskField(title: "Secondary", path: $machine.config.hdb, machineName: machine.name)
+                DiskField(title: "Primary", path: $machine.config.hda, machineID: machine.id)
+                DiskField(title: "Secondary", path: $machine.config.hdb, machineID: machine.id)
             }
             Section {
                 FileField(
@@ -390,7 +390,8 @@ struct MemoryField: View {
 struct DiskField: View {
     let title: String
     @Binding var path: String?
-    let machineName: String
+    let machineID: Machine.ID
+    @Environment(Library.self) private var library
     @State private var error: String?
 
     var body: some View {
@@ -421,13 +422,8 @@ struct DiskField: View {
     }
 
     private func makeDisk(gib: UInt64) {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(machineName.isEmpty ? "disk" : machineName).img"
-        panel.message = "A \(gib) GB raw disk image. It takes space only as the guest fills it."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try DiskImage.createBlank(at: url, mebibytes: gib * 1024)
-            path = url.path
+            path = try library.store.createDisk(for: machineID, mebibytes: gib * 1024).path
         } catch {
             self.error = error.localizedDescription
         }

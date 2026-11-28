@@ -252,16 +252,12 @@ struct NewMachineWizard: View {
             disk: diskChoice == .existing ? existingDisk : nil,
             cdrom: cdrom, radeon: hasRadeon)
         if diskChoice == .new {
-            let folder = library.store.folder(of: machine.id)
-            let disk = folder.appendingPathComponent("disk.img")
             do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try DiskImage.createBlank(at: disk, mebibytes: diskGiB * 1024)
+                machine.config.hda = try library.store.createDisk(for: machine.id, mebibytes: diskGiB * 1024).path
             } catch {
                 self.error = error.localizedDescription
                 return
             }
-            machine.config.hda = disk.path
         }
         library.save(machine)
         created(machine)

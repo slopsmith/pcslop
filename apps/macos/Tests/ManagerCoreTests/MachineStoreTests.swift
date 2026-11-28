@@ -21,6 +21,26 @@ struct MachineStoreTests {
         #expect(MachineStore(root: store.root).loadAll() == [a, b])
     }
 
+    @Test func newDisksGoInTheMachineFolderWithoutReplacingOthers() throws {
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let id = UUID()
+        let first = try store.createDisk(for: id, mebibytes: 1)
+        let second = try store.createDisk(for: id, mebibytes: 2)
+        #expect(first.deletingLastPathComponent() == store.folder(of: id))
+        #expect(second.deletingLastPathComponent() == store.folder(of: id))
+        #expect(first != second)
+        #expect(try first.resourceValues(forKeys: [.fileSizeKey]).fileSize == 1 << 20)
+    }
+
+    @Test func deletingAMachineDeletesItsDisks() throws {
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let m = Machine(name: "m")
+        try store.save(m)
+        let disk = try store.createDisk(for: m.id, mebibytes: 1)
+        try store.delete(m.id)
+        #expect(!FileManager.default.fileExists(atPath: disk.path))
+    }
+
     @Test func savingAgainReplacesTheMachine() throws {
         defer { try? FileManager.default.removeItem(at: store.root) }
         var m = Machine(name: "one")

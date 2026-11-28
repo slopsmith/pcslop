@@ -27,6 +27,20 @@ public struct MachineStore: Sendable {
         root.appendingPathComponent(id.uuidString, isDirectory: true)
     }
 
+    // Deleting the machine deletes its folder, and the disks made for it with it.
+    public func createDisk(for id: Machine.ID, mebibytes: UInt64) throws -> URL {
+        let dir = folder(of: id)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var url = dir.appendingPathComponent("disk.img")
+        var n = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = dir.appendingPathComponent("disk-\(n).img")
+            n += 1
+        }
+        try DiskImage.createBlank(at: url, mebibytes: mebibytes)
+        return url
+    }
+
     public func thumbnail(of id: Machine.ID) -> URL {
         folder(of: id).appendingPathComponent(Self.thumbnailFile)
     }
