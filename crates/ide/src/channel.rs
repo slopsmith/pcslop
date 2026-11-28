@@ -317,6 +317,9 @@ pub struct Channel {
     pub bm: BusMaster,
     pub dma: Option<(usize, DmaReq)>,
     pub enabled: bool,
+    /// Bytes moved by bus master DMA, for the status report.
+    #[snap(skip)]
+    pub dma_bytes: u64,
 }
 
 impl Channel {
@@ -331,6 +334,7 @@ impl Channel {
             bm: BusMaster::default(),
             dma: None,
             enabled: true,
+            dma_bytes: 0,
         }
     }
 

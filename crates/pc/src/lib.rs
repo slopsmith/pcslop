@@ -35,8 +35,20 @@ pub struct Config {
     /// Adds a local APIC and an I/O APIC.
     pub apic: bool,
     pub chipset: Chipset,
+    pub ide: IdeModel,
     pub gpu: Gpu,
     pub power: battery::Power,
+}
+
+/// The PCI identity of the IDE function. Both are the same controller with
+/// bus master DMA; drivers pick it by ID.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum IdeModel {
+    /// The PIIX3's own IDE function (8086:7010).
+    #[default]
+    Piix3,
+    /// An ICH7 parallel ATA controller (8086:27df), which Mac OS X drives with DMA.
+    Ich7,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -216,7 +228,7 @@ impl Board {
             pci: vec![
                 (Bdf::new(0, 0, 0), host),
                 (Bdf::new(0, piix, 0), pci::piix3_isa()),
-                (Bdf::new(0, piix, 1), pci::piix3_ide()),
+                (Bdf::new(0, piix, 1), pci::ide(cfg.ide)),
             ],
             pic: pic::Pic::default(),
             lapic: cfg.apic.then(apic::LocalApic::default),
@@ -1833,7 +1845,7 @@ mod tests {
     use super::*;
 
     fn board() -> Board {
-        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, gpu: Gpu::StdVga, power: battery::Power::default() })
+        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, ide: IdeModel::Piix3, gpu: Gpu::StdVga, power: battery::Power::default() })
     }
 
     #[test]
@@ -2125,9 +2137,30 @@ mod tests {
             vgabios: None,
             apic: true,
             power: battery::Power::default(),
-            chipset: Chipset::I440bx,
+            chipset: Chipset::I440bx, ide: IdeModel::Piix3,
             gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
         })
+    }
+
+    #[test]
+    fn ich7_ide_model_reports_its_id_with_both_channels_decoding() {
+        let mut b = Board::new(Config {
+            ram_bytes: 1 << 20,
+            bios: vec![0; 0x2_0000],
+            vgabios: None,
+            apic: true,
+            chipset: Chipset::I440fx,
+            ide: IdeModel::Ich7,
+            gpu: Gpu::StdVga,
+            power: battery::Power::default(),
+        });
+        let mut read = |off: u32| {
+            b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | off);
+            b.io_read(0xcfc, 4)
+        };
+        assert_eq!(read(0), 0x27df_8086);
+        assert_eq!(read(0x40), 0x8000_8000, "IDETIM decode enable on both channels");
+        assert_eq!(read(8) >> 8, 0x01_01_80, "IDE class, legacy channels, bus master capable");
     }
 
     fn config_read(b: &mut Board, bus: u32, dev: u32, off: u32) -> u32 {

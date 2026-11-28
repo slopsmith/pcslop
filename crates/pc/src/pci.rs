@@ -317,10 +317,19 @@ pub fn piix3_isa() -> ConfigSpace {
     c
 }
 
-pub fn piix3_ide() -> ConfigSpace {
-    let mut c = ConfigSpace::new(ide::PCI_VENDOR, ide::PCI_DEVICE, ide::PCI_CLASS_CODE, 0x00, 0x00);
+pub fn ide(model: crate::IdeModel) -> ConfigSpace {
+    let device = match model {
+        crate::IdeModel::Piix3 => ide::PCI_DEVICE,
+        crate::IdeModel::Ich7 => ide::ICH7_PCI_DEVICE,
+    };
+    let mut c = ConfigSpace::new(ide::PCI_VENDOR, device, ide::PCI_CLASS_CODE, 0x00, 0x00);
     c.add_bar(4, BarKind::Io, 16);
     c.writable[0x04] |= 0x04;
+    if model == crate::IdeModel::Ich7 {
+        // IDE Decode Enable in both IDETIM registers: SeaBIOS sets it only on PIIX parts.
+        c.set16(0x40, 0x8000);
+        c.set16(0x42, 0x8000);
+    }
     c
 }
 

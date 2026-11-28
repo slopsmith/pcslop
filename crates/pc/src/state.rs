@@ -292,7 +292,7 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, Gpu, battery};
+    use crate::{Config, Gpu, IdeModel, battery};
     use x86::bus::Bus;
 
     struct Silent;
@@ -310,7 +310,7 @@ mod tests {
             bios: vec![0; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx,
+            chipset: Chipset::I440fx, ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
         });
@@ -392,7 +392,7 @@ mod tests {
             bios: vec![0; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx,
+            chipset: Chipset::I440fx, ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
         });
@@ -409,7 +409,7 @@ mod tests {
             bios: vec![1; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx,
+            chipset: Chipset::I440fx, ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
         });
@@ -428,7 +428,7 @@ mod tests {
                 vgabios: None,
                 apic: true,
                 power: battery::Power::default(),
-                chipset: Chipset::I440bx,
+                chipset: Chipset::I440bx, ide: IdeModel::Piix3,
                 gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
             })
         };

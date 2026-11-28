@@ -13,6 +13,8 @@ use channel::Channel;
 
 pub const PCI_VENDOR: u16 = 0x8086;
 pub const PCI_DEVICE: u16 = 0x7010;
+/// The ICH7's parallel ATA function, register-compatible for what is modelled here.
+pub const ICH7_PCI_DEVICE: u16 = 0x27df;
 pub const PCI_CLASS: u8 = 0x01;
 pub const PCI_SUBCLASS: u8 = 0x01;
 /// Both channels in legacy mode, bus master capable.
@@ -33,6 +35,9 @@ const CTL_PORT: [u16; 2] = [0x3f6, 0x376];
 pub struct Ide {
     ch: [Channel; 2],
     bm_base: Option<u16>,
+    /// Data port accesses, for the status report.
+    #[snap(skip)]
+    pio_accesses: u64,
 }
 
 impl Default for Ide {
@@ -43,7 +48,7 @@ impl Default for Ide {
 
 impl Ide {
     pub fn new() -> Self {
-        Ide { ch: [Channel::new(), Channel::new()], bm_base: None }
+        Ide { ch: [Channel::new(), Channel::new()], bm_base: None, pio_accesses: 0 }
     }
 
     pub fn attach_disk(&mut self, channel: usize, slot: usize, b: Box<dyn BlockBackend>) {
@@ -73,6 +78,11 @@ impl Ide {
         Ok(())
     }
 
+    /// Data port accesses and bytes moved by DMA since power-on.
+    pub fn transfer_counts(&self) -> (u64, u64) {
+        (self.pio_accesses, self.ch.iter().map(|c| c.dma_bytes).sum())
+    }
+
     pub fn set_bus_master_base(&mut self, base: Option<u16>) {
         self.bm_base = base.map(|b| b & !0xf);
     }
@@ -91,6 +101,7 @@ impl Ide {
             }
             let base = CMD_BASE[c];
             if port == base {
+                self.pio_accesses += 1;
                 return Some(ch.read_data(size));
             }
             if (base + 1..base + 8).contains(&port) {
@@ -127,6 +138,7 @@ impl Ide {
             }
             let base = CMD_BASE[c];
             if port == base {
+                self.pio_accesses += 1;
                 ch.write_data(size, value, mem);
                 return true;
             }

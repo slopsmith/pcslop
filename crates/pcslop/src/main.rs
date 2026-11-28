@@ -24,6 +24,7 @@ use x86::interp::{Exit, step};
 struct Args {
     bios: String,
     cpu: x86::cpuid::Model,
+    ide: pc::IdeModel,
     vgabios: Option<String>,
     board: Option<pc::Chipset>,
     radeon: bool,
@@ -125,6 +126,10 @@ struct Cli {
     /// Chipset: fx (440FX) or bx (440BX with AGP).
     #[arg(long, value_name = "fx|bx", value_parser = parse_board)]
     board: Option<pc::Chipset>,
+    /// IDE controller the guest sees: piix3 (the PIIX3's own) or ich (an ICH7 parallel ATA
+    /// controller, which Mac OS X drives with DMA instead of word-by-word PIO)
+    #[arg(long, value_name = "piix3|ich", default_value = "piix3", value_parser = parse_ide)]
+    ide: pc::IdeModel,
     /// Display card: stdvga or radeon (a Radeon 9700 Pro on the 440BX's AGP bus).
     #[arg(long, value_name = "stdvga|radeon", default_value = "stdvga", value_parser = ["stdvga", "radeon"])]
     gpu: String,
@@ -252,6 +257,14 @@ fn parse_cpu(v: &str) -> Result<x86::cpuid::Model, String> {
     }
 }
 
+fn parse_ide(v: &str) -> Result<pc::IdeModel, String> {
+    match v {
+        "piix3" => Ok(pc::IdeModel::Piix3),
+        "ich" => Ok(pc::IdeModel::Ich7),
+        _ => Err("expected piix3 or ich".into()),
+    }
+}
+
 fn parse_board(v: &str) -> Result<pc::Chipset, String> {
     match v {
         "fx" => Ok(pc::Chipset::I440fx),
@@ -284,6 +297,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         bios: cli.bios,
         cpu: cli.cpu,
+        ide: cli.ide,
         vgabios: cli.vgabios,
         board: cli.board,
         radeon,
@@ -708,6 +722,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let mut last_apic = pc::apic::Stats::default();
     let mut last_nic = net::rtl8139::Stats::default();
     let mut last_aperture = 0;
+    let mut last_ide = (0, 0);
     let mut script = match args.script.as_ref().map(Script::load).transpose() {
         Ok(s) => s,
         Err(e) => {
@@ -980,6 +995,13 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                     r(a.aperture_flushes, b.aperture_flushes),
                                 );
                                 last_aperture = board.aperture_accesses;
+                                let ide = board.ide.transfer_counts();
+                                out += &format!(
+                                    "\nide/s: data port accesses {:.0} DMA KiB {:.0}",
+                                    (ide.0 - last_ide.0) as f64 / span,
+                                    (ide.1 - last_ide.1) as f64 / span / 1024.0,
+                                );
+                                last_ide = ide;
                                 out += &format!("\n{}\n{:?}", j.debug_state(), j.stats);
                             }
                             out
@@ -1451,7 +1473,7 @@ fn main() -> ExitCode {
         BatterySource::Host => host_power::read(),
         BatterySource::Fixed(p) => p,
     };
-    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, gpu, power };
+    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, ide: args.ide, gpu, power };
     let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
     let headless = args.headless || !cfg!(feature = "window");

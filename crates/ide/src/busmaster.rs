@@ -124,6 +124,7 @@ impl Channel {
             DmaOutcome::Done => self.bm.status &= !ST_ACTIVE,
             _ => self.bm.status = (self.bm.status & !ST_ACTIVE) | ST_ERROR,
         }
+        self.dma_bytes += done as u64;
         let saved = self.sel;
         self.sel = slot;
         self.dma_finished(req, done, outcome);
