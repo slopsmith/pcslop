@@ -287,6 +287,27 @@ struct MachineSettings: View {
             } footer: {
                 Text("Starting from a saved state uses the disk saved with it, so these disks stay as they were.")
             }
+            Section {
+                Toggle("Floppy drive A:", isOn: $machine.config.floppyDrive)
+                if machine.config.floppyDrive {
+                    FileField(
+                        title: "Floppy disk", path: $machine.config.fda, placeholder: "Empty",
+                        kinds: FileKind.floppyImage, message: "Choose a floppy disk image.")
+                }
+            } footer: {
+                Text("Raw images from 160 KB to 2.88 MB. A saved state keeps the drive, not the disk in it.")
+            }
+            Section {
+                Picker("Boot from", selection: $machine.config.bootOrder) {
+                    Text("BIOS default").tag(BootOrder.firmware)
+                    Text("Hard disk first").tag(BootOrder.hardDisk)
+                    Text("CD-ROM first").tag(BootOrder.cdrom)
+                    Text("Floppy first").tag(BootOrder.floppy)
+                }
+                Toggle("Offer the boot menu", isOn: $machine.config.bootMenu)
+            } footer: {
+                Text("The boot menu waits three seconds for Esc before the machine boots.")
+            }
         }
     }
 

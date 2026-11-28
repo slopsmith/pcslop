@@ -7,6 +7,7 @@ enum FileKind {
     static let cdImage: [UTType] = [UTType(filenameExtension: "iso"), UTType(filenameExtension: "cdr")].compactMap {
         $0
     }
+    static let floppyImage: [UTType] = ["img", "ima", "flp", "vfd"].compactMap { UTType(filenameExtension: $0) }
     static let any: [UTType] = []
 }
 

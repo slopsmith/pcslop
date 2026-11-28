@@ -82,6 +82,15 @@ struct MachineDetail: View {
                         }
                         Button("Eject CD", systemImage: "eject") { Task { await session.changeCD(nil) } }
                             .disabled(session.cdrom == nil)
+                        if machine.config.floppyDrive {
+                            Button("Change Floppy…", systemImage: "square.and.arrow.down.on.square") {
+                                if let image = FilePicker.open(kinds: FileKind.floppyImage) {
+                                    Task { await session.changeFloppy(image.path) }
+                                }
+                            }
+                            Button("Eject Floppy", systemImage: "eject") { Task { await session.changeFloppy(nil) } }
+                                .disabled(session.floppy == nil)
+                        }
                         Button("Release Mouse", systemImage: "cursorarrow") {
                             Task { await session.perform("capture off") }
                         }
@@ -146,6 +155,9 @@ struct MachineDetail: View {
                 InfoRow("internaldrive", "Primary disk", diskText(c.hda))
                 if c.hdb?.isEmpty == false { InfoRow("internaldrive", "Secondary disk", diskText(c.hdb)) }
                 InfoRow("opticaldisc", "CD-ROM", fileName(session?.cdrom ?? c.cdrom) ?? "Empty")
+                if c.floppyDrive {
+                    InfoRow("square.and.arrow.down.on.square", "Floppy", fileName(session?.floppy ?? c.fda) ?? "Empty")
+                }
                 InfoRow(
                     "network", "Network",
                     c.network

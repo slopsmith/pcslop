@@ -14,6 +14,7 @@ public struct Firmware: Sendable, Hashable {
 
 public enum LaunchCommand {
     // pcslop's --load conflicts with --hda and --hdb: the snapshot brings its own disk.
+    // Snapshots leave floppy disks out, so the drive and its disk go along either way.
     public static func arguments(
         for config: MachineConfig, firmware: Firmware, control: String, load: URL? = nil
     ) throws(ShellWordsError) -> [String] {
@@ -35,6 +36,12 @@ public enum LaunchCommand {
                 if let path, !path.isEmpty { args += [flag, path] }
             }
         }
+        if config.floppyDrive {
+            args.append("--fda")
+            if let fda = config.fda, !fda.isEmpty { args.append(fda) }
+        }
+        if let order = config.bootOrder.argument { args += ["--boot", order] }
+        if config.bootMenu { args.append("--boot-menu") }
         if !config.network {
             args.append("--no-net")
         } else {

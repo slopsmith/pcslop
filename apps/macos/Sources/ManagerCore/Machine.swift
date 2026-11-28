@@ -49,6 +49,25 @@ public enum CaptureMode: String, Sendable, Hashable, Codable, CaseIterable {
     case key, click, auto
 }
 
+public enum BootOrder: String, Sendable, Hashable, Codable, CaseIterable {
+    case firmware, hardDisk, cdrom, floppy
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = BootOrder(rawValue: raw) ?? .firmware
+    }
+
+    // pcslop's --boot letters: a is floppy A:, c the primary disk, d the CD-ROM.
+    public var argument: String? {
+        switch self {
+        case .firmware: nil
+        case .hardDisk: "cda"
+        case .cdrom: "dca"
+        case .floppy: "acd"
+        }
+    }
+}
+
 public enum BatteryMode: Sendable, Hashable, Codable {
     case host
     case none
@@ -71,6 +90,10 @@ public struct MachineConfig: Sendable, Hashable, Codable {
     public var hda: String?
     public var hdb: String?
     public var cdrom: String?
+    public var floppyDrive = false
+    public var fda: String?
+    public var bootOrder: BootOrder = .firmware
+    public var bootMenu = false
     public var network = true
     public var hostForwards: [String] = []
     public var audio = true
@@ -91,6 +114,10 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         hda = try c.decodeIfPresent(String.self, forKey: .hda)
         hdb = try c.decodeIfPresent(String.self, forKey: .hdb)
         cdrom = try c.decodeIfPresent(String.self, forKey: .cdrom)
+        floppyDrive = try c.decodeIfPresent(Bool.self, forKey: .floppyDrive) ?? d.floppyDrive
+        fda = try c.decodeIfPresent(String.self, forKey: .fda)
+        bootOrder = try c.decodeIfPresent(BootOrder.self, forKey: .bootOrder) ?? d.bootOrder
+        bootMenu = try c.decodeIfPresent(Bool.self, forKey: .bootMenu) ?? d.bootMenu
         network = try c.decodeIfPresent(Bool.self, forKey: .network) ?? d.network
         hostForwards = try c.decodeIfPresent([String].self, forKey: .hostForwards) ?? d.hostForwards
         audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? d.audio
@@ -110,7 +137,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         if ramMiB < 4 { out.append("The machine needs at least 4 MiB of RAM.") }
         let files: [(String, String?)] = [
             ("Radeon video BIOS", gpu == .radeon ? radeonROM : nil), ("primary disk", hda),
-            ("secondary disk", hdb), ("CD-ROM image", cdrom),
+            ("secondary disk", hdb), ("CD-ROM image", cdrom), ("floppy image", floppyDrive ? fda : nil),
         ]
         for (what, path) in files {
             if let path, !path.isEmpty, !fileExists(path) {

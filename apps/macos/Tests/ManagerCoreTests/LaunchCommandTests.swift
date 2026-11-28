@@ -40,6 +40,38 @@ struct LaunchCommandTests {
         #expect(argv.contains(sequence: ["--hda", "/d/xp.img", "--hdb", "/d/data.img", "--cdrom", "/d/cd.iso"]))
     }
 
+    @Test func floppyDriveGoesInWithItsDisk() throws {
+        var config = MachineConfig()
+        config.floppyDrive = true
+        config.fda = "/d/boot.img"
+        #expect(try args(config).contains(sequence: ["--fda", "/d/boot.img"]))
+    }
+
+    @Test func emptyFloppyDriveIsABareFlag() throws {
+        var config = MachineConfig()
+        config.floppyDrive = true
+        let argv = try args(config)
+        #expect(argv.contains("--fda"))
+        #expect(argv[argv.firstIndex(of: "--fda")! + 1].hasPrefix("--"))
+    }
+
+    @Test func floppyStaysWhenLoadingAState() throws {
+        var config = MachineConfig()
+        config.floppyDrive = true
+        config.fda = "/d/boot.img"
+        #expect(try args(config, load: URL(fileURLWithPath: "/m/s")).contains(sequence: ["--fda", "/d/boot.img"]))
+    }
+
+    @Test func bootOrderAndMenuBecomeFlags() throws {
+        var config = MachineConfig()
+        config.bootOrder = .cdrom
+        config.bootMenu = true
+        let argv = try args(config)
+        #expect(argv.contains(sequence: ["--boot", "dca"]))
+        #expect(argv.contains("--boot-menu"))
+        #expect(!(try args(MachineConfig())).contains("--boot"))
+    }
+
     @Test func emptyDrivePathsAreLeftOut() throws {
         var config = MachineConfig()
         config.hda = ""

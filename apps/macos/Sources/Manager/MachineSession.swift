@@ -18,6 +18,7 @@ final class MachineSession {
     private(set) var isPaused = false
     private(set) var status: StatusReport?
     private(set) var cdrom: String?
+    private(set) var floppy: String?
     private(set) var busy: String?
     var isRunning: Bool { process != nil }
 
@@ -79,6 +80,7 @@ final class MachineSession {
         isPaused = false
         status = nil
         cdrom = load == nil ? machine.config.cdrom : nil
+        floppy = machine.config.floppyDrive ? machine.config.fda : nil
         drainTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
@@ -128,6 +130,11 @@ final class MachineSession {
 
     func changeCD(_ iso: String?) async {
         await perform(iso.map { "cdrom \($0)" } ?? "eject")
+        await refreshCD()
+    }
+
+    func changeFloppy(_ image: String?) async {
+        await perform(image.map { "fda \($0)" } ?? "eject fda")
         await refreshCD()
     }
 
@@ -208,6 +215,9 @@ final class MachineSession {
     private func refreshCD() async {
         guard case .success(let reply) = await send("cdrom", timeout: 5) else { return }
         cdrom = reply == "empty" ? nil : reply
+        if case .success(let reply) = await send("fda", timeout: 5) {
+            floppy = reply == "empty" || reply == "no such drive" ? nil : reply
+        }
     }
 
     private func drain() {

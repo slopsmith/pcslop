@@ -25,7 +25,11 @@ struct RunningControls: View {
                 } else {
                     InfoRow("hourglass", "Status", "Waiting for the machine")
                 }
-                InfoRow("opticaldisc", "CD-ROM", session.cdrom.flatMap(fileName) ?? "Empty", last: true)
+                InfoRow("opticaldisc", "CD-ROM", session.cdrom.flatMap(fileName) ?? "Empty", last: !machine.config.floppyDrive)
+                if machine.config.floppyDrive {
+                    InfoRow(
+                        "square.and.arrow.down.on.square", "Floppy", session.floppy.flatMap(fileName) ?? "Empty", last: true)
+                }
             }
             if let details = session.status?.details, !details.isEmpty {
                 DisclosureGroup("Status report") {
