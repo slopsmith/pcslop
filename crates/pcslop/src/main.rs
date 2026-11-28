@@ -23,6 +23,7 @@ use x86::interp::{Exit, step};
 
 struct Args {
     bios: String,
+    cpu: x86::cpuid::Model,
     vgabios: Option<String>,
     board: Option<pc::Chipset>,
     radeon: bool,
@@ -117,6 +118,10 @@ struct Cli {
     /// VGA BIOS for the stdvga display.
     #[arg(long, value_name = "FILE")]
     vgabios: Option<String>,
+    /// CPU the guest sees: p4 (a Pentium 4) or core2 (a Core 2 Duo E6700 with one core,
+    /// SSE3, SSSE3 and PAE, but no long mode)
+    #[arg(long, value_name = "p4|core2", default_value = "p4", value_parser = parse_cpu)]
+    cpu: x86::cpuid::Model,
     /// Chipset: fx (440FX) or bx (440BX with AGP).
     #[arg(long, value_name = "fx|bx", value_parser = parse_board)]
     board: Option<pc::Chipset>,
@@ -239,6 +244,14 @@ fn parse_boot(v: &str) -> Result<Vec<pc::BootDevice>, String> {
         .collect()
 }
 
+fn parse_cpu(v: &str) -> Result<x86::cpuid::Model, String> {
+    match v {
+        "p4" => Ok(x86::cpuid::Model::Pentium4),
+        "core2" => Ok(x86::cpuid::Model::Core2),
+        _ => Err("expected p4 or core2".into()),
+    }
+}
+
 fn parse_board(v: &str) -> Result<pc::Chipset, String> {
     match v {
         "fx" => Ok(pc::Chipset::I440fx),
@@ -270,6 +283,7 @@ fn parse_args() -> Result<Args, String> {
     let ram_mb = cli.ram_mb.or(load.as_ref().map(|s| s.machine.ram_bytes >> 20)).unwrap_or(256);
     Ok(Args {
         bios: cli.bios,
+        cpu: cli.cpu,
         vgabios: cli.vgabios,
         board: cli.board,
         radeon,
@@ -664,6 +678,8 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         }
     }
     let mut cpu = Cpu::new();
+    cpu.model = args.cpu;
+    cpu.reset();
     cpu.start_host_tsc();
     let mut media = savestate::Media { hda: args.hda.as_ref().map(PathBuf::from) };
     if let Some(snap) = args.load.take() {

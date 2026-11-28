@@ -680,7 +680,7 @@ fn rdmsr_reports_the_northwood_bus_and_core_ratio() {
     let mut mc = Machine::new();
     mc.cpu.regs[ECX] = 0x2c;
     mc.run(&[0x0f, 0x32]).unwrap();
-    assert_eq!((mc.cpu.regs[EAX] >> 24, mc.cpu.regs[EAX] >> 16 & 7, mc.cpu.regs[EDX]), (18, 1, 0));
+    assert_eq!((mc.cpu.regs[EAX] >> 24, mc.cpu.regs[EAX] >> 16 & 7, mc.cpu.regs[EDX]), (21, 1, 0), "133 MHz x 21 is the 2.8 GHz TSC");
 }
 
 #[test]
@@ -743,7 +743,65 @@ fn machine_check_msrs_report_no_banks_and_no_error() {
 
 #[test]
 fn cpuid_reports_pat() {
-    assert_ne!(crate::cpuid::cpuid(1, 0)[3] & crate::cpuid::edx::PAT, 0, "Vista maps RAM write-combined only through PAT");
+    assert_ne!(crate::cpuid::cpuid(crate::cpuid::Model::Pentium4, 1, 0)[3] & crate::cpuid::edx::PAT, 0, "Vista maps RAM write-combined only through PAT");
+}
+
+#[test]
+fn core2_reports_sse3_ssse3_and_one_core_without_long_mode() {
+    use crate::cpuid::{Model, cpuid, ecx, edx};
+    let [sig, ebx, c, d] = cpuid(Model::Core2, 1, 0);
+    assert_eq!(sig, 0x6f6);
+    assert_eq!((ebx >> 16) & 0xff, 1, "one logical processor");
+    assert_eq!(c & (ecx::SSE3 | ecx::SSSE3), ecx::SSE3 | ecx::SSSE3);
+    assert_ne!(d & edx::MCE, 0);
+    assert_eq!(cpuid(Model::Core2, 4, 0)[0] >> 26, 0, "one core per package");
+    assert_eq!(cpuid(Model::Core2, 0x8000_0001, 0), [0; 4], "no long mode, XD or SYSCALL");
+}
+
+#[test]
+fn brand_strings_name_real_parts() {
+    use crate::cpuid::{Model, cpuid};
+    let brand = |m| {
+        let words: Vec<u32> = (0x8000_0002..=0x8000_0004).flat_map(|l| cpuid(m, l, 0)).collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        String::from_utf8(bytes).unwrap().trim_end_matches('\0').trim_start().to_string()
+    };
+    assert_eq!(brand(Model::Pentium4), "Intel(R) Pentium(R) 4 CPU 2.80GHz");
+    assert_eq!(brand(Model::Core2), "Intel(R) Core(TM)2 CPU          6700  @ 2.66GHz");
+}
+
+#[test]
+fn cr4_mce_is_accepted_only_by_a_model_that_has_it() {
+    use crate::cpu::EAX;
+    for (model, ok) in [(crate::cpuid::Model::Pentium4, false), (crate::cpuid::Model::Core2, true)] {
+        let mut mc = Machine::new();
+        mc.cpu.model = model;
+        mc.cpu.regs[EAX] = crate::cpu::cr4::MCE;
+        assert_eq!(mc.run(&[0x0f, 0x22, 0xe0]).is_ok(), ok, "{model:?}");
+    }
+}
+
+#[test]
+fn core2_bus_msrs_agree_with_its_clock() {
+    use crate::cpu::{EAX, ECX, EDX};
+    let mut mc = Machine::new();
+    mc.cpu.model = crate::cpuid::Model::Core2;
+    mc.cpu.regs[ECX] = 0x198;
+    mc.run(&[0x0f, 0x32]).unwrap();
+    assert_eq!((mc.cpu.regs[EDX] >> 8) & 0x1f, 10, "maximum bus ratio");
+    assert_eq!((mc.cpu.regs[EAX] >> 8) & 0xff, 10, "current bus ratio");
+    mc.cpu.regs[ECX] = 0xcd;
+    mc.run(&[0x0f, 0x32]).unwrap();
+    assert_eq!(mc.cpu.regs[EAX] & 7, 0, "266 MHz bus");
+    assert_eq!(crate::cpuid::Model::Core2.tsc_hz().round(), 2_666_666_670.0);
+}
+
+#[test]
+fn pentium4_rejects_core2_msrs() {
+    use crate::cpu::ECX;
+    let mut mc = Machine::new();
+    mc.cpu.regs[ECX] = 0x198;
+    assert!(mc.run(&[0x0f, 0x32]).is_err());
 }
 
 #[test]

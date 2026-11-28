@@ -3,6 +3,7 @@ use super::string::StrOp;
 use super::{Ctx, Exception, Res, Source, Trap, alu, gp, ud, vector};
 use crate::bus::Bus;
 use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, SS, cr0, cr4, flags};
+use crate::cpuid::Model;
 use crate::decode::{DecodeError, decode};
 
 /// IA32_DEBUGCTL bits a family 15 CPU has: LBR, BTF, TR, BTS, BTINT, BTS_OFF_OS, BTS_OFF_USR.
@@ -1022,9 +1023,7 @@ impl<B: Bus> Ctx<'_, B> {
                             }
                         }
                         4 => {
-                            let supported = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE
-                                | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
-                            if v & !supported != 0 {
+                            if v & !self.cpu.model.cr4_bits() != 0 {
                                 return gp(0);
                             }
                             let old = self.cpu.cr4;
@@ -1100,7 +1099,7 @@ impl<B: Bus> Ctx<'_, B> {
                 self.set_sp(self.sp().wrapping_add(self.opsz()));
             }
             0xa2 => {
-                let [a, b, c, mut d] = crate::cpuid::cpuid(self.cpu.regs[EAX], self.cpu.regs[ECX]);
+                let [a, b, c, mut d] = crate::cpuid::cpuid(self.cpu.model, self.cpu.regs[EAX], self.cpu.regs[ECX]);
                 if self.cpu.regs[EAX] == 1 && self.bus.apic_present() {
                     d |= crate::cpuid::edx::APIC;
                 }
@@ -1268,6 +1267,10 @@ impl<B: Bus> Ctx<'_, B> {
         Ok(match msr {
             0x10 => self.cpu.read_tsc(),
             0x17 | 0x8b | 0x179 | 0x17a => 0,
+            0x2a if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_EBL_CR_POWERON,
+            0xcd if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_FSB_FREQ,
+            0x198 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS,
+            0x199 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS & 0xffff,
             0x2c => crate::cpuid::EBC_FREQUENCY_ID,
             0x1a0 => crate::cpuid::MISC_ENABLE,
             0x174 => self.cpu.sysenter_cs as u64,
@@ -1284,6 +1287,7 @@ impl<B: Bus> Ctx<'_, B> {
         match msr {
             0x10 => self.cpu.write_tsc(v),
             0x8b | 0x1a0 => {}
+            0x199 if self.cpu.model == Model::Core2 => {}
             0x174 => self.cpu.sysenter_cs = v as u32,
             0x175 => self.cpu.sysenter_esp = v as u32,
             0x176 => self.cpu.sysenter_eip = v as u32,

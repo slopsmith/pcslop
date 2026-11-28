@@ -284,6 +284,10 @@ pub struct Cpu {
     /// to port 0xF0 (IGNNE#).
     pub ferr_pending: bool,
     pub tlb: Tlb,
+    /// The CPU model CPUID and the model-specific registers describe. Not
+    /// saved: it is part of the machine's configuration.
+    #[snap(skip)]
+    pub model: crate::cpuid::Model,
 }
 
 impl Default for Cpu {
@@ -323,6 +327,7 @@ impl Cpu {
             mxcsr: 0,
             ferr_pending: false,
             tlb: Tlb::default(),
+            model: crate::cpuid::Model::default(),
         };
         cpu.reset();
         cpu
@@ -331,7 +336,7 @@ impl Cpu {
     /// Puts the CPU in its power-on state (Intel SDM vol. 3, table 10-1).
     pub fn reset(&mut self) {
         self.regs = [0; 8];
-        self.regs[EDX] = crate::cpuid::SIGNATURE;
+        self.regs[EDX] = self.model.signature();
         self.eip = 0xfff0;
         self.eflags = flags::FIXED1;
         for seg in &mut self.segs {
@@ -363,10 +368,10 @@ impl Cpu {
         self.ferr_pending = false;
     }
 
-    /// Runs the TSC from the host clock at about 2.8 GHz.
+    /// Runs the TSC from the host clock at about the model's clock rate.
     pub fn start_host_tsc(&mut self) {
         let ticks_per_sec = 1e9 * TIMEBASE.denom as f64 / TIMEBASE.numer as f64;
-        self.tsc_mul = (2.8e9 / ticks_per_sec).round().max(1.0) as u64;
+        self.tsc_mul = (self.model.tsc_hz() / ticks_per_sec).round().max(1.0) as u64;
         self.write_tsc(0);
     }
 
