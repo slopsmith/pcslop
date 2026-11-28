@@ -67,7 +67,7 @@ pub fn compile_region(eip: u32, byte: &mut dyn FnMut(u32) -> Option<u8>, block_v
         boundaries: lowered.boundaries,
         insns: lowered.insns,
         chains: e.chains,
-        has_rep: false,
+        unverifiable: false,
         recent: false,
         interp_after: None,
         retry: false,

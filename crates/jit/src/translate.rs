@@ -117,8 +117,9 @@ pub struct Compiled {
     pub insns: usize,
     /// (ARM word index of a patchable `b`, target EIP on the same page).
     pub chains: Vec<(u32, u32)>,
-    /// The block contains a REP string instruction.
-    pub has_rep: bool,
+    /// The block contains a REP string instruction or RDTSC, which PCSLOP_JIT_VERIFY
+    /// cannot replay to the same result.
+    pub unverifiable: bool,
     /// The block uses a translation from the latest batch (PCSLOP_JIT_VERIFY=new).
     pub recent: bool,
     /// The block leaves for the interpreter after this many instructions.
@@ -142,7 +143,7 @@ impl Compiled {
         self.boundaries.extend(tail.boundaries.into_iter().map(|(w, e)| (w + off, e)));
         self.chains.extend(tail.chains.into_iter().map(|(w, e)| (w + off, e)));
         self.x87.extend(tail.x87.into_iter().map(|(w, s)| (w + off, s)));
-        self.has_rep |= tail.has_rep;
+        self.unverifiable |= tail.unverifiable;
         self.x87_loop |= tail.x87_loop;
         self
     }
@@ -3260,7 +3261,7 @@ fn compile_pass(
     let mut boundaries = Vec::new();
     let mut pc = eip;
     let mut insns = 0;
-    let mut has_rep = false;
+    let mut unverifiable = false;
     let mut sti: Option<(usize, u32, usize, usize)> = None;
     let page = lin(eip) & !0xfff;
     let on_page = |pc: u32| lin(pc) & !0xfff == page;
@@ -3312,7 +3313,7 @@ fn compile_pass(
         }
         let x87_before = e.x87;
         e.starts.push((e.a.pos(), e.cold.len()));
-        has_rep |= insn.rep != Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf);
+        unverifiable |= (insn.rep != Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf)) || insn.op == 0x131;
         let start = e.a.pos();
         let end = pc.wrapping_add(insn.len as u32);
         code_end = code_end.max(end);
@@ -3446,6 +3447,6 @@ fn compile_pass(
         code[word] = count.code[0];
     }
     let x87_loop = !e.lp.counts.is_empty();
-    let compiled = Compiled { code, boundaries, insns, chains: e.chains, has_rep, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
+    let compiled = Compiled { code, boundaries, insns, chains: e.chains, unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
     (compiled, e.lp.seen)
 }

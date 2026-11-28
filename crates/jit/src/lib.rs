@@ -1850,9 +1850,8 @@ impl Jit {
         if !self.verify {
             self.insert_lookup(key, block_va);
         }
-        // REP string ops can run for millions of iterations; replaying them on
-        // the verifier's overlay is too slow, so those blocks are trusted.
-        let trusted = compiled.has_rep || (self.verify_recent_only && !compiled.recent) || (self.verify_seg_only && seg.is_none());
+        // REP string ops are too slow to replay and RDTSC never replays the same.
+        let trusted = compiled.unverifiable || (self.verify_recent_only && !compiled.recent) || (self.verify_seg_only && seg.is_none());
         let verified = if trusted { VERIFY_RUNS } else { 0 };
         if self.verify && trusted {
             self.insert_lookup(key, block_va);
