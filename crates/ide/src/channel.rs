@@ -310,6 +310,10 @@ pub struct Channel {
     devctl: u8,
     intrq: bool,
     line: bool,
+    /// Went low since the board last looked; the edge-triggered PIC needs
+    /// to see even a drop that lasted one port access.
+    #[snap(skip)]
+    dropped: bool,
     pub bm: BusMaster,
     pub dma: Option<(usize, DmaReq)>,
     pub enabled: bool,
@@ -323,6 +327,7 @@ impl Channel {
             devctl: 0,
             intrq: false,
             line: false,
+            dropped: false,
             bm: BusMaster::default(),
             dma: None,
             enabled: true,
@@ -373,6 +378,10 @@ impl Channel {
         self.line
     }
 
+    pub fn take_dropped(&mut self) -> bool {
+        std::mem::take(&mut self.dropped)
+    }
+
     pub fn raise_irq(&mut self) {
         self.intrq = true;
         self.update_line();
@@ -382,6 +391,9 @@ impl Channel {
         let level = self.intrq && self.devctl & CTL_NIEN == 0;
         if level && !self.line {
             self.bm.irq_edge();
+        }
+        if self.line && !level {
+            self.dropped = true;
         }
         self.line = level;
     }

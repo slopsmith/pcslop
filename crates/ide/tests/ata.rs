@@ -103,6 +103,19 @@ fn identify_raises_and_status_read_clears_interrupt() {
 }
 
 #[test]
+fn a_command_that_completes_at_once_reports_the_drop_before_its_interrupt() {
+    let mut pc = pc_with_disk(64);
+    pc.lba28(PRI, 0, 1, 1, 0xe7);
+    assert!(pc.ide.irq(0));
+    pc.ide.take_irq_drop(0);
+    pc.inb(PRI_CTL);
+    pc.lba28(PRI, 0, 1, 1, 0xe7);
+    assert!(pc.ide.irq(0));
+    assert!(pc.ide.take_irq_drop(0), "the PIC never saw a new edge");
+    assert!(!pc.ide.take_irq_drop(0));
+}
+
+#[test]
 fn nien_masks_the_line_without_dropping_the_pending_interrupt() {
     let mut pc = pc_with_disk(64);
     pc.outb(PRI_CTL, 0x02);

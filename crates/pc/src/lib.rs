@@ -1184,8 +1184,12 @@ impl Board {
     }
 
     fn sync_ide(&mut self) {
-        self.set_irq(14, self.ide.irq(0));
-        self.set_irq(15, self.ide.irq(1));
+        for (ch, irq) in [(0, 14), (1, 15)] {
+            if self.ide.take_irq_drop(ch) {
+                self.set_irq(irq, false);
+            }
+            self.set_irq(irq, self.ide.irq(ch));
+        }
     }
 
     fn enable_agp(&mut self) {

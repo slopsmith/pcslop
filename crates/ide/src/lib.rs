@@ -161,6 +161,12 @@ impl Ide {
         self.ch[channel].irq()
     }
 
+    /// True once after IRQ14 (channel 0) / IRQ15 (channel 1) went low, even
+    /// when it is high again by now.
+    pub fn take_irq_drop(&mut self, channel: usize) -> bool {
+        self.ch[channel].take_dropped()
+    }
+
     pub fn reset(&mut self) {
         for ch in &mut self.ch {
             ch.hard_reset();
