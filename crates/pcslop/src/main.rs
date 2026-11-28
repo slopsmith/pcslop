@@ -1087,7 +1087,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             let mut it = rest.split_whitespace();
                             let addr = hex_arg(it.next());
                             let len = it.next().and_then(|l| l.parse::<u32>().ok()).unwrap_or(64).min(4096);
-                            let mut other = address_space(&cpu, hex_arg(it.next()));
+                            let mut other = address_space(&cpu, it.next());
                             let space = other.as_mut().unwrap_or(&mut cpu);
                             match addr {
                                 Some(a) => (0..len)
@@ -1101,13 +1101,13 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                     .map(|(i, c)| format!("{:08x}: {}", a + 16 * i as u32, c.join(" ")))
                                     .collect::<Vec<_>>()
                                     .join("\n"),
-                                None => "usage: mem HEXADDR [LEN [CR3]]".into(),
+                                None => "usage: mem HEXADDR [LEN [CR3|phys]]".into(),
                             }
                         }
                         "dump" => {
                             let mut it = rest.split_whitespace();
                             let (addr, len, path) = (hex_arg(it.next()), hex_arg(it.next()), it.next());
-                            let mut other = address_space(&cpu, hex_arg(it.next()));
+                            let mut other = address_space(&cpu, it.next());
                             let space = other.as_mut().unwrap_or(&mut cpu);
                             match (addr, len, path) {
                                 (Some(a), Some(l), Some(path)) => {
@@ -1122,14 +1122,14 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                         Err(e) => format!("dump: {e}"),
                                     }
                                 }
-                                _ => "usage: dump HEXADDR HEXLEN PATH [CR3]".into(),
+                                _ => "usage: dump HEXADDR HEXLEN PATH [CR3|phys]".into(),
                             }
                         }
                         "poke" => {
                             let mut it = rest.split_whitespace();
                             let addr = hex_arg(it.next());
                             let bytes = it.next().and_then(|h| (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Option<Vec<_>>>());
-                            let mut other = address_space(&cpu, hex_arg(it.next()));
+                            let mut other = address_space(&cpu, it.next());
                             let space = other.as_mut().unwrap_or(&mut cpu);
                             match (addr, bytes) {
                                 (Some(a), Some(b)) => {
@@ -1145,7 +1145,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                         .count();
                                     format!("wrote {written} bytes")
                                 }
-                                _ => "usage: poke HEXADDR HEXBYTES [CR3]".into(),
+                                _ => "usage: poke HEXADDR HEXBYTES [CR3|phys]".into(),
                             }
                         }
                         _ => format!("unknown query {cmd:?}"),
@@ -1332,9 +1332,12 @@ fn hex_arg(arg: Option<&str>) -> Option<u32> {
 }
 
 /// A copy of `cpu` that walks the page tables at `cr3`, if one is given.
-fn address_space(cpu: &Cpu, cr3: Option<u32>) -> Option<Cpu> {
+fn address_space(cpu: &Cpu, arg: Option<&str>) -> Option<Cpu> {
     let mut c = cpu.clone();
-    c.cr3 = cr3?;
+    match arg? {
+        "phys" => c.cr0 &= !x86::cpu::cr0::PG,
+        cr3 => c.cr3 = hex_arg(Some(cr3))?,
+    }
     c.tlb.flush();
     Some(c)
 }
