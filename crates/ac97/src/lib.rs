@@ -6,13 +6,12 @@
 //! section 5.17. The bus masters move data when [`Ac97::run`] is called,
 //! all three at their sample rate in host time: PCM out into the host
 //! output, which it keeps a fixed latency ahead of the speaker, and the two
-//! inputs filled with silence. A [`Worker`] calls it on its own thread.
+//! inputs filled with silence. A [`sound::Worker`] calls it on its own thread.
 
 pub mod codec;
-mod worker;
 
 pub use codec::Codec;
-pub use worker::{Shared, Worker};
+pub use sound::{AudioOut, DmaMemory, NullOut};
 
 pub const PCI_VENDOR: u16 = 0x8086;
 pub const PCI_DEVICE: u16 = 0x2415;
@@ -24,43 +23,6 @@ pub const PCI_CLASS_CODE: u32 = 0x04_01_00;
 pub const NAM_LEN: u16 = 256;
 /// Size of the bus master (NABM) I/O BAR, BAR 1.
 pub const NABM_LEN: u16 = 64;
-
-/// Guest physical memory as seen by the bus masters.
-pub trait DmaMemory {
-    fn read_phys(&mut self, addr: u32, buf: &mut [u8]);
-    fn write_phys(&mut self, addr: u32, buf: &[u8]);
-}
-
-/// Where PCM out goes: a queue that a player drains in real time.
-pub trait AudioOut: Send {
-    /// Stereo frames queued ahead of the speaker.
-    fn queued(&self) -> usize;
-    /// How many frames at `rate` Hz to keep queued. The controller fills
-    /// the queue this far from guest memory whenever it runs low, and slows
-    /// down or speeds up slightly to hold it there.
-    fn latency(&self, rate: u32) -> usize;
-    fn push(&mut self, rate: u32, frames: &[[i16; 2]]);
-
-    /// The output's state, for debugging.
-    fn describe(&self) -> String {
-        String::new()
-    }
-}
-
-/// Plays PCM out to nowhere, as if it always had its latency queued.
-pub struct NullOut;
-
-impl AudioOut for NullOut {
-    fn queued(&self) -> usize {
-        480
-    }
-
-    fn latency(&self, _rate: u32) -> usize {
-        480
-    }
-
-    fn push(&mut self, _rate: u32, _frames: &[[i16; 2]]) {}
-}
 
 /// Status register bits.
 pub mod sr {
@@ -115,11 +77,6 @@ const SR_WCLEAR: u16 = sr::FIFOE | sr::BCIS | sr::LVBCI;
 const CR_KEPT_ON_RESET: u8 = cr::IOCE | cr::FEIE | cr::LVBIE;
 const BDL_ENTRIES: u8 = 32;
 const CHUNK: usize = 4096;
-/// How hard PCM out leans against the host queue drifting from its latency,
-/// and the most it may run fast or slow. This only moves the guest's play
-/// position; the samples still play at their own rate.
-const DRIFT_GAIN: f64 = 0.01;
-const MAX_DRIFT: f64 = 0.005;
 
 #[derive(Default, snapshot::Snap)]
 struct Channel {
@@ -238,12 +195,8 @@ pub struct Ac97 {
     carry: Vec<u8>,
     /// Host time each input channel has been filled up to.
     input_ns: [Option<u64>; 2],
-    /// Host time PCM out has been paced up to, and the fraction of a frame
-    /// that was due but not yet fetched.
     #[snap(skip)]
-    out_ns: Option<u64>,
-    #[snap(skip)]
-    out_frac: f64,
+    pacer: sound::Pacer,
 }
 
 impl Ac97 {
@@ -257,8 +210,7 @@ impl Ac97 {
             out,
             carry: Vec::new(),
             input_ns: [None; 2],
-            out_ns: None,
-            out_frac: 0.0,
+            pacer: sound::Pacer::default(),
         }
     }
 
@@ -279,7 +231,7 @@ impl Ac97 {
     /// Restarts PCM out pacing at the next [`Ac97::run`], as after a
     /// restore whose host clock has nothing to do with the last run's.
     pub fn resync(&mut self) {
-        self.out_ns = None;
+        self.pacer.restart();
         self.input_ns = [None; 2];
     }
 
@@ -373,7 +325,7 @@ impl Ac97 {
             _ => {}
         }
         if !self.ch[1].running() {
-            self.out_ns = None;
+            self.pacer.restart();
         }
     }
 
@@ -403,40 +355,13 @@ impl Ac97 {
         }
     }
 
-    /// How many PCM out frames are due at `now_ns`: host time at the sample
-    /// rate, nudged to hold the output queue at its latency. A queue that ran
-    /// low, as at the start or after the guest fell behind, is topped up at
-    /// once; a full one (twice the latency) holds playback.
-    fn output_due(&mut self, now_ns: u64, rate: u32) -> usize {
-        let target = self.out.latency(rate).max(1);
-        let queued = self.out.queued();
-        let n = match self.out_ns.replace(now_ns) {
-            None => {
-                self.out_frac = 0.0;
-                0
-            }
-            Some(last) => {
-                let error = (target as f64 - queued as f64) / target as f64;
-                let speed = 1.0 + (error * DRIFT_GAIN).clamp(-MAX_DRIFT, MAX_DRIFT);
-                let due = self.out_frac + now_ns.saturating_sub(last) as f64 * rate as f64 / 1e9 * speed;
-                self.out_frac = due.fract();
-                due as usize
-            }
-        };
-        if queued + n < target * 3 / 4 {
-            target - queued
-        } else {
-            n.min((2 * target).saturating_sub(queued))
-        }
-    }
-
     fn run_output(&mut self, now_ns: u64, mem: &mut dyn DmaMemory) {
         let rate = self.codec.dac_rate();
         if !self.ch[1].running() || rate == 0 {
-            self.out_ns = None;
+            self.pacer.restart();
             return;
         }
-        let due = self.output_due(now_ns, rate) as u32;
+        let due = self.pacer.due(now_ns, rate, &*self.out) as u32;
         if due == 0 {
             return;
         }
@@ -464,8 +389,18 @@ impl Ac97 {
             }
         });
         if !self.ch[1].running() {
-            self.out_ns = None;
+            self.pacer.restart();
         }
+    }
+}
+
+impl sound::Card for Ac97 {
+    fn run(&mut self, now_ns: u64, mem: &mut dyn DmaMemory) {
+        Ac97::run(self, now_ns, mem)
+    }
+
+    fn irq(&self) -> bool {
+        Ac97::irq(self)
     }
 }
 

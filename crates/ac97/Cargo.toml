@@ -8,3 +8,4 @@ publish.workspace = true
 
 [dependencies]
 snapshot = { path = "../snapshot" }
+sound = { path = "../sound" }

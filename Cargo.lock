@@ -11,6 +11,7 @@ name = "ac97"
 version = "0.1.0"
 dependencies = [
  "snapshot",
+ "sound",
 ]
 
 [[package]]
@@ -1040,6 +1041,7 @@ dependencies = [
  "net",
  "radeon",
  "snapshot",
+ "sound",
  "usb",
  "vga",
  "x86",
@@ -1346,6 +1348,10 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "sound"
+version = "0.1.0"
 
 [[package]]
 name = "strsim"

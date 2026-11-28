@@ -46,7 +46,7 @@ impl ThreadDma {
     }
 }
 
-impl ac97::DmaMemory for ThreadDma {
+impl sound::DmaMemory for ThreadDma {
     fn read_phys(&mut self, addr: u32, buf: &mut [u8]) {
         match self.range(addr, buf.len()) {
             Some(at) => unsafe { std::ptr::copy_nonoverlapping(self.ram.add(at), buf.as_mut_ptr(), buf.len()) },
@@ -66,13 +66,13 @@ impl ac97::DmaMemory for ThreadDma {
 }
 
 pub(crate) struct Audio {
-    pub(crate) shared: Arc<ac97::Shared>,
-    thread: Option<(ac97::Worker, Arc<Mutex<Vec<u32>>>)>,
+    pub(crate) shared: Arc<sound::Shared<ac97::Ac97>>,
+    thread: Option<(sound::Worker<ac97::Ac97>, Arc<Mutex<Vec<u32>>>)>,
 }
 
 impl Audio {
     pub(crate) fn new(dev: ac97::Ac97) -> Audio {
-        Audio { shared: ac97::Shared::new(dev), thread: None }
+        Audio { shared: sound::Shared::new(dev), thread: None }
     }
 
     pub(crate) fn threaded(&self) -> bool {
@@ -84,7 +84,7 @@ impl Audio {
     pub(crate) fn start_thread(&mut self, ram: (*mut u8, usize), clock: Arc<SharedClock>, wake: Box<dyn Fn() + Send>) {
         let written = Arc::new(Mutex::new(Vec::new()));
         let mem = ThreadDma { ram: ram.0, len: ram.1, written: written.clone() };
-        let worker = ac97::Worker::spawn(self.shared.clone(), Box::new(mem), Box::new(move || clock.now_ns()), wake);
+        let worker = sound::Worker::spawn(self.shared.clone(), Box::new(mem), Box::new(move || clock.now_ns()), wake);
         self.thread = Some((worker, written));
     }
 

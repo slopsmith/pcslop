@@ -1,0 +1,7 @@
+[package]
+name = "sound"
+description = "What the emulated sound cards share: guest memory, the host output, pacing and the worker thread"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
