@@ -597,6 +597,12 @@ fn seg_limits(cpu: &Cpu, seg: usize) -> (u64, u64) {
     (if code && !rw { 0 } else { lim }, if code || !rw { 0 } else { lim })
 }
 
+/// The `layout::CTX_TABLE` entry for contexts with CS base `base`; translated
+/// far transfers compute the same.
+fn ctx_slot(base: u32) -> usize {
+    ((base >> 4 ^ base >> 16) as usize) & (layout::CTX_ENTRIES - 1)
+}
+
 /// First epoch of segmented contexts; flat code's stay below it.
 const SEG_EPOCH0: u32 = 1 << 29;
 
@@ -619,6 +625,7 @@ impl Jit {
         shadow::build_ttbr1(rt.as_mut_slice());
         rt.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         rt.as_mut_slice()[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
+        rt.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
         unsafe { vm.map(rt.as_ptr(), layout::RUNTIME_IPA, layout::RUNTIME_SIZE, mem::RWX)? };
 
         let vcpu = Vcpu::new(&vm)?;
@@ -1154,6 +1161,10 @@ impl Jit {
         s.seg_base = [ES, CS, SS, DS].map(|i| cpu.segs[i].base);
         s.seg_rlim = limits.map(|l| l.0);
         s.seg_wlim = limits.map(|l| l.1);
+        s.seg_loaded = 0;
+        let ldt = cpu.ldtr.present() && cpu.ldtr.attr & 0x1f == 2;
+        (s.ldt_base, s.ldt_limit) = if ldt { (cpu.ldtr.base, cpu.ldtr.limit) } else { (0, 0) };
+        s.ekey_mode = seg.map_or(0, |g| epoch_key(&g, cpu.cpl() == 3) & !0xffff_ffff);
         {
             use x86::cpu::{cr0, cr4};
             let mut f = 0;
@@ -1245,16 +1256,25 @@ impl Jit {
         (s.vepoch, s.gepoch) = (v, g);
     }
 
+    /// The epoch of segmented context `c`, which also goes into
+    /// `layout::CTX_TABLE` for far transfers in the VM.
     fn seg_epoch(&mut self, c: u64) -> u32 {
-        if let Some(&e) = self.seg_epochs.get(&c) {
-            return e;
-        }
-        if self.seg_epoch_next >= 1 << 30 {
-            self.recycle_epochs();
-        }
-        let e = self.seg_epoch_next;
-        self.seg_epoch_next += 1;
-        self.seg_epochs.insert(c, e);
+        let e = match self.seg_epochs.get(&c) {
+            Some(&e) => e,
+            None => {
+                if self.seg_epoch_next >= 1 << 30 {
+                    self.recycle_epochs();
+                }
+                let e = self.seg_epoch_next;
+                self.seg_epoch_next += 1;
+                self.seg_epochs.insert(c, e);
+                e
+            }
+        };
+        let at = layout::CTX_TABLE + ctx_slot(c as u32) * 16;
+        let m = self.mem.as_mut_slice();
+        m[at..at + 8].copy_from_slice(&c.to_le_bytes());
+        m[at + 8..at + 12].copy_from_slice(&e.to_le_bytes());
         e
     }
 
@@ -1264,6 +1284,7 @@ impl Jit {
         let m = self.mem.as_mut_slice();
         m[layout::VLOOKUP..layout::VLOOKUP + layout::VLOOKUP_ENTRIES * 16].fill(0xff);
         m[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
+        m[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
         self.seg_epochs.clear();
         self.seg_epoch_next = SEG_EPOCH0;
     }
@@ -1271,6 +1292,9 @@ impl Jit {
     /// Gives every segmented context a new epoch after a bump, since their
     /// code may sit on any page.
     fn forget_seg_epochs(&mut self) {
+        if !self.seg_epochs.is_empty() {
+            self.mem.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
+        }
         self.seg_epochs.clear();
         if let Some(c) = self.epoch_ctx {
             let e = self.seg_epoch(c);
@@ -1364,6 +1388,9 @@ impl Jit {
             cpu.ldtr = x86::cpu::Segment { selector: sel, ..Default::default() };
         }
         self.root = user as usize;
+        if let Some(g) = self.seg {
+            return self.sync_segs(cpu, g);
+        }
         if cs != cpu.segs[CS].selector as u32 {
             let flat = attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G;
             let dpl = if user != 0 { 3 << 5 } else { 0 };
@@ -1371,20 +1398,6 @@ impl Jit {
             let (cs_sel, ss_sel) = if user != 0 { ((base + 16) | 3, (base + 24) | 3) } else { (base, base + 8) };
             cpu.segs[CS] = Segment { selector: cs_sel, attr: flat | attr::CODE | dpl, base: 0, limit: 0xffff_ffff };
             cpu.segs[SS] = Segment { selector: ss_sel, attr: flat | dpl, base: 0, limit: 0xffff_ffff };
-        }
-        if self.seg.is_some_and(|g| g.kind != translate::SegKind::Pm) {
-            let sels = {
-                let s = self.state();
-                [(ES, s.es_sel), (SS, s.ss_sel), (DS, s.ds_sel)]
-            };
-            for (seg, sel) in sels {
-                let sel = sel as u16;
-                if sel != cpu.segs[seg].selector {
-                    let s = &mut cpu.segs[seg];
-                    s.selector = sel;
-                    s.base = (sel as u32) << 4;
-                }
-            }
         }
         // XP and Linux rewrite these descriptors per thread; when the GDT entry
         // changed again since the load, keep what the load cached.
@@ -1396,6 +1409,52 @@ impl Jit {
                 }
                 cpu.segs[seg].base = base;
             }
+        }
+    }
+
+    /// Takes in the segment registers segmented code loaded in the VM, and the
+    /// context a far transfer there switched to.
+    fn sync_segs(&mut self, cpu: &mut Cpu, g: translate::Seg) {
+        use x86::cpu::{Segment, attr};
+        let loaded = std::mem::take(&mut self.state().seg_loaded);
+        if loaded == 0 {
+            return;
+        }
+        let (sels, descs) = {
+            let s = self.state();
+            ([s.es_sel, s.cs_sel, s.ss_sel, s.ds_sel, s.fs_sel, s.gs_sel], s.seg_desc)
+        };
+        for seg in (0..6).filter(|&i| loaded & 1 << i != 0) {
+            let sel = sels[seg] as u16;
+            let s = &mut cpu.segs[seg];
+            match g.kind {
+                translate::SegKind::Pm => {
+                    let d = descs[seg];
+                    *s = if d == 0 {
+                        Segment { selector: sel, ..Default::default() }
+                    } else {
+                        let base = (d >> 16) as u32 & 0xff_ffff | ((d >> 56) as u32) << 24;
+                        let raw = d as u32 & 0xffff | ((d >> 48) as u32 & 0xf) << 16;
+                        let limit = if d >> 55 & 1 != 0 { raw << 12 | 0xfff } else { raw };
+                        Segment { selector: sel, attr: (d >> 40) as u16 & 0xf0ff, base, limit }
+                    };
+                }
+                translate::SegKind::V86 => {
+                    *s = Segment::real(sel);
+                    s.attr |= 3 << 5 | if seg == CS { attr::CODE } else { 0 };
+                }
+                translate::SegKind::Real => {
+                    s.selector = sel;
+                    s.base = (sel as u32) << 4;
+                }
+            }
+        }
+        if loaded & 1 << CS != 0
+            && let Ctx::Seg(n) = ctx(cpu)
+        {
+            self.seg = Some(n);
+            self.key_ctx = seg_key(&n);
+            self.epoch_ctx = Some(epoch_key(&n, cpu.cpl() == 3));
         }
     }
 

@@ -225,6 +225,15 @@ pub struct State {
     /// must stay below for reads and for writes; 0 when such accesses always fault.
     pub seg_rlim: [u64; 6],
     pub seg_wlim: [u64; 6],
+    /// The descriptor each segment register was loaded from in the VM, 0 for null.
+    pub seg_desc: [u64; 6],
+    /// Bit n: translated code loaded segment register n since the host last looked.
+    pub seg_loaded: u32,
+    pub ldt_base: u32,
+    /// LDT limit, or 0 with no usable LDT, so every LDT selector goes to the interpreter.
+    pub ldt_limit: u32,
+    /// The current segmented context's epoch key without its CS base.
+    pub ekey_mode: u64,
 }
 
 pub const REGS: usize = offset_of!(State, regs);
@@ -313,6 +322,11 @@ pub const KEY_CTX: usize = offset_of!(State, key_ctx);
 pub const SEG_BASE: usize = offset_of!(State, seg_base);
 pub const SEG_RLIM: usize = offset_of!(State, seg_rlim);
 pub const SEG_WLIM: usize = offset_of!(State, seg_wlim);
+pub const SEG_DESC: usize = offset_of!(State, seg_desc);
+pub const SEG_LOADED: usize = offset_of!(State, seg_loaded);
+pub const LDT_BASE: usize = offset_of!(State, ldt_base);
+pub const LDT_LIMIT: usize = offset_of!(State, ldt_limit);
+pub const EKEY_MODE: usize = offset_of!(State, ekey_mode);
 pub const FSE: usize = offset_of!(State, fse);
 pub const FCW: usize = offset_of!(State, fcw);
 pub const FSW: usize = offset_of!(State, fsw);

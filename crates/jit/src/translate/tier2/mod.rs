@@ -31,6 +31,7 @@ pub fn compile_region(eip: u32, byte: &mut dyn FnMut(u32) -> Option<u8>, block_v
         dispatch_va: rt_va + rt.dispatch as u64,
         exit_va: rt_va + rt.exit as u64,
         unstale_va: rt_va + rt.unstale as u64,
+        desc_read_va: rt_va + rt.desc_read as u64,
         page: Some(eip & !0xfff),
         chains: Vec::new(),
         user,

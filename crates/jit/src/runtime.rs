@@ -32,6 +32,10 @@ pub struct Entries {
     /// Called with BL: rebuilds the 80-bit form of every x87 register held
     /// only as a double, as MMX code needs. Uses x10..x15.
     pub unstale: usize,
+    /// Called with BL: x15 = the 8 bytes at linear address x9, or 0 when the
+    /// current shadow tree cannot map them, as at CPL 3 for a supervisor page.
+    /// Uses x16.
+    pub desc_read: usize,
 }
 
 fn ctl_maintenance(a: &mut Asm) {
@@ -544,6 +548,7 @@ pub fn build() -> (Vec<u32>, Entries) {
     a.br(r(5));
     a.bind(translate);
     let (probe, translated, nonglobal, tagged) = (a.label(), a.label(), a.label(), a.label());
+    let (desc_load, desc_fail) = (a.label(), a.label());
     let lin = r(8);
     a.ldr(Width::W, lin, STATE, state::CS_BASE as i32);
     a.add(Size::W, lin, r(0), lin);
@@ -610,7 +615,7 @@ pub fn build() -> (Vec<u32>, Entries) {
         a.bind(label);
         save_scratch(&mut a);
         if why == reason::FAULT {
-            let (slow, report, fill) = (a.label(), a.label(), a.label());
+            let (slow, fill) = (a.label(), a.label());
             tpr_access(&mut a, fill);
             a.bind(fill);
             try_fill(&mut a, slow);
@@ -618,14 +623,17 @@ pub fn build() -> (Vec<u32>, Entries) {
             a.eret();
             a.bind(slow);
             a.mrs(r(2), sysreg::ELR_EL1);
-            a.adr(r(3), probe);
-            a.cmp(Size::X, r(2), r(3));
-            a.b_cond(Cond::Ne, report);
-            a.adr(r(2), miss);
-            a.msr(sysreg::ELR_EL1, r(2));
-            restore_scratch(&mut a);
-            a.eret();
-            a.bind(report);
+            for (at, to) in [(probe, miss), (desc_load, desc_fail)] {
+                let other = a.label();
+                a.adr(r(3), at);
+                a.cmp(Size::X, r(2), r(3));
+                a.b_cond(Cond::Ne, other);
+                a.adr(r(2), to);
+                a.msr(sysreg::ELR_EL1, r(2));
+                restore_scratch(&mut a);
+                a.eret();
+                a.bind(other);
+            }
         }
         a.mrs(r(0), sysreg::ESR_EL1);
         a.mrs(r(1), sysreg::FAR_EL1);
@@ -657,8 +665,19 @@ pub fn build() -> (Vec<u32>, Entries) {
     let unstale_pos = a.pos();
     unstale(&mut a);
 
+    // The fill on a fault in the load uses x30; x16 survives it.
+    let desc_read_pos = a.pos();
+    a.mov(Size::X, r(16), r(30));
+    a.bind(desc_load);
+    a.ldr(Width::X, r(15), r(9), 0);
+    a.ret_to(r(16));
+    a.bind(desc_fail);
+    a.movz(Size::X, r(15), 0, 0);
+    a.ret_to(r(16));
+
     let code = a.finish();
-    (code, Entries { resume: resume_pos * 4, dispatch: dispatch_pos * 4, exit: exit_pos * 4, unstale: unstale_pos * 4 })
+    let entries = Entries { resume: resume_pos * 4, dispatch: dispatch_pos * 4, exit: exit_pos * 4, unstale: unstale_pos * 4, desc_read: desc_read_pos * 4 };
+    (code, entries)
 }
 
 /// Only zeros and normal doubles are ever stale, so the 80-bit form is exact.

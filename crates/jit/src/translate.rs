@@ -154,6 +154,7 @@ struct Emit {
     dispatch_va: u64,
     exit_va: u64,
     unstale_va: u64,
+    desc_read_va: u64,
     /// Linear page of the block start; jumps within it may be chained.
     page: Option<u32>,
     chains: Vec<(u32, u32)>,
@@ -3046,6 +3047,7 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool 
         dispatch_va: 0x1000,
         exit_va: 0x2000,
         unstale_va: 0x3000,
+        desc_read_va: 0x4000,
         page: None,
         chains: Vec::new(),
         user,
@@ -3221,6 +3223,7 @@ fn compile_pass(
         dispatch_va: rt_va + rt.dispatch as u64,
         exit_va: rt_va + rt.exit as u64,
         unstale_va: rt_va + rt.unstale as u64,
+        desc_read_va: rt_va + rt.desc_read as u64,
         page: chain.then_some(lin(eip) & !0xfff),
         chains: Vec::new(),
         user,

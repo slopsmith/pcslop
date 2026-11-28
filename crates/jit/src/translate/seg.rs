@@ -1,15 +1,20 @@
 //! The instructions whose segmented form differs from the flat one: the stack
 //! with SP or ESP, near branches that wrap IP at 64 KiB, segment register
-//! loads in real and V86 mode, the interrupt flag under IOPL, and 16-bit
-//! multiply and divide. Far transfers, interrupts and protected-mode segment
-//! loads go to the interpreter, since they change what code is translated for.
+//! loads, far transfers within a privilege level, the interrupt flag under
+//! IOPL, and 16-bit multiply and divide. Protected-mode loads read their
+//! descriptor in the VM where the current shadow tree maps it; anything
+//! unusual (gates, privilege changes, faults, a CPL 3 reader of a supervisor
+//! page) goes to the interpreter.
 
-use a64::{Cond, Logic, Reg, Shift, Size, Width, ZR, r};
+use a64::{Cond, Label, Logic, Reg, Shift, Size, Width, ZR, r};
 use x86::decode::{Insn, Rep};
 
-use super::{Emit, Ow, SS, SegKind, Step, T_A, T_ADDR, T_B, T_C, T_D, T_RES, rel_target};
+use super::{CHAIN_TMP, Emit, Ow, SS, SegKind, Step, T_A, T_ADDR, T_B, T_C, T_D, T_E, T_RES, rel_target};
+use crate::layout;
 use crate::runtime::{AF_AUX, PF_RESULT, STATE, guest_reg};
 use crate::state;
+
+const CS: usize = 1;
 
 const SEL: [usize; 6] = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_SEL, state::FS_SEL, state::GS_SEL];
 
@@ -56,7 +61,6 @@ impl Emit {
         let next = eip.wrapping_add(insn.len as u32);
         let (w, ow) = if insn.op32 { (Width::W, Ow::D) } else { (Width::H, Ow::H) };
         let code16 = seg.code16;
-        let real = seg.kind != SegKind::Pm;
         let rel8 = insn.imm as u8 as i8 as i32 as u32;
         // Near branches keep their operand size's IP width only.
         let target = |rel: u32| rel_target(code16, insn, next, rel);
@@ -89,7 +93,7 @@ impl Emit {
                 self.push_n(T_A, Width::H);
                 Step::Next
             }
-            0x07 | 0x17 | 0x1f | 0x1a1 | 0x1a9 if real && !insn.op32 => {
+            0x07 | 0x17 | 0x1f | 0x1a1 | 0x1a9 if !insn.op32 => {
                 let s = match op {
                     0x07 => 0,
                     0x17 => 2,
@@ -97,20 +101,29 @@ impl Emit {
                     0x1a1 => 4,
                     _ => 5,
                 };
-                self.pop_n(T_A, Width::H);
-                self.real_seg_load(s, T_A);
+                let (slow, done) = (self.a.label(), self.a.label());
+                self.stack_at(0);
+                self.load(Width::H, T_A);
+                self.seg_load(s, slow);
+                self.a.add_imm(Size::W, T_B, guest_reg(4), 2);
+                self.set_sp(T_B);
+                self.cold_exit(slow, eip);
+                self.a.bind(done);
                 if s == SS { Step::Sti } else { Step::Next }
             }
-            0x8e if real && insn.reg() < 6 && insn.reg() != 1 => {
+            0x8e if insn.reg() < 6 && insn.reg() != 1 => {
                 let s = insn.reg();
                 let v = self.rm_w(insn, Ow::H, false)?;
                 if v != T_A {
                     self.a.uxth(T_A, v);
                 }
-                self.real_seg_load(s, T_A);
+                let (slow, done) = (self.a.label(), self.a.label());
+                self.seg_load(s, slow);
+                self.cold_exit(slow, eip);
+                self.a.bind(done);
                 if s == SS { Step::Sti } else { Step::Next }
             }
-            0xc4 | 0xc5 | 0x1b2 | 0x1b4 | 0x1b5 if real && insn.mem.is_some() => {
+            0xc4 | 0xc5 | 0x1b2 | 0x1b4 | 0x1b5 if insn.mem.is_some() => {
                 let s = match op {
                     0xc4 => 0,
                     0xc5 => 3,
@@ -125,9 +138,14 @@ impl Emit {
                 if !insn.addr32 {
                     self.a.uxth(T_ADDR, T_ADDR);
                 }
-                self.load(Width::H, T_B);
-                self.real_seg_load(s, T_B);
-                self.write_gpr(ow, insn.reg(), T_A);
+                self.load(Width::H, T_C);
+                self.a.mov(Size::W, T_RES, T_A);
+                self.a.mov(Size::W, T_A, T_C);
+                let (slow, done) = (self.a.label(), self.a.label());
+                self.seg_load(s, slow);
+                self.cold_exit(slow, eip);
+                self.a.bind(done);
+                self.write_gpr(ow, insn.reg(), T_RES);
                 if s == SS { Step::Sti } else { Step::Next }
             }
             0x70..=0x7f | 0x180..=0x18f => {
@@ -230,21 +248,16 @@ impl Emit {
                 self.write_gpr(ow, 5, T_A);
                 Step::Next
             }
-            0xcb if !insn.op32 && code16 => {
-                let slow = self.a.label();
-                self.stack_at(0);
-                self.load(Width::H, T_A);
-                self.stack_at(2);
-                self.load(Width::H, T_B);
-                self.a.ldr(Width::W, T_C, STATE, state::CS_SEL as i32);
-                self.a.eor(Size::W, T_C, T_C, T_B);
-                self.a.cbnz(Size::W, T_C, slow);
-                self.a.add_imm(Size::W, T_B, guest_reg(4), 4);
-                self.set_sp(T_B);
-                self.goto_indirect(T_A);
-                self.a.bind(slow);
-                self.exit_interp(eip);
+            0x9a | 0xea | 0xca | 0xcb | 0xff if code16 && !insn.op32 && (op != 0xff || (matches!(insn.reg(), 3 | 5) && insn.mem.is_some())) => {
+                self.far(insn, eip, next);
                 Step::End
+            }
+            0xc8 if insn.imm2 & 0x1f == 0 && insn.op32 != seg.stack16 => {
+                self.push_n(guest_reg(5), w);
+                self.add_const(T_B, T_ADDR, (insn.imm & 0xffff).wrapping_neg());
+                self.set_sp(T_B);
+                self.write_gpr(ow, 5, T_ADDR);
+                Step::Next
             }
             0x9c => {
                 if seg.kind == SegKind::V86 {
@@ -307,6 +320,41 @@ impl Emit {
                 self.div_narrow(insn, eip, bits)?;
                 Step::Next
             }
+            0xa4..=0xa7 | 0xaa..=0xaf => {
+                self.seg_string(insn);
+                Step::Next
+            }
+            0xd0 | 0xd1 if matches!(insn.reg(), 2 | 3) => {
+                let bits = match (op, insn.op32) {
+                    (0xd0, _) => 8,
+                    (_, false) => 16,
+                    _ => 32,
+                };
+                self.rotate_carry1(insn, bits)?;
+                Step::Next
+            }
+            0x69 | 0x6b | 0x1af if !insn.op32 => {
+                let b = self.rm_w(insn, Ow::H, false)?;
+                self.a.sxth(Size::W, T_D, b);
+                if op == 0x1af {
+                    self.a.sxth(Size::W, T_C, guest_reg(insn.reg()));
+                } else {
+                    let imm = if op == 0x6b { rel8 } else { insn.imm as u16 as i16 as i32 as u32 };
+                    self.a.mov_imm(Size::W, T_C, imm as u64);
+                }
+                self.imul16(insn.reg());
+                Step::Next
+            }
+            0x8f if insn.reg() == 0 && !insn.op32 && !insn.addr32 => {
+                let m = insn.mem.unwrap();
+                self.stack_at(0);
+                self.load(Width::H, T_A);
+                self.ea(insn, &m);
+                self.store(Width::H, T_A);
+                self.a.add_imm(Size::W, T_B, guest_reg(4), 2);
+                self.set_sp(T_B);
+                Step::Next
+            }
             0xf7 if matches!(insn.reg(), 6 | 7) => {
                 if !self.div32(insn, eip, insn.reg() == 7) {
                     return Some(Step::Unsupported);
@@ -317,11 +365,272 @@ impl Emit {
         })
     }
 
-    /// Loads segment register `s` with the selector in `v` as real and V86 mode do.
-    fn real_seg_load(&mut self, s: usize, v: Reg) {
-        self.a.str(Width::W, v, STATE, SEL[s] as i32);
-        self.a.lsl_imm(Size::W, T_C, v, 4);
-        self.a.str(Width::W, T_C, STATE, state::seg_base(s) as i32);
+    /// Loads segment register `s` with the selector in T_A, or branches to
+    /// `slow` before changing anything. Uses T_A..T_E, T_RES excepted, and x3..x5.
+    fn seg_load(&mut self, s: usize, slow: Label) {
+        if self.seg.unwrap().kind != SegKind::Pm {
+            self.a.str(Width::W, T_A, STATE, SEL[s] as i32);
+            self.a.lsl_imm(Size::W, T_C, T_A, 4);
+            self.a.str(Width::W, T_C, STATE, state::seg_base(s) as i32);
+            return self.mark_loaded(s);
+        }
+        let cpl = if self.user { 3 } else { 0 };
+        let (null, store) = (self.a.label(), self.a.label());
+        let (lim, rlim, wlim) = (T_D, r(4), r(5));
+        self.andw(T_B, T_A, 0xfffc);
+        self.a.cbz(Size::W, T_B, if s == SS { slow } else { null });
+        self.fetch_desc(T_A, slow);
+        self.a.ubfx(Size::X, T_B, T_E, 40, 8);
+        if s == SS {
+            // A present, accessed, writable expand-up data segment at DPL = RPL = CPL, as wide as the stack translated for.
+            self.eorw(T_C, T_B, 0x93 | cpl << 5);
+            self.a.cbnz(Size::W, T_C, slow);
+            self.andw(T_C, T_A, 3);
+            self.eorw(T_C, T_C, cpl);
+            self.a.cbnz(Size::W, T_C, slow);
+            if self.stack16() {
+                self.a.tbnz(T_E, 54, slow);
+            } else {
+                self.a.tbz(T_E, 54, slow);
+            }
+        } else {
+            let privileged = self.a.label();
+            self.andw(T_C, T_B, 0x91);
+            self.eorw(T_C, T_C, 0x91);
+            self.a.cbnz(Size::W, T_C, slow);
+            let data = self.a.label();
+            self.a.tbz(T_B, 3, data);
+            self.a.tbz(T_B, 1, slow);
+            self.a.tbnz(T_B, 2, privileged);
+            self.a.bind(data);
+            self.a.ubfx(Size::W, T_C, T_B, 5, 2);
+            if cpl == 3 {
+                self.eorw(T_C, T_C, 3);
+                self.a.cbnz(Size::W, T_C, slow);
+            } else {
+                self.andw(T_D, T_A, 3);
+                self.a.sub(Size::W, T_C, T_C, T_D);
+                self.a.tbnz(T_C, 31, slow);
+            }
+            self.a.bind(privileged);
+        }
+        self.desc_base(r(3));
+        self.desc_limit(lim);
+        // Code is read-only, expand-down data always goes to the interpreter.
+        let (data, up, done) = (self.a.label(), self.a.label(), self.a.label());
+        self.a.mov(Size::X, rlim, lim);
+        self.a.mov(Size::X, wlim, lim);
+        self.a.tbz(T_B, 3, data);
+        self.a.mov(Size::X, wlim, ZR);
+        self.a.b(done);
+        self.a.bind(data);
+        self.a.tbz(T_B, 2, up);
+        self.a.mov(Size::X, rlim, ZR);
+        self.a.mov(Size::X, wlim, ZR);
+        self.a.b(done);
+        self.a.bind(up);
+        self.a.tbnz(T_B, 1, done);
+        self.a.mov(Size::X, wlim, ZR);
+        self.a.bind(done);
+        self.a.b(store);
+        self.a.bind(null);
+        for reg in [r(3), rlim, wlim, T_E] {
+            self.a.mov(Size::X, reg, ZR);
+        }
+        self.a.bind(store);
+        self.a.str(Width::W, T_A, STATE, SEL[s] as i32);
+        self.a.str(Width::W, r(3), STATE, state::seg_base(s) as i32);
+        self.a.str(Width::X, rlim, STATE, (state::SEG_RLIM + 8 * s) as i32);
+        self.a.str(Width::X, wlim, STATE, (state::SEG_WLIM + 8 * s) as i32);
+        self.a.str(Width::X, T_E, STATE, (state::SEG_DESC + 8 * s) as i32);
+        self.mark_loaded(s);
+    }
+
+    fn mark_loaded(&mut self, s: usize) {
+        self.a.ldr(Width::W, T_B, STATE, state::SEG_LOADED as i32);
+        self.orrw(T_B, T_B, 1 << s);
+        self.a.str(Width::W, T_B, STATE, state::SEG_LOADED as i32);
+    }
+
+    /// T_E = the descriptor of the non-null selector in `sel`, or 0 when the VM
+    /// cannot read it; branches to `slow` past the table's limit. Uses T_ADDR and x3..x6.
+    fn fetch_desc(&mut self, sel: Reg, slow: Label) {
+        let (idx, limit, base, t) = (r(3), r(4), r(5), r(6));
+        let (ldt, have) = (self.a.label(), self.a.label());
+        self.andw(idx, sel, 0xfff8);
+        self.a.tbnz(sel, 2, ldt);
+        self.a.ldr(Width::W, limit, STATE, state::GDT_LIMIT as i32);
+        self.a.ldr(Width::W, base, STATE, state::GDT_BASE as i32);
+        self.a.b(have);
+        self.a.bind(ldt);
+        self.a.ldr(Width::W, limit, STATE, state::LDT_LIMIT as i32);
+        self.a.ldr(Width::W, base, STATE, state::LDT_BASE as i32);
+        self.a.bind(have);
+        self.a.add_imm(Size::W, t, idx, 7);
+        self.a.sub(Size::X, limit, limit, t);
+        self.a.tbnz(limit, 63, slow);
+        self.a.add(Size::W, T_ADDR, base, idx);
+        let off = self.branch_offset(self.desc_read_va);
+        self.a.bl_offset(off);
+        self.a.cbz(Size::X, T_E, slow);
+    }
+
+    /// `dst` = the base of the descriptor in T_E.
+    fn desc_base(&mut self, dst: Reg) {
+        self.a.ubfx(Size::X, dst, T_E, 16, 24);
+        self.a.lsr_imm(Size::X, T_C, T_E, 56);
+        self.a.bfi(Size::W, dst, T_C, 24, 8);
+    }
+
+    /// `dst` = the limit plus one of the descriptor in T_E, as 64 bits.
+    fn desc_limit(&mut self, dst: Reg) {
+        let bytes = self.a.label();
+        self.andw(dst, T_E, 0xffff);
+        self.a.ubfx(Size::X, T_C, T_E, 48, 4);
+        self.a.bfi(Size::W, dst, T_C, 16, 4);
+        self.a.tbz(T_E, 55, bytes);
+        self.a.lsl_imm(Size::W, dst, dst, 12);
+        self.orrw(dst, dst, 0xfff);
+        self.a.bind(bytes);
+        self.a.add_imm(Size::X, dst, dst, 1);
+    }
+
+    /// A 16-bit far CALL, JMP or RETF to a code segment of the same privilege
+    /// and size; anything else goes to the interpreter.
+    fn far(&mut self, insn: &Insn, eip: u32, next: u32) {
+        let seg = self.seg.unwrap();
+        let op = insn.op;
+        let ret = matches!(op, 0xca | 0xcb);
+        let call = op == 0x9a || (op == 0xff && insn.reg() == 3);
+        let slow = self.a.label();
+        let (sel, off) = (T_A, T_RES);
+        match op {
+            0x9a | 0xea => {
+                self.a.mov_imm(Size::W, off, (insn.imm & 0xffff) as u64);
+                self.a.mov_imm(Size::W, sel, (insn.imm2 & 0xffff) as u64);
+            }
+            0xff => {
+                let m = insn.mem.unwrap();
+                self.ea(insn, &m);
+                self.load(Width::H, off);
+                self.a.add_imm(Size::W, T_ADDR, T_ADDR, 2);
+                if !insn.addr32 {
+                    self.a.uxth(T_ADDR, T_ADDR);
+                }
+                self.load(Width::H, sel);
+            }
+            _ => {
+                self.stack_at(0);
+                self.load(Width::H, off);
+                self.stack_at(2);
+                self.load(Width::H, sel);
+            }
+        }
+        let (base, epoch) = (r(3), r(5));
+        if seg.kind == SegKind::Pm {
+            let cpl = if self.user { 3 } else { 0 };
+            self.andw(T_B, sel, 0xfffc);
+            self.a.cbz(Size::W, T_B, slow);
+            if ret || cpl == 0 {
+                // RETF stays at the same privilege; CALL and JMP need RPL <= CPL.
+                self.andw(T_B, sel, 3);
+                self.eorw(T_B, T_B, cpl);
+                self.a.cbnz(Size::W, T_B, slow);
+            }
+            self.fetch_desc(sel, slow);
+            // A present, accessed, non-conforming 16-bit code segment at DPL = CPL.
+            self.a.ubfx(Size::X, T_B, T_E, 40, 8);
+            self.andw(T_C, T_B, 0xfd);
+            self.eorw(T_C, T_C, 0x99 | cpl << 5);
+            self.a.cbnz(Size::W, T_C, slow);
+            self.a.tbnz(T_E, 54, slow);
+            self.desc_limit(r(4));
+            self.a.add_imm(Size::X, T_C, off, 1);
+            self.a.sub(Size::X, T_C, r(4), T_C);
+            self.a.tbnz(T_C, 63, slow);
+            self.desc_base(base);
+        } else {
+            if ret {
+                self.a.ldr(Width::X, r(4), STATE, (state::SEG_RLIM + 8 * CS) as i32);
+                self.a.add_imm(Size::X, T_C, off, 1);
+                self.a.sub(Size::X, T_C, r(4), T_C);
+                self.a.tbnz(T_C, 63, slow);
+            }
+            self.a.lsl_imm(Size::W, base, sel, 4);
+        }
+        // The new context's epoch, if the host gave it one.
+        self.a.lsr_imm(Size::W, epoch, base, 4);
+        self.a.logic_shift(Logic::Eor, false, Size::W, epoch, epoch, base, Shift::Lsr, 16);
+        self.andw(epoch, epoch, layout::CTX_ENTRIES as u32 - 1);
+        self.a.add_imm(Size::X, r(6), STATE, (layout::CTX_TABLE - layout::STATE) as u32);
+        self.a.add_shift(Size::X, r(6), r(6), epoch, Shift::Lsl, 4);
+        self.a.ldr(Width::X, T_C, STATE, state::EKEY_MODE as i32);
+        self.a.orr(Size::X, T_C, T_C, base);
+        self.a.ldr(Width::X, T_D, r(6), 0);
+        self.a.eor(Size::X, T_D, T_D, T_C);
+        self.a.cbnz(Size::X, T_D, slow);
+        self.a.ldr(Width::W, epoch, r(6), 8);
+        if call {
+            self.a.ldr(Width::W, T_B, STATE, state::CS_SEL as i32);
+            self.push_n(T_B, Width::H);
+            self.a.mov_imm(Size::W, T_B, next as u64);
+            self.push_n(T_B, Width::H);
+        }
+        if ret {
+            let release = 4 + if op == 0xca { insn.imm & 0xffff } else { 0 };
+            self.add_const(T_B, guest_reg(4), release);
+            self.set_sp(T_B);
+        }
+        if seg.kind == SegKind::Pm {
+            let cpl = if self.user { 3 } else { 0 };
+            self.andw(T_B, sel, 0xfffc);
+            if cpl != 0 {
+                self.orrw(T_B, T_B, cpl);
+            }
+            self.a.str(Width::W, T_B, STATE, state::CS_SEL as i32);
+            self.a.ubfx(Size::X, T_B, T_E, 41, 1);
+            self.a.sub(Size::X, T_B, ZR, T_B);
+            self.a.and(Size::X, r(4), r(4), T_B);
+            self.a.str(Width::X, r(4), STATE, (state::SEG_RLIM + 8 * CS) as i32);
+            self.a.str(Width::X, ZR, STATE, (state::SEG_WLIM + 8 * CS) as i32);
+            self.a.str(Width::X, T_E, STATE, (state::SEG_DESC + 8 * CS) as i32);
+        } else {
+            self.a.str(Width::W, sel, STATE, state::CS_SEL as i32);
+        }
+        self.a.str(Width::W, base, STATE, state::CS_BASE as i32);
+        self.a.str(Width::W, base, STATE, state::seg_base(CS) as i32);
+        self.a.ldr(Width::X, T_C, STATE, state::KEY_CTX as i32);
+        self.a.bfi(Size::X, T_C, base, 37, 12);
+        self.a.str(Width::X, T_C, STATE, state::KEY_CTX as i32);
+        self.a.str(Width::W, epoch, STATE, state::VEPOCH as i32);
+        self.a.str(Width::W, epoch, STATE, state::GEPOCH as i32);
+        self.mark_loaded(CS);
+        self.goto_reg(off);
+        self.a.bind(slow);
+        self.exit_interp(eip);
+    }
+
+    /// `d` = `n` & `imm`, for any `imm`.
+    fn andw(&mut self, d: Reg, n: Reg, imm: u32) {
+        if !self.a.logic_imm(Logic::And, Size::W, d, n, imm as u64) {
+            self.a.mov_imm(Size::W, CHAIN_TMP, imm as u64);
+            self.a.and(Size::W, d, n, CHAIN_TMP);
+        }
+    }
+
+    fn orrw(&mut self, d: Reg, n: Reg, imm: u32) {
+        let ok = self.a.logic_imm(Logic::Orr, Size::W, d, n, imm as u64);
+        assert!(ok);
+    }
+
+    /// `d` = `n` ^ `imm`, for any `imm`.
+    fn eorw(&mut self, d: Reg, n: Reg, imm: u32) {
+        if imm == 0 {
+            self.a.mov(Size::W, d, n);
+        } else if !self.a.logic_imm(Logic::Eor, Size::W, d, n, imm as u64) {
+            self.a.mov_imm(Size::W, CHAIN_TMP, imm as u64);
+            self.a.eor(Size::W, d, n, CHAIN_TMP);
+        }
     }
 
     /// T_ADDR = SP + `n` (or ESP + `n`), a stack offset.
@@ -415,6 +724,171 @@ impl Emit {
         self.a.bind(slow);
         self.exit_interp(eip);
         Step::End
+    }
+
+    /// MOVS, STOS, LODS, CMPS and SCAS, with their REP loop, indexing with SI,
+    /// DI and CX or their 32-bit forms by address size.
+    fn seg_string(&mut self, insn: &Insn) {
+        self.need = super::flags::ALL;
+        let (back, done) = (self.a.label(), self.a.label());
+        self.a.ldr(Width::W, T_D, STATE, state::DF as i32);
+        self.a.cbnz(Size::W, T_D, back);
+        self.seg_string_loop(insn, false);
+        self.a.b(done);
+        self.a.bind(back);
+        self.seg_string_loop(insn, true);
+        self.a.bind(done);
+    }
+
+    fn seg_string_loop(&mut self, insn: &Insn, back: bool) {
+        let op = insn.op;
+        let w = Ow::of(op, insn.op32);
+        let n = match w {
+            Ow::B => 1,
+            Ow::H => 2,
+            Ow::D => 4,
+        };
+        let a16 = !insn.addr32;
+        let (esi, edi, ecx) = (guest_reg(6), guest_reg(7), guest_reg(1));
+        let src = insn.seg_override.unwrap_or(3) as usize;
+        let rep = insn.rep != Rep::None;
+        let compares = matches!(op, 0xa6 | 0xa7 | 0xae | 0xaf);
+        let (top, done) = (self.a.label(), self.a.label());
+        let at = |e: &mut Self, r: Reg, seg: usize| {
+            if a16 {
+                e.a.uxth(T_ADDR, r);
+            } else {
+                e.a.mov(Size::W, T_ADDR, r);
+            }
+            e.mseg = Some(seg);
+        };
+        let step = |e: &mut Self, r: Reg| {
+            if back {
+                e.a.sub_imm(Size::W, T_C, r, n);
+            } else {
+                e.a.add_imm(Size::W, T_C, r, n);
+            }
+            if a16 {
+                e.a.bfi(Size::W, r, T_C, 0, 16);
+            } else {
+                e.a.mov(Size::W, r, T_C);
+            }
+        };
+        self.a.bind(top);
+        if rep {
+            if a16 {
+                self.a.uxth(T_C, ecx);
+                self.a.cbz(Size::W, T_C, done);
+            } else {
+                self.a.cbz(Size::W, ecx, done);
+            }
+        }
+        match op {
+            0xa4 | 0xa5 => {
+                at(self, esi, src);
+                self.load(w.mem(), T_A);
+                at(self, edi, 0);
+                self.store(w.mem(), T_A);
+                step(self, esi);
+                step(self, edi);
+            }
+            0xaa | 0xab => {
+                at(self, edi, 0);
+                let v = self.read_gpr(w, 0, T_A);
+                self.store(w.mem(), v);
+                step(self, edi);
+            }
+            0xac | 0xad => {
+                at(self, esi, src);
+                self.load(w.mem(), T_A);
+                self.write_gpr(w, 0, T_A);
+                step(self, esi);
+            }
+            0xa6 | 0xa7 => {
+                at(self, esi, src);
+                self.load(w.mem(), T_A);
+                at(self, edi, 0);
+                self.load(w.mem(), T_B);
+                step(self, esi);
+                step(self, edi);
+            }
+            _ => {
+                at(self, edi, 0);
+                self.load(w.mem(), T_B);
+                step(self, edi);
+            }
+        }
+        if rep {
+            self.a.sub_imm(Size::W, T_C, ecx, 1);
+            if a16 {
+                self.a.bfi(Size::W, ecx, T_C, 0, 16);
+            } else {
+                self.a.mov(Size::W, ecx, T_C);
+            }
+        }
+        if compares {
+            let a = if matches!(op, 0xae | 0xaf) { self.read_gpr(w, 0, T_A) } else { T_A };
+            self.alu(7, w, a, T_B);
+            match insn.rep {
+                Rep::Rep => self.a.b_cond(Cond::Eq, top),
+                Rep::Repne => self.a.b_cond(Cond::Ne, top),
+                Rep::None => {}
+            }
+        } else if rep {
+            self.a.b(top);
+        }
+        self.a.bind(done);
+    }
+
+    /// RCL or RCR by one: only CF and OF change.
+    fn rotate_carry1(&mut self, insn: &Insn, bits: u32) -> Option<()> {
+        let w = match bits {
+            8 => Ow::B,
+            16 => Ow::H,
+            _ => Ow::D,
+        };
+        let a = self.rm_w(insn, w, true)?;
+        let left = insn.reg() == 2;
+        let (cf, out, of) = (T_B, T_C, T_D);
+        self.a.cset(Size::W, cf, Cond::Lo);
+        if left {
+            self.a.ubfx(Size::W, out, a, bits - 1, 1);
+            self.a.lsl_imm(Size::W, T_RES, a, 1);
+            self.a.orr(Size::W, T_RES, T_RES, cf);
+            self.a.ubfx(Size::W, of, T_RES, bits - 1, 1);
+            self.a.eor(Size::W, of, of, out);
+        } else {
+            self.a.ubfx(Size::W, of, a, bits - 1, 1);
+            self.a.eor(Size::W, of, of, cf);
+            self.a.ubfx(Size::W, out, a, 0, 1);
+            self.a.ubfx(Size::W, T_RES, a, 1, bits - 1);
+            self.a.bfi(Size::W, T_RES, cf, bits - 1, 1);
+        }
+        // NZCV holds the inverse of CF in C.
+        self.eorw(out, out, 1);
+        self.a.logic_shift(Logic::Orr, false, Size::W, of, of, out, Shift::Lsl, 1);
+        self.a.rmif(of, 0, 0b0011);
+        self.write_rm(insn, w, T_RES);
+        Some(())
+    }
+
+    /// 16-bit IMUL of the sign-extended T_C and T_D into register `dst`.
+    fn imul16(&mut self, dst: usize) {
+        self.a.mul(Size::W, T_RES, T_C, T_D);
+        if self.need != 0 {
+            self.a.sxth(Size::W, T_C, T_RES);
+            self.a.eor(Size::W, T_C, T_C, T_RES);
+            self.a.cmp_imm(Size::W, T_C, 0);
+            self.a.cset(Size::W, T_B, Cond::Ne);
+            self.a.lsl_imm(Size::W, T_C, T_RES, 16);
+            self.a.tst(Size::W, T_C, T_C);
+            self.a.movz(Size::W, T_C, 2, 0);
+            self.a.sub(Size::W, T_C, T_C, T_B);
+            self.a.rmif(T_C, 0, 0b0011);
+            self.a.mov(Size::W, PF_RESULT, T_RES);
+            self.a.mov(Size::W, AF_AUX, ZR);
+        }
+        self.a.bfi(Size::W, guest_reg(dst), T_RES, 0, 16);
     }
 
     /// LOOPNE, LOOPE, LOOP and JCXZ to `target`, counting CX or ECX by address size.

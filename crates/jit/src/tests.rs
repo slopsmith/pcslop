@@ -3506,3 +3506,141 @@ fn protected_mode_writes_to_a_code_segment_fault() {
     assert_eq!((cpu.eip, cpu.regs[0] & 0xffff), (0x41, 0xa12e));
 }
 
+
+#[test]
+fn protected_mode_segment_loads_and_far_transfers_stay_in_the_vm() {
+    // GDT: 0x08 code at 0x21230, 0x10 data at 0x30010 (limit 0xfff), 0x18
+    // stack, 0x20 a second code segment at 0x22000, 0x28 read-only data at
+    // 0x31000. LDT selector 0x0f: data at 0x32000.
+    let code = [
+        0xb8, 0x28, 0x00, // mov ax, 0x28
+        0x8e, 0xc0, // mov es, ax
+        0x26, 0x8b, 0x1e, 0x04, 0x00, // mov bx, [es:4]
+        0x6a, 0x0f, // push 0x0f
+        0x1f, // pop ds: an LDT selector
+        0x89, 0x1e, 0x02, 0x00, // mov [2], bx
+        0x9a, 0x00, 0x00, 0x20, 0x00, // call 0x20:0
+        0xc4, 0x36, 0x10, 0x00, // les si, [0x10]: ES 0x10
+        0x26, 0xc6, 0x04, 0x99, // mov byte [es:si], 0x99
+        0x31, 0xc0, // xor ax, ax
+        0x8e, 0xe0, // mov fs, ax: null
+        0xc8, 0x04, 0x00, 0x00, // enter 4, 0
+        0xc7, 0x46, 0xfe, 0x34, 0x12, // mov word [bp-2], 0x1234
+        0xc9, // leave
+        0x26, 0xa1, 0x00, 0x10, // mov ax, [es:0x1000]: past ES's limit, #GP
+        0xf4, // hlt
+    ];
+    let far = [
+        0x41, // inc cx
+        0x83, 0xf9, 0x03, // cmp cx, 3
+        0x73, 0x05, // jae back
+        0x9a, 0x00, 0x00, 0x20, 0x00, // call 0x20:0, recursing
+        0xcb, // back: retf
+    ];
+    let (cpu, mut chunks) = pm16_setup();
+    let mut cpu = cpu;
+    let more: [u64; 3] = [0x0000_9b02_2000_ffff, 0x0000_9103_1000_0fff, 0x0040_8200_0600_0017];
+    let ldt: [u64; 2] = [0, 0x0000_f303_2000_ffff];
+    cpu.gdtr.limit = 0x2f + 8;
+    cpu.ldtr = Segment { selector: 0x30, attr: attr::P | 2, base: 0x600, limit: 0x17 };
+    chunks.push((0x520, more.iter().flat_map(|d| d.to_le_bytes()).collect()));
+    chunks.push((0x600, ldt.iter().flat_map(|d| d.to_le_bytes()).collect()));
+    chunks.push((0x21230, code.to_vec()));
+    chunks.push((0x22000, far.to_vec()));
+    chunks.push((0x31004, vec![0x78, 0x56]));
+    chunks.push((0x30020, vec![0x22, 0x00, 0x10, 0x00]));
+    let chunks: Vec<(u32, &[u8])> = chunks.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    let (stats, cpu) = compare_seg(&cpu, &chunks);
+    assert_eq!((cpu.eip, cpu.regs[1] & 0xffff, cpu.regs[3] & 0xffff), (0x41, 3, 0x5678));
+    assert!(stats.interp_exits <= 2, "segment loads or far transfers left the VM: {stats:?}");
+}
+
+#[test]
+fn real_mode_far_calls_and_returns_stay_in_the_vm() {
+    let code = [
+        0x9a, 0x00, 0x00, 0x00, 0x02, // call 0x200:0
+        0xff, 0x1e, 0x20, 0x00, // call far [0x20]
+        0xea, 0x10, 0x00, 0x00, 0x02, // jmp 0x200:0x10
+    ];
+    let far = [
+        0x43, // inc bx
+        0xcb, // retf
+    ];
+    let mut tail = vec![0x90; 16];
+    tail.extend([0x8c, 0xc8, 0xf4]); // mov ax, cs; hlt
+    let mut cpu = real_cpu(0x100, 0);
+    cpu.segs[SS] = Segment::real(0x800);
+    cpu.regs[4] = 0x100;
+    let (stats, cpu) = compare_seg(&cpu, &[(0x1000, &code), (0x2000, &far), (0x2010, &tail[16..]), (0x20, &[0, 0, 0, 2])]);
+    assert_eq!((cpu.regs[0] & 0xffff, cpu.regs[3]), (0x200, 2));
+    assert!(stats.interp_exits <= 3, "far transfers left the VM: {stats:?}");
+}
+
+#[test]
+fn segmented_string_instructions_match_the_interpreter() {
+    let code = [
+        0xbe, 0xf8, 0xff, // mov si, 0xfff8: wraps past 0xffff
+        0xbf, 0x00, 0x01, // mov di, 0x100
+        0xb9, 0x08, 0x00, // mov cx, 8
+        0xf3, 0xa5, // rep movsw
+        0xb0, 0x7e, // mov al, 0x7e
+        0xb9, 0x05, 0x00, // mov cx, 5
+        0xf3, 0xaa, // rep stosb
+        0xbe, 0x00, 0x00, // mov si, 0
+        0xac, // lodsb
+        0xad, // lodsw
+        0x26, 0xac, // lodsb es:
+        0xbe, 0xf8, 0xff, // mov si, 0xfff8
+        0xbf, 0x00, 0x01, // mov di, 0x100
+        0xb9, 0x10, 0x00, // mov cx, 16
+        0xf3, 0xa6, // repe cmpsb
+        0xbf, 0x00, 0x01, // mov di, 0x100
+        0xb9, 0x20, 0x00, // mov cx, 32
+        0xb0, 0x7e, // mov al, 0x7e
+        0xf2, 0xae, // repne scasb
+        0xfd, // std
+        0xbe, 0x05, 0x00, // mov si, 5
+        0xbf, 0x01, 0x00, // mov di, 1
+        0xb9, 0x04, 0x00, // mov cx, 4: DI wraps below 0
+        0xf3, 0xa4, // rep movsb
+        0xfc, // cld
+        0xf4, // hlt
+    ];
+    let mut cpu = real_cpu(0x100, 0);
+    cpu.segs[DS] = Segment::real(0x2000);
+    cpu.segs[ES] = Segment::real(0x3000);
+    let data: Vec<u8> = (0..16).map(|i| i * 7 + 1).collect();
+    let (stats, _) = compare_seg(&cpu, &[(0x1000, &code), (0x2fff8, &data[..8]), (0x20000, &data[8..])]);
+    assert!(stats.interp_exits <= 1, "string instructions left translated code: {stats:?}");
+}
+
+#[test]
+fn sixteen_bit_rotates_through_carry_imul_and_pop_to_memory_match_the_interpreter() {
+    let code = [
+        0xb8, 0x01, 0x80, // mov ax, 0x8001
+        0xf9, // stc
+        0xd1, 0xd0, // rcl ax, 1
+        0xd1, 0xd8, // rcr ax, 1
+        0xd1, 0xd8, // rcr ax, 1
+        0xd0, 0xd4, // rcl ah, 1
+        0xd1, 0x16, 0x10, 0x00, // rcl word [0x10], 1
+        0x0f, 0x92, 0xc1, // setc cl
+        0x0f, 0x90, 0xc5, // seto ch
+        0xbb, 0x00, 0x40, // mov bx, 0x4000
+        0x6b, 0xd3, 0x03, // imul dx, bx, 3
+        0x0f, 0x90, 0xc1, // seto cl
+        0x69, 0xf3, 0xff, 0xff, // imul si, bx, -1
+        0x0f, 0xaf, 0xfb, // imul di, bx
+        0x0f, 0x92, 0xc5, // setc ch
+        0x68, 0x34, 0x12, // push 0x1234
+        0x8f, 0x47, 0x02, // pop word [bx+2]
+        0xf4, // hlt
+    ];
+    let mut cpu = real_cpu(0x100, 0);
+    cpu.segs[DS] = Segment::real(0x200);
+    cpu.segs[SS] = Segment::real(0x300);
+    cpu.regs[4] = 0x100;
+    cpu.regs[7] = 0x7;
+    let (stats, _) = compare_seg(&cpu, &[(0x1000, &code), (0x2010, &[0x55, 0xaa])]);
+    assert!(stats.interp_exits <= 1, "rotates or multiplies left translated code: {stats:?}");
+}
