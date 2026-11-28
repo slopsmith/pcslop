@@ -76,8 +76,8 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
 /// The schema of everything `save_more_devices` writes.
 const MORE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"more board devices v1"), &[crate::dma::Dma::SCHEMA, crate::fdc::State::SCHEMA]);
 
-/// The schema of everything `save_timers` writes.
-const TIMERS_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"board timers v1"), &[crate::hpet::Hpet::SCHEMA]);
+/// The schema of everything `save_late_devices` writes.
+const LATE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"late board devices v1"), &[crate::hpet::Hpet::SCHEMA, crate::smc::Smc::SCHEMA]);
 
 fn put_opt<T: Snap>(w: &mut Writer, v: Option<&T>) {
     w.put(&v.is_some());
@@ -125,26 +125,31 @@ impl Board {
         MORE_DEVICES_SCHEMA
     }
 
-    pub fn timers_schema() -> u64 {
-        TIMERS_SCHEMA
+    pub fn late_devices_schema() -> u64 {
+        LATE_DEVICES_SCHEMA
     }
 
-    /// Writes the HPET, which snapshots from before it existed lack.
-    pub fn save_timers(&mut self, w: &mut Writer) {
+    /// Writes the HPET and the SMC, which snapshots from before them lack.
+    pub fn save_late_devices(&mut self, w: &mut Writer) {
         put_opt(w, self.hpet.as_ref());
+        put_opt(w, self.smc.as_ref());
     }
 
-    /// Loads what `save_timers` wrote, or with `None`, the power-on state.
-    pub fn load_timers(&mut self, r: Option<&mut Reader<'_>>) -> Result<()> {
+    /// Loads what `save_late_devices` wrote, or with `None`, the power-on state.
+    pub fn load_late_devices(&mut self, r: Option<&mut Reader<'_>>) -> Result<()> {
         let Some(r) = r else {
             if let Some(h) = self.hpet.as_mut() {
                 *h = crate::hpet::Hpet::default();
             }
+            if let Some(s) = self.smc.as_mut() {
+                s.reset();
+            }
             return Ok(());
         };
         get_opt(r, self.hpet.as_mut(), "HPET")?;
+        get_opt(r, self.smc.as_mut(), "SMC")?;
         if !r.is_empty() {
-            return Err(Error::new("timer state has trailing data"));
+            return Err(Error::new("late device state has trailing data"));
         }
         Ok(())
     }
@@ -341,6 +346,7 @@ mod tests {
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
+            smc_osk: None,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
@@ -424,6 +430,7 @@ mod tests {
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
+            smc_osk: None,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         assert!(b.load_devices(&mut Reader::new(&saved)).is_err());
@@ -442,6 +449,7 @@ mod tests {
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
+            smc_osk: None,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
@@ -461,6 +469,7 @@ mod tests {
                 chipset: Chipset::I440bx, ide: IdeModel::Piix3,
                 gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
                 hpet: false,
+                smc_osk: None,
             })
         };
         let mut a = radeon();

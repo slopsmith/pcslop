@@ -63,6 +63,7 @@ struct Args {
     boot: Vec<pc::BootDevice>,
     boot_menu: bool,
     hpet: bool,
+    smc_osk: Option<[u8; pc::smc::OSK_LEN]>,
 }
 
 #[derive(Clone, Copy)]
@@ -234,6 +235,10 @@ struct Cli {
     /// Add an HPET, which Mac OS X 10.5 and later need.
     #[arg(long)]
     hpet: bool,
+    /// Add an Apple SMC that gives Mac OS X this 64-character OSK, which
+    /// Dont Steal Mac OS X needs to run Apple's protected programs.
+    #[arg(long, value_name = "KEY", value_parser = parse_osk)]
+    smc_osk: Option<[u8; pc::smc::OSK_LEN]>,
     /// Start from the snapshot in DIR (made with the control socket's save) instead of booting.
     #[arg(long, value_name = "DIR", conflicts_with = "hda")]
     load: Option<PathBuf>,
@@ -374,7 +379,12 @@ fn parse_args() -> Result<Args, String> {
         boot: cli.boot.as_deref().map(parse_boot).transpose()?.unwrap_or_default(),
         boot_menu: cli.boot_menu,
         hpet: cli.hpet,
+        smc_osk: cli.smc_osk,
     })
+}
+
+fn parse_osk(s: &str) -> Result<[u8; pc::smc::OSK_LEN], String> {
+    s.as_bytes().try_into().map_err(|_| format!("the OSK is {} bytes, not {}", s.len(), pc::smc::OSK_LEN))
 }
 
 enum Event {
@@ -1518,7 +1528,7 @@ fn main() -> ExitCode {
         BatterySource::Host => host_power::read(),
         BatterySource::Fixed(p) => p,
     };
-    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, ide: args.ide, gpu, power, hpet: args.hpet };
+    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, ide: args.ide, gpu, power, hpet: args.hpet, smc_osk: args.smc_osk };
     let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
     let headless = args.headless || !cfg!(feature = "window");

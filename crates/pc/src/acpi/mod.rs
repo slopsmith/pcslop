@@ -32,16 +32,18 @@ const RTC_CENTURY: u8 = 0x32;
 const CPU_ID: u8 = 0;
 
 /// Where the board's PCI functions sit: the PIIX3's slot, and whether an
-/// AGP bridge occupies slot 1. `hpet` adds the HPET's table and device.
+/// AGP bridge occupies slot 1. `hpet` adds the HPET's table and device,
+/// `smc` the Apple SMC's device.
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub piix: u8,
     pub agp: bool,
     pub hpet: bool,
+    pub smc: bool,
 }
 
 impl Layout {
-    pub const I440FX: Layout = Layout { piix: 1, agp: false, hpet: false };
+    pub const I440FX: Layout = Layout { piix: 1, agp: false, hpet: false, smc: false };
 }
 
 pub struct Files {
@@ -360,6 +362,14 @@ mod tests {
     }
 
     #[test]
+    fn smc_device_is_where_apple_smc_looks_for_it() {
+        let t = dsdt(512 << 20, Layout { smc: true, ..Layout::I440FX });
+        let has = |needle: &[u8]| t.windows(needle.len()).any(|w| w == needle);
+        assert!(has(&aml::name("_HID", aml::eisaid("APP0001"))));
+        assert!(has(&aml::res::template([aml::res::io(0x300, 0x20), aml::res::irq_no_flags(3)])));
+    }
+
+    #[test]
     fn a_board_without_an_hpet_gets_no_hpet_table() {
         assert!(rsdt_tables(&load()).iter().all(|t| &t[..4] != b"HPET"));
     }
@@ -396,7 +406,7 @@ mod tests {
 
     #[test]
     fn on_the_440bx_the_isa_bridge_moves_and_the_agp_slot_gets_routes() {
-        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true, hpet: false });
+        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true, hpet: false, smc: false });
         let has = |needle: &[u8]| bx.windows(needle.len()).any(|w| w == needle);
         assert!(has(&aml::name("_ADR", aml::int(0x0007_0000))), "the link registers live in the PIIX3's config space");
         let card_inta = aml::package([aml::int(0xffff), aml::int(0), aml::path("LNKA"), aml::int(0)]);

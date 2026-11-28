@@ -64,7 +64,7 @@ fn pci_root(ram_bytes: u32, layout: super::Layout) -> Aml {
             aml::name("_UID", aml::int(0)),
             aml::name("_CRS", crs),
             aml::method("_PRT", 0, false, [aml::ret(routing_table(layout.piix))]),
-            isa_bridge(layout.piix, layout.hpet),
+            isa_bridge(layout),
         ]
         .into_iter()
         .chain(layout.agp.then(agp_bridge)),
@@ -96,7 +96,8 @@ fn isa_device(name: &str, hid: &str, extra: Vec<Aml>, crs: Vec<Aml>) -> Aml {
     aml::device(name, body)
 }
 
-fn isa_bridge(piix: u8, hpet: bool) -> Aml {
+fn isa_bridge(layout: super::Layout) -> Aml {
+    let (piix, hpet) = (layout.piix, layout.hpet);
     let irq = |n: u8| if hpet { vec![] } else { vec![res::irq_no_flags(n)] };
     let hpet_crs = vec![res::irq_no_flags(0), res::irq_no_flags(8), res::memory32_fixed(crate::hpet::BASE, crate::hpet::SIZE)];
     aml::device(
@@ -123,7 +124,19 @@ fn isa_bridge(piix: u8, hpet: bool) -> Aml {
             ),
         ]
         .into_iter()
-        .chain(hpet.then(|| isa_device("HPET", "PNP0103", vec![], hpet_crs))),
+        .chain(hpet.then(|| isa_device("HPET", "PNP0103", vec![], hpet_crs)))
+        .chain(layout.smc.then(smc_device)),
+    )
+}
+
+// As QEMU declares it in `build_dsdt` (hw/i386/acpi-build.c), but on IRQ 3:
+// AppleSMC fails to start when its IRQ is one the FDC also claims.
+fn smc_device() -> Aml {
+    isa_device(
+        "SMC",
+        "APP0001",
+        vec![aml::name("_STA", aml::int(0x0b))],
+        vec![res::io(crate::smc::BASE, crate::smc::PORTS as u8), res::irq_no_flags(crate::smc::IRQ)],
     )
 }
 

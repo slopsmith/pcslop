@@ -16,6 +16,7 @@ pub mod pm;
 pub mod pit;
 pub mod ram;
 pub mod rtc;
+pub mod smc;
 mod state;
 pub mod uart;
 
@@ -41,6 +42,8 @@ pub struct Config {
     pub power: battery::Power,
     /// Adds an HPET at 0xFED00000 with its ACPI table and device.
     pub hpet: bool,
+    /// Adds an Apple SMC that hands out this OSK.
+    pub smc_osk: Option<[u8; smc::OSK_LEN]>,
 }
 
 /// The PCI identity of the AC'97 function; drivers pick it by ID.
@@ -144,6 +147,7 @@ pub struct Board {
     pub ioapic: ioapic::IoApic,
     pub pit: pit::Pit,
     pub hpet: Option<hpet::Hpet>,
+    pub smc: Option<smc::Smc>,
     fdc: fdc::Fdc,
     dma: dma::Dma,
     /// Timer interrupts owed to the guest: Windows counts them to keep time,
@@ -249,6 +253,7 @@ impl Board {
             ioapic: ioapic::IoApic::default(),
             pit: pit::Pit::default(),
             hpet: cfg.hpet.then(hpet::Hpet::default),
+            smc: cfg.smc_osk.map(smc::Smc::new),
             fdc: fdc::Fdc::default(),
             dma: dma::Dma::new(),
             irq0_backlog: 0,
@@ -320,7 +325,7 @@ impl Board {
         let e820 = fw_cfg::e820(&[(0, ram_bytes as u64, 1)]);
         b.fw_cfg.add_file("etc/e820", e820);
         b.fw_cfg.set(fw_cfg::key::SMBIOS_ENTRIES, fw_cfg::smbios_fields(SMBIOS));
-        let acpi = acpi::build(ram_bytes, cfg.apic, acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx, hpet: cfg.hpet });
+        let acpi = acpi::build(ram_bytes, cfg.apic, acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx, hpet: cfg.hpet, smc: cfg.smc_osk.is_some() });
         b.fw_cfg.add_file(acpi::TABLES_FILE, acpi.tables);
         b.fw_cfg.add_file(acpi::RSDP_FILE, acpi.rsdp);
         b.fw_cfg.add_file(acpi::LOADER_FILE, acpi.loader);
@@ -1002,6 +1007,7 @@ impl Board {
             }
             0x92 => (self.a20 as u8) << 1,
             p if dma::Dma::claims(p) => self.dma.read(p),
+            p if self.smc.is_some() && p.wrapping_sub(smc::BASE) < smc::PORTS => self.smc.as_mut().unwrap().read(p - smc::BASE),
             0x3f8..=0x3ff => {
                 let v = self.com1.read(port - 0x3f8);
                 self.set_irq(4, self.com1.irq());
@@ -1041,6 +1047,7 @@ impl Board {
             }
             0x80 => self.post_code = v,
             p if dma::Dma::claims(p) => self.dma.write(p, v),
+            p if self.smc.is_some() && p.wrapping_sub(smc::BASE) < smc::PORTS => self.smc.as_mut().unwrap().write(p - smc::BASE, v),
             0x3f8..=0x3ff => {
                 self.com1.write(port - 0x3f8, v);
                 self.set_irq(4, self.com1.irq());
@@ -1351,6 +1358,9 @@ impl Board {
         self.pit = pit::Pit::default();
         if let Some(h) = self.hpet.as_mut() {
             *h = hpet::Hpet::default();
+        }
+        if let Some(s) = self.smc.as_mut() {
+            s.reset();
         }
         self.fdc.power_on();
         self.dma = dma::Dma::new();
@@ -1953,7 +1963,7 @@ mod tests {
     use super::*;
 
     fn board() -> Board {
-        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, ide: IdeModel::Piix3, gpu: Gpu::StdVga, power: battery::Power::default(), hpet: false })
+        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, ide: IdeModel::Piix3, gpu: Gpu::StdVga, power: battery::Power::default(), hpet: false, smc_osk: None })
     }
 
     #[test]
@@ -2333,6 +2343,7 @@ mod tests {
             chipset: Chipset::I440bx, ide: IdeModel::Piix3,
             gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
             hpet: false,
+            smc_osk: None,
         })
     }
 
@@ -2348,6 +2359,7 @@ mod tests {
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
+            smc_osk: None,
         });
         let mut read = |off: u32| {
             b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | off);

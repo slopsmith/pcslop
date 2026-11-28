@@ -155,8 +155,8 @@ pub fn save(dir: &Path, cpu: &Cpu, board: &mut Board, media: &Media) -> Result<S
     board.save_devices(&mut devices).map_err(|e| e.0)?;
     let mut more_devices = Writer::new();
     board.save_more_devices(&mut more_devices);
-    let mut timers = Writer::new();
-    board.save_timers(&mut timers);
+    let mut late_devices = Writer::new();
+    board.save_late_devices(&mut late_devices);
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     if let Some(hda) = &media.hda {
         board.flush_disks().map_err(|e| format!("cannot flush the disk: {e}"))?;
@@ -183,7 +183,7 @@ pub fn save(dir: &Path, cpu: &Cpu, board: &mut Board, media: &Media) -> Result<S
     section(&mut out, b"VRAM", 0, &vram);
     section(&mut out, b"DISK", SavedMedia::SCHEMA, &disk.buf);
     section(&mut out, b"DEV2", Board::more_devices_schema(), &more_devices.buf);
-    section(&mut out, b"TMRS", Board::timers_schema(), &timers.buf);
+    section(&mut out, b"DEV3", Board::late_devices_schema(), &late_devices.buf);
     let tmp = dir.join(format!("{STATE_FILE}.tmp"));
     std::fs::write(&tmp, &out).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, dir.join(STATE_FILE)).map_err(|e| format!("cannot write {}: {e}", dir.display()))?;
@@ -211,8 +211,8 @@ pub struct Snapshot {
     media: SavedMedia,
     /// Absent from snapshots older than the devices it holds.
     more_devices: Option<Vec<u8>>,
-    /// Absent from snapshots older than the HPET.
-    timers: Option<Vec<u8>>,
+    /// Absent from snapshots older than the HPET and the SMC.
+    late_devices: Option<Vec<u8>>,
 }
 
 pub fn read(dir: &Path) -> Result<Snapshot, String> {
@@ -244,10 +244,10 @@ pub fn read(dir: &Path) -> Result<Snapshot, String> {
     let vram = take(&mut r, b"VRAM", 0)?;
     let disk = take(&mut r, b"DISK", SavedMedia::SCHEMA)?;
     let more_devices = if r.is_empty() { None } else { Some(take(&mut r, b"DEV2", Board::more_devices_schema())?) };
-    let timers = if r.is_empty() { None } else { Some(take(&mut r, b"TMRS", Board::timers_schema())?) };
+    let late_devices = if r.is_empty() { None } else { Some(take(&mut r, b"DEV3", Board::late_devices_schema())?) };
     let machine = snapshot::read_new(&mut Reader::new(&mach)).map_err(bad)?;
     let media = snapshot::read_new(&mut Reader::new(&disk)).map_err(bad)?;
-    Ok(Snapshot { dir: dir.to_path_buf(), machine, cpu, devices, ram, vram, media, more_devices, timers })
+    Ok(Snapshot { dir: dir.to_path_buf(), machine, cpu, devices, ram, vram, media, more_devices, late_devices })
 }
 
 /// Puts the machine in the state `snap` holds and returns the drives it now
@@ -285,7 +285,7 @@ pub fn restore(snap: &Snapshot, cpu: &mut Cpu, board: &mut Board, cdrom: Option<
     let inconsistent = |e: String| format!("{e}; the machine is now in an inconsistent state, so load another snapshot or quit");
     board.load_devices(&mut Reader::new(&snap.devices)).map_err(|e| inconsistent(e.0))?;
     board.load_more_devices(snap.more_devices.as_deref().map(Reader::new).as_mut()).map_err(|e| inconsistent(e.0))?;
-    board.load_timers(snap.timers.as_deref().map(Reader::new).as_mut()).map_err(|e| inconsistent(e.0))?;
+    board.load_late_devices(snap.late_devices.as_deref().map(Reader::new).as_mut()).map_err(|e| inconsistent(e.0))?;
     decompress(&snap.ram, board.ram_mut()).map_err(inconsistent)?;
     if let Some(v) = board.vram_mut() {
         decompress(&snap.vram, v).map_err(inconsistent)?;
