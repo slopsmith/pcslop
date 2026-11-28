@@ -1,4 +1,4 @@
-//! SSE and SSE2 on NEON. XMM registers live in the runtime state and are
+//! SSE, SSE2, and parts of SSE3 and SSSE3 on NEON. XMM registers live in the runtime state and are
 //! loaded per instruction. Arithmetic runs on the A64 FPU in FEAT_AFP mode
 //! (see `state::fpcr_for` and docs/sse-neon.md), whose NaN, MIN/MAX, flush and
 //! flag rules match x86; FPSR then accumulates the MXCSR flags, except DE,
@@ -43,7 +43,11 @@ pub(super) fn is_sse(insn: &Insn) -> bool {
         0x110 | 0x111 | 0x158 | 0x159 | 0x15c | 0x15e | 0x15d | 0x15f | 0x151 | 0x1c2 => true,
         0x128 | 0x129 | 0x114 | 0x115 | 0x154..=0x157 | 0x1c6 | 0x12e | 0x12f => pfx <= P66,
         0x12b => pfx <= P66 && mem,
-        0x112 | 0x116 => pfx == NP || (pfx == P66 && mem),
+        0x112 => pfx == NP || pfx >= F3 || (pfx == P66 && mem),
+        0x116 => pfx == NP || pfx == F3 || (pfx == P66 && mem),
+        0x1f0 => pfx == F2 && mem,
+        0x17c | 0x17d => pfx == P66 || pfx == F2,
+        0x200..=0x203 | 0x205..=0x20a | 0x21c..=0x21e | 0x30f => pfx == P66,
         0x113 | 0x117 => pfx <= P66 && mem,
         0x12a | 0x12c | 0x12d | 0x15a => pfx >= F3,
         0x152 | 0x153 => pfx == F3 || pfx == NP,
@@ -78,7 +82,7 @@ impl Emit {
         let (op, reg, rm) = (insn.op, insn.reg(), insn.rm());
         let scalar = pfx >= F3;
         let double = pfx == P66 || pfx == F2;
-        let arith = matches!(op, 0x158 | 0x159 | 0x15c | 0x15e | 0x15d | 0x15f | 0x151 | 0x1c2 | 0x12e | 0x12f | 0x12a | 0x12c | 0x12d | 0x15a | 0x152 | 0x153 | 0x15b);
+        let arith = matches!(op, 0x17c | 0x17d | 0x158 | 0x159 | 0x15c | 0x15e | 0x15d | 0x15f | 0x151 | 0x1c2 | 0x12e | 0x12f | 0x12a | 0x12c | 0x12d | 0x15a | 0x152 | 0x153 | 0x15b);
         let bail = self.a.label();
         let done = self.a.label();
         if let Some(m) = insn.mem {
@@ -143,6 +147,64 @@ impl Emit {
                     self.a.ins(if n == 4 { 2 } else { 3 }, XA, 0, XB, 0);
                     self.xst(XA, rm);
                 }
+            }
+            (0x112, F2) => {
+                match insn.mem {
+                    Some(_) => self.load_mem(8, XB),
+                    None => self.xld(XB, rm),
+                }
+                self.a.ins(3, XR, 0, XB, 0);
+                self.a.ins(3, XR, 1, XB, 0);
+                self.xst(XR, reg);
+            }
+            (0x112 | 0x116, F3) => {
+                self.src(insn, 16, true, XB, bail);
+                let odd = (op == 0x116) as u32;
+                for i in 0..4 {
+                    self.a.ins(2, XR, i, XB, (i & !1) | odd);
+                }
+                self.xst(XR, reg);
+            }
+            (0x1f0, _) => {
+                self.load_mem(16, XB);
+                self.xst(XB, reg);
+            }
+            (0x17c, _) => {
+                self.xld(XA, reg);
+                self.src(insn, 16, true, XB, bail);
+                self.a.vec3(true, true, (pfx == P66) as u32, 0b11010, XR, XA, XB);
+                self.xst(XR, reg);
+            }
+            (0x17d, _) => {
+                self.xld(XA, reg);
+                self.src(insn, 16, true, XB, bail);
+                let double = pfx == P66;
+                self.a.uzp(true, 2 + double as u32, false, XR, XA, XB);
+                self.a.uzp(true, 2 + double as u32, true, XT, XA, XB);
+                self.a.vec3(true, false, 2 | double as u32, 0b11010, XR, XR, XT);
+                self.xst(XR, reg);
+            }
+            (0x30f, _) => {
+                self.xld(XA, reg);
+                self.src(insn, 16, true, XB, bail);
+                let n = insn.imm & 0xff;
+                match n {
+                    0 => self.a.vec3(true, false, 2, 0b00011, XR, XB, XB),
+                    1..=15 => self.a.ext(XR, XB, XA, n),
+                    16 => self.a.vec3(true, false, 2, 0b00011, XR, XA, XA),
+                    17..=31 => {
+                        self.a.vec3(true, true, 0, 0b00011, XT, XT, XT);
+                        self.a.ext(XR, XA, XT, n - 16);
+                    }
+                    _ => self.a.vec3(true, true, 0, 0b00011, XR, XR, XR),
+                }
+                self.xst(XR, reg);
+            }
+            (0x200..=0x2ff, _) => {
+                self.xld(XA, reg);
+                self.src(insn, 16, true, XB, bail);
+                self.ssse3(op);
+                self.xst(XR, reg);
             }
             (0x112 | 0x116, _) => {
                 self.xld(XA, reg);
@@ -565,6 +627,41 @@ impl Emit {
                 let (u, size, opcode) = simd_three(op).expect("checked by is_sse");
                 self.a.vec3(true, u, size, opcode, XR, XA, XB);
             }
+        }
+    }
+
+    /// An SSSE3 operation on XA and XB into XR.
+    fn ssse3(&mut self, op: u16) {
+        let size = (op & 3) as u32;
+        match op {
+            0x200 => {
+                // Bit 7 set gives an index of 128 or more, which TBL turns into zero, like PSHUFB.
+                self.a.mov_imm(Size::W, T_A, 0x8f8f_8f8f);
+                self.a.dup_4s(XT, T_A);
+                self.a.vec3(true, false, 0, 0b00011, XT, XB, XT);
+                self.a.tbl(XR, XA, XT);
+            }
+            0x201 | 0x202 => self.a.vec3(true, false, size, 0b10111, XR, XA, XB),
+            0x203 | 0x205..=0x207 => {
+                let size = if op == 0x206 { 2 } else { 1 };
+                self.a.uzp(true, size, false, XR, XA, XB);
+                self.a.uzp(true, size, true, XT, XA, XB);
+                match op {
+                    0x203 => self.a.vec3(true, false, 1, 0b00001, XR, XR, XT),
+                    0x207 => self.a.vec3(true, false, 1, 0b00101, XR, XR, XT),
+                    _ => self.a.vec3(true, true, size, 0b10000, XR, XR, XT),
+                }
+            }
+            0x208..=0x20a => {
+                let size = (op - 0x208) as u32;
+                self.a.vec2(true, false, size, 0b01010, XT, XB);
+                self.a.vec2(true, true, size, 0b01011, XR, XA);
+                self.a.vec3(true, true, 1, 0b00011, XT, XR, XA);
+                self.a.vec2(true, false, size, 0b01001, XR, XB);
+                self.a.vec3(true, false, 1, 0b00011, XR, XT, XR);
+            }
+            0x21c..=0x21e => self.a.vec2(true, false, (op - 0x21c) as u32, 0b01011, XR, XB),
+            _ => unreachable!("is_sse accepted SSSE3 op {op:#x}"),
         }
     }
 

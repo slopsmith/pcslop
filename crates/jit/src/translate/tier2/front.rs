@@ -630,7 +630,8 @@ impl Builder<'_> {
                     self.x87_pop(eip);
                 }
             }
-            K::Ist { w, pop } => {
+            K::Ist { trunc: true, .. } => return None,
+            K::Ist { w, pop, .. } => {
                 let dst = match w {
                     AW::W => FSrc::I32,
                     AW::H => FSrc::I16,

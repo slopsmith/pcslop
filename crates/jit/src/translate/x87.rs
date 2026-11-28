@@ -136,7 +136,8 @@ pub(super) enum K {
     Ld80,
     St80,
     StMem { double: bool, pop: bool },
-    Ist { w: Width, pop: bool },
+    /// FIST, FISTP, or FISTTP (`trunc`), which rounds toward zero.
+    Ist { w: Width, pop: bool, trunc: bool },
     LdReg(usize),
     StReg { i: usize, pop: bool },
     Xch(usize),
@@ -188,9 +189,12 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
             (3, 7) => K::St80,
             (1, 2 | 3) => K::StMem { double: false, pop: reg == 3 },
             (5, 2 | 3) => K::StMem { double: true, pop: reg == 3 },
-            (3, 2 | 3) => K::Ist { w: Width::W, pop: reg == 3 },
-            (7, 2 | 3) => K::Ist { w: Width::H, pop: reg == 3 },
-            (7, 7) => K::Ist { w: Width::X, pop: true },
+            (3, 2 | 3) => K::Ist { w: Width::W, pop: reg == 3, trunc: false },
+            (7, 2 | 3) => K::Ist { w: Width::H, pop: reg == 3, trunc: false },
+            (7, 7) => K::Ist { w: Width::X, pop: true, trunc: false },
+            (3, 1) => K::Ist { w: Width::W, pop: true, trunc: true },
+            (7, 1) => K::Ist { w: Width::H, pop: true, trunc: true },
+            (5, 1) => K::Ist { w: Width::X, pop: true, trunc: true },
             (1, 5) => K::Ldcw,
             (1, 7) => K::StcwMem,
             (5, 7) => K::StswMem,
@@ -407,7 +411,7 @@ impl Emit {
             }
             // NaNs, infinities and values out of range store the integer
             // indefinite with IE, masked; C1 stays.
-            K::Ist { w, pop } => {
+            K::Ist { w, pop, trunc } => {
                 self.x87_need(0, true, bail);
                 let (invalid, stored) = (self.a.label(), self.a.label());
                 let checked = pop && !self.is_cached(0);
@@ -420,7 +424,11 @@ impl Emit {
                     self.a.tbz(T_E, 31, invalid);
                 }
                 let v = self.st_val(0, bail);
-                self.round_by_rc(FB, v);
+                if trunc {
+                    self.a.fp1(true, 11, FB, v);
+                } else {
+                    self.round_by_rc(FB, v);
+                }
                 self.a.fcvtzs(true, Size::X, T_A, FB);
                 match w {
                     Width::X => {

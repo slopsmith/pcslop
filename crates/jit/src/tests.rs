@@ -210,6 +210,7 @@ fn multiplies_and_byte_tests_match_the_interpreter_in_tier_2() {
 fn mixed_code_matches_the_interpreter_in_tier_2() {
     in_tier2(random_mmx_programs_match_the_interpreter);
     in_tier2(random_sse_programs_match_the_interpreter);
+    in_tier2(random_sse3_and_ssse3_programs_match_the_interpreter);
     in_tier2(sysenter_sysexit_and_fs_loads_match_the_interpreter);
     in_tier2(loop_with_memory_and_stack);
 }
@@ -1943,7 +1944,7 @@ fn random_x87(rng: &mut Rng, out: &mut Vec<u8>) {
         17 => mem_abs(out, 0xdd, [2, 3][rng.below(2) as usize], 0x3400 + 8 * k),
         18 => mem_abs(out, 0xd9, [2, 3][rng.below(2) as usize], 0x3480 + 4 * k),
         19 => {
-            let (op, reg) = [(0xdb, 2), (0xdb, 3), (0xdf, 2), (0xdf, 3), (0xdf, 7)][rng.below(5) as usize];
+            let (op, reg) = [(0xdb, 2), (0xdb, 3), (0xdf, 2), (0xdf, 3), (0xdf, 7), (0xdb, 1), (0xdf, 1), (0xdd, 1)][rng.below(8) as usize];
             mem_abs(out, op, reg, 0x34c0 + 8 * k);
         }
         20 => mem_abs(out, 0xd9, 5, 0x3500 + 2 * (k % 6)),
@@ -2404,15 +2405,16 @@ fn sse_value(rng: &mut Rng) -> u32 {
     }
 }
 
-#[test]
-fn random_sse_programs_match_the_interpreter() {
-    let mut rng = Rng(0x55e2);
+/// Runs `rounds` random programs from `program` in the interpreter and the JIT and
+/// compares them; returns the interpreter exits and the instructions run.
+fn fuzz_sse(seed: u64, rounds: usize, program: fn(&mut Rng, &mut Vec<u8>)) -> (u64, u64) {
+    let mut rng = Rng(seed);
     let (mut exits, mut insns) = (0, 0);
-    for round in 0..400 {
+    for round in 0..rounds {
         let mut code = Vec::new();
         let n = 30;
         for _ in 0..n {
-            random_sse(&mut rng, &mut code);
+            program(&mut rng, &mut code);
         }
         code.push(0xf4);
         let mut mem = vec![0u8; 0x200];
@@ -2459,6 +2461,55 @@ fn random_sse_programs_match_the_interpreter() {
         exits += stats.interp_exits;
         insns += n;
     }
+    (exits, insns)
+}
+
+#[test]
+fn random_sse_programs_match_the_interpreter() {
+    let (exits, insns) = fuzz_sse(0x55e2, 400, random_sse);
+    assert!(exits * 3 < insns, "{exits} interpreter exits for {insns} SSE instructions");
+}
+
+fn ssse3_op(out: &mut Vec<u8>, pfx: u8, map: u8, op: u8, reg: u8, rm: Option<u8>, addr: u32) {
+    if pfx != 0 {
+        out.push(pfx);
+    }
+    out.extend([0x0f, map, op]);
+    match rm {
+        Some(rm) => out.push(modrm_rr(reg, rm)),
+        None => {
+            out.push(reg << 3 | 5);
+            out.extend(addr.to_le_bytes());
+        }
+    }
+}
+
+/// SSE3 and SSSE3 among the SSE and SSE2 of `random_sse`, including the forms
+/// the JIT leaves to the interpreter.
+fn random_sse3(rng: &mut Rng, out: &mut Vec<u8>) {
+    let reg = rng.below(8) as u8;
+    let rm = if rng.below(3) == 0 { None } else { Some(rng.below(8) as u8) };
+    let slot = 0x3000 + 16 * rng.below(16);
+    const SSSE3: [u8; 15] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x1c, 0x1d, 0x1e];
+    match rng.below(12) {
+        0 => sse_op(out, 0xf2, 0x12, reg, rm, slot + 4 * rng.below(3)),
+        1 => sse_op(out, 0xf3, [0x12, 0x16][rng.below(2) as usize], reg, rm, slot),
+        2 => sse_op(out, 0xf2, 0xf0, reg, None, slot + rng.below(16)),
+        3 | 4 => sse_op(out, [0x66, 0xf2][rng.below(2) as usize], [0x7c, 0x7d][rng.below(2) as usize], reg, rm, slot),
+        5 => sse_op(out, [0x66, 0xf2][rng.below(2) as usize], 0xd0, reg, rm, slot),
+        6 | 7 => ssse3_op(out, 0x66, 0x38, SSSE3[rng.below(15) as usize], reg, rm, slot),
+        8 => ssse3_op(out, 0, 0x38, SSSE3[rng.below(15) as usize], reg & 3, rm.map(|r| r & 3), slot + 8 * rng.below(2)),
+        9 => {
+            ssse3_op(out, 0x66, 0x3a, 0x0f, reg, rm, slot);
+            out.push(rng.below(40) as u8);
+        }
+        _ => random_sse(rng, out),
+    }
+}
+
+#[test]
+fn random_sse3_and_ssse3_programs_match_the_interpreter() {
+    let (exits, insns) = fuzz_sse(0x55e3, 400, random_sse3);
     assert!(exits * 3 < insns, "{exits} interpreter exits for {insns} SSE instructions");
 }
 
@@ -3902,25 +3953,35 @@ fn a_page_remapped_after_a_full_flush_without_invlpg_reads_the_new_page() {
 }
 
 #[test]
-fn sse3_ssse3_and_fisttp_are_left_to_the_interpreter() {
-    let cases: [&[u8]; 12] = [
+fn sse3_ssse3_and_fisttp_decode_and_translate_or_go_to_the_interpreter() {
+    let translated: [&[u8]; 14] = [
         &[0xdb, 0x0d, 0x00, 0x30, 0, 0],
         &[0xdd, 0x0d, 0x00, 0x30, 0, 0],
         &[0xdf, 0x0d, 0x00, 0x30, 0, 0],
         &[0xf2, 0x0f, 0x12, 0xc1],
         &[0xf3, 0x0f, 0x16, 0xc1],
         &[0x66, 0x0f, 0x7c, 0xc1],
-        &[0xf2, 0x0f, 0xd0, 0xc1],
+        &[0xf2, 0x0f, 0x7d, 0xc1],
         &[0xf2, 0x0f, 0xf0, 0x05, 0x00, 0x30, 0, 0],
-        &[0x0f, 0x38, 0x00, 0xc1],
+        &[0x66, 0x0f, 0x38, 0x00, 0xc1],
         &[0x66, 0x0f, 0x38, 0x1e, 0x44, 0x1d, 0x10],
+        &[0x66, 0x0f, 0x38, 0x07, 0xc1],
+        &[0x66, 0x0f, 0x38, 0x0a, 0xc1],
         &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x05],
-        &[0x0f, 0x38, 0x0c, 0xc1],
+        &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x15],
     ];
-    for bytes in cases {
+    let interpreted: [&[u8]; 6] = [
+        &[0xf2, 0x0f, 0xd0, 0xc1],
+        &[0x66, 0x0f, 0xd0, 0xc1],
+        &[0x66, 0x0f, 0x38, 0x04, 0xc1],
+        &[0x66, 0x0f, 0x38, 0x0b, 0xc1],
+        &[0x0f, 0x38, 0x00, 0xc1],
+        &[0x0f, 0x3a, 0x0f, 0xc1, 0x03],
+    ];
+    for (bytes, jit) in translated.iter().map(|b| (b, true)).chain(interpreted.iter().map(|b| (b, false))) {
         let insn = x86::decode::decode::<()>(true, |i| Ok(bytes[i as usize])).unwrap();
         assert_eq!(insn.len as usize, bytes.len(), "{bytes:x?}");
-        assert!(!translate::translatable(&insn, 0x1000, false, None), "{bytes:x?} must go to the interpreter");
+        assert_eq!(translate::translatable(&insn, 0x1000, false, None), jit, "{bytes:x?}");
     }
 }
 
