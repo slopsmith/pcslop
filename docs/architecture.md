@@ -45,7 +45,7 @@ Design rule from these numbers: **anything hot must be handled inside the VM**. 
 
 - **Model:** a single-core Pentium 4 (Northwood): i686 plus MMX, SSE and SSE2, no Hyper-Threading, no PAE at first. XP needs at most PSE, `CMPXCHG8B`, `SYSENTER`, `FXSAVE`, and SSE/SSE2.
 - **Privilege mapping:** x86 CPL 3 runs at ARM EL0, and CPL 0 at EL1. The shadow PTE's AP bits then enforce the x86 U/S bit in hardware, and CR0.WP maps onto read-only AP. Changing CPL means switching exception level, which costs about 17 ns.
-- **Segmentation:** XP uses flat 4 GiB segments, except FS (the TEB in user mode, the KPCR in kernel mode). Translation assumes the current segment layout, and blocks are keyed on it. Flat segments cost nothing, and FS gets a base add. Real mode and odd segments go through the general path, which adds bases and checks limits.
+- **Segmentation:** XP uses flat 4 GiB segments, except FS (the TEB in user mode, the KPCR in kernel mode). Flat code (32-bit protected mode at CPL 0 or 3, flat CS, SS, DS and ES) costs nothing, and FS gets a base add. Everything else Windows 98 runs is *segmented code*, translated through a general path (`translate/seg.rs`): real mode, V86 mode, 16-bit protected mode, and 32-bit protected mode with segment bases or limits, which is how Windows 98 runs Win32 code (DS, ES and SS on an expand-down segment above 64 KiB that catches null pointers). See "Segmented code" below.
 - **Flags:** arithmetic flags live in ARM NZCV wherever possible, using FlagM (`CFINV`, `RMIF`, `SETF8/16`) and storing the carry inverted for subtraction, as Rosetta 2 does. PF and AF come from a saved result and operands only when something reads them. Flag-liveness analysis inside a block removes dead flag work.
 - **FPU:** x87 runs on 64-bit doubles in NEON registers (agreed default), and an accurate 80-bit mode built on SoftFloat 3 may come later. FEAT_AFP covers the x86 denormal and flush-to-zero cases. SSE/SSE2 maps onto NEON.
 - **Interrupts:** the host raises an interrupt by writing a "pending" word in shared memory. Translated code checks it at block ends and on backward branches (one `ldr` + `cbnz`). `hv_vcpus_exit` is the fallback when the guest is halted or stuck.
@@ -65,7 +65,7 @@ Design rule from these numbers: **anything hot must be handled inside the VM**. 
 A plain host-side interpreter comes first, for three reasons:
 
 - It is the correctness oracle. We check it against the SingleStepTests suites and test386, and then use it to differential-test the JIT.
-- It is the fallback for rare instructions and odd modes (V86, task switches).
+- It is the fallback for rare instructions and odd modes (CPL 1 and 2, task switches, privilege changes).
 - It boots firmware before the JIT exists.
 
 ## Platform and firmware (LLE)
@@ -167,7 +167,16 @@ These are the starting decisions for phase 3.
 - Returns skip the dispatcher when predicted. A translated CALL enters the callee with `bl`, so x30 and the CPU's return-address predictor point at code in the calling block that continues at the return address. It also pushes that address and the EIP onto a 64-entry ring in runtime memory, tagged like the dispatcher's cache with the user bit and `VEPOCH`. RET pops the ring and, when the tag names the EIP it loaded, jumps there with `ret`. Any mismatch, including after a VEPOCH bump, falls back to the dispatcher.
 - x87 values stay in NEON registers until the block leaves. A block that jumps back to its own start with TOP where it began is translated for the x87 state its back edge has, so the loop keeps them in registers; entry from outside loads them and checks the tags first.
 - Hot code is to be recompiled by a second, optimising tier through an IR; see [jit-tier2.md](jit-tier2.md).
-- Port I/O, unimplemented instructions and mode changes exit to the host. The interpreter runs anything the JIT does not handle: real mode, V86, task switches.
+- Port I/O, unimplemented instructions and mode changes exit to the host. The interpreter runs anything the JIT does not handle: interrupts and IRET outside flat code, gates, privilege changes, task switches.
+
+### Segmented code
+
+- **Contexts.** What a segmented block is translated for is its context: real, V86 or protected mode, 16- or 32-bit code, SP or ESP, and CPL. Translated code works with EIPs (offsets); the dispatcher adds `State::cs_base` to find the linear address for the shadow walk. The code itself depends only on its bytes, EIPs and context, so blocks are keyed by physical address, EIP page and a context word: mode bits, bit 63, and for 16-bit code (whose EIP page fits in 4 bits) the low 12 bits of the CS base, which with the physical address pins the EIP. Chains stay within a block's context. 32-bit segmented code needs a page-aligned CS base.
+- **Memory accesses** compute the offset (16-bit addresses wrap), check it against per-segment bounds in the state block (lowest offset and end for reads and for writes, so expand-down segments, read-only data and execute-only code all take one form) and add the base. A failed check leaves for the interpreter, which raises the fault. Segmented blocks have no x87, MMX or SSE code, whose registers the check uses.
+- **Segment loads** run in the VM: real and V86 mode shift the selector, protected mode reads the descriptor through a runtime helper and checks type, privilege, Present and Accessed. The helper's load faults for supervisor tables at CPL 3; the fault handler then walks the x86 page tables itself and reads through the linear view of RAM, as the supervisor access it is on x86. Loaded registers are marked in `State::seg_loaded` for the host to take in.
+- **Dispatcher epochs.** The dispatcher's EIP cache and the return predictions are tagged with an epoch. Each segmented context gets its own epoch, above every flat one, so equal EIPs in two contexts never meet. Far CALL, JMP and RETF within a privilege level change the context in the VM: they look the new context's epoch up in `layout::CTX_TABLE`, which the host fills whenever it gives a context an epoch, and leave for the interpreter when it is missing.
+- While A20 is masked, `Jit::run` steps the interpreter: the shadow tables map physical addresses without the wrap at 1 MiB.
+- `PCSLOP_JIT_SEG=off` leaves segmented code to the interpreter, and `PCSLOP_JIT_VERIFY=seg` verifies only segmented blocks.
 - Interrupts: the host sets a pending word in the state block, which translated code checks on backward branches and block exits.
 
 ## Phases
