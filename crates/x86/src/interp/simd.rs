@@ -1,4 +1,4 @@
-//! MMX, SSE and SSE2 instructions, plus the `0F AE` group (FXSAVE, FXRSTOR,
+//! MMX, SSE, SSE2 and SSE3 instructions, plus the `0F AE` group (FXSAVE, FXRSTOR,
 //! LDMXCSR, STMXCSR, fences, CLFLUSH).
 //!
 //! Approximations: RCPPS/RSQRTPS return exactly rounded results instead of
@@ -296,6 +296,34 @@ fn fp_map<F: Float>(a: u128, b: u128, scalar: bool, mut f: impl FnMut(F, F) -> u
     r
 }
 
+/// HADDPx/HSUBPx: adjacent lane pairs of `a` fill the low half of the
+/// result, those of `b` the high half.
+fn horizontal<F: Float>(m: &mut Mx, op: Op, a: u128, b: u128) -> u128 {
+    let bits = F::BITS;
+    let half = 64 / bits;
+    let mut r = 0;
+    for i in 0..2 * half {
+        let (src, j) = if i < half { (a, 2 * i) } else { (b, 2 * (i - half)) };
+        let x = F::from_bits64(lane(src, j, bits));
+        let y = F::from_bits64(lane(src, j + 1, bits));
+        set_lane(&mut r, i, bits, m.arith(op, x, y).to_bits64());
+    }
+    r
+}
+
+/// ADDSUBPx: even lanes subtract, odd lanes add.
+fn addsub<F: Float>(m: &mut Mx, a: u128, b: u128) -> u128 {
+    let bits = F::BITS;
+    let mut r = 0;
+    for i in 0..128 / bits {
+        let x = F::from_bits64(lane(a, i, bits));
+        let y = F::from_bits64(lane(b, i, bits));
+        let op = if i % 2 == 0 { Op::Sub } else { Op::Add };
+        set_lane(&mut r, i, bits, m.arith(op, x, y).to_bits64());
+    }
+    r
+}
+
 fn recip<F: Float>(x: F, sqrt: bool) -> F {
     if x.nan() {
         return x.quieted();
@@ -413,6 +441,7 @@ impl<B: Bus> Ctx<'_, B> {
         let pfx = self.mand_prefix();
         match op {
             0x10..=0x17 | 0x28..=0x2f | 0x50..=0x5f | 0xc2 | 0xc6 | 0xe6 => self.sse_fp(op, pfx),
+            0x7c | 0x7d | 0xd0 if matches!(pfx, P66 | F2) => self.sse_fp(op, pfx),
             0xc3 => {
                 let (seg, off) = self.mem_operand().ok_or(()).or_else(|_| ud())?;
                 if pfx != NP {
@@ -454,6 +483,19 @@ impl<B: Bus> Ctx<'_, B> {
                 let v = if mem { src as u64 } else if op == 0x12 { (src >> 64) as u64 } else { src as u64 };
                 let mut d = self.cpu.xmm[reg];
                 set_lane(&mut d, (op == 0x16) as u32, 64, v);
+                self.cpu.xmm[reg] = d;
+            }
+            (0x12, F2) => {
+                let v = self.xmm_rm(8, false)? as u64 as u128;
+                self.cpu.xmm[reg] = v | v << 64;
+            }
+            (0x12 | 0x16, F3) => {
+                let src = self.xmm_rm(16, true)?;
+                let odd = (op == 0x16) as u32;
+                let mut d = 0;
+                for i in 0..4 {
+                    set_lane(&mut d, i, 32, lane(src, i & !1 | odd, 32));
+                }
                 self.cpu.xmm[reg] = d;
             }
             (0x13 | 0x17, NP | P66) => {
@@ -616,6 +658,23 @@ impl<B: Bus> Ctx<'_, B> {
                     s(a, 0) | s(a, 1) << 32 | s(b, 2) << 64 | s(b, 3) << 96
                 };
             }
+            (0x7c | 0x7d, P66 | F2) => {
+                let b = self.xmm_rm(16, true)?;
+                let a = self.cpu.xmm[reg];
+                let fop = if op == 0x7c { Op::Add } else { Op::Sub };
+                let mut m = self.mx();
+                let r = if pfx == P66 { horizontal::<f64>(&mut m, fop, a, b) } else { horizontal::<f32>(&mut m, fop, a, b) };
+                self.sse_commit(&m)?;
+                self.cpu.xmm[reg] = r;
+            }
+            (0xd0, P66 | F2) => {
+                let b = self.xmm_rm(16, true)?;
+                let a = self.cpu.xmm[reg];
+                let mut m = self.mx();
+                let r = if pfx == P66 { addsub::<f64>(&mut m, a, b) } else { addsub::<f32>(&mut m, a, b) };
+                self.sse_commit(&m)?;
+                self.cpu.xmm[reg] = r;
+            }
             (0xe6, P66 | F2) => {
                 let b = self.xmm_rm(16, true)?;
                 let mut m = self.mx();
@@ -762,6 +821,13 @@ impl<B: Bus> Ctx<'_, B> {
                 }
                 self.sse_enter()?;
                 self.xmm_store(16, pfx == P66, self.cpu.xmm[reg])?;
+            }
+            (0xf0, F2) => {
+                if !mem {
+                    return ud();
+                }
+                self.sse_enter()?;
+                self.cpu.xmm[reg] = self.xmm_rm(16, false)?;
             }
             (0xd6, P66) => {
                 self.sse_enter()?;

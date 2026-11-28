@@ -1127,3 +1127,168 @@ fn pentium4_rejects_cr4_pae() {
     mc.cpu.regs[EAX] = cr4::PAE;
     assert_eq!(mc.run(&[0x0f, 0x22, 0xe0]).unwrap_err().vector, vector::GP);
 }
+
+fn ps4(v: [f32; 4]) -> u128 {
+    v.iter().enumerate().fold(0, |a, (i, x)| a | (x.to_bits() as u128) << (32 * i))
+}
+
+fn pd2(lo: f64, hi: f64) -> u128 {
+    lo.to_bits() as u128 | (hi.to_bits() as u128) << 64
+}
+
+#[test]
+fn fisttp_truncates_whatever_the_rounding_control() {
+    let mut mc = Machine::new();
+    mc.put_f64(DATA, -2.7);
+    mc.put_f64(DATA + 8, 32767.9);
+    mc.put_f64(DATA + 16, -123456789012.75);
+    mc.put(DATA + 24, &0x0b7fu16.to_le_bytes());
+    let c = code(&[
+        &[0xd9, m(5)],
+        &addr(DATA + 24),
+        &[0xdd, m(0)],
+        &addr(DATA),
+        &[0xdb, m(1)],
+        &addr(DATA + 32),
+        &[0xdd, m(0)],
+        &addr(DATA + 8),
+        &[0xdf, m(1)],
+        &addr(DATA + 36),
+        &[0xdd, m(0)],
+        &addr(DATA + 16),
+        &[0xdd, m(1)],
+        &addr(DATA + 40),
+    ]);
+    mc.run(&c).unwrap();
+    assert_eq!(mc.get_u32(DATA + 32) as i32, -2);
+    assert_eq!(mc.get(DATA + 36, 2), 32767i16.to_le_bytes());
+    assert_eq!(mc.get(DATA + 40, 8), (-123456789012i64).to_le_bytes());
+    assert_eq!(mc.cpu.fpu.tags, 0);
+    assert!(mc.cpu.fpu.sw & exc::PE != 0);
+}
+
+#[test]
+fn fisttp_out_of_range_stores_integer_indefinite_and_pops() {
+    let mut mc = Machine::new();
+    mc.put_f64(DATA, -32768.9);
+    mc.put_f64(DATA + 8, 32768.0);
+    let c = code(&[&[0xdd, m(0)], &addr(DATA), &[0xdf, m(1)], &addr(DATA + 16)]);
+    mc.run(&c).unwrap();
+    assert_eq!(mc.get(DATA + 16, 2), (-32768i16).to_le_bytes());
+    assert_eq!(mc.cpu.fpu.sw & exc::IE, 0);
+    let c = code(&[&[0xdd, m(0)], &addr(DATA + 8), &[0xdf, m(1)], &addr(DATA + 16)]);
+    mc.run(&c).unwrap();
+    assert_eq!(mc.get(DATA + 16, 2), [0x00, 0x80]);
+    assert!(mc.cpu.fpu.sw & exc::IE != 0);
+    assert_eq!(mc.cpu.fpu.tags, 0);
+}
+
+#[test]
+fn fisttp_with_empty_stack_reports_stack_underflow() {
+    let mut mc = Machine::new();
+    let c = code(&[&[0xdb, m(1)], &addr(DATA)]);
+    mc.run(&c).unwrap();
+    assert_eq!(mc.get_u32(DATA), 0x8000_0000);
+    assert_eq!(mc.cpu.fpu.sw & (exc::IE | sw::SF), exc::IE | sw::SF);
+}
+
+#[test]
+fn movddup_movsldup_and_movshdup_duplicate_lanes() {
+    let mut mc = Machine::new();
+    mc.cpu.xmm[1] = 0x4444_4444_3333_3333_2222_2222_1111_1111;
+    mc.run(&[0xf2, 0x0f, 0x12, 0xc1, 0xf3, 0x0f, 0x12, 0xd1, 0xf3, 0x0f, 0x16, 0xd9]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], 0x2222_2222_1111_1111_2222_2222_1111_1111);
+    assert_eq!(mc.cpu.xmm[2], 0x3333_3333_3333_3333_1111_1111_1111_1111);
+    assert_eq!(mc.cpu.xmm[3], 0x4444_4444_4444_4444_2222_2222_2222_2222);
+}
+
+#[test]
+fn movddup_reads_eight_unaligned_bytes() {
+    let mut mc = Machine::new();
+    mc.put(DATA + 8, &0x0123_4567_89ab_cdefu64.to_le_bytes());
+    let c = code(&[&[0xf2, 0x0f, 0x12, m(0)], &addr(DATA + 8)]);
+    mc.run(&c).unwrap();
+    assert_eq!(mc.cpu.xmm[0], 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+}
+
+#[test]
+fn movshdup_faults_on_misaligned_memory_and_f2_0f_16_is_undefined() {
+    let mut mc = Machine::new();
+    let c = code(&[&[0xf3, 0x0f, 0x16, m(0)], &addr(DATA + 8)]);
+    assert_eq!(mc.run(&c), Err(Exception::with_error(vector::GP, 0)));
+    assert_eq!(mc.run(&[0xf2, 0x0f, 0x16, 0xc1]), Err(Exception::new(vector::UD)));
+}
+
+#[test]
+fn horizontal_add_and_subtract() {
+    let mut mc = Machine::new();
+    let (a, b) = (ps4([1.0, 2.0, 3.0, 4.0]), ps4([10.0, 20.0, 30.0, 40.0]));
+    mc.cpu.xmm[0] = a;
+    mc.cpu.xmm[1] = b;
+    mc.run(&[0xf2, 0x0f, 0x7c, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], ps4([3.0, 7.0, 30.0, 70.0]));
+    mc.cpu.xmm[0] = a;
+    mc.run(&[0xf2, 0x0f, 0x7d, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], ps4([-1.0, -1.0, -10.0, -10.0]));
+    mc.cpu.xmm[0] = pd2(1.0, 2.0);
+    mc.cpu.xmm[1] = pd2(10.0, 30.0);
+    mc.run(&[0x66, 0x0f, 0x7c, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], pd2(3.0, 40.0));
+    mc.cpu.xmm[0] = pd2(1.0, 2.0);
+    mc.run(&[0x66, 0x0f, 0x7d, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], pd2(-1.0, -20.0));
+}
+
+#[test]
+fn addsub_subtracts_even_lanes_and_adds_odd_lanes() {
+    let mut mc = Machine::new();
+    mc.cpu.xmm[0] = ps4([1.0, 2.0, 3.0, 4.0]);
+    mc.cpu.xmm[1] = ps4([10.0, 20.0, 30.0, 40.0]);
+    mc.run(&[0xf2, 0x0f, 0xd0, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], ps4([-9.0, 22.0, -27.0, 44.0]));
+    mc.cpu.xmm[0] = pd2(1.0, 2.0);
+    mc.cpu.xmm[1] = pd2(10.0, 20.0);
+    mc.run(&[0x66, 0x0f, 0xd0, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0], pd2(-9.0, 22.0));
+}
+
+#[test]
+fn sse3_arithmetic_without_a_mandatory_prefix_is_undefined() {
+    let mut mc = Machine::new();
+    assert_eq!(mc.run(&[0x0f, 0x7c, 0xc1]), Err(Exception::new(vector::UD)));
+    assert_eq!(mc.run(&[0xf3, 0x0f, 0x7d, 0xc1]), Err(Exception::new(vector::UD)));
+    assert_eq!(mc.run(&[0x0f, 0xd0, 0xc1]), Err(Exception::new(vector::UD)));
+}
+
+#[test]
+fn haddps_faults_on_misaligned_memory() {
+    let mut mc = Machine::new();
+    let c = code(&[&[0xf2, 0x0f, 0x7c, m(0)], &addr(DATA + 4)]);
+    assert_eq!(mc.run(&c), Err(Exception::with_error(vector::GP, 0)));
+}
+
+#[test]
+fn haddpd_on_snan_with_unmasked_invalid_raises_xm_and_keeps_destination() {
+    let mut mc = Machine::new();
+    let snan = f64::from_bits(0x7ff0_0000_0000_0001);
+    mc.cpu.xmm[0] = pd2(snan, 1.0);
+    mc.cpu.xmm[1] = pd2(2.0, 3.0);
+    mc.run(&[0x66, 0x0f, 0x7c, 0xc1]).unwrap();
+    assert_eq!(mc.cpu.xmm[0] as u64, 0x7ff8_0000_0000_0001);
+    assert_eq!(mc.cpu.mxcsr & 1, 1);
+    mc.cpu.xmm[0] = pd2(snan, 1.0);
+    mc.cpu.mxcsr = 0x1f80 & !(1 << 7);
+    assert_eq!(mc.run(&[0x66, 0x0f, 0x7c, 0xc1]), Err(Exception::new(vector::XM)));
+    assert_eq!(mc.cpu.xmm[0], pd2(snan, 1.0));
+}
+
+#[test]
+fn lddqu_loads_unaligned_memory_and_rejects_registers() {
+    let mut mc = Machine::new();
+    let bytes: Vec<u8> = (1..=16).collect();
+    mc.put(DATA + 3, &bytes);
+    let c = code(&[&[0xf2, 0x0f, 0xf0, m(2)], &addr(DATA + 3)]);
+    mc.run(&c).unwrap();
+    assert_eq!(mc.cpu.xmm[2], u128::from_le_bytes(bytes.try_into().unwrap()));
+    assert_eq!(mc.run(&[0xf2, 0x0f, 0xf0, 0xc1]), Err(Exception::new(vector::UD)));
+}

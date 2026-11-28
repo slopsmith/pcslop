@@ -273,12 +273,13 @@ impl<B: Bus> Ctx<'_, B> {
                 };
                 self.fstore_mem(seg, off, n, bits, e, reg != 2)?;
             }
-            (3, 2 | 3) | (7, 2 | 3 | 7) => {
+            (3, 1..=3) | (5, 1) | (7, 1..=3 | 7) => {
                 let bits: u32 = match (op, reg) {
                     (3, _) => 32,
-                    (7, 7) => 64,
+                    (7, 7) | (5, _) => 64,
                     _ => 16,
                 };
+                let rc = if reg == 1 { rc::ZERO } else { rc };
                 let indef = 1u128 << (bits - 1);
                 let (v, e) = match self.st_opt(0) {
                     None => (indef, exc::IE | sw::SF),
@@ -972,7 +973,7 @@ pub(super) fn f80_from_wide(v: u128) -> F80 {
 
 fn valid(op: u8, reg: usize, modrm: u8, mem: bool) -> bool {
     if mem {
-        return !matches!((op, reg), (1, 1) | (3, 1 | 4 | 6) | (5, 1 | 5) | (7, 1));
+        return !matches!((op, reg), (1, 1) | (3, 4 | 6) | (5, 5));
     }
     match op {
         0 | 4 => true,
