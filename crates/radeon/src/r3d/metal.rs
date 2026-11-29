@@ -170,6 +170,9 @@ struct Query {
     slots: Vec<usize>,
 }
 
+/// A committed command buffer, the arena it reads, and its serial number.
+type Inflight = (Retained<ProtocolObject<dyn MTLCommandBuffer>>, Arena, u64);
+
 struct Batch {
     cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     enc: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
@@ -202,7 +205,7 @@ pub(crate) struct MetalR3d {
     fill_pipeline: Option<Option<ComputePipeline>>,
     batch: Option<Batch>,
     /// Committed command buffers, oldest first, with their serial numbers.
-    inflight: std::collections::VecDeque<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, Arena, u64)>,
+    inflight: std::collections::VecDeque<Inflight>,
     committed: u64,
     completed: u64,
     free: Vec<Arena>,
@@ -372,7 +375,7 @@ impl MetalR3d {
         desc.setVertexFunction(Some(&vs));
         desc.setFragmentFunction(Some(&fs));
         let linked = MTLLinkedFunctions::new();
-        linked.setPrivateFunctions(Some(&NSArray::from_retained_slice(&[self.sample_tex.clone()])));
+        linked.setPrivateFunctions(Some(&NSArray::from_retained_slice(std::slice::from_ref(&self.sample_tex))));
         desc.setFragmentLinkedFunctions(Some(&linked));
         desc.setRasterSampleCount(1);
         match self.device.newRenderPipelineStateWithDescriptor_error(&desc) {
@@ -499,10 +502,10 @@ impl MetalR3d {
         let ids: Vec<u64> = images.iter().map(|t| resource_id(t.gpuResourceID())).collect();
         let Some(tb) = batch.arena.put(slice_bytes(&ids)) else { return };
         let Some(sb) = batch.arena.put(slice_bytes(&samplers)) else { return };
-        if reads.iter().any(|&(a, b)| batch.written.iter().any(|&(c, d)| a < d && c < b)) {
-            if let Some(enc) = batch.enc.take() {
-                enc.endEncoding();
-            }
+        if reads.iter().any(|&(a, b)| batch.written.iter().any(|&(c, d)| a < d && c < b))
+            && let Some(enc) = batch.enc.take()
+        {
+            enc.endEncoding();
         }
         let Some(enc) = Self::encoder(batch) else { return };
         for &w in &writes {

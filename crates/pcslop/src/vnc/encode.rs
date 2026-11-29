@@ -648,7 +648,7 @@ mod tests {
     }
 
     fn smooth(w: usize, h: usize) -> Vec<u32> {
-        (0..w * h).map(|i| ((i % w) as u32 & 0xff) << 16 | ((i / w) as u32 * 2 & 0xff) << 8 | 0x40).collect()
+        (0..w * h).map(|i| ((i % w) as u32 & 0xff) << 16 | (((i / w) as u32 * 2) & 0xff) << 8 | 0x40).collect()
     }
 
     fn tight_jpeg(px: &[u32], w: usize, r: Rect, encs: &[i32]) -> Vec<u8> {

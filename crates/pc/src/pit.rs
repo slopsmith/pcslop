@@ -156,7 +156,8 @@ impl Pit {
             return s;
         }
         let value = c.latched.unwrap_or_else(|| c.count(now));
-        let byte = match c.access {
+        
+        match c.access {
             Access::Lo => {
                 c.latched = None;
                 value as u8
@@ -178,8 +179,7 @@ impl Pit {
                     value as u8
                 }
             }
-        };
-        byte
+        }
     }
 
     pub fn write(&mut self, port: u16, v: u8, now_ns: u64) {

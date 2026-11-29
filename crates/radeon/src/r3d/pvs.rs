@@ -192,9 +192,9 @@ impl Machine<'_> {
         let reg = match d.kind {
             0 => self.temps.get_mut(index),
             1 => {
-                for c in 0..4 {
+                for (c, (a0, x)) in self.a0.iter_mut().zip(v).enumerate() {
                     if d.mask & (1 << c) != 0 {
-                        self.a0[c] = v[c].floor() as i32;
+                        *a0 = x.floor() as i32;
                     }
                 }
                 return;
@@ -324,8 +324,7 @@ impl Program<'_> {
         let (first, last) = (self.first % CODE_SLOTS, self.last % CODE_SLOTS);
         let mut insts = Vec::new();
         let mut i = first;
-        loop {
-            let Some(inst) = self.mem.get(4 * i..4 * i + 4) else { break };
+        while let Some(inst) = self.mem.get(4 * i..4 * i + 4) {
             insts.push(decode(inst));
             if i == last {
                 break;
@@ -333,7 +332,7 @@ impl Program<'_> {
             i = (i + 1) % CODE_SLOTS;
         }
         let start = (CONST_START + self.const_base) * 4;
-        let consts = self.mem.get(start..).unwrap_or(&[]).chunks_exact(4).map(|d| [0, 1, 2, 3].map(|c| f32::from_bits(d[c]))).collect();
+        let consts = self.mem.get(start..).unwrap_or(&[]).as_chunks::<4>().0.iter().map(|d| d.map(f32::from_bits)).collect();
         Decoded { insts, consts }
     }
 }

@@ -109,7 +109,7 @@ impl Rtc {
     }
 
     fn enc(&self, v: u32) -> u8 {
-        if self.ram[REG_B] & B_BINARY != 0 { v as u8 } else { ((v / 10) << 4 | v % 10) as u8 }
+        if self.ram[REG_B] & B_BINARY != 0 { v as u8 } else { (((v / 10) << 4) | (v % 10)) as u8 }
     }
 
     fn dec(&self, v: u8) -> u32 {
@@ -130,7 +130,7 @@ impl Rtc {
         self.ram[0x04] = if self.ram[REG_B] & B_24H != 0 {
             self.enc(hour)
         } else {
-            let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+            let h12 = if hour.is_multiple_of(12) { 12 } else { hour % 12 };
             self.enc(h12) | if hour >= 12 { 0x80 } else { 0 }
         };
         self.ram[0x06] = self.enc(((days + 4).rem_euclid(7) + 1) as u32);

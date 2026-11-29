@@ -233,8 +233,7 @@ impl<'a> BlockLower<'a> {
             if let Op::Bin(Alu::Add, x, y, None) = self.op(v)
                 && !self.folded.contains_key(&v)
                 && let Some(d) = self.konst(y)
-                && d >= 4096
-                && d < 1 << 24
+                && (4096..1 << 24).contains(&d)
                 && d & 0xfff != 0
                 && fits(v, (d & 0xfff) as i32)
                 && uses.get(&v).is_some_and(|&(all, addr)| all == addr && all > 0)
@@ -754,7 +753,7 @@ impl<'a> BlockLower<'a> {
             && !flags
         {
             let (sub, k) = if k > 0x8000_0000 { (op == Alu::Add, k.wrapping_neg()) } else { (op == Alu::Sub, k) };
-            if k >= 4096 && k < 1 << 24 && k & 0xfff != 0 {
+            if (4096..1 << 24).contains(&k) && k & 0xfff != 0 {
                 let x = self.get(a, SCRATCH);
                 let d = self.alloc(v)?;
                 let e = &mut self.e.a;

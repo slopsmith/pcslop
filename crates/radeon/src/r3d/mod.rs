@@ -286,9 +286,9 @@ impl Psc {
             };
             let dst = bits(cntl, 8, 5) as usize;
             let mask = bits(ext, 12, 4);
-            for c in 0..4 {
+            for (c, input) in inputs[dst].iter_mut().enumerate() {
                 if mask & (1 << c) != 0 {
-                    inputs[dst][c] = match bits(ext, 3 * c as u32, 3) {
+                    *input = match bits(ext, 3 * c as u32, 3) {
                         s @ 0..=3 => raw[s as usize],
                         5 => 1.0,
                         _ => 0.0,
@@ -849,7 +849,7 @@ impl Radeon {
             })
             .flatten();
         let fmt1 = self.reg(VAP_OUT_VTX_FMT_1);
-        let rs_count = (self.reg(RS_INST_COUNT) & 15) as u32 + 1;
+        let rs_count = (self.reg(RS_INST_COUNT) & 15) + 1;
         let solid = {
             let (rg, ba) = (self.reg(GA_SOLID_RG), self.reg(GA_SOLID_BA));
             let c = |v: u32| (v as u16 as i16) as f32 / 4096.0;

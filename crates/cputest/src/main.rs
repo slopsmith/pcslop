@@ -56,10 +56,10 @@ fn load_cpu(regs: &Regs) -> Cpu {
     let get = |i: usize| regs[i].unwrap_or(0);
     cpu.cr0 = get(R_CR0);
     cpu.cr3 = get(R_CR3);
-    for r in 0..8 {
-        // MOO order is eax ebx ecx edx esi edi ebp esp; x86 order is eax ecx edx ebx esp ebp esi edi.
-        const MAP: [usize; 8] = [0, 3, 1, 2, 6, 7, 5, 4];
-        cpu.regs[MAP[r]] = get(R_EAX + r);
+    // MOO order is eax ebx ecx edx esi edi ebp esp; x86 order is eax ecx edx ebx esp ebp esi edi.
+    const MAP: [usize; 8] = [0, 3, 1, 2, 6, 7, 5, 4];
+    for (r, &x86) in MAP.iter().enumerate() {
+        cpu.regs[x86] = get(R_EAX + r);
     }
     // MOO order: cs ds es fs gs ss; x86 order: es cs ss ds fs gs.
     const SEG_MAP: [usize; 6] = [1, 3, 0, 4, 5, 2];

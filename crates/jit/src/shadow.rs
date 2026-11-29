@@ -179,8 +179,8 @@ impl Shadow {
                     continue;
                 }
                 let l3 = table_of(d2);
-                for (i3, d) in mem[l3..l3 + PAGE_SIZE].chunks_exact(8).enumerate() {
-                    let d = u64::from_le_bytes(d.try_into().unwrap());
+                for (i3, d) in mem[l3..l3 + PAGE_SIZE].as_chunks::<8>().0.iter().enumerate() {
+                    let d = u64::from_le_bytes(*d);
                     if d & VALID != 0 {
                         f(((i1 << 30) | (i2 << 21) | (i3 << 12)) as u32, d, l3 + i3 * 8);
                     }

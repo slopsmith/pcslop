@@ -256,7 +256,7 @@ fn aliasable(t: &Texture, base: usize, vram_len: usize) -> bool {
         let (w, h) = ((t.width >> l).max(1) as usize, (t.height >> l).max(1) as usize);
         let row = w * bytes;
         let end = base + off + (layers - 1) * t.slices[l] + (h - 1) * pitch + row;
-        pitch >= row && pitch % LINEAR_ALIGN == 0 && (base + off) % LINEAR_ALIGN == 0 && end <= vram_len
+        pitch >= row && pitch.is_multiple_of(LINEAR_ALIGN) && (base + off).is_multiple_of(LINEAR_ALIGN) && end <= vram_len
     })
 }
 

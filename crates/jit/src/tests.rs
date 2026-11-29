@@ -1798,12 +1798,12 @@ fn blocks_do_not_move_to_a_page_with_other_code() {
 
 #[test]
 fn random_programs_match_the_interpreter_with_paging() {
-    fuzz_paged(0x5ad0_77, paged);
+    fuzz_paged(0x5ad077, paged);
 }
 
 #[test]
 fn random_programs_match_the_interpreter_with_pae_paging() {
-    fuzz_paged(0x5ad0_78, paged_pae);
+    fuzz_paged(0x5ad078, paged_pae);
 }
 
 fn fuzz_paged(seed: u64, paged: fn(&mut Cpu, &mut FlatBus, bool)) {
@@ -2106,7 +2106,7 @@ fn fninit_and_emms_match_the_interpreter() {
 fn x87_sine_cosine_and_tangent_match_the_interpreter() {
     let mut exits = 0;
     let mut runs = 0;
-    for &x in &[0.5f64, -0.5, 1.0, 3.0, -7.25, 100.0, 1.0e5, -1.0e6, 1.0e-9, 0.0, -0.0, 1.0e7, 1.5707963267948966, 3.141592653589793, 1.0e-30] {
+    for &x in &[0.5f64, -0.5, 1.0, 3.0, -7.25, 100.0, 1.0e5, -1.0e6, 1.0e-9, 0.0, -0.0, 1.0e7, std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 1.0e-30] {
         for op in [0xfe, 0xff, 0xf2, 0xfb] {
             let code = [
                 0xdd, 0x05, 0x00, 0x30, 0, 0, // fld qword [0x3000]

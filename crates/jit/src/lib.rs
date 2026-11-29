@@ -30,7 +30,7 @@ impl Hasher for FxHasher {
     }
 
     fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7cc1_b727_220a_95);
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 
     fn write_u32(&mut self, v: u32) {
@@ -516,6 +516,9 @@ const SEG_EPOCH0: u32 = 1 << 29;
 /// Segmented contexts per generation of epochs.
 const SEG_STRIDE: u32 = 1 << 13;
 
+/// A counted block's first EIP, entries, and exits as (target, taken).
+pub type BlockCount = (u32, u64, Vec<(u32, u64)>);
+
 impl Jit {
     /// Creates the VM with `ram` (the board's RAM, at guest physical 0) mapped in.
     ///
@@ -646,7 +649,7 @@ impl Jit {
             return;
         }
         self.audit_tick += 1;
-        if self.audit_tick % self.audit_every != 0 {
+        if !self.audit_tick.is_multiple_of(self.audit_every) {
             return;
         }
         let pse = cpu.cr4 & x86::cpu::cr4::PSE != 0;
@@ -727,10 +730,10 @@ impl Jit {
         v.sort_by(|a, b| b.1.cmp(a.1));
         let top: Vec<String> = v.iter().take(40).map(|(k, n)| format!("{k:04x}:{n}")).collect();
         let mut sites: Vec<_> = self.interp_sites.iter().collect();
-        sites.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        sites.sort_by_key(|s| std::cmp::Reverse(s.1.0));
         let site = |((k, eip), n): &(&(u16, u32), &(u64, u64))| format!("{k:04x}@{eip:08x}:{}", n.0);
         let by_count: Vec<String> = sites.iter().take(20).map(site).collect();
-        sites.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+        sites.sort_by_key(|s| std::cmp::Reverse(s.1.1));
         let by_time: Vec<String> = sites.iter().take(20).map(|s| format!("{}/{:.1}ms", site(s), s.1.1 as f64 / 1e6)).collect();
         let mut again: Vec<_> = self.translated_at.iter().filter(|(_, n)| **n > 1).collect();
         again.sort_by(|a, b| b.1.cmp(a.1));
@@ -783,7 +786,7 @@ impl Jit {
         } else {
             self.block_samples.iter().map(|(k, n)| (*k, *n)).collect()
         };
-        hot.sort_by(|a, b| b.1.cmp(&a.1));
+        hot.sort_by_key(|h| std::cmp::Reverse(h.1));
         let total: u64 = if by_count { hot.iter().map(|h| h.1).sum() } else { self.pc_samples.values().sum() };
         let what = if by_count { "x86 instructions run" } else { "samples" };
         let mut index = format!("# rank weight share eip phys user insns host_bytes entries (weight: {what}, of {total})\n");
@@ -824,7 +827,7 @@ impl Jit {
     }
 
     /// Each counted block's first EIP, entries, and exits as (target, taken).
-    pub fn block_counts(&self) -> Vec<(u32, u64, Vec<(u32, u64)>)> {
+    pub fn block_counts(&self) -> Vec<BlockCount> {
         let counter = |i: usize| {
             let at = layout::COUNTERS + 4 * i;
             u32::from_le_bytes(self.mem.as_slice()[at..at + 4].try_into().unwrap()) as u64
@@ -867,7 +870,7 @@ impl Jit {
         }
         if snap.meta {
             let s = self.state();
-            s.ftags = ((xregs[1] as u32 & 0xff) * 0x101 << top >> 8) & 0xff;
+            s.ftags = ((((xregs[1] as u32 & 0xff) * 0x101) << top) >> 8) & 0xff;
             s.fsw = xregs[2] as u32;
             if snap.note.1 != 0 {
                 s.fip = snap.note.0;

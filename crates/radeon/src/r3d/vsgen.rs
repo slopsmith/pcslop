@@ -207,7 +207,7 @@ impl VsDesc {
         if self.code.is_empty() {
             f.push_str("    for (int i = 0; i < 16; i++) o[i] = inp[i];\n");
         } else {
-            let insts: Vec<pvs::Inst> = self.code.chunks_exact(4).map(pvs::decode).collect();
+            let insts: Vec<pvs::Inst> = self.code.as_chunks::<4>().0.iter().map(|c| pvs::decode(c)).collect();
             f.push_str(&pvs_msl::translate(&insts));
         }
         self.setup(&mut f, slots, flat);
@@ -412,7 +412,7 @@ pub(crate) fn triangles(prim: u32, n: usize, provoking: usize) -> Vec<u32> {
 /// all of them if it addresses constants relative to A0.
 pub(crate) fn consts_used(code: &[u32]) -> usize {
     let mut n = 0;
-    for inst in code.chunks_exact(4).map(pvs::decode) {
+    for inst in code.as_chunks::<4>().0.iter().map(|c| pvs::decode(c)) {
         let dual = inst.dual.map(|m| m.src);
         for s in inst.src.iter().chain(dual.iter()).filter(|s| s.class == 2) {
             if s.rel.is_some() {
@@ -430,8 +430,7 @@ pub(crate) fn code(mem: &[u32], first: usize, last: usize) -> Vec<u32> {
     let (first, last) = (first % CODE_SLOTS, last % CODE_SLOTS);
     let mut out = Vec::new();
     let mut i = first;
-    loop {
-        let Some(w) = mem.get(4 * i..4 * i + 4) else { break };
+    while let Some(w) = mem.get(4 * i..4 * i + 4) {
         out.extend(w);
         if i == last {
             break;

@@ -165,7 +165,7 @@ fn combine(cntl: u32, k: usize, s: V4, d: V4, cc: V4) -> f32 {
         2 | 3 => a - b,
         _ => b - a,
     };
-    if comb % 2 == 0 { v.clamp(0.0, 1.0) } else { v }
+    if comb.is_multiple_of(2) { v.clamp(0.0, 1.0) } else { v }
 }
 
 /// FG_ALPHA_FUNC orders its functions as OpenGL does (never, less, equal,
@@ -369,7 +369,7 @@ impl Raster {
         let z = self.offset_depth(z, &p, area, front);
         if self.capture.is_some() {
             let temps = attrs.map(|a| self.rs(&a));
-            let cap = self.capture.as_mut().unwrap();
+            let Some(cap) = self.capture.as_mut() else { unreachable!() };
             for k in 0..3 {
                 cap.floats.extend_from_slice(&[p[k].0 as f32 / 16.0, p[k].1 as f32 / 16.0, z[k], q[k]]);
                 cap.floats.extend_from_slice(&[front as u32 as f32, attrs[k][FOG], 0.0, 0.0]);

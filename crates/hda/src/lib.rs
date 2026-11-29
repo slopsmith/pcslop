@@ -452,7 +452,7 @@ impl Hda {
                 }
             }
             _ if off == reg::ALIAS + reg::WALCLK => self.dword(reg::WALCLK, now_ns),
-            _ if off >= reg::ALIAS + reg::SD0 && off < reg::ALIAS + 0x180 && off % reg::SD_LEN == sd::LPIB => self.dword(off - reg::ALIAS, now_ns),
+            _ if (reg::ALIAS + reg::SD0..reg::ALIAS + 0x180).contains(&off) && off % reg::SD_LEN == sd::LPIB => self.dword(off - reg::ALIAS, now_ns),
             _ => 0,
         }
     }

@@ -603,7 +603,7 @@ impl Rtl8139 {
     }
 
     fn rx_buffer_empty(&self) -> bool {
-        (self.rx_buf_size + self.rx_buf_addr - self.rx_buf_ptr) % self.rx_buf_size == 0
+        (self.rx_buf_size + self.rx_buf_addr - self.rx_buf_ptr).is_multiple_of(self.rx_buf_size)
     }
 
     /// Sends a frame, or loops it back to our own receiver in loopback mode.
@@ -673,7 +673,7 @@ impl Rtl8139 {
         dma.write_phys(desc, &(dw0 & CP_TX_DONE_KEEP).to_le_bytes());
         if dw0 & CP_LS != 0 {
             let mut frame = std::mem::take(&mut self.cplus_tx_buf);
-            let tag = (dw1 & CP_TX_TAGC != 0).then(|| dw1 as u16);
+            let tag = (dw1 & CP_TX_TAGC != 0).then_some(dw1 as u16);
             self.tally.tx_ok += 1;
             if !self.offload(&mut frame, dw0, tag, dma) {
                 self.transfer_tagged(&frame, tag, dma);

@@ -1240,6 +1240,7 @@ impl Asm {
     }
 
     /// The "three same" group: `opcode` and `u` pick ADD, UQADD, CMEQ, ...
+    #[allow(clippy::too_many_arguments)]
     pub fn vec3(&mut self, q: bool, u: bool, size: u32, opcode: u32, rd: V, rn: V, rm: V) {
         self.emit(
             0x0e20_0400 | (q as u32) << 30 | (u as u32) << 29 | size << 22 | (rm.0 as u32) << 16 | opcode << 11 | (rn.0 as u32) << 5 | rd.0 as u32,
@@ -1303,13 +1304,17 @@ impl Asm {
     /// The "2" form of `narrow`: writes the upper half of `rd`, keeping the lower.
     pub fn narrow_hi(&mut self, kind: Narrow, size: u32, rd: V, rn: V) {
         self.narrow(kind, size, rd, rn);
-        self.code.last_mut().map(|w| *w |= 1 << 30);
+        if let Some(w) = self.code.last_mut() {
+            *w |= 1 << 30;
+        }
     }
 
     /// SMULL2 or UMULL2: the upper halves of `rn` and `rm`.
     pub fn mull_hi(&mut self, signed: bool, size: u32, rd: V, rn: V, rm: V) {
         self.mull(signed, size, rd, rn, rm);
-        self.code.last_mut().map(|w| *w |= 1 << 30);
+        if let Some(w) = self.code.last_mut() {
+            *w |= 1 << 30;
+        }
     }
 
     /// UZP1 (`second` false) or UZP2.

@@ -392,8 +392,8 @@ impl Cpu {
 
     pub fn write_tsc(&mut self, v: u64) {
         self.tsc = v;
-        if self.tsc_mul != 0 {
-            self.tsc_origin = host_ticks().wrapping_sub(v / self.tsc_mul);
+        if let Some(ticks) = v.checked_div(self.tsc_mul) {
+            self.tsc_origin = host_ticks().wrapping_sub(ticks);
         }
     }
 

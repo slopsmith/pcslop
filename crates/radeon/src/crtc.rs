@@ -142,21 +142,21 @@ impl Radeon {
 fn convert_row(bits: u32, src: &[u8], out: &mut [u32], pal: &[u32; 256]) {
     match bits {
         8 => out.iter_mut().zip(src).for_each(|(o, &i)| *o = pal[i as usize]),
-        15 => out.iter_mut().zip(src.chunks_exact(2)).for_each(|(o, b)| {
+        15 => out.iter_mut().zip(src.as_chunks::<2>().0).for_each(|(o, b)| {
             let v = u16::from_le_bytes([b[0], b[1]]) as u32;
             *o = expand5(v >> 10) << 16 | expand5(v >> 5) << 8 | expand5(v);
         }),
-        16 => out.iter_mut().zip(src.chunks_exact(2)).for_each(|(o, b)| {
+        16 => out.iter_mut().zip(src.as_chunks::<2>().0).for_each(|(o, b)| {
             let v = u16::from_le_bytes([b[0], b[1]]) as u32;
             *o = expand5(v >> 11) << 16 | expand6(v >> 5) << 8 | expand5(v);
         }),
         24 => out
             .iter_mut()
-            .zip(src.chunks_exact(3))
+            .zip(src.as_chunks::<3>().0)
             .for_each(|(o, b)| *o = (b[2] as u32) << 16 | (b[1] as u32) << 8 | b[0] as u32),
         _ => out
             .iter_mut()
-            .zip(src.chunks_exact(4))
+            .zip(src.as_chunks::<4>().0)
             .for_each(|(o, b)| *o = u32::from_le_bytes([b[0], b[1], b[2], 0])),
     }
 }

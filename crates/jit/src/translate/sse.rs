@@ -85,10 +85,10 @@ impl Emit {
         let arith = matches!(op, 0x17c | 0x17d | 0x158 | 0x159 | 0x15c | 0x15e | 0x15d | 0x15f | 0x151 | 0x1c2 | 0x12e | 0x12f | 0x12a | 0x12c | 0x12d | 0x15a | 0x152 | 0x153 | 0x15b);
         let bail = self.a.label();
         let done = self.a.label();
-        if let Some(m) = insn.mem {
-            if !self.ea(insn, &m) {
-                return false;
-            }
+        if let Some(m) = insn.mem
+            && !self.ea(insn, &m)
+        {
+            return false;
         }
         let need = if arith { 2 } else { 1 };
         if self.sse_checked & need == 0 {

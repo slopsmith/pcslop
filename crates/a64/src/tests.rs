@@ -4,6 +4,7 @@ use Size::{W, X};
 
 type Case = (&'static str, fn(&mut Asm));
 
+#[allow(clippy::unusual_byte_groupings)]
 const CASES: &[Case] = &[
     ("add x0, x1, x2", |a| a.add(X, r(0), r(1), r(2))),
     ("ldr d16, [x28, #64]", |a| a.ldr_d(V(16), r(28), 64)),

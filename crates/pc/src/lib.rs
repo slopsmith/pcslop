@@ -960,7 +960,6 @@ impl Board {
                             *b = (v >> (8 * i)) as u8;
                         }
                     }
-                    return;
                 }
             }
             Display::Radeon(r) => {
@@ -978,7 +977,7 @@ impl Board {
                     && (base..base + radeon::MMIO_SIZE).contains(&addr)
                 {
                     r.set_time(now);
-                    return self.radeon_write(|r, bus| r.mmio_write(addr - base, size, v, bus));
+                    self.radeon_write(|r, bus| r.mmio_write(addr - base, size, v, bus))
                 }
             }
         }

@@ -1667,6 +1667,7 @@ impl Emit {
 
     /// The f64 bits of the 80-bit M and S into T_C, rounded to nearest as in
     /// `F80::to_f64`; leaves unless zero or normal in f64 range (and exact, with `exact`).
+    #[allow(clippy::wrong_self_convention)]
     fn to_f64(&mut self, bail: Label, exact: bool) {
         let (slow, done) = (self.a.label(), self.a.label());
         self.and_imm(Size::W, T_A, S, 0x7fff);

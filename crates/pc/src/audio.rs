@@ -65,6 +65,10 @@ impl sound::DmaMemory for ThreadDma {
     }
 }
 
+/// The worker that runs the card, and the pages it wrote since the last tick.
+type CardThread = (sound::Worker<Card>, Arc<Mutex<Vec<u32>>>);
+
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Card {
     Ac97(ac97::Ac97),
     Hda(hda::Hda),
@@ -156,7 +160,7 @@ impl snapshot::Snap for Card {
 pub(crate) struct Audio {
     pub(crate) shared: Arc<sound::Shared<Card>>,
     hda: bool,
-    thread: Option<(sound::Worker<Card>, Arc<Mutex<Vec<u32>>>)>,
+    thread: Option<CardThread>,
 }
 
 impl Audio {

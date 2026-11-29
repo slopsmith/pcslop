@@ -331,7 +331,7 @@ impl Builder<'_> {
                 let cmp = (op >> 3) & 7 == 7;
                 let s = size(op & 1 == 0);
                 match op & 7 {
-                    0 | 1 | 2 | 3 => {
+                    0..=3 => {
                         let loc = self.rm(insn, eip)?;
                         let regv = self.reg(insn.reg(), s, eip);
                         let rmv = self.read_rm(loc, s, eip);

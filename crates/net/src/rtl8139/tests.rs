@@ -331,7 +331,7 @@ fn frames_wrap_to_the_start_of_the_ring() {
         let cbr = r.r16(reg::RX_BUF_ADDR);
         r.w16(reg::RX_BUF_PTR, cbr.wrapping_sub(0x10));
     }
-    let start = 8 * 1008 % 8192;
+    let start = 8 * 1008;
     assert_eq!(start, 8064);
     let header = u32::from_le_bytes(r.ring(start, 4).try_into().unwrap());
     assert_eq!(header >> 16, 1004);

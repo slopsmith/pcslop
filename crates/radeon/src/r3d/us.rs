@@ -99,8 +99,8 @@ impl Quad<'_> {
         if let Some((l, log)) = log {
             log.push(format!("    {}", tex.describe(self.vram, stc[l], lod)));
         }
-        for l in 0..4 {
-            self.temps[l][dst] = tex.sample(self.vram, stc[l], lod);
+        for (l, &s) in stc.iter().enumerate() {
+            self.temps[l][dst] = tex.sample(self.vram, s, lod);
         }
     }
 }

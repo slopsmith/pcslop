@@ -3319,8 +3319,7 @@ fn compile_pass(
         code_end = code_end.max(end);
         recent |= is_recent(&insn) || !on_page(end.wrapping_sub(1));
         if !on_page(end.wrapping_sub(1)) {
-            if sti.is_some() {
-                let at = sti.unwrap();
+            if let Some(at) = sti {
                 e.x87 = sti_x87;
                 e.back_to_sti(at, &mut pc, &mut insns, &mut boundaries);
                 break;

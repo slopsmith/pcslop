@@ -221,7 +221,8 @@ impl Pic {
             return self.chips[0].vector_base | 7;
         };
         self.chips[0].ack(irq);
-        let vector = if irq == 2 {
+        
+        if irq == 2 {
             let v = match self.chips[1].pending() {
                 Some(s) => {
                     self.chips[1].ack(s);
@@ -236,8 +237,7 @@ impl Pic {
             v
         } else {
             self.chips[0].vector_base | irq
-        };
-        vector
+        }
     }
 
     pub fn io_read(&mut self, port: u16) -> u8 {

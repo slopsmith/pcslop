@@ -291,11 +291,10 @@ impl I8042 {
             0xd4 => self.pending = Pending::AuxWrite,
             0xdd => self.output_port &= !2,
             0xdf => self.output_port |= 2,
-            0xf0..=0xff => {
-                if v & 1 == 0 {
+            0xf0..=0xff
+                if v & 1 == 0 => {
                     self.reset_requested = true;
                 }
-            }
             _ => {}
         }
     }
