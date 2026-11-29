@@ -154,6 +154,9 @@ pub struct State {
     pub x87_ok: u32,
     pub fip: u32,
     pub fdp: u32,
+    pub fop: u32,
+    pub fcs: u32,
+    pub fds: u32,
     /// FOP of the last x87 instruction translated code ran, with bit 31 set; 0 if none.
     pub fnote: u32,
     /// 0x100 plus the segment register index of FDS once translated code set FDP; 0 if not.
@@ -351,6 +354,9 @@ pub const FDP: usize = offset_of!(State, fdp);
 pub const FNOTE: usize = offset_of!(State, fnote);
 pub const FDSEG: usize = offset_of!(State, fdseg);
 pub const FINIT: usize = offset_of!(State, finit);
+pub const FOP: usize = offset_of!(State, fop);
+pub const FCS: usize = offset_of!(State, fcs);
+pub const FDS: usize = offset_of!(State, fds);
 
 /// Offset of segment register `seg`'s base.
 pub fn seg_base(seg: usize) -> usize {

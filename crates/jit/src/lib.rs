@@ -1119,6 +1119,7 @@ impl Jit {
         s.x87_ok = state::x87_ok(base, f.cw) as u32;
         s.fip = f.fip;
         s.fdp = f.fdp;
+        (s.fop, s.fcs, s.fds) = (f.fop as u32, f.fcs as u32, f.fds as u32);
         s.fnote = 0;
         s.finit = 0;
         s.fdseg = 0;
@@ -1260,6 +1261,7 @@ impl Jit {
         }
         f.cw = s.fcw as u16;
         f.sw = s.fsw as u16;
+        (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (s.fip, s.fcs as u16, s.fop as u16, s.fdp, s.fds as u16);
         if std::mem::take(&mut s.finit) != 0 {
             (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (0, 0, 0, 0, 0);
         }
@@ -1273,6 +1275,8 @@ impl Jit {
             f.fdp = s.fdp;
             f.fds = cpu.segs[(s.fdseg & 7) as usize].selector;
         }
+        (s.fip, s.fcs, s.fop, s.fdp, s.fds) = (f.fip, f.fcs as u32, f.fop as u32, f.fdp, f.fds as u32);
+        (s.fnote, s.fdseg) = (0, 0);
         let used = s.mm_used;
         for i in 0..8 {
             if used & 1 << i != 0 {

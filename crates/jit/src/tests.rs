@@ -4249,3 +4249,104 @@ fn blocks_with_sse3_and_ssse3_match_the_interpreter() {
 fn blocks_with_sse3_and_ssse3_match_the_interpreter_in_tier_2() {
     in_tier2(blocks_with_sse3_and_ssse3_match_the_interpreter);
 }
+
+/// Returns where the JIT left for the interpreter.
+fn compare_fx(code: &[u8]) -> Vec<u32> {
+    let mut a = flat_cpu(0x1000, 0x8000);
+    a.cr4 |= x86::cpu::cr4::OSFXSR;
+    a.segs[SS].selector = 0x18;
+    for (i, x) in a.xmm.iter_mut().enumerate() {
+        *x = 0x3ff0_0000_0000_0000_4000_0000_0000_0000u128.wrapping_mul(i as u128 + 1) ^ 0x1234_5678;
+    }
+    let mut b = a.clone();
+    let data = 1.5f64.to_le_bytes();
+    let mut bus_a = bus_with(0x1000, code);
+    let mut bus_b = bus_with(0x1000, code);
+    bus_a.ram.as_mut_slice()[0x3100..0x3108].copy_from_slice(&data);
+    bus_b.ram.as_mut_slice()[0x3100..0x3108].copy_from_slice(&data);
+    run_interp(&mut a, &mut bus_a);
+    let mut exits = Vec::new();
+    run_jit_with(&mut b, &mut bus_b, |j| j.set_profiling(true), |j| exits = j.interp_sites.keys().map(|&(_, eip)| eip).collect());
+    exits.sort();
+    assert_eq!(a.regs, b.regs, "registers");
+    assert_eq!(a.fpu, b.fpu, "x87 state");
+    assert_eq!((a.xmm, a.mxcsr), (b.xmm, b.mxcsr), "SSE state");
+    let (ma, mb) = (bus_a.ram.as_slice(), bus_b.ram.as_slice());
+    if let Some(i) = (0..RAM).find(|&i| ma[i] != mb[i]) {
+        panic!("memory differs at {i:#x}: interp {:#04x} jit {:#04x}", ma[i], mb[i]);
+    }
+    exits
+}
+
+#[test]
+fn fxsave_stores_live_x87_and_sse_state_in_the_vm() {
+    let code = [
+        0xd9, 0xe8, // fld1
+        0xdd, 0x05, 0x00, 0x31, 0x00, 0x00, // fld qword [0x3100]
+        0xdc, 0x05, 0x00, 0x31, 0x00, 0x00, // fadd qword [0x3100]
+        0x0f, 0x28, 0xc1, // movaps xmm0, xmm1
+        0x0f, 0x58, 0xc2, // addps xmm0, xmm2
+        0x83, 0xe0, 0x00, // and eax, 0: flags still owed to this result
+        0x0f, 0xae, 0x05, 0x00, 0x32, 0x00, 0x00, // fxsave [0x3200]
+        0xf4, // hlt
+    ];
+    assert_eq!(compare_fx(&code), [0x1000 + code.len() as u32 - 1], "only HLT should leave the VM");
+}
+
+#[test]
+fn fxsave_records_the_stack_segment_of_an_x87_operand() {
+    let code = [
+        0xbd, 0x00, 0x31, 0x00, 0x00, // mov ebp, 0x3100
+        0xdd, 0x45, 0x00, // fld qword [ebp]
+        0x0f, 0xae, 0x05, 0x00, 0x32, 0x00, 0x00, // fxsave [0x3200]
+        0xf4, // hlt
+    ];
+    assert_eq!(compare_fx(&code), [0x1000 + code.len() as u32 - 1], "only HLT should leave the VM");
+}
+
+#[test]
+fn fxrstor_brings_back_saved_x87_and_sse_state_in_the_vm() {
+    let code = [
+        0xd9, 0xe8, // fld1
+        0xdd, 0x05, 0x00, 0x31, 0x00, 0x00, // fld qword [0x3100]
+        0x0f, 0xae, 0x05, 0x00, 0x32, 0x00, 0x00, // fxsave [0x3200]
+        0xdd, 0xd8, // fstp st0
+        0xdd, 0xd8, // fstp st0
+        0xd9, 0xee, // fldz
+        0x0f, 0x28, 0xc3, // movaps xmm0, xmm3
+        0x83, 0xe0, 0x00, // and eax, 0: flags still owed to this result
+        0x0f, 0xae, 0x0d, 0x00, 0x32, 0x00, 0x00, // fxrstor [0x3200]
+        0xd8, 0xc1, // fadd st0, st1
+        0x0f, 0x28, 0xc8, // movaps xmm1, xmm0
+        0x0f, 0xae, 0x05, 0x00, 0x34, 0x00, 0x00, // fxsave [0x3400]
+        0xf4, // hlt
+    ];
+    assert_eq!(compare_fx(&code), [0x1000 + code.len() as u32 - 1], "only HLT should leave the VM");
+}
+
+#[test]
+fn fxrstor_of_a_different_control_word_matches_the_interpreter() {
+    let code = [
+        0x0f, 0xae, 0x05, 0x00, 0x32, 0x00, 0x00, // fxsave [0x3200]
+        0x66, 0xc7, 0x05, 0x00, 0x32, 0x00, 0x00, 0x7f, 0x00, // mov word [0x3200], 0x7f
+        0x83, 0xe0, 0x00, // and eax, 0: flags still owed to this result
+        0x0f, 0xae, 0x0d, 0x00, 0x32, 0x00, 0x00, // fxrstor [0x3200]
+        0xd9, 0xe8, // fld1
+        0x0f, 0xae, 0x05, 0x00, 0x34, 0x00, 0x00, // fxsave [0x3400]
+        0xf4, // hlt
+    ];
+    compare_fx(&code);
+}
+
+#[test]
+fn fxsave_after_mmx_code_matches_the_interpreter() {
+    let code = [
+        0xd9, 0xe8, // fld1
+        0x0f, 0xef, 0xc9, // pxor mm1, mm1
+        0x83, 0xe0, 0x00, // and eax, 0: flags still owed to this result
+        0x0f, 0xae, 0x05, 0x00, 0x32, 0x00, 0x00, // fxsave [0x3200]
+        0x0f, 0x77, // emms
+        0xf4, // hlt
+    ];
+    compare_fx(&code);
+}

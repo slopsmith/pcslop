@@ -9,7 +9,7 @@ use a64::{Fcm, Label, Logic, Reg, Shift, Size, V, Width, ZR, sysreg};
 use x86::decode::Insn;
 use x86::trig::{self, Op as TrigOp};
 
-use super::{Emit, T_A, T_ADDR, T_B, T_C, T_D, T_E};
+use super::{Emit, T_A, T_ADDR, T_B, T_C, T_D, T_E, T_RES};
 use crate::runtime::{AF_AUX, PF_RESULT, STATE, guest_reg};
 use crate::state;
 
@@ -1993,5 +1993,196 @@ impl Emit {
         self.a.bind(p);
         self.a.fp1(true, 9, dst, src);
         self.a.bind(done);
+    }
+}
+
+impl Emit {
+    /// FXSAVE and FXRSTOR in flat code. The interpreter takes unaligned or
+    /// wrapping images, MMX state the host has yet to apply, and an FXRSTOR
+    /// that changes FCW or MXCSR's control bits or leaves an x87 exception pending.
+    pub(super) fn fxsave_fxrstor(&mut self, insn: &Insn, eip: u32) -> bool {
+        let Some(m) = insn.mem else { return false };
+        if self.seg.is_some() || insn.opsize_prefix {
+            return false;
+        }
+        self.x87_state_flush();
+        self.x87 = X87Block::default();
+        self.leave_x87_fp();
+        self.xmm_flush();
+        if !self.ea(insn, &m) {
+            return false;
+        }
+        let slow = self.a.label();
+        self.a.ldr(Width::W, T_B, STATE, state::SSE_OK as i32);
+        self.a.cbz(Size::W, T_B, slow);
+        self.and_imm(Size::W, T_B, T_ADDR, 15);
+        self.a.cbnz(Size::W, T_B, slow);
+        self.a.add_imm(Size::X, T_B, T_ADDR, 511);
+        self.a.lsr_imm(Size::X, T_B, T_B, 32);
+        self.a.cbnz(Size::W, T_B, slow);
+        if insn.reg() == 0 {
+            self.fxsave(slow);
+        } else {
+            self.fxrstor(slow);
+        }
+        self.cold_exit(slow, eip);
+        true
+    }
+
+    fn fxsave(&mut self, slow: Label) {
+        for at in [state::MM_USED, state::FINIT] {
+            self.a.ldr(Width::W, T_B, STATE, at as i32);
+            self.a.cbnz(Size::W, T_B, slow);
+        }
+        self.stored = true;
+        let (r3, r4) = (Reg(3), Reg(4));
+        self.a.ldr(Width::W, T_A, STATE, state::FCW as i32);
+        self.a.ldr(Width::W, T_B, STATE, state::FSW as i32);
+        self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 16);
+        self.a.ldr(Width::W, T_B, STATE, state::FTAGS as i32);
+        self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 32);
+        let no_note = self.a.label();
+        self.a.ldr(Width::W, T_C, STATE, state::FNOTE as i32);
+        self.a.ldr(Width::W, T_B, STATE, state::FOP as i32);
+        self.a.ldr(Width::W, r3, STATE, state::FCS as i32);
+        self.a.cbz(Size::W, T_C, no_note);
+        self.and_imm(Size::W, T_B, T_C, 0x7ff);
+        self.a.ldr(Width::W, r3, STATE, state::CS_SEL as i32);
+        self.a.bind(no_note);
+        self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 48);
+        self.a.ldr(Width::W, T_RES, STATE, state::FIP as i32);
+        self.a.add_shift(Size::X, T_RES, T_RES, r3, Shift::Lsl, 32);
+        self.a.stp(Size::X, T_A, T_RES, T_ADDR, 0);
+        let fds = self.a.label();
+        self.a.ldr(Width::W, T_A, STATE, state::FDP as i32);
+        self.a.ldr(Width::W, T_C, STATE, state::FDSEG as i32);
+        self.a.ldr(Width::W, T_B, STATE, state::FDS as i32);
+        self.a.cbz(Size::W, T_C, fds);
+        let sels = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_SEL, state::FS_SEL, state::GS_SEL];
+        for (i, at) in sels.into_iter().enumerate() {
+            let next = self.a.label();
+            self.and_imm(Size::W, T_D, T_C, 7);
+            if i != 0 {
+                self.a.sub_imm(Size::W, T_D, T_D, i as u32);
+            }
+            self.a.cbnz(Size::W, T_D, next);
+            self.a.ldr(Width::W, T_B, STATE, at as i32);
+            self.a.b(fds);
+            self.a.bind(next);
+        }
+        self.a.b(slow);
+        self.a.bind(fds);
+        self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 32);
+        self.a.mrs(T_B, sysreg::FPSR);
+        self.a.ldr(Width::W, T_C, STATE, state::FPSR as i32);
+        self.a.orr(Size::W, T_B, T_B, T_C);
+        self.a.ldr(Width::W, T_RES, STATE, state::MXCSR as i32);
+        for (bit, to) in [(0, 0), (1, 2), (2, 3), (3, 4), (4, 5)] {
+            self.a.ubfx(Size::W, T_D, T_B, bit, 1);
+            self.a.logic_shift(Logic::Orr, false, Size::W, T_RES, T_RES, T_D, Shift::Lsl, to);
+        }
+        self.a.mov_imm(Size::W, T_B, x86::cpu::mxcsr::WRITABLE as u64);
+        self.a.add_shift(Size::X, T_RES, T_RES, T_B, Shift::Lsl, 32);
+        self.a.stp(Size::X, T_A, T_RES, T_ADDR, 16);
+        self.a.ldr(Width::W, T_E, STATE, state::FSW as i32);
+        self.a.ubfx(Size::W, T_E, T_E, 11, 3);
+        self.a.ldr(Width::W, T_D, STATE, state::FP80_STALE as i32);
+        for i in 0..8 {
+            let (stale, zero, done) = (self.a.label(), self.a.label(), self.a.label());
+            self.a.add_imm(Size::W, r4, T_E, i);
+            self.and_imm(Size::W, r4, r4, 7);
+            self.a.lsrv(Size::W, T_C, T_D, r4);
+            self.a.tbnz(T_C, 0, stale);
+            self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 3);
+            self.a.ldr(Width::X, T_A, T_C, state::MM as i32);
+            self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 1);
+            self.a.ldr(Width::H, T_B, T_C, state::FSE as i32);
+            self.a.b(done);
+            // Only zeros and normal doubles reach `fp64`.
+            self.a.bind(stale);
+            self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 3);
+            self.a.ldr(Width::X, T_C, T_C, state::FP64 as i32);
+            self.a.ubfx(Size::X, T_B, T_C, 52, 11);
+            self.a.cbz(Size::W, T_B, zero);
+            self.a.lsl_imm(Size::X, T_A, T_C, 11);
+            let ok = self.a.logic_imm(Logic::Orr, Size::X, T_A, T_A, 1 << 63);
+            assert!(ok);
+            self.a.add_imm(Size::W, T_B, T_B, 0xc00);
+            self.a.add_imm(Size::W, T_B, T_B, 0x3000);
+            self.a.lsr_imm(Size::X, T_C, T_C, 63);
+            self.a.logic_shift(Logic::Orr, false, Size::W, T_B, T_B, T_C, Shift::Lsl, 15);
+            self.a.b(done);
+            self.a.bind(zero);
+            self.a.movz(Size::X, T_A, 0, 0);
+            self.a.lsr_imm(Size::X, T_B, T_C, 63);
+            self.a.lsl_imm(Size::W, T_B, T_B, 15);
+            self.a.bind(done);
+            self.a.stp(Size::X, T_A, T_B, T_ADDR, 32 + 16 * i as i32);
+        }
+        for n in 0..8 {
+            self.a.ldr_q(W0, STATE, (state::XMM + 16 * n) as i32);
+            self.a.str_q(W0, T_ADDR, 160 + 16 * n as i32);
+        }
+    }
+
+    fn fxrstor(&mut self, slow: Label) {
+        let (r3, r4, r5, r6) = (Reg(3), Reg(4), Reg(5), Reg(6));
+        // An x87 exception pending before or after needs FERR# and the
+        // x87_base/mmx_ok checks redone.
+        self.a.ldr(Width::W, T_B, STATE, state::FSW as i32);
+        self.a.tbnz(T_B, 7, slow);
+        // Touches both pages the image can span before anything changes.
+        self.a.ldr(Width::X, T_B, T_ADDR, 504);
+        self.a.ldp(Size::X, T_A, T_RES, T_ADDR, 0);
+        self.a.ldp(Size::X, r3, r4, T_ADDR, 16);
+        self.and_imm(Size::W, T_B, T_A, 0xffff);
+        let ok = self.a.logic_imm(Logic::Orr, Size::W, T_B, T_B, 0x40);
+        assert!(ok);
+        self.a.ldr(Width::W, T_C, STATE, state::FCW as i32);
+        self.a.eor(Size::W, T_B, T_B, T_C);
+        self.a.cbnz(Size::W, T_B, slow);
+        self.a.ubfx(Size::W, T_D, T_A, 16, 16);
+        self.a.bic(Size::W, T_E, T_D, T_C);
+        self.and_imm(Size::W, T_E, T_E, 0x3f);
+        self.a.cbnz(Size::W, T_E, slow);
+        self.a.ldr(Width::W, T_C, STATE, state::MXCSR as i32);
+        self.a.eor(Size::W, T_C, T_C, r4);
+        self.a.lsr_imm(Size::W, T_C, T_C, 6);
+        self.a.cbnz(Size::W, T_C, slow);
+        self.a.str(Width::W, r4, STATE, state::MXCSR as i32);
+        self.a.str(Width::W, ZR, STATE, state::FPSR as i32);
+        self.a.msr(sysreg::FPSR, ZR);
+        self.a.mov_imm(Size::W, T_B, 0x8080);
+        self.a.bic(Size::W, T_D, T_D, T_B);
+        self.a.str(Width::W, T_D, STATE, state::FSW as i32);
+        self.a.ubfx(Size::X, T_B, T_A, 32, 8);
+        self.a.str(Width::W, T_B, STATE, state::FTAGS as i32);
+        self.a.ubfx(Size::X, T_B, T_A, 48, 11);
+        self.a.str(Width::W, T_B, STATE, state::FOP as i32);
+        self.a.str(Width::W, T_RES, STATE, state::FIP as i32);
+        self.a.ubfx(Size::X, T_B, T_RES, 32, 16);
+        self.a.str(Width::W, T_B, STATE, state::FCS as i32);
+        self.a.str(Width::W, r3, STATE, state::FDP as i32);
+        self.a.ubfx(Size::X, T_B, r3, 32, 16);
+        self.a.str(Width::W, T_B, STATE, state::FDS as i32);
+        for at in [state::FNOTE, state::FDSEG, state::FINIT, state::FP64_VALID, state::FP80_STALE, state::MM_USED] {
+            self.a.str(Width::W, ZR, STATE, at as i32);
+        }
+        self.a.ubfx(Size::W, T_E, T_D, 11, 3);
+        for i in 0..8 {
+            self.a.ldp(Size::X, r5, r6, T_ADDR, 32 + 16 * i as i32);
+            self.a.add_imm(Size::W, r4, T_E, i);
+            self.and_imm(Size::W, r4, r4, 7);
+            self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 3);
+            self.a.str(Width::X, r5, T_C, state::MM as i32);
+            self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 1);
+            self.a.str(Width::H, r6, T_C, state::FSE as i32);
+        }
+        for n in 0..8 {
+            self.a.ldr_q(W0, T_ADDR, 160 + 16 * n as i32);
+            self.a.str_q(W0, STATE, (state::XMM + 16 * n) as i32);
+        }
+        self.xmm = Default::default();
+        (self.sse_checked, self.mmx_known) = (0, None);
     }
 }
