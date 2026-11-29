@@ -21,6 +21,9 @@ const MCR_LOOP: u8 = 0x10;
 const MCR_OUT2: u8 = 0x08;
 const RX_FIFO: usize = 16;
 
+/// The I/O base and ISA IRQ of COM1 to COM4.
+pub const PORTS: [(u16, u8); 4] = [(0x3f8, 4), (0x2f8, 3), (0x3e8, 4), (0x2e8, 3)];
+
 #[derive(snapshot::Snap)]
 pub struct Uart {
     ier: u8,

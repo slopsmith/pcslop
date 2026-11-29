@@ -10,6 +10,7 @@ pub mod fw_cfg;
 pub mod hpet;
 pub mod i8042;
 pub mod ioapic;
+pub mod nic;
 pub mod pci;
 pub mod pic;
 pub mod pm;
@@ -158,8 +159,8 @@ pub struct Board {
     /// so ticks that arrive while one is still pending are delivered later.
     irq0_backlog: u32,
     pub rtc: rtc::Rtc,
-    /// COM1 at 0x3F8, IRQ 4.
-    pub com1: uart::Uart,
+    /// COM1 and any of COM2 to COM4 that `add_serial_port` added.
+    pub serial: Vec<uart::Uart>,
     pub fw_cfg: fw_cfg::FwCfg,
     pub kbc: i8042::I8042,
     pub display: Display,
@@ -169,8 +170,8 @@ pub struct Board {
     pub pm: pm::Pm,
     /// The sound card and its index in `pci`, when the board has one.
     sound: Option<(usize, audio::Audio)>,
-    /// The network card and its index in `pci`, if one is plugged in.
-    nic: Option<(usize, net::Rtl8139)>,
+    /// The network cards, each with its index in `pci`.
+    nics: Vec<(usize, nic::Nic)>,
     power: battery::PowerDevice,
     vgabios: Vec<u8>,
     pub debugcon: Box<dyn Write + Send>,
@@ -209,7 +210,9 @@ const PM: usize = 5;
 const AGP_BRIDGE: usize = 6;
 const UHCI_PORTS: u16 = 32;
 const KEYBOARD_PORT: usize = 1;
-const NIC_SLOT: u8 = 3;
+/// The PCI slots network cards go in, in order. The sound card has slot 4
+/// and the 440BX's PIIX4 slot 7.
+pub const NIC_SLOTS: [u8; 8] = [3, 5, 6, 8, 9, 10, 11, 12];
 const LEGACY_END: u32 = 0x10_0000;
 /// The I/O APIC input that ISA IRQ 0 drives. QEMU wires it the same way
 /// (hw/intc/ioapic.c), and SeaBIOS's MP table says so with etc/irq0-override.
@@ -266,7 +269,7 @@ impl Board {
             dma: dma::Dma::new(),
             irq0_backlog: 0,
             rtc: rtc::Rtc::default(),
-            com1: uart::Uart::new(Box::new(std::io::sink())),
+            serial: vec![uart::Uart::new(Box::new(std::io::sink()))],
             fw_cfg: fw_cfg::FwCfg::new(),
             kbc: i8042::I8042::default(),
             display: Display::Std(Box::new(vga::Vga::new())),
@@ -275,7 +278,7 @@ impl Board {
             uhci: usb::Uhci::new(),
             pm: pm::Pm::default(),
             sound: None,
-            nic: None,
+            nics: Vec::new(),
             power: battery::PowerDevice::new(cfg.power),
             vgabios: Vec::new(),
             debugcon: Box::new(std::io::stdout()),
@@ -290,7 +293,7 @@ impl Board {
             gpu_bus: None,
             gtlb_epoch: 0,
             aperture_accesses: 0,
-            acpi_layout: acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx, hpet: cfg.hpet, smc: cfg.smc_osk.is_some(), hda: false },
+            acpi_layout: acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx, hpet: cfg.hpet, smc: cfg.smc_osk.is_some(), hda: false, serial_ports: 1 },
             apic: cfg.apic,
         };
         match cfg.gpu {
@@ -422,52 +425,41 @@ impl Board {
         (off < hda::MMIO_LEN && a.is_hda()).then_some(off)
     }
 
-    /// Plugs an RTL8139 into slot 3, cabled to `backend`. Call it before the
-    /// guest starts, so the firmware sees the card.
-    pub fn attach_nic(&mut self, mac: [u8; 6], backend: Box<dyn net::Backend>) {
-        use net::rtl8139;
-        let mut c = ConfigSpace::new(rtl8139::PCI_VENDOR, rtl8139::PCI_DEVICE, rtl8139::PCI_CLASS_CODE, rtl8139::PCI_REVISION, 0);
-        c.set16(0x2c, 0x1af4);
-        c.set16(0x2e, 0x1100);
-        c.add_bar(0, pci::BarKind::Io, rtl8139::REGS_SIZE);
-        c.add_bar(1, pci::BarKind::Mem, rtl8139::REGS_SIZE);
-        c.data[pci::INTERRUPT_PIN] = 1;
-        // Linux's 8139cp gives up on a card whose cache line size it cannot set.
-        c.writable[0x0c] = 0xff;
-        self.pci.push((Bdf::new(0, NIC_SLOT, 0), c));
-        self.nic = Some((self.pci.len() - 1, net::Rtl8139::new(mac, backend)));
+    /// Plugs a network card into the next free slot of `NIC_SLOTS`, cabled
+    /// to `backend`. Call it before the guest starts, so the firmware sees the card.
+    pub fn attach_nic(&mut self, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
+        let slot = *NIC_SLOTS.get(self.nics.len()).ok_or_else(|| format!("at most {} network cards fit", NIC_SLOTS.len()))?;
+        self.pci.push((Bdf::new(0, slot, 0), nic::Nic::config_space(model)));
+        self.nics.push((self.pci.len() - 1, nic::Nic::new(model, mac, backend)));
+        Ok(())
     }
 
-    /// Register and frame counts of the network card, if there is one.
-    pub fn nic_stats(&self) -> Option<net::rtl8139::Stats> {
-        self.nic.as_ref().map(|(_, n)| n.stats)
+    /// Register and frame counts of each network card.
+    pub fn nic_stats(&self) -> Vec<net::Stats> {
+        self.nics.iter().map(|(_, n)| n.stats()).collect()
     }
 
-    fn nic_port(&self, port: u16) -> Option<u8> {
-        let (i, _) = self.nic.as_ref()?;
-        let off = port.wrapping_sub(self.pci[*i].1.io_bar(0)?);
-        (u32::from(off) < net::rtl8139::REGS_SIZE).then_some(off as u8)
+    /// The card whose I/O BAR covers `port`, and the register offset.
+    fn nic_port(&self, port: u16) -> Option<(usize, u8)> {
+        self.nics.iter().enumerate().find_map(|(k, (i, n))| Some((k, n.port_offset(&self.pci[*i].1, port)?)))
     }
 
-    fn nic_mmio(&self, addr: u32) -> Option<u8> {
-        let (i, _) = self.nic.as_ref()?;
-        let off = addr.wrapping_sub(self.pci[*i].1.mem_bar(1)?);
-        (off < net::rtl8139::REGS_SIZE).then_some(off as u8)
+    fn nic_mmio(&self, addr: u32) -> Option<(usize, u8)> {
+        self.nics.iter().enumerate().find_map(|(k, (i, n))| Some((k, n.mmio_offset(&self.pci[*i].1, addr)?)))
     }
 
-    fn nic_read(&mut self, off: u8, size: u8) -> u32 {
+    fn nic_read(&mut self, (k, off): (usize, u8), size: u8) -> u32 {
         let now = self.now_ns();
-        self.nic.as_mut().map_or(0, |(_, n)| n.read(off, size, now))
+        self.nics[k].1.read(off, size, now)
     }
 
-    fn nic_write(&mut self, off: u8, size: u8, v: u32) {
+    fn nic_write(&mut self, (k, off): (usize, u8), size: u8, v: u32) {
         let now = self.now_ns();
-        if let Some((i, nic)) = self.nic.as_mut() {
-            if self.pci[*i].1.bus_master() {
-                nic.write(off, size, v, now, &mut RamDma(&mut self.ram[..], &mut self.code_watch));
-            } else {
-                nic.write(off, size, v, now, &mut NoDma);
-            }
+        let (i, nic) = &mut self.nics[k];
+        if self.pci[*i].1.bus_master() {
+            nic.write(off, size, v, now, &mut RamDma(&mut self.ram[..], &mut self.code_watch));
+        } else {
+            nic.write(off, size, v, now, &mut NoDma);
         }
         self.sync_pci_irqs();
     }
@@ -552,7 +544,7 @@ impl Board {
                 a.shared.with(|a| sound::Card::run(a, now, &mut RamDma(&mut self.ram[..], &mut self.code_watch)));
             }
         }
-        if let Some((i, nic)) = self.nic.as_mut() {
+        for (i, nic) in &mut self.nics {
             if self.pci[*i].1.bus_master() {
                 nic.poll(now, &mut RamDma(&mut self.ram[..], &mut self.code_watch));
             } else {
@@ -611,7 +603,7 @@ impl Board {
         }
         let usb = self.uhci.next_frame_ns().map(|t| t.saturating_sub(now));
         let lapic = self.lapic.as_ref().and_then(|l| l.next_event_ns(now));
-        let nic = self.nic.as_ref().and_then(|(_, n)| n.next_event_ns()).map(|t| t.saturating_sub(now));
+        let nic = self.nics.iter().filter_map(|(_, n)| n.next_event_ns()).min().map(|t| t.saturating_sub(now));
         let gpu = match &self.display {
             Display::Radeon(r) => r.next_irq_ns().map(|t| t.saturating_sub(now)),
             Display::Std(_) => None,
@@ -743,10 +735,35 @@ impl Board {
         }
     }
 
-    /// Feeds bytes to the guest through COM1.
-    pub fn serial_input(&mut self, bytes: &[u8]) {
-        self.com1.send(bytes);
-        self.set_irq(4, self.com1.irq());
+    /// Adds the next of COM2 to COM4. Call it before the guest starts.
+    pub fn add_serial_port(&mut self, out: Box<dyn Write + Send>) -> Result<(), String> {
+        if self.serial.len() == uart::PORTS.len() {
+            return Err(format!("at most {} serial ports fit", uart::PORTS.len()));
+        }
+        self.serial.push(uart::Uart::new(out));
+        self.acpi_layout.serial_ports = self.serial.len() as u8;
+        self.install_acpi();
+        Ok(())
+    }
+
+    /// Feeds bytes to the guest through COM`port + 1`.
+    pub fn serial_input(&mut self, port: usize, bytes: &[u8]) {
+        if let Some(u) = self.serial.get_mut(port) {
+            u.send(bytes);
+            self.sync_serial_irq(port);
+        }
+    }
+
+    /// The COM port and register that I/O port `port` reaches.
+    fn serial_port(&self, port: u16) -> Option<(usize, u16)> {
+        uart::PORTS.iter().take(self.serial.len()).enumerate().find_map(|(n, &(base, _))| (port.wrapping_sub(base) < 8).then(|| (n, port - base)))
+    }
+
+    /// COM1 and COM3 share IRQ 4, COM2 and COM4 IRQ 3.
+    fn sync_serial_irq(&mut self, port: usize) {
+        let irq = uart::PORTS[port].1;
+        let level = self.serial.iter().zip(uart::PORTS).any(|(u, (_, i))| i == irq && u.irq());
+        self.set_irq(irq, level);
     }
 
     /// Presses or releases a key: on the USB keyboard while the guest polls
@@ -854,8 +871,8 @@ impl Board {
         {
             return h.read(addr - hpet::BASE, size, self.now_ns());
         }
-        if let Some(off) = self.nic_mmio(addr) {
-            return self.nic_read(off, size);
+        if let Some(at) = self.nic_mmio(addr) {
+            return self.nic_read(at, size);
         }
         if let Some(off) = self.hda_mmio(addr) {
             let now = self.now_ns();
@@ -920,8 +937,8 @@ impl Board {
         if self.hpet.is_some() && addr.wrapping_sub(hpet::BASE) < hpet::SIZE {
             return self.hpet_write(addr - hpet::BASE, size, v);
         }
-        if let Some(off) = self.nic_mmio(addr) {
-            return self.nic_write(off, size, v);
+        if let Some(at) = self.nic_mmio(addr) {
+            return self.nic_write(at, size, v);
         }
         if let Some(off) = self.hda_mmio(addr) {
             let dma = &mut RamDma(&mut self.ram[..], &mut self.code_watch);
@@ -1037,9 +1054,9 @@ impl Board {
             0x92 => (self.a20 as u8) << 1,
             p if dma::Dma::claims(p) => self.dma.read(p),
             p if self.smc.is_some() && p.wrapping_sub(smc::BASE) < smc::PORTS => self.smc.as_mut().unwrap().read(p - smc::BASE),
-            0x3f8..=0x3ff => {
-                let v = self.com1.read(port - 0x3f8);
-                self.set_irq(4, self.com1.irq());
+            p if let Some((n, reg)) = self.serial_port(p) => {
+                let v = self.serial[n].read(reg);
+                self.sync_serial_irq(n);
                 v
             }
             0x402 => 0xe9,
@@ -1077,9 +1094,9 @@ impl Board {
             0x80 => self.post_code = v,
             p if dma::Dma::claims(p) => self.dma.write(p, v),
             p if self.smc.is_some() && p.wrapping_sub(smc::BASE) < smc::PORTS => self.smc.as_mut().unwrap().write(p - smc::BASE, v),
-            0x3f8..=0x3ff => {
-                self.com1.write(port - 0x3f8, v);
-                self.set_irq(4, self.com1.irq());
+            p if let Some((n, reg)) = self.serial_port(p) => {
+                self.serial[n].write(reg, v);
+                self.sync_serial_irq(n);
             }
             0x92 => {
                 self.a20 = v & 2 != 0;
@@ -1299,7 +1316,7 @@ impl Board {
         }
         match function {
             UHCI => self.uhci.irq(),
-            _ => self.nic.as_ref().is_some_and(|(i, n)| *i == function && n.irq()),
+            _ => self.nics.iter().any(|(i, n)| *i == function && n.irq()),
         }
     }
 
@@ -1397,7 +1414,7 @@ impl Board {
         if let Some((_, a)) = self.sound.as_ref() {
             a.shared.with(|a| a.reset());
         }
-        if let Some((_, nic)) = self.nic.as_mut() {
+        for (_, nic) in &mut self.nics {
             nic.reset();
         }
         self.pm.reset();
@@ -1413,7 +1430,9 @@ impl Board {
         }
         self.fdc.power_on();
         self.dma = dma::Dma::new();
-        self.com1.reset();
+        for u in &mut self.serial {
+            u.reset();
+        }
         self.irq0_backlog = 0;
         self.reset_requested = false;
     }
@@ -1792,8 +1811,8 @@ impl Bus for Board {
         {
             return (0..size as u16).fold(0, |v, i| v | (self.pm.smbus_read(port - base + i) as u32) << (8 * i));
         }
-        if let Some(off) = self.nic_port(port) {
-            return self.nic_read(off, size);
+        if let Some(at) = self.nic_port(port) {
+            return self.nic_read(at, size);
         }
         if (battery::BASE..battery::BASE + battery::LEN).contains(&port) {
             return self.power.read(port - battery::BASE, size);
@@ -1875,8 +1894,8 @@ impl Bus for Board {
             }
             return;
         }
-        if let Some(off) = self.nic_port(port) {
-            return self.nic_write(off, size, value);
+        if let Some(at) = self.nic_port(port) {
+            return self.nic_write(at, size, value);
         }
         if (battery::BASE..battery::BASE + battery::LEN).contains(&port) {
             self.power.write(port - battery::BASE, size, value);
@@ -2284,7 +2303,7 @@ mod tests {
     /// would place them, and PIRQC routed to IRQ 11.
     fn board_with_nic() -> Board {
         let mut b = board();
-        b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
+        b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
         pci_write_sized(&mut b, 3, 0x10, 4, 0xc100);
         pci_write_sized(&mut b, 3, 0x14, 4, 0xfebf_1000);
         pci_write_sized(&mut b, 3, 0x04, 2, 0x07);
@@ -2301,7 +2320,7 @@ mod tests {
     #[test]
     fn nic_sits_at_slot_3_with_an_io_and_a_memory_bar() {
         let mut b = board();
-        b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
+        b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
         assert_eq!(pci_read(&mut b, 3, 0), 0x8139_10ec);
         assert_eq!(pci_read(&mut b, 3, 0x08), 0x0200_0020);
         assert_eq!(pci_read(&mut b, 3, 0x3c) >> 8 & 0xff, 1, "INTA#");
@@ -2309,6 +2328,53 @@ mod tests {
         pci_write_sized(&mut b, 3, 0x14, 4, 0xffff_ffff);
         assert_eq!(pci_read(&mut b, 3, 0x10), 0xffff_ff01);
         assert_eq!(pci_read(&mut b, 3, 0x14), 0xffff_ff00);
+    }
+
+    #[test]
+    fn added_serial_ports_answer_at_com2_and_com3_only() {
+        let mut b = board();
+        b.add_serial_port(Box::new(std::io::sink())).unwrap();
+        b.add_serial_port(Box::new(std::io::sink())).unwrap();
+        for (base, present) in [(0x3f8, true), (0x2f8, true), (0x3e8, true), (0x2e8, false)] {
+            b.io_write(base + 7, 1, 0x5a);
+            assert_eq!(b.io_read(base + 7, 1) == 0x5a, present, "scratch register at {base:#x}");
+        }
+        b.add_serial_port(Box::new(std::io::sink())).unwrap();
+        assert!(b.add_serial_port(Box::new(std::io::sink())).is_err());
+    }
+
+    #[test]
+    fn com3_input_raises_irq_4() {
+        let mut b = board();
+        b.add_serial_port(Box::new(std::io::sink())).unwrap();
+        b.add_serial_port(Box::new(std::io::sink())).unwrap();
+        b.io_write(0x3e8 + 1, 1, 0x01);
+        b.io_write(0x3e8 + 4, 1, 0x08);
+        b.serial_input(2, b"x");
+        assert!(b.pic.registers()[0].0 & 1 << 4 != 0);
+        assert_eq!(b.io_read(0x3e8, 1), u32::from(b'x'));
+    }
+
+    #[test]
+    fn further_nics_take_the_next_free_slots() {
+        let mut b = board();
+        for _ in 0..3 {
+            b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+        }
+        for dev in [3, 5, 6] {
+            assert_eq!(pci_read(&mut b, dev, 0), 0x8139_10ec, "slot {dev} holds no card");
+        }
+        assert_eq!(pci_read(&mut b, 4, 0), 0xffff_ffff);
+    }
+
+    #[test]
+    fn each_nic_answers_at_its_own_bar() {
+        let mut b = board_with_nic();
+        b.attach_nic(nic::Model::Rtl8139, [2, 0, 0, 0, 0, 9], Box::new(Silent)).unwrap();
+        pci_write_sized(&mut b, 5, 0x10, 4, 0xc200);
+        pci_write_sized(&mut b, 5, 0x04, 2, 0x07);
+        assert_eq!(b.io_read(0xc100, 1), 0x52);
+        assert_eq!(b.io_read(0xc200, 1), 0x02);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! the four transmit descriptors and the C+ descriptor rings with their
 //! checksum, segmentation and VLAN offloads follow it closely.
 
-use crate::{Backend, DmaMemory, Eeprom93c46};
+use crate::{Stats, Backend, DmaMemory, Eeprom93c46};
 
 pub const PCI_VENDOR: u16 = 0x10ec;
 pub const PCI_DEVICE: u16 = 0x8139;
@@ -142,15 +142,6 @@ const CSCR_LD: u16 = 1 << 9;
 const PCI_PERIOD_NS: u64 = 30;
 const MIN_FRAME: usize = 60;
 
-/// Register traffic and frames, for working out VM exits per packet.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Stats {
-    pub reads: u64,
-    pub writes: u64,
-    pub tx_frames: u64,
-    pub rx_frames: u64,
-    pub rx_dropped: u64,
-}
 
 /// The C+ tally counters, in the layout the dump command writes.
 #[derive(Clone, Copy, Default, Debug, snapshot::Snap)]

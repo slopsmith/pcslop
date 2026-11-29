@@ -41,10 +41,12 @@ pub struct Layout {
     pub hpet: bool,
     pub smc: bool,
     pub hda: bool,
+    /// COM1 and how many of COM2 to COM4 follow it, 1 to 4.
+    pub serial_ports: u8,
 }
 
 impl Layout {
-    pub const I440FX: Layout = Layout { piix: 1, agp: false, hpet: false, smc: false, hda: false };
+    pub const I440FX: Layout = Layout { piix: 1, agp: false, hpet: false, smc: false, hda: false, serial_ports: 1 };
 }
 
 pub struct Files {
@@ -414,7 +416,7 @@ mod tests {
 
     #[test]
     fn on_the_440bx_the_isa_bridge_moves_and_the_agp_slot_gets_routes() {
-        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true, hpet: false, smc: false, hda: false });
+        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true, hpet: false, smc: false, hda: false, serial_ports: 1 });
         let has = |needle: &[u8]| bx.windows(needle.len()).any(|w| w == needle);
         assert!(has(&aml::name("_ADR", aml::int(0x0007_0000))), "the link registers live in the PIIX3's config space");
         let card_inta = aml::package([aml::int(0xffff), aml::int(0), aml::path("LNKA"), aml::int(0)]);

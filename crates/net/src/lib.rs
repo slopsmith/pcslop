@@ -1,6 +1,7 @@
 //! Network cards and the networks behind them.
 
 mod eeprom;
+pub mod mcast;
 pub mod rtl8139;
 #[cfg(slirp)]
 pub mod slirp;
@@ -34,6 +35,16 @@ impl Backend for Unplugged {
     fn recv(&mut self) -> Option<Vec<u8>> {
         None
     }
+}
+
+/// Register traffic and frames, for working out VM exits per packet.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stats {
+    pub reads: u64,
+    pub writes: u64,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub rx_dropped: u64,
 }
 
 /// QEMU's default MAC address, 52:54:00:12:34:56.

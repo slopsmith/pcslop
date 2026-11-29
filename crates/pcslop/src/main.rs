@@ -2,7 +2,9 @@ mod audio;
 mod capture;
 mod host_power;
 mod keys;
+mod nics;
 mod savestate;
+mod serial;
 mod vnc;
 #[cfg(feature = "window")]
 mod window;
@@ -38,7 +40,9 @@ struct Args {
     hdb: Option<String>,
     /// Floppy drives A: and B:, with the image in each (an empty string for no disk).
     floppies: [Option<String>; 2],
-    serial: Option<String>,
+    serial: Vec<serial::SerialSpec>,
+    /// Filled in by `main` once the event channel exists.
+    serial_outs: Vec<Box<dyn std::io::Write + Send>>,
     ram_mb: u32,
     max_instructions: Option<u64>,
     headless: bool,
@@ -55,8 +59,9 @@ struct Args {
     audio_wav: Option<PathBuf>,
     audio_silent: bool,
     audio_latency: u32,
-    net: Option<net::user::UserNet>,
-    net_asked: bool,
+    nics: Vec<nics::NicSpec>,
+    /// The cards came from --nic, so failing to start one is an error.
+    nics_asked: bool,
     battery: BatterySource,
     load: Option<savestate::Snapshot>,
     capture_mode: capture::CaptureMode,
@@ -171,9 +176,10 @@ struct Cli {
     /// Raw disk image on the primary slave.
     #[arg(long, value_name = "IMG", conflicts_with = "load")]
     hdb: Option<String>,
-    /// Write COM1 to FILE, or to stderr with `-`.
-    #[arg(long, value_name = "FILE|-")]
-    serial: Option<String>,
+    /// What COM1 connects to, then COM2 to COM4 when repeated: a file, - for
+    /// stderr, tcp:HOST:PORT to dial a server (e.g. softmodem --tcp), or none.
+    #[arg(long, value_name = serial::USAGE, value_parser = serial::parse)]
+    serial: Vec<serial::SerialSpec>,
     /// Guest RAM in MiB [default: 256, or the snapshot's with --load].
     #[arg(long = "ram", value_name = "MiB")]
     ram_mb: Option<u32>,
@@ -222,11 +228,12 @@ struct Cli {
     #[arg(long, value_name = "MS", default_value_t = audio::LATENCY_MS, value_parser = clap::value_parser!(u32).range(10..=300))]
     audio_latency: u32,
     /// Leave out the network card.
-    #[arg(long, conflicts_with = "net")]
+    #[arg(long, conflicts_with = "nic")]
     no_net: bool,
-    /// User-mode network options, e.g. user,hostfwd=tcp::2222-:22.
-    #[arg(long, value_name = "user[,hostfwd=...]", value_parser = net::user::UserNet::parse)]
-    net: Option<net::user::UserNet>,
+    /// A network card, as with QEMU's -nic: user[,hostfwd=...] or a hub shared
+    /// over multicast, socket,mcast=230.0.0.1:1234. May repeat [default: user].
+    #[arg(long, alias = "net", value_name = "TYPE[,OPTION...]", value_parser = nics::parse)]
+    nic: Vec<nics::NicArg>,
     /// Battery the guest sees: host mirrors the Mac, or a fixed PERCENT[:ac].
     #[arg(long, value_name = BATTERY_USAGE, value_parser = parse_battery, conflicts_with = "no_battery")]
     battery: Option<BatterySource>,
@@ -337,7 +344,24 @@ fn parse_args() -> Result<Args, String> {
     } else if cli.vga_rom.is_some() || cli.gpu_trace.is_some() {
         return Err("--vga-rom and --gpu-trace go with --gpu radeon".into());
     }
-    let net_asked = cli.net.is_some();
+    let nics_asked = !cli.nic.is_empty();
+    let mut nic_specs = Vec::new();
+    for n in &cli.nic {
+        match n {
+            nics::NicArg::Card(c) => nic_specs.push(c.clone()),
+            nics::NicArg::None if cli.nic.len() > 1 => return Err("--nic none goes alone".into()),
+            nics::NicArg::None => {}
+        }
+    }
+    if !nics_asked && !cli.no_net {
+        nic_specs.push(nics::NicSpec { model: Default::default(), mac: None, network: nics::Network::User(Default::default()) });
+    }
+    if cli.serial.len() > pc::uart::PORTS.len() {
+        return Err(format!("at most {} serial ports fit", pc::uart::PORTS.len()));
+    }
+    if nic_specs.len() > pc::NIC_SLOTS.len() {
+        return Err(format!("at most {} network cards fit", pc::NIC_SLOTS.len()));
+    }
     let load = cli.load.as_deref().map(savestate::read).transpose()?;
     let ram_mb = cli.ram_mb.or(load.as_ref().map(|s| s.machine.ram_bytes >> 20)).unwrap_or(256);
     Ok(Args {
@@ -357,6 +381,7 @@ fn parse_args() -> Result<Args, String> {
         hdb: cli.hdb,
         floppies: [cli.fda, cli.fdb],
         serial: cli.serial,
+        serial_outs: Vec::new(),
         ram_mb,
         max_instructions: cli.max_instructions,
         headless: cli.headless,
@@ -372,8 +397,8 @@ fn parse_args() -> Result<Args, String> {
         audio_wav: cli.audio_wav,
         audio_silent: cli.audio_silent,
         audio_latency: cli.audio_latency,
-        net: (!cli.no_net).then(|| cli.net.unwrap_or_default()),
-        net_asked,
+        nics: nic_specs,
+        nics_asked,
         battery: if cli.no_battery {
             BatterySource::Fixed(Power::default())
         } else {
@@ -396,8 +421,8 @@ fn parse_osk(s: &str) -> Result<[u8; pc::smc::OSK_LEN], String> {
 enum Event {
     Key(u16, bool),
     Type(String),
-    /// Bytes for the guest to receive on COM1.
-    Serial(Vec<u8>),
+    /// Bytes for the guest to receive on a COM port, counted from 0.
+    Serial(usize, Vec<u8>),
     /// PS/2 mouse motion (positive dy is up), wheel detents and buttons.
     Mouse(i32, i32, i32, u8),
     /// Host pointer: absolute position (0..=`usb::MAX_COORD` on each axis),
@@ -659,19 +684,13 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             return ExitCode::FAILURE;
         }
     }
-    if let Some(path) = &args.serial {
-        let out: Box<dyn std::io::Write + Send> = if path == "-" {
-            Box::new(std::io::stderr())
-        } else {
-            match std::fs::File::create(path) {
-                Ok(f) => Box::new(f),
-                Err(e) => {
-                    eprintln!("cannot open {path}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        };
-        board.com1.set_output(out);
+    for (n, out) in std::mem::take(&mut args.serial_outs).into_iter().enumerate() {
+        if n == 0 {
+            board.serial[0].set_output(out);
+        } else if let Err(e) = board.add_serial_port(out) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
     }
     let mut jit = if args.jit {
         let (ptr, len) = board.ram_region();
@@ -698,15 +717,18 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let start_net = {
         let emu = std::thread::current();
         let kicker = jit.as_ref().map(|j| j.kicker());
-        move |cfg: &net::user::UserNet| {
+        move |spec: &nics::NicSpec, index: usize| {
             let emu = emu.clone();
-            let wake = move || {
+            let wake = Box::new(move || {
                 emu.unpark();
                 if let Some(k) = &kicker {
                     k.kick();
                 }
-            };
-            net::start_user_network(cfg, Box::new(wake))
+            });
+            match &spec.network {
+                nics::Network::User(cfg) => net::start_user_network(cfg, wake),
+                nics::Network::Mcast(cfg) => net::mcast::Mcast::start(cfg, nics::mac_for(spec, index), wake).map(|m| Box::new(m) as Box<dyn net::Backend>),
+            }
         }
     };
     if std::env::var_os("PCSLOP_AUDIO_SYNC").is_none() {
@@ -739,11 +761,12 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             sink.wake();
         }));
     }
-    if let Some(cfg) = &args.net {
-        match start_net(cfg) {
-            Ok(backend) => board.attach_nic(net::DEFAULT_MAC, backend),
-            Err(e) if args.net_asked => {
-                eprintln!("cannot start the network: {e}");
+    for (index, spec) in args.nics.iter().enumerate() {
+        let attached = start_net(spec, index).and_then(|backend| board.attach_nic(spec.model, nics::mac_for(spec, index), backend));
+        match attached {
+            Ok(()) => {}
+            Err(e) if args.nics_asked => {
+                eprintln!("cannot start network card {index}: {e}");
                 return ExitCode::FAILURE;
             }
             Err(e) => eprintln!("no network card: {e}"),
@@ -778,7 +801,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let mut last_time = HostTime::default();
     let mut last_stats = jit::Stats::default();
     let mut last_apic = pc::apic::Stats::default();
-    let mut last_nic = net::rtl8139::Stats::default();
+    let mut last_nic: Vec<net::Stats> = Vec::new();
     let mut last_aperture = 0;
     let mut last_ide = (0, 0);
     let mut script = match args.script.as_ref().map(Script::load).transpose() {
@@ -902,7 +925,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             match ev {
                 Event::Key(code, down) => board.key(code, down),
                 Event::Type(text) => text.chars().for_each(|c| keyq.push_char(c)),
-                Event::Serial(bytes) => board.serial_input(&bytes),
+                Event::Serial(port, bytes) => board.serial_input(port, &bytes),
                 Event::Mouse(dx, dy, wheel, b) => board.mouse_motion(dx, dy, wheel, b),
                 // With a tablet driver, PS/2 too would move the cursor and click twice.
                 Event::Pointer { x, y, dx, dy, buttons, wheel } => {
@@ -1018,17 +1041,18 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 );
                                 last_apic = a;
                             }
-                            if let Some(a) = board.nic_stats() {
-                                let b = last_nic;
+                            let nic_stats = board.nic_stats();
+                            last_nic.resize(nic_stats.len(), Default::default());
+                            for (k, (&a, b)) in nic_stats.iter().zip(&mut last_nic).enumerate() {
+                                let b = std::mem::replace(b, a);
                                 let frames = (a.tx_frames + a.rx_frames - b.tx_frames - b.rx_frames).max(1);
                                 out += &format!(
-                                    "\nnic/s: tx {:.0} rx {:.0} dropped {:.0} | register accesses per frame {:.1}",
+                                    "\nnic{k}/s: tx {:.0} rx {:.0} dropped {:.0} | register accesses per frame {:.1}",
                                     (a.tx_frames - b.tx_frames) as f64 / span,
                                     (a.rx_frames - b.rx_frames) as f64 / span,
                                     (a.rx_dropped - b.rx_dropped) as f64 / span,
                                     (a.reads + a.writes - b.reads - b.writes) as f64 / frames as f64,
                                 );
-                                last_nic = a;
                             }
                             if let Some(j) = jit.as_mut() {
                                 let (a, b) = (j.stats, last_stats);
@@ -1087,9 +1111,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                     j.forget_guest();
                                 }
                                 keyq = KeyQueue::default();
-                                if let Some(cfg) = &args.net {
-                                    board.replace_nic_backend(|| start_net(cfg).map_err(|e| eprintln!("cannot restart the network: {e}")).ok());
-                                    msg += ", network card on a fresh user-mode network";
+                                if !args.nics.is_empty() {
+                                    board.replace_nic_backends(|k| start_net(&args.nics[k], k).map_err(|e| eprintln!("cannot restart network card {k}: {e}")).ok());
+                                    msg += ", network cards on fresh networks";
                                 }
                                 eprintln!("{msg}");
                                 msg
@@ -1426,7 +1450,7 @@ fn command_event(line: &str) -> Result<Vec<Event>, String> {
     Ok(match cmd {
         "shot" => vec![Event::Screenshot(PathBuf::from(if rest.is_empty() { "screen.png" } else { rest }))],
         "type" => vec![Event::Type(rest.to_string())],
-        "serial" => vec![Event::Serial(format!("{rest}\r").into_bytes())],
+        "serial" => vec![Event::Serial(0, format!("{rest}\r").into_bytes())],
         "key" => {
             let codes: Option<Vec<u16>> = rest.split('+').map(keys::by_name).collect();
             let codes = codes.ok_or_else(|| format!("unknown key in {rest}"))?;
@@ -1486,7 +1510,7 @@ fn stdin_commands(tx: Sender<Event>) {
 const HOST_POWER_INTERVAL: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -1560,6 +1584,15 @@ fn main() -> ExitCode {
     }
     host_power::poll(HOST_POWER_INTERVAL, tx.clone(), Event::HostPower);
     let capture_mode = args.capture_mode;
+    for (n, spec) in args.serial.iter().enumerate() {
+        match serial::open(spec, n, tx.clone()) {
+            Ok(out) => args.serial_outs.push(out),
+            Err(e) => {
+                eprintln!("COM{}: {e}", n + 1);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let emu_shared = shared.clone();
     let emu = std::thread::spawn(move || {
         interactive_qos();

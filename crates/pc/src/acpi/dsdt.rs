@@ -118,12 +118,6 @@ fn isa_bridge(layout: super::Layout) -> Aml {
             isa_device("TMR", "PNP0100", vec![], [vec![res::io(0x40, 4)], irq(0)].concat()),
             isa_device("RTC", "PNP0B00", vec![], [vec![res::io(0x70, 2)], irq(8)].concat()),
             isa_device(
-                "COM1",
-                "PNP0501",
-                vec![aml::name("_UID", aml::int(1))],
-                vec![res::io(0x3f8, 8), res::irq_no_flags(4)],
-            ),
-            isa_device(
                 "FDC0",
                 "PNP0700",
                 vec![],
@@ -131,6 +125,9 @@ fn isa_bridge(layout: super::Layout) -> Aml {
             ),
         ]
         .into_iter()
+        .chain(crate::uart::PORTS.iter().take(layout.serial_ports.into()).enumerate().map(|(n, &(base, irq))| {
+            isa_device(&format!("COM{}", n + 1), "PNP0501", vec![aml::name("_UID", aml::int(n as u64 + 1))], vec![res::io(base, 8), res::irq_no_flags(irq)])
+        }))
         .chain(hpet.then(|| isa_device("HPET", "PNP0103", vec![], hpet_crs)))
         .chain(layout.smc.then(smc_device)),
     )

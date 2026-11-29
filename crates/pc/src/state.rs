@@ -20,7 +20,7 @@ pub struct Machine {
     pub bios_hash: u64,
     pub vgabios_hash: u64,
     pub sound: bool,
-    pub nic: bool,
+    pub nics: Vec<String>,
 }
 
 impl Machine {
@@ -39,7 +39,7 @@ impl Machine {
         check("BIOS", format!("{:016x}", self.bios_hash), format!("{:016x}", other.bios_hash));
         check("VGA BIOS", format!("{:016x}", self.vgabios_hash), format!("{:016x}", other.vgabios_hash));
         check("sound card", self.sound.to_string(), other.sound.to_string());
-        check("network card", self.nic.to_string(), other.nic.to_string());
+        check("network cards", format!("{:?}", self.nics), format!("{:?}", other.nics));
         if self.pci != other.pci {
             check("PCI functions", format!("{:x?}", self.pci), format!("{:x?}", other.pci));
         }
@@ -59,6 +59,7 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
         crate::fdc::Fdc::SCHEMA,
         crate::rtc::Rtc::SCHEMA,
         crate::uart::Uart::SCHEMA,
+        snapshot::fnv(b"several serial ports"),
         crate::fw_cfg::FwCfg::SCHEMA,
         crate::i8042::I8042::SCHEMA,
         vga::Vga::SCHEMA,
@@ -69,6 +70,7 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
         crate::pm::Pm::SCHEMA,
         ac97::Ac97::SCHEMA,
         net::Rtl8139::SCHEMA,
+        snapshot::fnv(b"several network cards"),
         crate::battery::PowerDevice::SCHEMA,
     ],
 );
@@ -113,7 +115,7 @@ impl Board {
             bios_hash: snapshot::fnv(&self.bios),
             vgabios_hash: snapshot::fnv(&self.vgabios),
             sound: self.sound.is_some(),
-            nic: self.nic.is_some(),
+            nics: self.nics.iter().map(|(_, n)| n.model().name().to_string()).collect(),
         }
     }
 
@@ -198,7 +200,10 @@ impl Board {
         w.put(&self.fdc);
         w.put(&self.irq0_backlog);
         w.put(&self.rtc);
-        w.put(&self.com1);
+        w.put(&(self.serial.len() as u32));
+        for u in &self.serial {
+            w.put(u);
+        }
         w.put(&self.fw_cfg);
         w.put(&self.kbc);
         match &self.display {
@@ -212,7 +217,10 @@ impl Board {
         let audio = self.sound.as_ref().map(|(_, a)| a.shared.lock());
         put_opt(w, audio.as_deref());
         drop(audio);
-        put_opt(w, self.nic.as_ref().map(|(_, n)| n));
+        w.put(&(self.nics.len() as u32));
+        for (_, n) in &self.nics {
+            n.save(w);
+        }
         w.put(&self.power);
         w.put(&self.post_code);
         Ok(())
@@ -243,7 +251,12 @@ impl Board {
         r.get(&mut self.fdc)?;
         r.get(&mut self.irq0_backlog)?;
         r.get(&mut self.rtc)?;
-        r.get(&mut self.com1)?;
+        if r.u32()? != self.serial.len() as u32 {
+            return Err(Error::new("the snapshot has a different number of serial ports"));
+        }
+        for u in &mut self.serial {
+            r.get(u)?;
+        }
         r.get(&mut self.fw_cfg)?;
         r.get(&mut self.kbc)?;
         match &mut self.display {
@@ -258,7 +271,12 @@ impl Board {
         get_opt(r, self.uhci.device_mut::<usb::Tablet>(0), "USB tablet")?;
         r.get(&mut self.pm)?;
         get_opt(r, audio_dev.as_deref_mut(), "sound card")?;
-        get_opt(r, self.nic.as_mut().map(|(_, n)| n), "network card")?;
+        if r.u32()? != self.nics.len() as u32 {
+            return Err(Error::new("the snapshot has a different number of network cards"));
+        }
+        for (_, n) in &mut self.nics {
+            n.load(r)?;
+        }
         r.get(&mut self.power)?;
         r.get(&mut self.post_code)?;
         if !r.is_empty() {
@@ -306,11 +324,11 @@ impl Board {
         self.fdc.flush()
     }
 
-    /// Cables the network card to another backend, dropping the old one first.
-    pub fn replace_nic_backend(&mut self, start: impl FnOnce() -> Option<Box<dyn net::Backend>>) {
-        if let Some((_, nic)) = self.nic.as_mut() {
+    /// Cables each network card to another backend, dropping its old one first.
+    pub fn replace_nic_backends(&mut self, mut start: impl FnMut(usize) -> Option<Box<dyn net::Backend>>) {
+        for (k, (_, nic)) in self.nics.iter_mut().enumerate() {
             nic.set_backend(Box::new(net::Unplugged));
-            if let Some(b) = start() {
+            if let Some(b) = start(k) {
                 nic.set_backend(b);
             }
         }
@@ -352,7 +370,7 @@ mod tests {
             usb_keyboard: false,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
-        b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
+        b.attach_nic(crate::nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
         b
     }
 
@@ -457,7 +475,7 @@ mod tests {
             usb_keyboard: false,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
-        b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
+        b.attach_nic(crate::nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
         assert_eq!(a.machine().differences(&b.machine()).len(), 2);
         assert!(a.machine().differences(&board().machine()).is_empty());
     }
