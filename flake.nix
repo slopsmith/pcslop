@@ -55,8 +55,12 @@
         default = pkgs.mkShellNoCC {
           packages = [
             pkgs.acpica-tools
+            pkgs.cargo
+            pkgs.clippy
             pkgs.nasm
             pkgs.pkg-config
+            pkgs.rustc
+            pkgs.rustfmt
           ];
           buildInputs = [
             pkgs.glib
