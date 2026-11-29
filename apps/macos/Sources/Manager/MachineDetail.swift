@@ -131,7 +131,7 @@ struct MachineDetail: View {
     }
 
     @ViewBuilder private var problems: some View {
-        let problems = machine.config.problems(radeonROM: radeonROM.isEmpty ? nil : radeonROM)
+        let problems = machine.config.problems(radeonROM: radeonROM.isEmpty ? nil : radeonROM, smcKey: appSMCKey())
         if !problems.isEmpty {
             DetailSection("Needs Attention") {
                 ForEach(problems, id: \.self) { problem in
@@ -160,11 +160,16 @@ struct MachineDetail: View {
                 if c.floppyDrive {
                     InfoRow("square.and.arrow.down.on.square", "Floppy", fileName(session?.floppy ?? c.fda) ?? "Empty")
                 }
-                InfoRow(
-                    "network", "Network",
-                    c.network
-                        ? (c.hostForwards.isEmpty ? "User mode" : "User mode, \(c.hostForwards.joined(separator: ", "))")
-                        : "Off")
+                if c.floppyDriveB {
+                    InfoRow("square.and.arrow.down.on.square", "Floppy B:", fileName(c.fdb) ?? "Empty")
+                }
+                InfoRow("network", "Network", c.networkSummary)
+                if let serial = c.serialSummary {
+                    InfoRow("cable.connector", "Serial", serial)
+                }
+                if let mac = c.macHardwareSummary {
+                    InfoRow("apple.logo", "Mac hardware", mac)
+                }
                 InfoRow("speaker.wave.2", "Sound", !c.audio ? "Off" : c.sound == .ac97 ? "AC'97 (\(c.ac97.name))" : c.sound.name, last: true)
             }
         }

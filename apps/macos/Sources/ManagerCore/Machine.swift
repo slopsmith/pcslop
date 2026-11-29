@@ -5,6 +5,8 @@ public enum OSKind: String, Sendable, Hashable, Codable, CaseIterable {
     case windows2000 = "windows-2000"
     case windowsXP = "windows-xp"
     case windowsVista = "windows-vista"
+    case windows7 = "windows-7"
+    case macOSX = "mac-os-x"
     case ubuntu
     case debian
     case fedora
@@ -23,6 +25,8 @@ public enum OSKind: String, Sendable, Hashable, Codable, CaseIterable {
         case .windows2000: "Windows 2000"
         case .windowsXP: "Windows XP"
         case .windowsVista: "Windows Vista"
+        case .windows7: "Windows 7"
+        case .macOSX: "Mac OS X"
         case .ubuntu: "Ubuntu"
         case .debian: "Debian"
         case .fedora: "Fedora"
@@ -112,6 +116,124 @@ public enum BootOrder: String, Sendable, Hashable, Codable, CaseIterable {
     }
 }
 
+public enum NICModel: String, Sendable, Hashable, Codable, CaseIterable {
+    case rtl8139
+    case ne2kPCI = "ne2k_pci"
+
+    public var name: String {
+        switch self {
+        case .rtl8139: "Realtek RTL8139"
+        case .ne2kPCI: "NE2000 PCI (Realtek RTL8029)"
+        }
+    }
+}
+
+public enum NetworkKind: String, Sendable, Hashable, Codable, CaseIterable {
+    case user
+    case hub
+}
+
+public struct NetworkCard: Sendable, Hashable, Codable {
+    public var model: NICModel = .rtl8139
+    public var kind: NetworkKind = .user
+    public var hostForwards: [String] = []
+    public var group = NetworkCard.defaultGroup
+    // Empty lets the system pick the hub's interface.
+    public var localAddress = ""
+    // Empty gives pcslop's default, 52:54:00:12:34:56 plus the card's index.
+    public var mac = ""
+
+    public static let defaultGroup = "230.0.0.1:1234"
+    public static let maxCount = 8
+
+    public init(model: NICModel = .rtl8139, kind: NetworkKind = .user) {
+        self.model = model
+        self.kind = kind
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = NetworkCard()
+        model = try c.decodeIfPresent(NICModel.self, forKey: .model) ?? d.model
+        kind = try c.decodeIfPresent(NetworkKind.self, forKey: .kind) ?? d.kind
+        hostForwards = try c.decodeIfPresent([String].self, forKey: .hostForwards) ?? d.hostForwards
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? d.group
+        localAddress = try c.decodeIfPresent(String.self, forKey: .localAddress) ?? d.localAddress
+        mac = try c.decodeIfPresent(String.self, forKey: .mac) ?? d.mac
+    }
+
+    public var argument: String {
+        var parts: [String]
+        switch kind {
+        case .user:
+            let rules = hostForwards.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            parts = ["user"] + rules.map { "hostfwd=\($0)" }
+        case .hub:
+            parts = ["socket", "mcast=\(group.trimmingCharacters(in: .whitespaces))"]
+            let local = localAddress.trimmingCharacters(in: .whitespaces)
+            if !local.isEmpty { parts.append("localaddr=\(local)") }
+        }
+        if model != .rtl8139 { parts.append("model=\(model.rawValue)") }
+        let mac = mac.trimmingCharacters(in: .whitespaces)
+        if !mac.isEmpty { parts.append("mac=\(mac)") }
+        return parts.joined(separator: ",")
+    }
+
+    public var problems: [String] {
+        var out: [String] = []
+        if kind == .hub {
+            let parts = group.trimmingCharacters(in: .whitespaces).split(separator: ":")
+            let octets = parts.first.map { $0.split(separator: ".").compactMap { UInt8($0) } } ?? []
+            if parts.count != 2 || UInt16(parts[1]) == nil || octets.count != 4 || !(224...239).contains(octets[0]) {
+                out.append("The hub's group \(group) is not a multicast ADDR:PORT, such as \(Self.defaultGroup).")
+            }
+        }
+        let mac = mac.trimmingCharacters(in: .whitespaces)
+        if !mac.isEmpty {
+            let bytes = mac.split(separator: ":", omittingEmptySubsequences: false).map { UInt8($0, radix: 16) }
+            if bytes.count != 6 || bytes.contains(nil) || (bytes[0] ?? 0) & 1 != 0 {
+                out.append("The MAC address \(mac) is not six hex bytes of a unicast address, such as 52:54:00:12:34:57.")
+            }
+        }
+        return out
+    }
+}
+
+public enum SerialKind: String, Sendable, Hashable, Codable, CaseIterable {
+    case none, file, tcp
+}
+
+public struct SerialPort: Sendable, Hashable, Codable {
+    public var kind: SerialKind = .none
+    // A log file's path, or HOST:PORT for TCP.
+    public var target = ""
+
+    public static let maxCount = 4
+
+    public init(kind: SerialKind = .none, target: String = "") {
+        self.kind = kind
+        self.target = target
+    }
+
+    public var argument: String {
+        let t = target.trimmingCharacters(in: .whitespaces)
+        switch kind {
+        case .none: return "none"
+        case .file: return t.isEmpty ? "none" : "file:\(t)"
+        case .tcp: return "tcp:\(t)"
+        }
+    }
+
+    public func problem(name: String) -> String? {
+        guard kind == .tcp else { return nil }
+        let t = target.trimmingCharacters(in: .whitespaces)
+        guard let colon = t.lastIndex(of: ":"), colon != t.startIndex, UInt16(t[t.index(after: colon)...]) != nil else {
+            return "\(name): enter the HOST:PORT to connect to."
+        }
+        return nil
+    }
+}
+
 public enum BatteryMode: Sendable, Hashable, Codable {
     case host
     case none
@@ -140,8 +262,13 @@ public struct MachineConfig: Sendable, Hashable, Codable {
     public var fda: String?
     public var bootOrder: BootOrder = .firmware
     public var bootMenu = false
-    public var network = true
-    public var hostForwards: [String] = []
+    public var floppyDriveB = false
+    public var fdb: String?
+    public var networkCards: [NetworkCard] = [NetworkCard()]
+    public var serialPorts: [SerialPort] = []
+    public var hpet = false
+    public var smc = false
+    public var usbKeyboard = false
     public var audio = true
     public var ac97: AC97Controller = .ich
     public var sound: SoundCard = .ac97
@@ -168,8 +295,24 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         fda = try c.decodeIfPresent(String.self, forKey: .fda)
         bootOrder = try c.decodeIfPresent(BootOrder.self, forKey: .bootOrder) ?? d.bootOrder
         bootMenu = try c.decodeIfPresent(Bool.self, forKey: .bootMenu) ?? d.bootMenu
-        network = try c.decodeIfPresent(Bool.self, forKey: .network) ?? d.network
-        hostForwards = try c.decodeIfPresent([String].self, forKey: .hostForwards) ?? d.hostForwards
+        floppyDriveB = try c.decodeIfPresent(Bool.self, forKey: .floppyDriveB) ?? d.floppyDriveB
+        fdb = try c.decodeIfPresent(String.self, forKey: .fdb)
+        if let cards = try c.decodeIfPresent([NetworkCard].self, forKey: .networkCards) {
+            networkCards = cards
+        } else {
+            let old = try decoder.container(keyedBy: LegacyKeys.self)
+            if try old.decodeIfPresent(Bool.self, forKey: .network) == false {
+                networkCards = []
+            } else {
+                var card = NetworkCard()
+                card.hostForwards = try old.decodeIfPresent([String].self, forKey: .hostForwards) ?? []
+                networkCards = [card]
+            }
+        }
+        serialPorts = try c.decodeIfPresent([SerialPort].self, forKey: .serialPorts) ?? d.serialPorts
+        hpet = try c.decodeIfPresent(Bool.self, forKey: .hpet) ?? d.hpet
+        smc = try c.decodeIfPresent(Bool.self, forKey: .smc) ?? d.smc
+        usbKeyboard = try c.decodeIfPresent(Bool.self, forKey: .usbKeyboard) ?? d.usbKeyboard
         audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? d.audio
         ac97 = try c.decodeIfPresent(AC97Controller.self, forKey: .ac97) ?? d.ac97
         sound = try c.decodeIfPresent(SoundCard.self, forKey: .sound) ?? d.sound
@@ -179,8 +322,13 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         extraArgs = try c.decodeIfPresent(String.self, forKey: .extraArgs) ?? d.extraArgs
     }
 
+    // Machines saved before networkCards existed.
+    private enum LegacyKeys: String, CodingKey {
+        case network, hostForwards
+    }
+
     public func problems(
-        radeonROM: String?, fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+        radeonROM: String?, smcKey: String? = nil, fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> [String] {
         var out: [String] = []
         if gpu == .radeon, radeonROM?.isEmpty ?? true {
@@ -190,17 +338,34 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         let files: [(String, String?)] = [
             ("Radeon video BIOS", gpu == .radeon ? radeonROM : nil), ("primary disk", hda),
             ("secondary disk", hdb), ("CD-ROM image", cdrom), ("floppy image", floppyDrive ? fda : nil),
+            ("floppy image for B:", floppyDriveB ? fdb : nil),
         ]
         for (what, path) in files {
             if let path, !path.isEmpty, !fileExists(path) {
                 out.append("The \(what) \(path) is missing.")
             }
         }
+        if smc, smcKey?.count != MachineConfig.smcKeyLength {
+            out.append("The Apple SMC needs the \(MachineConfig.smcKeyLength)-character OSK. Enter it in Settings, or turn the SMC off.")
+        }
+        if networkCards.count > NetworkCard.maxCount {
+            out.append("At most \(NetworkCard.maxCount) network cards fit.")
+        }
+        for (n, card) in networkCards.enumerated() {
+            out += card.problems.map { networkCards.count > 1 ? "Network card \(n + 1): \($0)" : $0 }
+        }
+        for (n, port) in serialPorts.prefix(SerialPort.maxCount).enumerated() {
+            if let problem = port.problem(name: "COM\(n + 1)") { out.append(problem) }
+        }
         if case .failure(let error) = ShellWords.split(extraArgs) {
             out.append("Extra arguments: \(error.message)")
         }
         return out
     }
+}
+
+extension MachineConfig {
+    public static let smcKeyLength = 64
 }
 
 public struct Machine: Sendable, Hashable, Codable, Identifiable {

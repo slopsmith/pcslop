@@ -3,7 +3,7 @@ import ManagerCore
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case information, system, display, network, sound, input, power, drives, advanced
+    case information, system, display, network, serial, sound, input, power, drives, advanced
 
     var id: String { rawValue }
 
@@ -13,6 +13,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .system: "System"
         case .display: "Display"
         case .network: "Network"
+        case .serial: "Serial Ports"
         case .sound: "Sound"
         case .input: "Input"
         case .power: "Power"
@@ -27,6 +28,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .system: "cpu"
         case .display: "display"
         case .network: "network"
+        case .serial: "cable.connector"
         case .sound: "speaker.wave.2"
         case .input: "computermouse"
         case .power: "battery.75percent"
@@ -41,13 +43,21 @@ struct MachineSettings: View {
     let save: (Machine) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var page: SettingsPage? = ManagerApp.argument("--page").flatMap(SettingsPage.init) ?? .information
-    @State private var forwards: String
+    @State private var forwards: [String]
     @AppStorage(Defaults.radeonROM) private var radeonROM = ""
+    @AppStorage(Defaults.smcKey) private var smcKey = ""
 
     init(machine: Machine, save: @escaping (Machine) -> Void) {
+        var machine = machine
+        let ports = machine.config.serialPorts.prefix(SerialPort.maxCount)
+        machine.config.serialPorts = ports + Array(repeating: SerialPort(), count: SerialPort.maxCount - ports.count)
         _machine = State(initialValue: machine)
-        _forwards = State(initialValue: machine.config.hostForwards.joined(separator: " "))
+        _forwards = State(initialValue: machine.config.networkCards.map { $0.hostForwards.joined(separator: " ") })
         self.save = save
+    }
+
+    private var problems: [String] {
+        machine.config.problems(radeonROM: radeonROM.isEmpty ? nil : radeonROM, smcKey: smcKey.isEmpty ? nil : smcKey)
     }
 
     var body: some View {
@@ -77,6 +87,7 @@ struct MachineSettings: View {
             Section("Devices") {
                 row(.display)
                 row(.network)
+                row(.serial)
                 row(.sound)
                 row(.input)
                 row(.power)
@@ -98,12 +109,11 @@ struct MachineSettings: View {
 
     private var footer: some View {
         HStack {
-            let problems = machine.config.problems(radeonROM: radeonROM.isEmpty ? nil : radeonROM)
             if !problems.isEmpty {
                 Label(problems.count == 1 ? problems[0] : "\(problems.count) problems", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                     .lineLimit(1)
-                    .truncationMode(.middle)
+                    .truncationMode(.tail)
                     .help(problems.joined(separator: "\n"))
             }
             Spacer()
@@ -112,7 +122,14 @@ struct MachineSettings: View {
             Button("Save") {
                 var result = machine
                 result.name = result.name.trimmingCharacters(in: .whitespaces)
-                result.config.hostForwards = forwards.split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init)
+                for (n, text) in forwards.enumerated() where n < result.config.networkCards.count {
+                    result.config.networkCards[n].hostForwards = text.split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init)
+                }
+                if let last = result.config.serialPorts.lastIndex(where: { $0.kind != .none }) {
+                    result.config.serialPorts = Array(result.config.serialPorts[...last])
+                } else {
+                    result.config.serialPorts = []
+                }
                 save(result)
                 dismiss()
             }
@@ -129,6 +146,7 @@ struct MachineSettings: View {
         case .system: system
         case .display: display
         case .network: network
+        case .serial: serial
         case .sound: sound
         case .input: input
         case .power: power
@@ -187,6 +205,13 @@ struct MachineSettings: View {
             } footer: {
                 Text("Windows XP runs well with 512 MB. More than 3 GB does not fit below the PCI hole.")
             }
+            Section("Mac hardware") {
+                Toggle("HPET", isOn: $machine.config.hpet)
+                Toggle("Apple SMC", isOn: $machine.config.smc)
+                if machine.config.smc, smcKey.count != MachineConfig.smcKeyLength {
+                    SettingsLink { Text("Enter the SMC's OSK in Settings…") }
+                }
+            }
             Section {
                 Toggle("Run guest code with the JIT", isOn: $machine.config.jit)
             } footer: {
@@ -227,17 +252,116 @@ struct MachineSettings: View {
     }
 
     private var network: some View {
-        Section {
-            Toggle("Network card", isOn: $machine.config.network)
-            if machine.config.network {
+        Group {
+            ForEach(machine.config.networkCards.indices, id: \.self) { n in
+                networkCard(n)
+            }
+            Section {
+                Button("Add Network Card", systemImage: "plus") {
+                    var card = NetworkCard()
+                    if !machine.config.networkCards.isEmpty { card.kind = .hub }
+                    machine.config.networkCards.append(card)
+                    forwards.append("")
+                }
+                .disabled(machine.config.networkCards.count >= NetworkCard.maxCount)
+            } footer: {
+                Text(
+                    machine.config.networkCards.isEmpty
+                        ? "The machine has no network card."
+                        : "User mode reaches the internet through this Mac. A hub joins every machine, here or elsewhere on this network, that uses the same group, as an Ethernet hub would; give each one its own MAC address. QEMU's -nic socket,mcast= joins it too."
+                )
+            }
+        }
+    }
+
+    private func networkCard(_ n: Int) -> some View {
+        let card = $machine.config.networkCards[n]
+        return Section {
+            Picker("Model", selection: card.model) {
+                ForEach(NICModel.allCases, id: \.self) { Text($0.name).tag($0) }
+            }
+            Picker("Connected to", selection: card.kind) {
+                Text("User-mode network").tag(NetworkKind.user)
+                Text("Hub shared with other machines").tag(NetworkKind.hub)
+            }
+            switch card.wrappedValue.kind {
+            case .user:
                 LabeledContent("Port forwards") {
-                    TextField("Port forwards", text: $forwards, prompt: Text("tcp::2222-:22"))
+                    TextField("Port forwards", text: $forwards[n], prompt: Text("tcp::2222-:22"))
+                        .labelsHidden()
+                        .font(.body.monospaced())
+                }
+            case .hub:
+                LabeledContent("Group") {
+                    TextField("Group", text: card.group, prompt: Text(NetworkCard.defaultGroup))
+                        .labelsHidden()
+                        .font(.body.monospaced())
+                }
+                LabeledContent("Interface address") {
+                    TextField("Interface address", text: card.localAddress, prompt: Text("Automatic"))
                         .labelsHidden()
                         .font(.body.monospaced())
                 }
             }
+            LabeledContent("MAC address") {
+                TextField("MAC address", text: card.mac, prompt: Text(defaultMAC(n)))
+                    .labelsHidden()
+                    .font(.body.monospaced())
+            }
+        } header: {
+            HStack {
+                Text("Network card \(n + 1)")
+                Spacer()
+                Button("Remove", role: .destructive) {
+                    machine.config.networkCards.remove(at: n)
+                    forwards.remove(at: n)
+                }
+                .buttonStyle(.borderless)
+                .font(.callout)
+            }
         } footer: {
-            Text("An RTL8139 on a user-mode network: the guest reaches the internet through this Mac. Port forwards are separated by spaces, as [tcp|udp]:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT.")
+            if card.wrappedValue.kind == .user {
+                Text("Port forwards are separated by spaces, as [tcp|udp]:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT.")
+            }
+        }
+    }
+
+    private func defaultMAC(_ n: Int) -> String {
+        String(format: "52:54:00:12:34:%02x", 0x56 + n)
+    }
+
+    private var serial: some View {
+        Section {
+            ForEach(0..<SerialPort.maxCount, id: \.self) { n in
+                serialPort(n)
+            }
+        } footer: {
+            Text(
+                "A log file records what the guest sends; relative paths start in the machine's folder. A TCP client connects to HOST:PORT, and connects again whenever the line drops. COM1 is always there; COM2 to COM4 appear up to the last port in use."
+            )
+        }
+    }
+
+    private func serialPort(_ n: Int) -> some View {
+        let port = $machine.config.serialPorts[n]
+        return LabeledContent("COM\(n + 1)") {
+            HStack {
+                Picker("COM\(n + 1)", selection: port.kind) {
+                    Text("Not connected").tag(SerialKind.none)
+                    Text("Log file").tag(SerialKind.file)
+                    Text("TCP client").tag(SerialKind.tcp)
+                }
+                .labelsHidden()
+                .fixedSize()
+                if port.wrappedValue.kind != .none {
+                    TextField(
+                        "Target", text: port.target,
+                        prompt: Text(port.wrappedValue.kind == .file ? "com\(n + 1).log" : "127.0.0.1:5300")
+                    )
+                    .labelsHidden()
+                    .font(.body.monospaced())
+                }
+            }
         }
     }
 
@@ -265,8 +389,9 @@ struct MachineSettings: View {
                 Text("On a click, until the guest's tablet driver loads").tag(CaptureMode.auto)
             }
             .pickerStyle(.radioGroup)
+            Toggle("USB keyboard", isOn: $machine.config.usbKeyboard)
         } footer: {
-            Text("With a USB tablet driver, Windows follows the Mac's pointer without capturing it.")
+            Text("With a USB tablet driver, Windows follows the Mac's pointer without capturing it. Keys go to the USB keyboard while the guest uses it, and to the PS/2 keyboard otherwise; Mac OS X has no PS/2 driver.")
         }
     }
 
@@ -316,6 +441,12 @@ struct MachineSettings: View {
                         title: "Floppy disk", path: $machine.config.fda, placeholder: "Empty",
                         kinds: FileKind.floppyImage, message: "Choose a floppy disk image.")
                 }
+                Toggle("Floppy drive B:", isOn: $machine.config.floppyDriveB)
+                if machine.config.floppyDriveB {
+                    FileField(
+                        title: "Floppy disk B:", path: $machine.config.fdb, placeholder: "Empty",
+                        kinds: FileKind.floppyImage, message: "Choose a floppy disk image.")
+                }
             } footer: {
                 Text("Raw images from 160 KB to 2.88 MB. A saved state keeps the drive, not the disk in it.")
             }
@@ -340,7 +471,7 @@ struct MachineSettings: View {
                     .labelsHidden()
                     .font(.body.monospaced())
             }
-            ForEach(machine.config.problems(radeonROM: radeonROM.isEmpty ? nil : radeonROM), id: \.self) { problem in
+            ForEach(problems, id: \.self) { problem in
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
             }

@@ -13,8 +13,14 @@ struct MachineTests {
         config.hda = "/a.img"
         config.hdb = "/b.img"
         config.cdrom = "/c.iso"
-        config.network = false
-        config.hostForwards = ["tcp::80-:80"]
+        config.networkCards = [NetworkCard(model: .ne2kPCI, kind: .hub)]
+        config.networkCards[0].mac = "52:54:00:00:00:02"
+        config.serialPorts = [SerialPort(kind: .tcp, target: "localhost:5300")]
+        config.floppyDriveB = true
+        config.fdb = "/b.img"
+        config.hpet = true
+        config.smc = true
+        config.usbKeyboard = true
         config.audio = false
         config.battery = .fixed(percent: 55, ac: true)
         config.jit = false
@@ -34,6 +40,30 @@ struct MachineTests {
         expected.ramMiB = 64
         #expect(machine.config == expected)
         #expect(machine.os == .other)
+    }
+
+    @Test func oldNetworkSettingsBecomeACard() throws {
+        let on = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "M", "config": {"hostForwards": ["tcp::22-:22"]}}"#
+        let card = try MachineStore.decoder.decode(Machine.self, from: Data(on.utf8)).config.networkCards
+        #expect(card.count == 1 && card[0].kind == .user && card[0].hostForwards == ["tcp::22-:22"])
+        let off = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "M", "config": {"network": false}}"#
+        #expect(try MachineStore.decoder.decode(Machine.self, from: Data(off.utf8)).config.networkCards.isEmpty)
+    }
+
+    @Test func badHubsMacsSerialTargetsAndMissingOSKAreProblems() {
+        var config = MachineConfig()
+        var card = NetworkCard(kind: .hub)
+        card.group = "10.0.0.1:1234"
+        card.mac = "01:00:00:00:00:00"
+        config.networkCards = [card]
+        config.serialPorts = [SerialPort(kind: .tcp, target: "5300")]
+        config.smc = true
+        let problems = config.problems(radeonROM: nil, smcKey: "short", fileExists: { _ in true })
+        #expect(problems.count == 4, "\(problems)")
+        config.networkCards = [NetworkCard(kind: .hub)]
+        config.serialPorts = [SerialPort(kind: .tcp, target: "127.0.0.1:5300")]
+        let key = String(repeating: "k", count: MachineConfig.smcKeyLength)
+        #expect(config.problems(radeonROM: nil, smcKey: key, fileExists: { _ in true }).isEmpty)
     }
 
     @Test func unknownOSKindsReadAsOther() throws {

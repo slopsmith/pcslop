@@ -153,7 +153,7 @@ func launchSettings() -> LaunchSettings? {
     guard let bios = biosPath.isEmpty ? BinaryLocator.bios()?.path : biosPath else { return nil }
     let vgaPath = defaults.string(forKey: Defaults.vgaBIOS) ?? ""
     let vga = vgaPath.isEmpty ? BinaryLocator.vgaBIOS()?.path : vgaPath
-    return LaunchSettings(binary: binary, firmware: Firmware(bios: bios, vgaBIOS: vga, radeonROM: appRadeonROM()))
+    return LaunchSettings(binary: binary, firmware: Firmware(bios: bios, vgaBIOS: vga, radeonROM: appRadeonROM(), smcKey: appSMCKey()))
 }
 
 @MainActor
@@ -162,7 +162,14 @@ func appRadeonROM() -> String? {
     return path.isEmpty ? nil : path
 }
 
+@MainActor
+func appSMCKey() -> String? {
+    let key = UserDefaults.standard.string(forKey: Defaults.smcKey) ?? ""
+    return key.isEmpty ? nil : key
+}
+
 enum Defaults {
+    static let smcKey = "smcOSK"
     static let radeonROM = "radeonROM"
     static let binary = "pcslopBinary"
     static let bios = "biosPath"

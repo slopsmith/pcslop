@@ -6,7 +6,8 @@ extension OSKind {
     var tint: Color {
         switch self {
         case .windows98, .windows2000: .teal
-        case .windowsXP, .windowsVista: .blue
+        case .windowsXP, .windowsVista, .windows7: .blue
+        case .macOSX: .gray
         case .ubuntu: .orange
         case .debian: .pink
         case .fedora: .cyan
@@ -19,6 +20,7 @@ extension OSKind {
     var symbol: String {
         switch self {
         case .dos: "apple.terminal"
+        case .macOSX: "apple.logo"
         default: "pc"
         }
     }
@@ -26,12 +28,12 @@ extension OSKind {
     var logoName: String? {
         switch self {
         case .windows98, .windows2000: "windows-9x"
-        case .windowsXP, .windowsVista: "windows-xp"
+        case .windowsXP, .windowsVista, .windows7: "windows-xp"
         case .ubuntu: "ubuntu"
         case .debian: "debian"
         case .fedora: "fedora"
         case .linux: "tux"
-        case .dos, .other: nil
+        case .dos, .macOSX, .other: nil
         }
     }
 
@@ -161,6 +163,36 @@ extension MachineConfig {
 
     var shortSummary: String {
         [gpu == .radeon ? "Radeon 9700 Pro" : "VGA", Self.memory(ramMiB)].joined(separator: " · ")
+    }
+
+    var networkSummary: String {
+        guard !networkCards.isEmpty else { return "Off" }
+        return networkCards.map { card in
+            let model = card.model == .rtl8139 ? "RTL8139" : "NE2000"
+            switch card.kind {
+            case .user:
+                let rules = card.hostForwards.filter { !$0.isEmpty }
+                return rules.isEmpty ? "\(model), user mode" : "\(model), user mode, \(rules.joined(separator: ", "))"
+            case .hub:
+                return "\(model), hub \(card.group)"
+            }
+        }.joined(separator: "; ")
+    }
+
+    var serialSummary: String? {
+        let ports = serialPorts.prefix(SerialPort.maxCount).enumerated().compactMap { n, port -> String? in
+            switch port.kind {
+            case .none: nil
+            case .file: "COM\(n + 1) to \(fileName(port.target) ?? "nowhere")"
+            case .tcp: "COM\(n + 1) to \(port.target)"
+            }
+        }
+        return ports.isEmpty ? nil : ports.joined(separator: "; ")
+    }
+
+    var macHardwareSummary: String? {
+        let parts = [hpet ? "HPET" : nil, smc ? "Apple SMC" : nil, usbKeyboard ? "USB keyboard" : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
     static func memory(_ mib: Int) -> String {

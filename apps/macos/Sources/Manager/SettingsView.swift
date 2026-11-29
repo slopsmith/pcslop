@@ -4,6 +4,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @AppStorage(Defaults.radeonROM) private var radeonROM = ""
+    @AppStorage(Defaults.smcKey) private var smcKey = ""
     @AppStorage(Defaults.binary) private var binary = ""
     @AppStorage(Defaults.bios) private var bios = ""
     @AppStorage(Defaults.vgaBIOS) private var vgaBIOS = ""
@@ -20,6 +21,26 @@ struct SettingsView: View {
             } footer: {
                 Text(
                     "Machines can use an emulated Radeon 9700 Pro for 2D and 3D acceleration. It needs a ROM image of a real 9700 Pro's video BIOS, which pcslop can't include. A plain Radeon 9700's video BIOS does not work: the machine never shows a picture. Until you choose one, machines use standard VGA."
+                )
+            }
+            Section {
+                LabeledContent("OSK") {
+                    SecureField("OSK", text: $smcKey, prompt: Text("64 characters"))
+                        .labelsHidden()
+                        .font(.body.monospaced())
+                }
+                if !smcKey.isEmpty, smcKey.count != MachineConfig.smcKeyLength {
+                    Label(
+                        "The OSK has \(MachineConfig.smcKeyLength) characters, not \(smcKey.count).",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(.orange)
+                }
+            } header: {
+                Text("Apple SMC")
+            } footer: {
+                Text(
+                    "Machines with an Apple SMC hand Mac OS X this key, which Dont Steal Mac OS X needs to run Apple's protected programs. pcslop can't include it; it comes from a real Mac's SMC."
                 )
             }
             Section {

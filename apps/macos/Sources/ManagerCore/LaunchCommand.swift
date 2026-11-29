@@ -4,11 +4,13 @@ public struct Firmware: Sendable, Hashable {
     public var bios: String
     public var vgaBIOS: String?
     public var radeonROM: String?
+    public var smcKey: String?
 
-    public init(bios: String, vgaBIOS: String? = nil, radeonROM: String? = nil) {
+    public init(bios: String, vgaBIOS: String? = nil, radeonROM: String? = nil, smcKey: String? = nil) {
         self.bios = bios
         self.vgaBIOS = vgaBIOS
         self.radeonROM = radeonROM
+        self.smcKey = smcKey
     }
 }
 
@@ -42,16 +44,24 @@ public enum LaunchCommand {
             args.append("--fda")
             if let fda = config.fda, !fda.isEmpty { args.append(fda) }
         }
+        if config.floppyDriveB {
+            args.append("--fdb")
+            if let fdb = config.fdb, !fdb.isEmpty { args.append(fdb) }
+        }
         if let order = config.bootOrder.argument { args += ["--boot", order] }
         if config.bootMenu { args.append("--boot-menu") }
-        if !config.network {
+        if config.networkCards.isEmpty {
             args.append("--no-net")
-        } else {
-            let rules = config.hostForwards.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            if !rules.isEmpty {
-                args += ["--net", (["user"] + rules.map { "hostfwd=\($0)" }).joined(separator: ",")]
-            }
+        } else if config.networkCards != [NetworkCard()] {
+            for card in config.networkCards.prefix(NetworkCard.maxCount) { args += ["--nic", card.argument] }
         }
+        let ports = config.serialPorts.prefix(SerialPort.maxCount)
+        if let last = ports.lastIndex(where: { $0.argument != "none" }) {
+            for port in ports[...last] { args += ["--serial", port.argument] }
+        }
+        if config.hpet { args.append("--hpet") }
+        if config.smc, let key = firmware.smcKey, !key.isEmpty { args += ["--smc-osk", key] }
+        if config.usbKeyboard { args.append("--usb-keyboard") }
         if !config.audio {
             args.append("--no-audio")
         } else if config.sound != .ac97 {

@@ -280,7 +280,7 @@ final class Sessions {
                 "pcslop or its BIOS was not found. Set them in Settings, set PCSLOP_BIN, or build target/release/pcslop."
             return
         }
-        let problems = machine.config.problems(radeonROM: appRadeonROM())
+        let problems = machine.config.problems(radeonROM: appRadeonROM(), smcKey: appSMCKey())
         if load == nil, !problems.isEmpty {
             lastError = problems.joined(separator: "\n")
             return
