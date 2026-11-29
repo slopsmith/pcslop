@@ -258,8 +258,7 @@ impl Rtc {
                 self.ram[i]
             }
             REG_A => {
-                let uip = (std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_micros()))
-                    >= 999_756;
+                let uip = (std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_micros())) >= 999_756;
                 self.ram[REG_A] & 0x7f | if uip { 0x80 } else { 0 }
             }
             REG_C => {

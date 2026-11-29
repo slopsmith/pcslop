@@ -6,7 +6,7 @@
 //! the four transmit descriptors and the C+ descriptor rings with their
 //! checksum, segmentation and VLAN offloads follow it closely.
 
-use crate::{Stats, Backend, DmaMemory, Eeprom93c46};
+use crate::{Backend, DmaMemory, Eeprom93c46, Stats};
 
 pub const PCI_VENDOR: u16 = 0x10ec;
 pub const PCI_DEVICE: u16 = 0x8139;
@@ -141,7 +141,6 @@ const CSCR_LD: u16 = 1 << 9;
 /// The 33 MHz PCI clock that drives the Timer register.
 const PCI_PERIOD_NS: u64 = 30;
 const MIN_FRAME: usize = 60;
-
 
 /// The C+ tally counters, in the layout the dump command writes.
 #[derive(Clone, Copy, Default, Debug, snapshot::Snap)]
@@ -500,11 +499,7 @@ impl Rtl8139 {
             RX_PHYSICAL => self.tally.rx_ok_phy += 1,
             _ => {}
         }
-        let result = if self.cp_receiver_enabled() {
-            self.receive_cplus(frame, header, dma)
-        } else {
-            self.receive_ring(frame, header, dma)
-        };
+        let result = if self.cp_receiver_enabled() { self.receive_cplus(frame, header, dma) } else { self.receive_ring(frame, header, dma) };
         if let Rx::Consumed = result {
             self.stats.rx_frames += 1;
         }

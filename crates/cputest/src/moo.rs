@@ -1,11 +1,8 @@
 //! Reader for the MOO test format, written from the format specification in
 //! <https://github.com/dbalsom/moo/blob/main/doc/moo_format_v1.md>.
 
-
-pub const REG_NAMES: [&str; 20] = [
-    "cr0", "cr3", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "cs", "ds", "es", "fs", "gs", "ss", "eip",
-    "eflags", "dr6", "dr7",
-];
+pub const REG_NAMES: [&str; 20] =
+    ["cr0", "cr3", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "cs", "ds", "es", "fs", "gs", "ss", "eip", "eflags", "dr6", "dr7"];
 
 pub const R_CR0: usize = 0;
 pub const R_CR3: usize = 1;
@@ -167,4 +164,3 @@ pub fn parse(data: &[u8]) -> Result<File, String> {
 pub fn hash_hex(h: &[u8; 20]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
-

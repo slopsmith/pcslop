@@ -316,17 +316,7 @@ impl Asm {
     #[allow(clippy::too_many_arguments)]
     fn addsub_shifted(&mut self, sz: Size, op: u32, s: u32, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32) {
         assert!(shift != Shift::Ror && amount < sz.bits());
-        self.emit(
-            sz.sf()
-                | op << 30
-                | s << 29
-                | 0x0b00_0000
-                | (shift as u32) << 22
-                | reg(rm) << 16
-                | amount << 10
-                | reg(rn) << 5
-                | reg(rd),
-        );
+        self.emit(sz.sf() | op << 30 | s << 29 | 0x0b00_0000 | (shift as u32) << 22 | reg(rm) << 16 | amount << 10 | reg(rn) << 5 | reg(rd));
     }
 
     pub fn add(&mut self, sz: Size, rd: Reg, rn: Reg, rm: Reg) {
@@ -740,17 +730,7 @@ impl Asm {
     #[allow(clippy::too_many_arguments)]
     fn ccmp_like(&mut self, sz: Size, op: u32, imm: bool, rn: Reg, rm_or_imm: u32, nzcv: u32, c: Cond) {
         assert!(nzcv < 16 && rm_or_imm < 32);
-        self.emit(
-            sz.sf()
-                | op << 30
-                | 1 << 29
-                | 0x1a40_0000
-                | rm_or_imm << 16
-                | (c as u32) << 12
-                | (imm as u32) << 11
-                | reg(rn) << 5
-                | nzcv,
-        );
+        self.emit(sz.sf() | op << 30 | 1 << 29 | 0x1a40_0000 | rm_or_imm << 16 | (c as u32) << 12 | (imm as u32) << 11 | reg(rn) << 5 | nzcv);
     }
 
     pub fn ccmp(&mut self, sz: Size, rn: Reg, rm: Reg, nzcv: u32, c: Cond) {
@@ -846,16 +826,7 @@ impl Asm {
     pub fn ldst_reg(&mut self, load: bool, w: Width, signed: bool, dst64: bool, rt: Reg, rn: Reg, rm: Reg, ext: Extend, scaled: bool) {
         assert!(matches!(ext, Extend::Uxtw | Extend::Uxtx | Extend::Sxtw | Extend::Sxtx));
         let opc = Self::ldst_opc(load, signed, dst64);
-        self.emit(
-            w.size() << 30
-                | 0x3820_0800
-                | opc << 22
-                | reg(rm) << 16
-                | (ext as u32) << 13
-                | (scaled as u32) << 12
-                | reg(rn) << 5
-                | reg(rt),
-        );
+        self.emit(w.size() << 30 | 0x3820_0800 | opc << 22 | reg(rm) << 16 | (ext as u32) << 13 | (scaled as u32) << 12 | reg(rn) << 5 | reg(rt));
     }
 
     #[allow(clippy::too_many_arguments)]

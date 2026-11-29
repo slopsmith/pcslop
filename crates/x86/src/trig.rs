@@ -23,22 +23,10 @@ pub const MAX_EXP: u64 = 1023 + 20;
 pub const INVPIO2: u64 = 0x3fe4_5f30_6dc9_c883;
 /// pi/2 in three parts, for a Cody-Waite reduction with fused multiply-adds.
 pub const PIO2: [u64; 3] = [0x3ff9_21fb_5444_2d18, 0x3c91_a626_3314_5c07, 0xb91f_1976_b7ed_8fbc];
-pub const S: [u64; 6] = [
-    0xbfc5_5555_5555_5549,
-    0x3f81_1111_1110_f8a6,
-    0xbf2a_01a0_19c1_61d5,
-    0x3ec7_1de3_57b1_fe7d,
-    0xbe5a_e5e6_8a2b_9ceb,
-    0x3de5_d93a_5acf_d57c,
-];
-pub const C: [u64; 6] = [
-    0x3fa5_5555_5555_554c,
-    0xbf56_c16c_16c1_5177,
-    0x3efa_01a0_19cb_1590,
-    0xbe92_7e4f_809c_52ad,
-    0x3e21_ee9e_bdb4_b1c4,
-    0xbda8_fae9_be88_38d4,
-];
+pub const S: [u64; 6] =
+    [0xbfc5_5555_5555_5549, 0x3f81_1111_1110_f8a6, 0xbf2a_01a0_19c1_61d5, 0x3ec7_1de3_57b1_fe7d, 0xbe5a_e5e6_8a2b_9ceb, 0x3de5_d93a_5acf_d57c];
+pub const C: [u64; 6] =
+    [0x3fa5_5555_5555_554c, 0xbf56_c16c_16c1_5177, 0x3efa_01a0_19cb_1590, 0xbe92_7e4f_809c_52ad, 0x3e21_ee9e_bdb4_b1c4, 0xbda8_fae9_be88_38d4];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -182,11 +170,7 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         return k(PIO2_HI).copysign(y);
     }
     let (a, b) = (y.abs(), x.abs());
-    let mut r = if a <= b {
-        atan01(a / b)
-    } else {
-        k(PIO2_HI) - (atan01(b / a) - k(PIO2_LO))
-    };
+    let mut r = if a <= b { atan01(a / b) } else { k(PIO2_HI) - (atan01(b / a) - k(PIO2_LO)) };
     if x.is_sign_negative() {
         r = k(PI_HI) - (r - k(PI_LO));
     }

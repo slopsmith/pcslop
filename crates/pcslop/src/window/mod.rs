@@ -298,10 +298,8 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("pcslop")
-            .with_inner_size(LogicalSize::new(FIRST_SIZE.0, FIRST_SIZE.1))
-            .with_resizable(true);
+        let attrs =
+            Window::default_attributes().with_title("pcslop").with_inner_size(LogicalSize::new(FIRST_SIZE.0, FIRST_SIZE.1)).with_resizable(true);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => w,
             Err(e) => {

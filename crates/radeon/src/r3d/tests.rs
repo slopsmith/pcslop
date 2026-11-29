@@ -315,17 +315,7 @@ fn indexed_draws_fetch_vertices_from_arrays_of_structures() {
     for (i, d) in quad(0.0, 0.0, 8.0, 8.0, BLUE).iter().flatten().enumerate() {
         g.ram.0[base + 4 * i..][..4].copy_from_slice(&f(*d).to_le_bytes());
     }
-    let p = [
-        pkt3(0x2f, 3),
-        1,
-        8 | 8 << 8,
-        base as u32,
-        pkt3(0x36, 4),
-        4 | 1 << 4 | 6 << 16,
-        1 << 16,
-        2,
-        2 | 3 << 16,
-    ];
+    let p = [pkt3(0x2f, 3), 1, 8 | 8 << 8, base as u32, pkt3(0x36, 4), 4 | 1 << 4 | 6 << 16, 1 << 16, 2, 2 | 3 << 16];
     g.r.execute(&mut g.ram, &p);
     assert_eq!(g.count(0xff00_00ff), 64);
 }
@@ -475,10 +465,13 @@ fn opengl_clip_space_keeps_z_down_to_minus_w_and_clips_beyond_the_far_plane() {
     let at = |x: f32, y: f32, z: f32| [x, y, z, 1.0, 1.0, 0.0, 0.0, 1.0];
     g.draw(4, &[at(-1.0, -1.0, -0.5), at(1.0, -1.0, -0.5), at(0.0, 1.0, -0.9)]);
     assert_eq!(g.px(32, 40), 0xffff_0000);
-    g.draw(4, &[at(-1.0, -1.0, 0.5), at(1.0, -1.0, 0.5), at(0.0, 1.0, 1.5)].map(|mut v| {
-        v[6] = 1.0;
-        v
-    }));
+    g.draw(
+        4,
+        &[at(-1.0, -1.0, 0.5), at(1.0, -1.0, 0.5), at(0.0, 1.0, 1.5)].map(|mut v| {
+            v[6] = 1.0;
+            v
+        }),
+    );
     assert_eq!(g.px(32, 20), 0xffff_00ff);
     assert_eq!(g.px(32, 40), 0xffff_0000);
 }
@@ -907,11 +900,14 @@ mod against_metal {
                 g.w(SU_CULL_MODE, 1);
                 g.draw(4, &tri);
                 g.w(SU_CULL_MODE, 2);
-                g.draw(4, &tri.map(|mut v| {
-                    v[4] = 0.0;
-                    v[6] = 1.0;
-                    v
-                }));
+                g.draw(
+                    4,
+                    &tri.map(|mut v| {
+                        v[4] = 0.0;
+                        v[6] = 1.0;
+                        v
+                    }),
+                );
             },
             0,
             40,
@@ -933,14 +929,21 @@ mod against_metal {
     #[test]
     fn fog_matches() {
         for function in 0..4 {
-            same(|g| {
-                fogged(g, function);
-                g.w(FG_FOG_FACTOR, 300);
-                g.draw(4, &[v(0.0, 20.0, RED), v(64.0, 20.0, RED), v(0.0, 64.0, BLUE)].map(|mut v| {
-                    v[3] = 0.3 + v[0] / 64.0;
-                    v
-                }));
-            }, 2, 64);
+            same(
+                |g| {
+                    fogged(g, function);
+                    g.w(FG_FOG_FACTOR, 300);
+                    g.draw(
+                        4,
+                        &[v(0.0, 20.0, RED), v(64.0, 20.0, RED), v(0.0, 64.0, BLUE)].map(|mut v| {
+                            v[3] = 0.3 + v[0] / 64.0;
+                            v
+                        }),
+                    );
+                },
+                2,
+                64,
+            );
         }
     }
 
@@ -1160,7 +1163,12 @@ mod against_metal {
             (14, tex64),
             (0x1a, half),
         ];
-        let decoded = [(2, checker(8, 1, &[0x2d], &[0xf0], 0)), (5, checker(8, 1, &[0x6b], &[0xd4], 0)), (7, checker(8, 2, &[0x1f, 0xf8], &[0xe0, 0x07], 0)), (8, checker(8, 4, &[0x10, 0x80, 0xf0, 0xff], &[0xf0, 0x20, 0x40, 0x80], 0))];
+        let decoded = [
+            (2, checker(8, 1, &[0x2d], &[0xf0], 0)),
+            (5, checker(8, 1, &[0x6b], &[0xd4], 0)),
+            (7, checker(8, 2, &[0x1f, 0xf8], &[0xe0, 0x07], 0)),
+            (8, checker(8, 4, &[0x10, 0x80, 0xf0, 0xff], &[0xf0, 0x20, 0x40, 0x80], 0)),
+        ];
         let cases = cases.into_iter().map(|c| (c, true)).chain(decoded.into_iter().map(|c| (c, false)));
         for ((format, data), native) in cases {
             for filter in [0, 2 << 9 | 2 << 11] {
@@ -1567,10 +1575,17 @@ mod against_metal {
         for provoking in 0..3u32 {
             for modes in [0x5, 0x9, 0x6] {
                 let cc = provoking << 16 | 0xaaa0 | modes;
-                assert!(same(|g| {
-                    g.w(GA_COLOR_CONTROL, cc);
-                    g.draw(6, &strip);
-                }, 1, 40) > 0, "colour control {cc:#x}");
+                assert!(
+                    same(
+                        |g| {
+                            g.w(GA_COLOR_CONTROL, cc);
+                            g.draw(6, &strip);
+                        },
+                        1,
+                        40
+                    ) > 0,
+                    "colour control {cc:#x}"
+                );
             }
         }
     }
@@ -1609,7 +1624,8 @@ mod against_metal {
                 g.w(SU_POLY_OFFSET_FRONT_OFFSET, f(64.0));
                 g.w(SU_POLY_OFFSET_BACK_SCALE, f(4.0));
                 g.w(SU_POLY_OFFSET_BACK_OFFSET, f(64.0));
-                let slanted = |c: [f32; 4]| [at(0.0, 0.0, 0.2, 1.0, c), at(64.0, 0.0, 0.6, 1.0, c), at(64.0, 64.0, 0.4, 1.0, c), at(0.0, 64.0, 0.3, 1.0, c)];
+                let slanted =
+                    |c: [f32; 4]| [at(0.0, 0.0, 0.2, 1.0, c), at(64.0, 0.0, 0.6, 1.0, c), at(64.0, 64.0, 0.4, 1.0, c), at(0.0, 64.0, 0.3, 1.0, c)];
                 g.draw(13, &slanted(RED));
                 g.w(SU_POLY_OFFSET_ENABLE, 0);
                 g.draw(13, &slanted(BLUE));
@@ -1685,7 +1701,8 @@ fn pipeline_key_ignores_instruction_slots_the_program_does_not_run() {
 fn pipeline_sources_leave_texture_types_to_the_linked_texture_library() {
     use super::msl::{Backend, TEXTURES, shader};
     use super::us::{Node, Program};
-    let program = Program { nodes: vec![Node { alu: (0, 1), tex: Some((0, 1)) }], tex: vec![1 << 15; 32], alu: vec![PASS_COLOUR; 64], consts: Vec::new() };
+    let program =
+        Program { nodes: vec![Node { alu: (0, 1), tex: Some((0, 1)) }], tex: vec![1 << 15; 32], alu: vec![PASS_COLOUR; 64], consts: Vec::new() };
     let src = shader(&program, &[0], true, &Backend::default());
     assert!(src.contains("sample_tex("), "the program samples a texture");
     for name in ["texture2d", "sampler "] {

@@ -96,16 +96,10 @@ impl Radeon {
         }
     }
 
-    pub(crate) fn mc_read_dwords(
-        &mut self,
-        mem: &mut dyn BusMemory,
-        addr: u32,
-        count: usize,
-    ) -> Vec<u32> {
+    pub(crate) fn mc_read_dwords(&mut self, mem: &mut dyn BusMemory, addr: u32, count: usize) -> Vec<u32> {
         let mut bytes = vec![0; count * 4];
         self.mc_read(mem, addr, &mut bytes);
-        bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c))
-            .collect()
+        bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
     }
 
     pub(crate) fn mc_write_dword(&mut self, mem: &mut dyn BusMemory, addr: u32, v: u32) {

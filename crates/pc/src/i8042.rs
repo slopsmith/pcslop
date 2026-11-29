@@ -196,12 +196,7 @@ impl I8042 {
             let dy = p.dy.clamp(-256, 255);
             // The IntelliMouse wheel byte counts detents towards the user.
             let dz = (-p.wheel).clamp(-8, 7);
-            self.mouse.pending = Motion {
-                dx: p.dx - dx,
-                dy: p.dy - dy,
-                wheel: p.wheel + dz,
-                buttons_changed: false,
-            };
+            self.mouse.pending = Motion { dx: p.dx - dx, dy: p.dy - dy, wheel: p.wheel + dz, buttons_changed: false };
             let b0 = 0x08 | self.mouse.buttons | if dx < 0 { 0x10 } else { 0 } | if dy < 0 { 0x20 } else { 0 };
             self.aux_queue.extend([b0, dx as u8, dy as u8]);
             if size == 4 {
@@ -291,10 +286,9 @@ impl I8042 {
             0xd4 => self.pending = Pending::AuxWrite,
             0xdd => self.output_port &= !2,
             0xdf => self.output_port |= 2,
-            0xf0..=0xff
-                if v & 1 == 0 => {
-                    self.reset_requested = true;
-                }
+            0xf0..=0xff if v & 1 == 0 => {
+                self.reset_requested = true;
+            }
             _ => {}
         }
     }

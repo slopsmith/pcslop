@@ -77,10 +77,7 @@ fn load_cpu(regs: &Regs) -> Cpu {
 fn cpu_regs(cpu: &Cpu) -> [u32; 20] {
     let s = |i: usize| cpu.segs[i].selector as u32;
     let r = &cpu.regs;
-    [
-        cpu.cr0, cpu.cr3, r[0], r[3], r[1], r[2], r[6], r[7], r[5], r[4], s(1), s(3), s(0), s(4), s(5), s(2), cpu.eip,
-        cpu.eflags, cpu.dr[6], cpu.dr[7],
-    ]
+    [cpu.cr0, cpu.cr3, r[0], r[3], r[1], r[2], r[6], r[7], r[5], r[4], s(1), s(3), s(0), s(4), s(5), s(2), cpu.eip, cpu.eflags, cpu.dr[6], cpu.dr[7]]
 }
 
 /// Flags the SDM leaves undefined for an opcode (file name without 66/67 prefixes).

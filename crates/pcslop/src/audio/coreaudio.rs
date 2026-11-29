@@ -172,14 +172,28 @@ impl Output {
         };
         check(
             unsafe {
-                AudioUnitSetProperty(self.unit, PROPERTY_STREAM_FORMAT, SCOPE_INPUT, 0, &fmt as *const _ as *const c_void, size_of::<StreamDescription>() as u32)
+                AudioUnitSetProperty(
+                    self.unit,
+                    PROPERTY_STREAM_FORMAT,
+                    SCOPE_INPUT,
+                    0,
+                    &fmt as *const _ as *const c_void,
+                    size_of::<StreamDescription>() as u32,
+                )
             },
             "setting the stream format",
         )?;
         let cb = RenderCallback { proc_: render, refcon: self.render as *mut c_void };
         check(
             unsafe {
-                AudioUnitSetProperty(self.unit, PROPERTY_SET_RENDER_CALLBACK, SCOPE_INPUT, 0, &cb as *const _ as *const c_void, size_of::<RenderCallback>() as u32)
+                AudioUnitSetProperty(
+                    self.unit,
+                    PROPERTY_SET_RENDER_CALLBACK,
+                    SCOPE_INPUT,
+                    0,
+                    &cb as *const _ as *const c_void,
+                    size_of::<RenderCallback>() as u32,
+                )
             },
             "setting the render callback",
         )?;

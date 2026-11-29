@@ -9,12 +9,7 @@ pub trait Bus {
     }
 
     fn read32(&mut self, addr: u32) -> u32 {
-        u32::from_le_bytes([
-            self.read8(addr),
-            self.read8(addr.wrapping_add(1)),
-            self.read8(addr.wrapping_add(2)),
-            self.read8(addr.wrapping_add(3)),
-        ])
+        u32::from_le_bytes([self.read8(addr), self.read8(addr.wrapping_add(1)), self.read8(addr.wrapping_add(2)), self.read8(addr.wrapping_add(3))])
     }
 
     fn write16(&mut self, addr: u32, value: u16) {

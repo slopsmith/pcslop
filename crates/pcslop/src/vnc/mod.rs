@@ -413,10 +413,7 @@ mod tests {
     }
 
     fn shared_with(pixels: Vec<u32>, w: u32, h: u32) -> Arc<Shared> {
-        Arc::new(Shared {
-            frame: Mutex::new(Frame { pixels, width: w, height: h, seq: 1 }),
-            ..Default::default()
-        })
+        Arc::new(Shared { frame: Mutex::new(Frame { pixels, width: w, height: h, seq: 1 }), ..Default::default() })
     }
 
     fn read_n<const N: usize>(s: &mut impl Read) -> [u8; N] {

@@ -111,11 +111,7 @@ impl<B: Bus> Ctx<'_, B> {
     }
 
     fn seg_fault(&self, seg: usize) -> Exception {
-        if seg == SS {
-            Exception::with_error(vector::SS, 0)
-        } else {
-            Exception::with_error(vector::GP, 0)
-        }
+        if seg == SS { Exception::with_error(vector::SS, 0) } else { Exception::with_error(vector::GP, 0) }
     }
 
     /// Applies segment checks and returns the linear address.

@@ -247,7 +247,11 @@ pub enum Exit {
     /// `hv_vcpus_exit` was called on this vCPU.
     Canceled,
     /// A synchronous exception to EL2 (HVC, stage-2 fault, trapped access...).
-    Exception { syndrome: u64, va: u64, ipa: u64 },
+    Exception {
+        syndrome: u64,
+        va: u64,
+        ipa: u64,
+    },
     VtimerActivated,
     Unknown,
 }
@@ -341,11 +345,7 @@ impl Vcpu {
         let e = unsafe { &*self.exit };
         Ok(match e.reason {
             0 => Exit::Canceled,
-            1 => Exit::Exception {
-                syndrome: e.exception.syndrome,
-                va: e.exception.virtual_address,
-                ipa: e.exception.physical_address,
-            },
+            1 => Exit::Exception { syndrome: e.exception.syndrome, va: e.exception.virtual_address, ipa: e.exception.physical_address },
             2 => Exit::VtimerActivated,
             _ => Exit::Unknown,
         })

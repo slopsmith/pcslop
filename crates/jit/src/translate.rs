@@ -9,8 +9,8 @@
 use a64::{Asm, Cond, Extend, Label, Logic, Narrow, Reg, Shift, Size, V, Width, ZR, r};
 use x86::decode::{Insn, MemOperand, NO_REG, Rep, decode};
 
-use crate::runtime::{AF_AUX, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
 use crate::layout;
+use crate::runtime::{AF_AUX, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
 use crate::state::{self, reason};
 use seg::seg_shared;
 
@@ -926,11 +926,7 @@ impl Emit {
     /// sign-extended one through SETF8/SETF16.
     fn adc_sbb_narrow(&mut self, sub: bool, a: Reg, b: Reg, width: u32) {
         let arith = |e: &mut Self, d: Reg, x: Reg, y: Reg| {
-            if sub {
-                e.a.sub(Size::W, d, x, y)
-            } else {
-                e.a.add(Size::W, d, x, y)
-            }
+            if sub { e.a.sub(Size::W, d, x, y) } else { e.a.add(Size::W, d, x, y) }
         };
         self.a.cset(Size::W, T_D, Cond::Lo);
         self.a.ubfx(Size::W, T_C, a, 0, width);
@@ -2942,7 +2938,11 @@ impl Emit {
 
     fn inc_dec(&mut self, dec: bool, dst: Reg, src: Reg) {
         if self.need == 0 {
-            if dec { self.a.sub_imm(Size::W, dst, src, 1) } else { self.a.add_imm(Size::W, dst, src, 1) }
+            if dec {
+                self.a.sub_imm(Size::W, dst, src, 1)
+            } else {
+                self.a.add_imm(Size::W, dst, src, 1)
+            }
             return;
         }
         let nzcv = self.needs(flags::NZCV);
@@ -3029,18 +3029,18 @@ fn simd_three(op: u16) -> Option<(bool, u32, u32)> {
 fn is_recent(insn: &Insn) -> bool {
     let (op, reg, op32) = (insn.op, insn.reg(), insn.op32);
     match op {
-    0x1c8..=0x1cf | 0xc0 | 0xd0 | 0xd2 | 0x9c | 0x9d | 0x1ba | 0xf5 | 0xf8 | 0xf9 | 0x118 | 0x11f | 0x12b => true,
-    0x1ae | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x7a | 0x7b | 0x18a | 0x18b | 0x14a | 0x14b | 0x19a | 0x19b | 0xed | 0x9e => true,
-    0x70..=0x7f | 0x180..=0x18f | 0xe8 | 0xe9 | 0xeb | 0xff if insn.rep != Rep::None => true,
-    0x1c0 | 0x1c1 | 0x1b0 | 0x1b1 | 0x1c7 | 0x1a4 | 0x1a5 | 0x1ac | 0x1ad | 0xfb => true,
-    0xd8..=0xdf | 0x9b => true,
-    _ if sse::is_sse(insn) => true,
-    0x160..=0x17f | 0x1d0..=0x1ff => !insn.opsize_prefix && insn.rep == Rep::None,
-    0xc1 | 0xd1 | 0xd3 => !op32 || reg < 2,
-    0xf6 | 0xf7 => matches!(reg, 2 | 3) && !(op == 0xf7 && op32),
-    0x40..=0x4f => !op32,
-    0xff => reg < 2 && !op32,
-    _ => false,
+        0x1c8..=0x1cf | 0xc0 | 0xd0 | 0xd2 | 0x9c | 0x9d | 0x1ba | 0xf5 | 0xf8 | 0xf9 | 0x118 | 0x11f | 0x12b => true,
+        0x1ae | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x7a | 0x7b | 0x18a | 0x18b | 0x14a | 0x14b | 0x19a | 0x19b | 0xed | 0x9e => true,
+        0x70..=0x7f | 0x180..=0x18f | 0xe8 | 0xe9 | 0xeb | 0xff if insn.rep != Rep::None => true,
+        0x1c0 | 0x1c1 | 0x1b0 | 0x1b1 | 0x1c7 | 0x1a4 | 0x1a5 | 0x1ac | 0x1ad | 0xfb => true,
+        0xd8..=0xdf | 0x9b => true,
+        _ if sse::is_sse(insn) => true,
+        0x160..=0x17f | 0x1d0..=0x1ff => !insn.opsize_prefix && insn.rep == Rep::None,
+        0xc1 | 0xd1 | 0xd3 => !op32 || reg < 2,
+        0xf6 | 0xf7 => matches!(reg, 2 | 3) && !(op == 0xf7 && op32),
+        0x40..=0x4f => !op32,
+        0xff => reg < 2 && !op32,
+        _ => false,
     }
 }
 
@@ -3117,7 +3117,9 @@ fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, ex
         effects.push(e);
         pc = end;
         if stop_after_next || e.flow == flags::Flow::End {
-            if live_out.is_none() && !exact && matches!(insn.op, 0xe9 | 0xeb)
+            if live_out.is_none()
+                && !exact
+                && matches!(insn.op, 0xe9 | 0xeb)
                 && let Some(target) = target
             {
                 live_out = Some(live_in(target, byte, page, seg));
@@ -3412,7 +3414,7 @@ fn compile_pass(
             Step::Unsupported | Step::Sti => {
                 if let Some(at) = sti {
                     e.x87 = sti_x87;
-                e.back_to_sti(at, &mut pc, &mut insns, &mut boundaries);
+                    e.back_to_sti(at, &mut pc, &mut insns, &mut boundaries);
                 } else {
                     e.truncate_to(start);
                     e.x87 = x87_before;
@@ -3446,6 +3448,7 @@ fn compile_pass(
         code[word] = count.code[0];
     }
     let x87_loop = !e.lp.counts.is_empty();
-    let compiled = Compiled { code, boundaries, insns, chains: e.chains, unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
+    let compiled =
+        Compiled { code, boundaries, insns, chains: e.chains, unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
     (compiled, e.lp.seen)
 }

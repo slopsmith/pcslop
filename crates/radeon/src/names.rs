@@ -916,9 +916,7 @@ const PLL: &[(u32, &str)] = &[
 ];
 
 fn lookup(table: &[(u32, &'static str)], key: u32) -> &'static str {
-    table
-        .binary_search_by_key(&key, |e| e.0)
-        .map_or("?", |i| table[i].1)
+    table.binary_search_by_key(&key, |e| e.0).map_or("?", |i| table[i].1)
 }
 
 pub(crate) fn mmio_name(reg: u32) -> &'static str {

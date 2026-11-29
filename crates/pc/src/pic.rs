@@ -135,11 +135,7 @@ impl Chip {
         match self.init_step {
             2 => {
                 self.vector_base = v & 0xf8;
-                self.init_step = if self.single {
-                    if self.needs_icw4 { 4 } else { 0 }
-                } else {
-                    3
-                };
+                self.init_step = if self.single { if self.needs_icw4 { 4 } else { 0 } } else { 3 };
             }
             3 => {
                 self.cascade = v;
@@ -221,7 +217,7 @@ impl Pic {
             return self.chips[0].vector_base | 7;
         };
         self.chips[0].ack(irq);
-        
+
         if irq == 2 {
             let v = match self.chips[1].pending() {
                 Some(s) => {

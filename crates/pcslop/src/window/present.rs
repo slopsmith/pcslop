@@ -2,9 +2,9 @@
 
 use std::ptr::NonNull;
 
+use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::msg_send;
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::NSString;
@@ -59,9 +59,7 @@ impl Presenter {
         };
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let queue = device.newCommandQueue().ok_or("no Metal command queue")?;
-        let lib = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
-            .map_err(|e| e.localizedDescription().to_string())?;
+        let lib = device.newLibraryWithSource_options_error(&NSString::from_str(SHADER), None).map_err(|e| e.localizedDescription().to_string())?;
         let function = |name: &str| lib.newFunctionWithName(&NSString::from_str(name)).ok_or(format!("no {name} in the shader"));
         let desc = MTLRenderPipelineDescriptor::new();
         let (vs, fs) = (function("vs")?, function("fs")?);
@@ -117,7 +115,12 @@ impl Presenter {
         }
         if self.picture != (w, h) || self.texture.is_none() {
             let desc = unsafe {
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w as usize, h as usize, false)
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    w as usize,
+                    h as usize,
+                    false,
+                )
             };
             desc.setUsage(MTLTextureUsage::ShaderRead);
             desc.setStorageMode(MTLStorageMode::Shared);

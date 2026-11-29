@@ -197,7 +197,10 @@ impl<'a> BlockLower<'a> {
             };
             let addr = match op {
                 Op::Load { addr, w } | Op::Store { addr, w, .. } => Some((addr, w)),
-                Op::FLoad { addr, src, .. } | Op::FStore { addr, dst: src, .. } | Op::FArith { b: FOperand::Mem(src, addr), .. } | Op::FCom { b: FOperand::Mem(src, addr), .. } => Some((addr, fw(src))),
+                Op::FLoad { addr, src, .. }
+                | Op::FStore { addr, dst: src, .. }
+                | Op::FArith { b: FOperand::Mem(src, addr), .. }
+                | Op::FCom { b: FOperand::Mem(src, addr), .. } => Some((addr, fw(src))),
                 _ => None,
             };
             for a in op.args() {
@@ -218,8 +221,11 @@ impl<'a> BlockLower<'a> {
                 }
             }
         }
-        let fits = |v: Val, d: i32| widths.get(&v).is_some_and(|ws| ws.iter().all(|&n| (-256..256).contains(&d) || (d >= 0 && d % n == 0 && d / n < 4096)));
-        let escapes = |v: Val| blk.outs.contains(&v) || self.f.snaps.values().any(|s| s.contains(&v)) || matches!(blk.term, Term::Branch { cond, .. } if cond == v);
+        let fits =
+            |v: Val, d: i32| widths.get(&v).is_some_and(|ws| ws.iter().all(|&n| (-256..256).contains(&d) || (d >= 0 && d % n == 0 && d / n < 4096)));
+        let escapes = |v: Val| {
+            blk.outs.contains(&v) || self.f.snaps.values().any(|s| s.contains(&v)) || matches!(blk.term, Term::Branch { cond, .. } if cond == v)
+        };
         for &v in &blk.insts {
             if let Op::Bin(Alu::Add, x, y, None) = self.op(v)
                 && let Some(d) = self.konst(y)
@@ -711,7 +717,10 @@ impl<'a> BlockLower<'a> {
     }
 
     fn bin(&mut self, v: Val, i: usize, op: Alu, a: Val, b: Val, c: Option<Val>) -> Option<()> {
-        if self.folded.contains_key(&v) || self.shifted.contains_key(&v) || (!self.last.contains_key(&v) && self.fusable_flags(v, i).is_none() && c.is_none()) {
+        if self.folded.contains_key(&v)
+            || self.shifted.contains_key(&v)
+            || (!self.last.contains_key(&v) && self.fusable_flags(v, i).is_none() && c.is_none())
+        {
             return Some(());
         }
         if let Some(&lo) = self.split.get(&v) {
@@ -746,7 +755,11 @@ impl<'a> BlockLower<'a> {
         {
             let x = self.get(a, SCRATCH);
             let d = self.alloc(v)?;
-            if op == Alu::Add { self.e.a.sub_imm(Size::W, d, x, k.wrapping_neg()) } else { self.e.a.add_imm(Size::W, d, x, k.wrapping_neg()) }
+            if op == Alu::Add {
+                self.e.a.sub_imm(Size::W, d, x, k.wrapping_neg())
+            } else {
+                self.e.a.add_imm(Size::W, d, x, k.wrapping_neg())
+            }
             return Some(());
         }
         if let (Alu::Add | Alu::Sub, Some(k)) = (op, imm)
@@ -842,18 +855,30 @@ impl<'a> BlockLower<'a> {
                     }
                     Alu::Adc => {
                         e.cfinv();
-                        if flags { e.adcs(Size::W, d, x, y) } else { e.adc(Size::W, d, x, y) }
+                        if flags {
+                            e.adcs(Size::W, d, x, y)
+                        } else {
+                            e.adc(Size::W, d, x, y)
+                        }
                         e.cfinv();
                     }
                     Alu::Sbb => {
-                        if flags { e.sbcs(Size::W, d, x, y) } else { e.sbc(Size::W, d, x, y) }
+                        if flags {
+                            e.sbcs(Size::W, d, x, y)
+                        } else {
+                            e.sbc(Size::W, d, x, y)
+                        }
                     }
                     Alu::Shl => e.lslv(Size::W, d, x, y),
                     Alu::Shr => e.lsrv(Size::W, d, x, y),
                     Alu::Sar => e.asrv(Size::W, d, x, y),
                     Alu::Mul => e.mul(Size::W, d, x, y),
                     Alu::SMulHi | Alu::UMulHi => {
-                        if op == Alu::SMulHi { e.smull(d, x, y) } else { e.umull(d, x, y) }
+                        if op == Alu::SMulHi {
+                            e.smull(d, x, y)
+                        } else {
+                            e.umull(d, x, y)
+                        }
                         e.lsr_imm(Size::X, d, d, 32);
                     }
                 }
@@ -948,7 +973,11 @@ impl<'a> BlockLower<'a> {
             let x = self.get(a, SCRATCH);
             let e = &mut self.e.a;
             e.cset(Size::W, SCRATCH2, Cond::Hs);
-            if dec { e.subs_imm(Size::W, Reg(31), x, 1) } else { e.adds_imm(Size::W, Reg(31), x, 1) }
+            if dec {
+                e.subs_imm(Size::W, Reg(31), x, 1)
+            } else {
+                e.adds_imm(Size::W, Reg(31), x, 1)
+            }
             e.rmif(SCRATCH2, 63, 0b0010);
         }
         if bits & PF != 0 {

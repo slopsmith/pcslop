@@ -103,12 +103,7 @@ pub mod attr {
 
 impl Segment {
     pub const fn real(selector: u16) -> Self {
-        Segment {
-            selector,
-            attr: attr::P | attr::S | attr::RW | attr::ACCESSED,
-            base: (selector as u32) << 4,
-            limit: 0xffff,
-        }
+        Segment { selector, attr: attr::P | attr::S | attr::RW | attr::ACCESSED, base: (selector as u32) << 4, limit: 0xffff }
     }
 
     pub fn dpl(&self) -> u8 {
@@ -190,12 +185,7 @@ const TLB_OPS_PAGES: usize = 32;
 
 impl Default for Tlb {
     fn default() -> Self {
-        Tlb {
-            entries: Box::new([TlbEntry::default(); TLB_SIZE]),
-            generation: 0,
-            last_flush: FlushKind::All,
-            ops: TlbOps::default(),
-        }
+        Tlb { entries: Box::new([TlbEntry::default(); TLB_SIZE]), generation: 0, last_flush: FlushKind::All, ops: TlbOps::default() }
     }
 }
 
@@ -342,12 +332,8 @@ impl Cpu {
         for seg in &mut self.segs {
             *seg = Segment::real(0);
         }
-        self.segs[CS] = Segment {
-            selector: 0xf000,
-            attr: attr::P | attr::S | attr::CODE | attr::RW | attr::ACCESSED,
-            base: 0xffff_0000,
-            limit: 0xffff,
-        };
+        self.segs[CS] =
+            Segment { selector: 0xf000, attr: attr::P | attr::S | attr::CODE | attr::RW | attr::ACCESSED, base: 0xffff_0000, limit: 0xffff };
         self.ldtr = Segment { attr: attr::P | 2, limit: 0xffff, ..Default::default() };
         self.tr = Segment { attr: attr::P | 11, limit: 0xffff, ..Default::default() };
         self.gdtr = DescriptorTable { base: 0, limit: 0xffff };

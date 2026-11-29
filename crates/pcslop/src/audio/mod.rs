@@ -101,7 +101,10 @@ impl Resampler {
 }
 
 enum Player {
-    CoreAudio { _output: coreaudio::Output, _recorder: Arc<AtomicBool> },
+    CoreAudio {
+        _output: coreaudio::Output,
+        _recorder: Arc<AtomicBool>,
+    },
     /// Drains the ring by the wall clock, for when nothing should be heard.
     Clock(Arc<AtomicBool>),
     Idle,
@@ -122,7 +125,6 @@ pub struct HostAudio {
     wav: Option<wav::Writer>,
     latency_ms: u32,
 }
-
 
 impl HostAudio {
     /// Output for the guest's sound card, `latency_ms` ahead of the speaker.

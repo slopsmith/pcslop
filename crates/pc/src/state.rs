@@ -80,7 +80,8 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
 const MORE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"more board devices v1"), &[crate::dma::Dma::SCHEMA, crate::fdc::State::SCHEMA]);
 
 /// The schema of everything `save_late_devices` writes.
-const LATE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"late board devices v1"), &[crate::hpet::Hpet::SCHEMA, crate::smc::Smc::SCHEMA, usb::Keyboard::SCHEMA]);
+const LATE_DEVICES_SCHEMA: u64 =
+    snapshot::mix(snapshot::fnv(b"late board devices v1"), &[crate::hpet::Hpet::SCHEMA, crate::smc::Smc::SCHEMA, usb::Keyboard::SCHEMA]);
 
 fn put_opt<T: Snap>(w: &mut Writer, v: Option<&T>) {
     w.put(&v.is_some());
@@ -363,7 +364,8 @@ mod tests {
             bios: vec![0; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx, ide: IdeModel::Piix3,
+            chipset: Chipset::I440fx,
+            ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
@@ -448,7 +450,8 @@ mod tests {
             bios: vec![0; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx, ide: IdeModel::Piix3,
+            chipset: Chipset::I440fx,
+            ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
@@ -468,7 +471,8 @@ mod tests {
             bios: vec![1; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx, ide: IdeModel::Piix3,
+            chipset: Chipset::I440fx,
+            ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
@@ -490,7 +494,8 @@ mod tests {
                 vgabios: None,
                 apic: true,
                 power: battery::Power::default(),
-                chipset: Chipset::I440bx, ide: IdeModel::Piix3,
+                chipset: Chipset::I440bx,
+                ide: IdeModel::Piix3,
                 gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
                 hpet: false,
                 smc_osk: None,

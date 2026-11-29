@@ -358,8 +358,7 @@ fn soft_reset_does_not_raise_unit_attention() {
 
 #[test]
 fn reads_volume_descriptors_from_the_xp_iso() {
-    let path = std::path::Path::new(env!("HOME"))
-        .join("Documents/ISOs/en_windows_xp_professional_with_service_pack_3_x86_cd_vl_x14-73974.iso");
+    let path = std::path::Path::new(env!("HOME")).join("Documents/ISOs/en_windows_xp_professional_with_service_pack_3_x86_cd_vl_x14-73974.iso");
     let Ok(iso) = FileBackend::open(&path, true) else {
         eprintln!("skipping: {} is not available on this machine", path.display());
         return;

@@ -743,11 +743,8 @@ impl Jit {
         let mut pcs: Vec<_> = self.pc_samples.iter().collect();
         pcs.sort_by(|a, b| b.1.cmp(a.1));
         let runtime: u64 = self.pc_samples.iter().filter(|(k, _)| **k < 0).map(|(_, n)| n).sum();
-        let hot: Vec<String> = pcs
-            .iter()
-            .take(30)
-            .map(|(k, n)| if **k < 0 { format!("rt+{:#x}:{n}", -**k - 1) } else { format!("{:#x}:{n}", **k) })
-            .collect();
+        let hot: Vec<String> =
+            pcs.iter().take(30).map(|(k, n)| if **k < 0 { format!("rt+{:#x}:{n}", -**k - 1) } else { format!("{:#x}:{n}", **k) }).collect();
         format!(
             "ms in vm {:.0} miss {:.0} interp {:.0} fault {:.0} mmio {:.0} (shadow flushes {:.0})\ninterpreter exits by mode: {}\ninterpreter exits by opcode: {}\nby site: {}\nby time in the exiting instruction: {}\n{} translations, {retranslated} of blocks translated before; most often: {}\n{total} samples, {runtime} in the runtime; hottest: {}",
             ms(s.vm_ns),
@@ -1968,16 +1965,19 @@ impl Jit {
         // SAFETY: the page lies inside guest RAM, which outlives the Jit.
         let ram = unsafe { &*((self.ram + page as usize) as *const [u8; 0x1000]) };
         let matches = |b: &BlockInfo| b.source.as_ref().is_some_and(|src| src.iter().all(|&(o, v)| ram[o as usize] == v));
-        let find = |dead: &HashMap<(u32, bool), Vec<DeadPage>>| {
-            dead.get(&slot)?.iter().rposition(|d| d.blocks.iter().any(|(e, b)| *e == eip && matches(b)))
-        };
+        let find =
+            |dead: &HashMap<(u32, bool), Vec<DeadPage>>| dead.get(&slot)?.iter().rposition(|d| d.blocks.iter().any(|(e, b)| *e == eip && matches(b)));
         let mut found = find(&self.dead);
         if found.is_none() {
             // A copy of the page that is still live, likely left by an exited
             // process: its blocks move here and come back if it runs again.
-            let live = self.code_by_lin.get(&slot).into_iter().flatten().copied().find(|&q| {
-                q != page && self.blocks.get(&block_key(q | (eip & 0xfff), eip, user)).is_some_and(matches)
-            });
+            let live = self
+                .code_by_lin
+                .get(&slot)
+                .into_iter()
+                .flatten()
+                .copied()
+                .find(|&q| q != page && self.blocks.get(&block_key(q | (eip & 0xfff), eip, user)).is_some_and(matches));
             if let Some(q) = live {
                 self.drop_code_page(q);
                 found = find(&self.dead);
@@ -2470,7 +2470,9 @@ impl Jit {
         assert!(ec == 0x25, "unhandled fault in translated code: ESR {esr:#x} FAR {far:#x} ELR {elr:#x}");
         if far >> 32 != 0 {
             // A folded address went past 4 GiB, where x86 wraps around.
-            let eip = self.eip_at(elr).unwrap_or_else(|| panic!("translated code faulted outside the x86 address space: FAR {far:#x} ELR {elr:#x} ESR {esr:#x}"));
+            let eip = self
+                .eip_at(elr)
+                .unwrap_or_else(|| panic!("translated code faulted outside the x86 address space: FAR {far:#x} ELR {elr:#x} ESR {esr:#x}"));
             self.stats.wrapped_accesses += 1;
             self.deopt_at_fault(elr);
             return self.interpret_at_fault(cpu, bus, eip);

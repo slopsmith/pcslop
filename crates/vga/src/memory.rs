@@ -36,18 +36,13 @@ impl Vga {
             if off >= 0x1_0000 {
                 return None;
             }
-            return Some(Target {
-                offset: off as usize + self.vbe.bank_offset as usize,
-                read_plane: (self.gfx[4] & 3) as usize,
-                write_planes: 0x0f,
-            });
+            return Some(Target { offset: off as usize + self.vbe.bank_offset as usize, read_plane: (self.gfx[4] & 3) as usize, write_planes: 0x0f });
         }
         let off = self.window_offset(addr)?;
         let t = if self.seq[4] & 0x08 != 0 {
             Target { offset: off & !3, read_plane: off & 3, write_planes: 1 << (off & 3) }
         } else {
-            let read_plane =
-                if self.gfx[5] & 0x10 != 0 { (self.gfx[4] & 2) as usize | (off & 1) } else { (self.gfx[4] & 3) as usize };
+            let read_plane = if self.gfx[5] & 0x10 != 0 { (self.gfx[4] & 2) as usize | (off & 1) } else { (self.gfx[4] & 3) as usize };
             let write_planes = if self.seq[4] & 0x04 == 0 { if off & 1 != 0 { 0x0a } else { 0x05 } } else { 0x0f };
             let offset = if self.gfx[6] & 0x02 != 0 { off & !1 } else { off };
             Target { offset, read_plane, write_planes }

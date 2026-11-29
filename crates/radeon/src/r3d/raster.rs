@@ -129,7 +129,13 @@ fn factor(f: u32, k: usize, s: V4, d: V4, cc: V4, alpha: bool) -> f32 {
         8 | 41 => 1.0 - da,
         9 | 36 => d[k],
         10 | 37 => 1.0 - d[k],
-        11 | 42 => if alpha { 1.0 } else { sa.min(1.0 - da) },
+        11 | 42 => {
+            if alpha {
+                1.0
+            } else {
+                sa.min(1.0 - da)
+            }
+        }
         43 => cc[k],
         44 => 1.0 - cc[k],
         45 => cc[3],
@@ -529,7 +535,11 @@ impl Raster {
         if self.zb_cntl & 3 == 0 {
             return true;
         }
-        let (bpp, a) = if db.z16 { (2, db.offset + (y as usize * db.pitch + x as usize) * 2) } else { (4, db.offset + (y as usize * db.pitch + x as usize) * 4) };
+        let (bpp, a) = if db.z16 {
+            (2, db.offset + (y as usize * db.pitch + x as usize) * 2)
+        } else {
+            (4, db.offset + (y as usize * db.pitch + x as usize) * 4)
+        };
         if let Some(v) = self.cb_clear {
             write_px(vram, a, bpp, v);
             return true;
@@ -557,7 +567,13 @@ impl Raster {
             let wmask = (self.stencil_ref >> 16) & 0xff;
             let s = old & 0xff;
             let s_pass = test(func, reference & mask, s & mask);
-            let op = if !s_pass { fail_op } else if !z_pass { zfail_op } else { zpass_op };
+            let op = if !s_pass {
+                fail_op
+            } else if !z_pass {
+                zfail_op
+            } else {
+                zpass_op
+            };
             let ns = stencil_op(op, s, reference);
             new = (new & !wmask) | (ns & wmask);
             pass = s_pass && z_pass;

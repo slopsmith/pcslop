@@ -26,10 +26,7 @@ pub(crate) struct Surface {
 
 impl Surface {
     fn from_pitch_offset(v: u32) -> Self {
-        Surface {
-            offset: (v & 0x3f_ffff) << 10,
-            pitch: ((v >> 22) & 0xff) * 64,
-        }
+        Surface { offset: (v & 0x3f_ffff) << 10, pitch: ((v >> 22) & 0xff) * 64 }
     }
 }
 
@@ -173,21 +170,13 @@ pub(crate) fn bytes_per_pixel(datatype: u32) -> Option<usize> {
 }
 
 fn pixel_mask(bpp: usize) -> u32 {
-    if bpp >= 4 {
-        u32::MAX
-    } else {
-        (1 << (8 * bpp)) - 1
-    }
+    if bpp >= 4 { u32::MAX } else { (1 << (8 * bpp)) - 1 }
 }
 
 fn mono_bit(data: &[u32], bit: usize, lsb_first: bool) -> bool {
     let word = data.get(bit / 32).copied().unwrap_or(0);
     let i = bit % 32;
-    let shift = if lsb_first {
-        i
-    } else {
-        (i & !7) | (7 - (i & 7))
-    };
+    let shift = if lsb_first { i } else { (i & !7) | (7 - (i & 7)) };
     word >> shift & 1 != 0
 }
 
@@ -219,8 +208,7 @@ impl Radeon {
     fn gui_master_written(&mut self, g: u32) {
         self.engine.src_type_hi = g & 1 << 27 != 0;
         let dt = self.reg(DP_DATATYPE) & !0x4003_0f0f;
-        self.regs[DP_DATATYPE as usize / 4] =
-            dt | (g >> 8 & 0xf) | (g >> 4 & 0xf) << 8 | (g >> 12 & 3) << 16 | (g >> 14 & 1) << 30;
+        self.regs[DP_DATATYPE as usize / 4] = dt | (g >> 8 & 0xf) | (g >> 4 & 0xf) << 8 | (g >> 12 & 3) << 16 | (g >> 14 & 1) << 30;
         let mix = self.reg(DP_MIX) & !0x00ff_0700;
         self.regs[DP_MIX as usize / 4] = mix | (g & 0x00ff_0000) | (g >> 24 & 7) << 8;
         // A GMC write also sets DP_CNTL's directions, as 86Box's Rage 128 model
@@ -323,11 +311,7 @@ impl Radeon {
         if matches!(self.src_source(), 3 | 4) && uses_src(self.rop()) {
             self.finish_host_blit(mem);
             let needed = self.host_dwords(rect);
-            self.engine.host = Some(HostBlit {
-                rect,
-                data: Vec::with_capacity(needed),
-                needed,
-            });
+            self.engine.host = Some(HostBlit { rect, data: Vec::with_capacity(needed), needed });
             return;
         }
         if uses_src(self.rop()) && self.src_source() == 2 {
@@ -375,31 +359,12 @@ impl Radeon {
                 .collect();
             self.draw(hb.rect, Src::Pixels { data: &bytes, stride: w }, mem);
         } else if ty < 3 {
-            let row_bits = if self.src_source() == 4 {
-                w.div_ceil(8) * 8
-            } else {
-                w
-            };
+            let row_bits = if self.src_source() == 4 { w.div_ceil(8) * 8 } else { w };
             let lsb_first = self.datatype() & 1 << 30 != 0;
-            self.draw(
-                hb.rect,
-                Src::Mono {
-                    data: &hb.data,
-                    row_bits,
-                    lsb_first,
-                },
-                mem,
-            );
+            self.draw(hb.rect, Src::Mono { data: &hb.data, row_bits, lsb_first }, mem);
         } else if ty == 3 {
             let bytes: Vec<u8> = hb.data.iter().flat_map(|d| d.to_le_bytes()).collect();
-            self.draw(
-                hb.rect,
-                Src::Pixels {
-                    data: &bytes,
-                    stride: w,
-                },
-                mem,
-            );
+            self.draw(hb.rect, Src::Pixels { data: &bytes, stride: w }, mem);
         }
     }
 
@@ -444,22 +409,12 @@ impl Radeon {
                 }
             }
         }
-        self.draw(
-            rect,
-            Src::Pixels {
-                data: &pixels,
-                stride: w,
-            },
-            mem,
-        );
+        self.draw(rect, Src::Pixels { data: &pixels, stride: w }, mem);
     }
 
     /// The common SRCCOPY with every plane written, done a row at a time.
     fn simple_copy(&mut self, rect: Rect, (sx, sy): (i32, i32), bpp: usize) -> bool {
-        if self.rop() != 0xcc
-            || self.write_mask(bpp) != pixel_mask(bpp)
-            || self.colour_compare().is_some()
-        {
+        if self.rop() != 0xcc || self.write_mask(bpp) != pixel_mask(bpp) || self.colour_compare().is_some() {
             return false;
         }
         let Some(clip) = self.clip(rect) else {
@@ -476,19 +431,13 @@ impl Radeon {
         };
         let (sp, dp) = (src.pitch as usize, dst.pitch as usize);
         let row_bytes = clip.w as usize * bpp;
-        let last = |base: usize, pitch: usize, x: i32, y: i32| {
-            base + (y as usize + clip.h as usize - 1) * pitch + x as usize * bpp + row_bytes
-        };
+        let last = |base: usize, pitch: usize, x: i32, y: i32| base + (y as usize + clip.h as usize - 1) * pitch + x as usize * bpp + row_bytes;
         if last(sbase, sp, sx0, sy0) > VRAM_SIZE || last(dbase, dp, dx0, dy0) > VRAM_SIZE {
             return false;
         }
         let vram = self.vga.vram_mut();
         let rows: Box<dyn Iterator<Item = usize>> =
-            if dbase + dy0 as usize * dp > sbase + sy0 as usize * sp {
-                Box::new((0..clip.h as usize).rev())
-            } else {
-                Box::new(0..clip.h as usize)
-            };
+            if dbase + dy0 as usize * dp > sbase + sy0 as usize * sp { Box::new((0..clip.h as usize).rev()) } else { Box::new(0..clip.h as usize) };
         for j in rows {
             let s = sbase + (sy0 as usize + j) * sp + sx0 as usize * bpp;
             let d = dbase + (dy0 as usize + j) * dp + dx0 as usize * bpp;
@@ -530,12 +479,7 @@ impl Radeon {
         let y0 = rect.y.max(sc[1]).max(0);
         let x1 = (rect.x + rect.w).min(sc[2]).min(COORD_MAX);
         let y1 = (rect.y + rect.h).min(sc[3]).min(COORD_MAX);
-        (x1 > x0 && y1 > y0).then_some(Rect {
-            x: x0,
-            y: y0,
-            w: x1 - x0,
-            h: y1 - y0,
-        })
+        (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
     }
 
     /// The brush at a screen pixel, or None where a transparent brush leaves
@@ -549,11 +493,7 @@ impl Radeon {
             t @ (0 | 1) => {
                 let word = self.reg(BRUSH_DATA0 + 4 * (py as u32 / 4));
                 let row = word >> (8 * (py % 4));
-                if row >> px & 1 != 0 {
-                    Some(fg)
-                } else {
-                    (t == 0).then_some(bg)
-                }
+                if row >> px & 1 != 0 { Some(fg) } else { (t == 0).then_some(bg) }
             }
             10 => {
                 let stride = if bpp == 3 { 4 } else { bpp };
@@ -588,21 +528,13 @@ impl Radeon {
         let mono = self.src_type();
         let (sfg, sbg) = (self.reg(DP_SRC_FRGD_CLR), self.reg(DP_SRC_BKGD_CLR));
         let solid = matches!((self.datatype() >> 8) & 0xf, 13 | 14);
-        if solid
-            && !need_src
-            && rop == 0xf0
-            && mask == pmask
-            && in_vram.is_some()
-            && self.fill_fast(clip, base, pitch, bpp)
-        {
+        if solid && !need_src && rop == 0xf0 && mask == pmask && in_vram.is_some() && self.fill_fast(clip, base, pitch, bpp) {
             return;
         }
         let pats: Vec<Option<u32>> = match (need_pat, solid) {
             (false, _) => vec![Some(0)],
             (true, true) => vec![Some(self.reg(DP_BRUSH_FRGD_CLR))],
-            (true, false) => (0..64)
-                .map(|i| self.pattern(clip.x + (i % 8), clip.y + (i / 8), bpp))
-                .collect(),
+            (true, false) => (0..64).map(|i| self.pattern(clip.x + (i % 8), clip.y + (i / 8), bpp)).collect(),
         };
         let first_row = clip.y as usize * pitch;
         let mut staged = match in_vram {
@@ -623,11 +555,7 @@ impl Radeon {
             for i in 0..clip.w {
                 let x = clip.x + i;
                 let col = (x - rect.x) as usize;
-                let k = if pats.len() == 64 {
-                    ((j & 7) * 8 + (i & 7)) as usize
-                } else {
-                    0
-                };
+                let k = if pats.len() == 64 { ((j & 7) * 8 + (i & 7)) as usize } else { 0 };
                 let Some(p) = pats[k] else { continue };
                 let s = if need_src {
                     match &src {
@@ -639,11 +567,7 @@ impl Radeon {
                                 None => 0,
                             }
                         }
-                        Src::Mono {
-                            data,
-                            row_bits,
-                            lsb_first,
-                        } => {
+                        Src::Mono { data, row_bits, lsb_first } => {
                             if mono_bit(data, row * row_bits + col, *lsb_first) {
                                 sfg
                             } else if mono == 1 {
@@ -709,11 +633,7 @@ impl Radeon {
                 6 | 7 => {
                     let on = pat >> count & 1 != 0;
                     count = (count + 1) & 31;
-                    if on {
-                        Some(fg)
-                    } else {
-                        (brush == 6).then_some(bg)
-                    }
+                    if on { Some(fg) } else { (brush == 6).then_some(bg) }
                 }
                 _ => Some(fg),
             };
@@ -765,16 +685,7 @@ impl Radeon {
             op::PAINT => {
                 while let (Some(tl), Some(br)) = (next(), next()) {
                     let ((y, x), (b, r)) = (xy(tl), xy(br));
-                    self.blit(
-                        Rect {
-                            x,
-                            y,
-                            w: r - x,
-                            h: b - y,
-                        },
-                        (0, 0),
-                        mem,
-                    );
+                    self.blit(Rect { x, y, w: r - x, h: b - y }, (0, 0), mem);
                 }
             }
             op::BITBLT | op::BITBLT_MULTI => {
@@ -829,16 +740,7 @@ impl Radeon {
                     for _ in 0..(n & 0x3fff) {
                         let Some(seg) = next() else { return };
                         let (end, start) = xy(seg);
-                        self.blit(
-                            Rect {
-                                x: start,
-                                y,
-                                w: end - start,
-                                h,
-                            },
-                            (0, 0),
-                            mem,
-                        );
+                        self.blit(Rect { x: start, y, w: end - start, h }, (0, 0), mem);
                     }
                 }
             }
@@ -879,12 +781,7 @@ impl Radeon {
             writes.push((SC_BOTTOM_RIGHT, sc[1]));
         }
         let brush: &[u32] = match (g >> 4) & 0xf {
-            0 => &[
-                DP_BRUSH_BKGD_CLR,
-                DP_BRUSH_FRGD_CLR,
-                BRUSH_DATA0,
-                BRUSH_DATA0 + 4,
-            ],
+            0 => &[DP_BRUSH_BKGD_CLR, DP_BRUSH_FRGD_CLR, BRUSH_DATA0, BRUSH_DATA0 + 4],
             1 => &[DP_BRUSH_FRGD_CLR, BRUSH_DATA0, BRUSH_DATA0 + 4],
             6 => &[DP_BRUSH_BKGD_CLR, DP_BRUSH_FRGD_CLR, BRUSH_DATA0],
             7 => &[DP_BRUSH_FRGD_CLR, BRUSH_DATA0],

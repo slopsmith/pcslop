@@ -38,9 +38,7 @@ fn outputs(slots: &[usize], perspective: bool, flat: &[u32]) -> String {
         }
     }
     let fields = format!("    float4 position [[position]];\n    float z [[center_no_perspective]];\n    float front [[flat]];\n{varyings}");
-    format!(
-        "#define PERSPECTIVE {perspective}\nstruct VOut {{\n{fields}}};\nstruct VOutV {{\n{fields}    float clip [[clip_distance]] [8];\n}};\n"
-    )
+    format!("#define PERSPECTIVE {perspective}\nstruct VOut {{\n{fields}}};\nstruct VOutV {{\n{fields}    float clip [[clip_distance]] [8];\n}};\n")
 }
 
 /// The back end state a fragment shader is compiled for: the colour
@@ -127,8 +125,25 @@ impl Backend {
     pub fn key(&self) -> [u32; 19] {
         let [f0, f1, f2, f3] = self.formats;
         [
-            self.ncb, f0, f1, f2, f3, self.has_depth, self.z16, self.zb, self.zs, self.cb_clear, self.blend, self.ablend,
-            self.cmask, self.rop, self.alpha, self.out_fmt, self.fog, self.clip_all, self.poly,
+            self.ncb,
+            f0,
+            f1,
+            f2,
+            f3,
+            self.has_depth,
+            self.z16,
+            self.zb,
+            self.zs,
+            self.cb_clear,
+            self.blend,
+            self.ablend,
+            self.cmask,
+            self.rop,
+            self.alpha,
+            self.out_fmt,
+            self.fog,
+            self.clip_all,
+            self.poly,
         ]
     }
 

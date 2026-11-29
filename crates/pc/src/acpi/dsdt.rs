@@ -33,12 +33,7 @@ pub fn body(ram_bytes: u32, layout: super::Layout) -> Aml {
         aml::scope(
             "\\_GPE",
             [
-                aml::method(
-                    &format!("_E{:02X}", pm::GPE_POWER_BUTTON),
-                    0,
-                    false,
-                    [aml::notify(aml::path("\\_SB.PWRB"), aml::int(0x80))],
-                ),
+                aml::method(&format!("_E{:02X}", pm::GPE_POWER_BUTTON), 0, false, [aml::notify(aml::path("\\_SB.PWRB"), aml::int(0x80))]),
                 power_event_method(),
             ],
         ),
@@ -117,16 +112,16 @@ fn isa_bridge(layout: super::Layout) -> Aml {
             isa_device("PIC", "PNP0000", vec![], vec![res::io(0x20, 2), res::io(0xa0, 2), res::io(0x4d0, 2), res::irq_no_flags(2)]),
             isa_device("TMR", "PNP0100", vec![], [vec![res::io(0x40, 4)], irq(0)].concat()),
             isa_device("RTC", "PNP0B00", vec![], [vec![res::io(0x70, 2)], irq(8)].concat()),
-            isa_device(
-                "FDC0",
-                "PNP0700",
-                vec![],
-                vec![res::io(0x3f2, 4), res::io(0x3f7, 1), res::irq_no_flags(6), res::dma(2)],
-            ),
+            isa_device("FDC0", "PNP0700", vec![], vec![res::io(0x3f2, 4), res::io(0x3f7, 1), res::irq_no_flags(6), res::dma(2)]),
         ]
         .into_iter()
         .chain(crate::uart::PORTS.iter().take(layout.serial_ports.into()).enumerate().map(|(n, &(base, irq))| {
-            isa_device(&format!("COM{}", n + 1), "PNP0501", vec![aml::name("_UID", aml::int(n as u64 + 1))], vec![res::io(base, 8), res::irq_no_flags(irq)])
+            isa_device(
+                &format!("COM{}", n + 1),
+                "PNP0501",
+                vec![aml::name("_UID", aml::int(n as u64 + 1))],
+                vec![res::io(base, 8), res::irq_no_flags(irq)],
+            )
         }))
         .chain(hpet.then(|| isa_device("HPET", "PNP0103", vec![], hpet_crs)))
         .chain(layout.smc.then(smc_device)),
@@ -146,12 +141,7 @@ fn smc_device() -> Aml {
 
 /// `IQST(PRQx)`: a PIRQ route register with bit 7 set is a disabled link.
 fn link_status_method() -> Aml {
-    aml::method(
-        "IQST",
-        1,
-        false,
-        [aml::if_(aml::and(aml::int(0x80), aml::arg(0)), [aml::ret(aml::int(0x09))]), aml::ret(aml::int(0x0b))],
-    )
+    aml::method("IQST", 1, false, [aml::if_(aml::and(aml::int(0x80), aml::arg(0)), [aml::ret(aml::int(0x09))]), aml::ret(aml::int(0x0b))])
 }
 
 /// `IQCR(PRQx)`: the link's current IRQ as a resource template.
@@ -287,10 +277,7 @@ fn power_devices() -> Vec<Aml> {
                     "_PSR",
                     0,
                     false,
-                    [
-                        aml::if_(aml::and(aml::path("PSTS"), aml::int(status::AC_ONLINE as u64)), [aml::ret(aml::int(1))]),
-                        aml::ret(aml::int(0)),
-                    ],
+                    [aml::if_(aml::and(aml::path("PSTS"), aml::int(status::AC_ONLINE as u64)), [aml::ret(aml::int(1))]), aml::ret(aml::int(0))],
                 ),
             ],
         ),
@@ -299,9 +286,8 @@ fn power_devices() -> Vec<Aml> {
 
 /// Acknowledges the pending events in the window and sends each its notification.
 fn power_event_method() -> Aml {
-    let notify_if = |bit: u32, device: &str, code: u64| {
-        aml::if_(aml::and(aml::local(0), aml::int(bit as u64)), [aml::notify(aml::path(device), aml::int(code))])
-    };
+    let notify_if =
+        |bit: u32, device: &str, code: u64| aml::if_(aml::and(aml::local(0), aml::int(bit as u64)), [aml::notify(aml::path(device), aml::int(code))]);
     aml::method(
         &format!("_E{:02X}", pm::GPE_BATTERY),
         0,
@@ -333,9 +319,8 @@ mod tests {
 
     #[test]
     fn battery_status_method_matches_iasl() {
-        let iasl = hex(
-            "143d5f42535408704253544188504253540000704252415488504253540100704252435088504253540a0200704250564c88504253540a0300a450425354",
-        );
+        let iasl =
+            hex("143d5f42535408704253544188504253540000704252415488504253540100704252435088504253540a0200704250564c88504253540a0300a450425354");
         assert!(power_devices().concat().windows(iasl.len()).any(|w| w == iasl));
     }
 

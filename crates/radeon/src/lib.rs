@@ -242,9 +242,7 @@ impl Radeon {
     }
 
     fn vga_mono(&mut self) -> bool {
-        self.vga
-            .io_read(0x3cc, 1, self.now_ns)
-            .is_some_and(|m| m & 1 == 0)
+        self.vga.io_read(0x3cc, 1, self.now_ns).is_some_and(|m| m & 1 == 0)
     }
 
     // The ROM's mode set writes CR12 and checks that CRTC_V_TOTAL_DISP follows,
@@ -276,21 +274,10 @@ impl Radeon {
     }
 
     /// Reads or writes `size` bytes of the register file at byte offset `off`.
-    pub fn access(
-        &mut self,
-        src: Source,
-        off: u32,
-        size: u8,
-        write: Option<u32>,
-        mem: &mut dyn BusMemory,
-    ) -> u32 {
+    pub fn access(&mut self, src: Source, off: u32, size: u8, write: Option<u32>, mem: &mut dyn BusMemory) -> u32 {
         let reg = off & 0xfffc;
         let shift = (off & 3) * 8;
-        let lanes = if size >= 4 {
-            u32::MAX
-        } else {
-            (1u32 << (8 * size as u32)) - 1
-        };
+        let lanes = if size >= 4 { u32::MAX } else { (1u32 << (8 * size as u32)) - 1 };
         let mask = lanes << shift;
         match reg {
             MM_DATA => {
@@ -298,13 +285,7 @@ impl Radeon {
                 if index & 0x8000_0000 != 0 {
                     return self.vram_dword(index & 0x7fff_fffc, shift, mask, write);
                 }
-                return self.access(
-                    Source::Indexed,
-                    (index & 0xfffc) + (off & 3),
-                    size,
-                    write,
-                    mem,
-                );
+                return self.access(Source::Indexed, (index & 0xfffc) + (off & 3), size, write, mem);
             }
             CLOCK_CNTL_DATA => return self.pll_access(shift, mask, write),
             _ => {}
@@ -359,15 +340,8 @@ impl Radeon {
                 let enabled = index_reg & PLL_WR_EN != 0;
                 let name = names::pll_name(index as u32);
                 if let Some(t) = &mut self.trace {
-                    let note = if enabled {
-                        ""
-                    } else {
-                        " (PLL_WR_EN clear: dropped)"
-                    };
-                    t.line(format!(
-                        "pll W {index:#04x} {name} = {:#010x} mask {mask:#010x}{note}",
-                        v
-                    ));
+                    let note = if enabled { "" } else { " (PLL_WR_EN clear: dropped)" };
+                    t.line(format!("pll W {index:#04x} {name} = {:#010x} mask {mask:#010x}{note}", v));
                 }
                 if enabled {
                     self.write_pll(index, v, mask);
@@ -399,11 +373,7 @@ impl Radeon {
         }
         match reg {
             CRTC_STATUS => {
-                let saved = if self.frame() > self.vblank_acked[0] {
-                    CRTC_VBLANK_SAVE
-                } else {
-                    0
-                };
+                let saved = if self.frame() > self.vblank_acked[0] { CRTC_VBLANK_SAVE } else { 0 };
                 saved | (self.in_vblank() as u32 * CRTC_VBLANK_CUR)
             }
             GEN_INT_STATUS => self.gen_int_status(),
@@ -412,18 +382,12 @@ impl Radeon {
             CP_STAT if busy => CP_BUSY | CSF_RING_BUSY,
             CP_STAT | CP_CSQ_STAT => 0,
             0x0790 | 0x07b0 | 0x0a10 => IDLE_QUEUE_STATUS.iter().find(|e| e.0 == reg).map_or(0, |e| e.1),
-            RB2D_DSTCACHE_CTLSTAT
-            | DSTCACHE_CTLSTAT
-            | RB3D_DSTCACHE_CTLSTAT
-            | R300_RB3D_DSTCACHE_CTLSTAT
-            | R300_RB3D_ZCACHE_CTLSTAT => (self.reg(reg) & !CACHE_BUSY) | (busy as u32 * CACHE_BUSY),
+            RB2D_DSTCACHE_CTLSTAT | DSTCACHE_CTLSTAT | RB3D_DSTCACHE_CTLSTAT | R300_RB3D_DSTCACHE_CTLSTAT | R300_RB3D_ZCACHE_CTLSTAT => {
+                (self.reg(reg) & !CACHE_BUSY) | (busy as u32 * CACHE_BUSY)
+            }
             DAC_CNTL => {
                 let v = self.reg(DAC_CNTL);
-                if v & DAC_CMP_EN != 0 {
-                    v | DAC_CMP_OUTPUT
-                } else {
-                    v & !DAC_CMP_OUTPUT
-                }
+                if v & DAC_CMP_EN != 0 { v | DAC_CMP_OUTPUT } else { v & !DAC_CMP_OUTPUT }
             }
             GPIO_VGA_DDC | GPIO_DVI_DDC | GPIO_MONID | GPIO_CRT2_DDC => {
                 let v = self.reg(reg);
@@ -438,8 +402,7 @@ impl Radeon {
             PALETTE_DATA | PALETTE_30_DATA => {
                 let index = self.reg(PALETTE_INDEX);
                 let [r, g, b] = self.vga.dac_entry((index >> 16) as u8);
-                self.regs[PALETTE_INDEX as usize / 4] =
-                    (index & !0x00ff_0000) | ((index + 0x1_0000) & 0x00ff_0000);
+                self.regs[PALETTE_INDEX as usize / 4] = (index & !0x00ff_0000) | ((index + 0x1_0000) & 0x00ff_0000);
                 if reg == PALETTE_DATA {
                     (r as u32) << 16 | (g as u32) << 8 | b as u32
                 } else {
@@ -571,10 +534,7 @@ impl Radeon {
         let paged = self.extended() || ext & VGA_MEM_PS_EN != 0;
         let shift = if ext & VGA_ATI_LINEAR != 0 { 15 } else { 13 };
         let pages = |r: u32| [(r & 0x3ff) << shift, ((r >> 16) & 0x3ff) << shift];
-        let w = paged.then(|| vga::BankWindow {
-            read: pages(self.reg(MEM_VGA_RP_SEL)),
-            write: pages(self.reg(MEM_VGA_WP_SEL)),
-        });
+        let w = paged.then(|| vga::BankWindow { read: pages(self.reg(MEM_VGA_RP_SEL)), write: pages(self.reg(MEM_VGA_WP_SEL)) });
         self.vga.set_bank_window(w);
     }
 
@@ -587,15 +547,8 @@ impl Radeon {
                 Source::Cp => "cp",
             };
             let name = names::mmio_name(off & 0xfffc);
-            let byte = if off & 3 != 0 {
-                format!("+{}", off & 3)
-            } else {
-                String::new()
-            };
-            t.line(format!(
-                "{src} {dir}{size} {:#06x}{byte} {name} = {v:#x}",
-                off & 0xfffc
-            ));
+            let byte = if off & 3 != 0 { format!("+{}", off & 3) } else { String::new() };
+            t.line(format!("{src} {dir}{size} {:#06x}{byte} {name} = {v:#x}", off & 0xfffc));
         }
     }
 
@@ -629,11 +582,7 @@ impl Radeon {
 
     /// GEN_INT_STATUS: the latched vertical blank and the software interrupt.
     fn gen_int_status(&self) -> u32 {
-        let vblank = if self.frame() > self.vblank_acked[1] {
-            VSYNC_INT | CRTC_VBLANK_STAT
-        } else {
-            0
-        };
+        let vblank = if self.frame() > self.vblank_acked[1] { VSYNC_INT | CRTC_VBLANK_STAT } else { 0 };
         self.int_status | vblank
     }
 
@@ -678,8 +627,7 @@ fn gpio_lines(v: u32) -> (bool, bool) {
 /// own: Metal runs draws in order, and everything else that touches VRAM
 /// waits for Metal first.
 fn fence_written(reg: u32, v: u32) -> bool {
-    (reg == GEN_INT_STATUS && v & SW_INT_FIRE != 0)
-        || (reg == GUI_DMA_CMD && v & (GUI_DMA_EOL | GUI_DMA_INTDIS) == GUI_DMA_EOL)
+    (reg == GEN_INT_STATUS && v & SW_INT_FIRE != 0) || (reg == GUI_DMA_CMD && v & (GUI_DMA_EOL | GUI_DMA_INTDIS) == GUI_DMA_EOL)
 }
 
 /// Idle polls whose busy encoding we do not know. With a worker thread

@@ -81,10 +81,7 @@ impl Encoder {
         if let Some(&e) = encs.iter().find(|&&e| (ENC_COMPRESS_LEVEL_0..=ENC_COMPRESS_LEVEL_9).contains(&e)) {
             self.level = (e - ENC_COMPRESS_LEVEL_0) as u32;
         }
-        self.jpeg = encs
-            .iter()
-            .find(|&&e| (ENC_JPEG_QUALITY_0..=ENC_JPEG_QUALITY_9).contains(&e))
-            .map(|&e| (e - ENC_JPEG_QUALITY_0) as usize);
+        self.jpeg = encs.iter().find(|&&e| (ENC_JPEG_QUALITY_0..=ENC_JPEG_QUALITY_9).contains(&e)).map(|&e| (e - ENC_JPEG_QUALITY_0) as usize);
     }
 
     /// Appends rectangles `rects` of `pixels`. Tight rectangles with too many
@@ -631,9 +628,7 @@ mod tests {
     }
 
     fn crop(px: &[u32], stride: usize, r: Rect) -> Vec<u32> {
-        (r.y as usize..(r.y + r.h) as usize)
-            .flat_map(|y| px[y * stride + r.x as usize..y * stride + (r.x + r.w) as usize].iter().copied())
-            .collect()
+        (r.y as usize..(r.y + r.h) as usize).flat_map(|y| px[y * stride + r.x as usize..y * stride + (r.x + r.w) as usize].iter().copied()).collect()
     }
 
     #[test]
@@ -844,4 +839,3 @@ mod tests {
         assert_eq!(p.index(9999, 127), Some(0));
     }
 }
-

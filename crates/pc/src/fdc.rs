@@ -167,9 +167,8 @@ impl Fdc {
     pub fn insert(&mut self, n: usize, image: Option<Box<dyn BlockBackend>>) -> io::Result<()> {
         let disk = match image {
             Some(image) => {
-                let geometry = Geometry::for_size(image.len()).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("{} bytes is not a floppy disk size", image.len()))
-                })?;
+                let geometry = Geometry::for_size(image.len())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{} bytes is not a floppy disk size", image.len())))?;
                 Some(Disk { image, geometry })
             }
             None => None,

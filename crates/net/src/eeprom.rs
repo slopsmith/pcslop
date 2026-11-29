@@ -34,18 +34,7 @@ pub struct Eeprom93c46 {
 
 impl Eeprom93c46 {
     pub fn new(contents: [u16; WORDS]) -> Self {
-        Eeprom93c46 {
-            contents,
-            mode: Mode::Idle,
-            tick: 0,
-            address: 0,
-            input: 0,
-            output: 0,
-            cs: false,
-            sk: false,
-            di: false,
-            dout: false,
-        }
+        Eeprom93c46 { contents, mode: Mode::Idle, tick: 0, address: 0, input: 0, output: 0, cs: false, sk: false, di: false, dout: false }
     }
 
     /// The data-out pin, which only drives the bus while chip select is high.

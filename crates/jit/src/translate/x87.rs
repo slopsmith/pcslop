@@ -102,7 +102,16 @@ impl X87Block {
     /// full slots stay cached, all of them counted dirty so exits write them.
     pub(super) fn loop_head(&self) -> X87Block {
         let cached = self.cached & self.full;
-        X87Block { cached, dirty: cached, full: self.full, empty: self.empty, rc_checked: self.rc_checked, fpcr: self.fpcr, entered: true, ..X87Block::default() }
+        X87Block {
+            cached,
+            dirty: cached,
+            full: self.full,
+            empty: self.empty,
+            rc_checked: self.rc_checked,
+            fpcr: self.fpcr,
+            entered: true,
+            ..X87Block::default()
+        }
     }
 
     /// Whether this state may continue at a loop head assuming `head`.
@@ -135,11 +144,21 @@ pub(super) enum K {
     Ild(Width),
     Ld80,
     St80,
-    StMem { double: bool, pop: bool },
+    StMem {
+        double: bool,
+        pop: bool,
+    },
     /// FIST, FISTP, or FISTTP (`trunc`), which rounds toward zero.
-    Ist { w: Width, pop: bool, trunc: bool },
+    Ist {
+        w: Width,
+        pop: bool,
+        trunc: bool,
+    },
     LdReg(usize),
-    StReg { i: usize, pop: bool },
+    StReg {
+        i: usize,
+        pop: bool,
+    },
     Xch(usize),
     /// FFREE: tags ST(i) empty.
     Free(usize),
@@ -147,15 +166,34 @@ pub(super) enum K {
     Prem,
     Chs,
     Abs,
-    LdConst { mant: u64 },
-    Arith { reg: usize, i: usize, dst: usize, pop: bool },
-    ArithMem { reg: usize, src: Src },
-    Com { i: usize, pops: u32 },
-    ComMem { src: Src, pop: bool },
+    LdConst {
+        mant: u64,
+    },
+    Arith {
+        reg: usize,
+        i: usize,
+        dst: usize,
+        pop: bool,
+    },
+    ArithMem {
+        reg: usize,
+        src: Src,
+    },
+    Com {
+        i: usize,
+        pops: u32,
+    },
+    ComMem {
+        src: Src,
+        pop: bool,
+    },
     Tst,
     Xam,
     Clex,
-    Comi { i: usize, pop: bool },
+    Comi {
+        i: usize,
+        pop: bool,
+    },
     Sqrt,
     Trig(TrigOp),
     /// FPATAN: ST(1) = atan2(ST(1), ST(0)), popping.
@@ -1079,7 +1117,11 @@ impl Emit {
     /// Tags ST(i) full or empty.
     fn set_tag(&mut self, i: usize, full: bool) {
         let bit = 1u64 << self.slot(i);
-        let ok = if full { self.a.logic_imm(Logic::Orr, Size::W, TAGS, TAGS, bit) } else { self.a.logic_imm(Logic::And, Size::W, TAGS, TAGS, !bit & 0xffff_ffff) };
+        let ok = if full {
+            self.a.logic_imm(Logic::Orr, Size::W, TAGS, TAGS, bit)
+        } else {
+            self.a.logic_imm(Logic::And, Size::W, TAGS, TAGS, !bit & 0xffff_ffff)
+        };
         assert!(ok);
     }
 
@@ -1299,7 +1341,6 @@ impl Emit {
         self.x87.cached |= 1 << r;
     }
 
-
     /// Makes `v` the value of ST(i), leaving the state's copy stale.
     fn fset(&mut self, i: usize, v: V) {
         let bit = 1u8 << self.slot(i);
@@ -1318,7 +1359,6 @@ impl Emit {
         self.x87.d = (self.x87.d + 7) & 7;
         self.fset(0, v);
     }
-
 
     fn f80_from_cache(&mut self, r: usize) {
         let (zero, done) = (self.a.label(), self.a.label());
@@ -1587,7 +1627,6 @@ impl Emit {
         self.a.lsl_imm(Size::W, s, s, 15);
         self.a.bind(done);
     }
-
 
     fn write_phys(&mut self, m: Reg, s: Reg) {
         self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);

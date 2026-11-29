@@ -62,16 +62,7 @@ pub struct Cdrom {
 
 impl Cdrom {
     pub fn new(medium: Option<Box<dyn BlockBackend>>) -> Self {
-        Cdrom {
-            medium,
-            tray_open: false,
-            locked: false,
-            sense: sense::NONE,
-            unit_attention: None,
-            media_event: 0,
-            packet_dma: false,
-            bcl: 0,
-        }
+        Cdrom { medium, tray_open: false, locked: false, sense: sense::NONE, unit_attention: None, media_event: 0, packet_dma: false, bcl: 0 }
     }
 
     pub fn medium(&mut self) -> Option<&mut Box<dyn BlockBackend>> {
@@ -372,8 +363,7 @@ impl Channel {
     pub fn atapi_packet(&mut self, cdb: &[u8; 12], mem: &mut dyn DmaMemory) {
         let op = cdb[0];
         let allow_ua = matches!(op, 0x03 | 0x12 | 0x46 | 0x4a);
-        let needs_medium =
-            matches!(op, 0x00 | 0x25 | 0x28 | 0xa8 | 0x2b | 0x43 | 0x42 | 0x51 | 0x52 | 0xad | 0xbe | 0xb9);
+        let needs_medium = matches!(op, 0x00 | 0x25 | 0x28 | 0xa8 | 0x2b | 0x43 | 0x42 | 0x51 | 0x52 | 0xad | 0xbe | 0xb9);
         self.dev[self.sel].status = ST_DRDY | ST_BSY;
         let c = self.cd();
         if op != 0x03 {
@@ -496,11 +486,7 @@ impl Channel {
         }
         let size = cd_sector_size(flags);
         let total = count as usize * size;
-        let stream = if flags == 0x10 {
-            Stream::Linear(lba as u64 * SECTOR as u64)
-        } else {
-            Stream::CdRaw { lba, flags, size }
-        };
+        let stream = if flags == 0x10 { Stream::Linear(lba as u64 * SECTOR as u64) } else { Stream::CdRaw { lba, flags, size } };
         self.data_in(stream, total, mem);
     }
 
@@ -701,11 +687,7 @@ impl Channel {
         };
         let cur = |on: bool| if on { 0x01 } else { 0x00 };
         let mut features: Vec<(u16, bool, Vec<u8>)> = vec![
-            (
-                0x0000,
-                true,
-                vec![0x03, 8, 0x00, 0x10, cur(profile == 0x10), 0, 0x00, 0x08, cur(profile == 0x08), 0],
-            ),
+            (0x0000, true, vec![0x03, 8, 0x00, 0x10, cur(profile == 0x10), 0, 0x00, 0x08, cur(profile == 0x08), 0]),
             (0x0001, true, vec![0x03, 4, 0, 0, 0, 2]),
             (0x0002, true, vec![0x07, 4, 0, 0, 0, 0]),
             (0x0003, true, vec![0x03, 4, 0x29, 0, 0, 0]),

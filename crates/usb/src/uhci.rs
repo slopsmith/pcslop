@@ -346,11 +346,7 @@ impl Uhci {
     }
 
     fn find_device(&mut self, addr: u8) -> Option<&mut Box<dyn UsbDevice>> {
-        self.ports
-            .iter_mut()
-            .filter(|p| p.sc & PORT_EN != 0)
-            .filter_map(|p| p.dev.as_mut())
-            .find(|d| d.address() == addr)
+        self.ports.iter_mut().filter(|p| p.sc & PORT_EN != 0).filter_map(|p| p.dev.as_mut()).find(|d| d.address() == addr)
     }
 
     /// Walks one frame's schedule and returns the USBINT causes it raised.
@@ -390,12 +386,7 @@ impl Uhci {
             }
 
             let addr = link & !0xf;
-            let mut td = Td {
-                link: read32(mem, addr),
-                ctrl: read32(mem, addr + 4),
-                token: read32(mem, addr + 8),
-                buffer: read32(mem, addr + 12),
-            };
+            let mut td = Td { link: read32(mem, addr), ctrl: read32(mem, addr + 4), token: read32(mem, addr + 8), buffer: read32(mem, addr + 12) };
             let old_ctrl = td.ctrl;
             let result = self.handle_td(&mut td, mem, &mut int_mask);
             if td.ctrl != old_ctrl {

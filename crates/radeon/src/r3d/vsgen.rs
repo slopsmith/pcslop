@@ -134,7 +134,17 @@ impl VsDesc {
             let (raw, used) = match kind {
                 0..=3 => {
                     let n = kind as usize + 1;
-                    let c: Vec<String> = (0..4).map(|i| if i < n { format!("as_type<float>({})", d(i)) } else if i == 3 { "1.0".into() } else { "0.0".into() }).collect();
+                    let c: Vec<String> = (0..4)
+                        .map(|i| {
+                            if i < n {
+                                format!("as_type<float>({})", d(i))
+                            } else if i == 3 {
+                                "1.0".into()
+                            } else {
+                                "0.0".into()
+                            }
+                        })
+                        .collect();
                     (format!("float4({})", c.join(", ")), n)
                 }
                 4 | 5 => {
@@ -286,7 +296,9 @@ impl VsDesc {
             }
         } else {
             f.push_str("    float W = (PERSPECTIVE && rcp > 0.0) ? 1.0 / rcp : 1.0;\n");
-            f.push_str("    out.position = float4((round(xw * 16.0) / 16.0 / 2048.0 - 1.0) * W, (1.0 - round(yw * 16.0) / 16.0 / 2048.0) * W, z * W, W);\n");
+            f.push_str(
+                "    out.position = float4((round(xw * 16.0) / 16.0 / 2048.0 - 1.0) * W, (1.0 - round(yw * 16.0) / 16.0 / 2048.0) * W, z * W, W);\n",
+            );
             f.push_str(NO_CLIP);
         }
         if self.clamp_colours {

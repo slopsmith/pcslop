@@ -4,10 +4,10 @@
 use std::io;
 use std::mem;
 
+use crate::DmaMemory;
 use crate::atapi::{Cdrom, sense};
 use crate::backend::BlockBackend;
 use crate::busmaster::BusMaster;
-use crate::DmaMemory;
 
 pub const ST_BSY: u8 = 0x80;
 pub const ST_DRDY: u8 = 0x40;
@@ -79,7 +79,11 @@ pub enum Stream {
     /// Contiguous bytes of the device's backend starting at this offset.
     Linear(u64),
     /// Synthesised raw CD sectors, see [`crate::atapi::cd_sector`].
-    CdRaw { lba: u32, flags: u8, size: usize },
+    CdRaw {
+        lba: u32,
+        flags: u8,
+        size: usize,
+    },
 }
 
 /// What happens as the host drains or fills the PIO buffer.
@@ -88,11 +92,26 @@ pub enum Pio {
     None,
     /// A single buffer (IDENTIFY); the command ends when it is drained.
     Single,
-    AtaRead { lba: u64, left: u32, block: u32 },
-    AtaWrite { lba: u64, left: u32, block: u32 },
+    AtaRead {
+        lba: u64,
+        left: u32,
+        block: u32,
+    },
+    AtaWrite {
+        lba: u64,
+        left: u32,
+        block: u32,
+    },
     Packet,
-    AtapiIn { stream: Stream, done: usize, total: usize },
-    AtapiOut { done: usize, total: usize },
+    AtapiIn {
+        stream: Stream,
+        done: usize,
+        total: usize,
+    },
+    AtapiOut {
+        done: usize,
+        total: usize,
+    },
 }
 
 impl Default for Stream {

@@ -70,12 +70,7 @@ impl Bus for FlatBus {
 fn flat_cpu(eip: u32, esp: u32) -> Cpu {
     let mut cpu = Cpu::new();
     cpu.cr0 = cr0::PE | cr0::ET;
-    let data = Segment {
-        selector: 0x10,
-        attr: attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G,
-        base: 0,
-        limit: 0xffff_ffff,
-    };
+    let data = Segment { selector: 0x10, attr: attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G, base: 0, limit: 0xffff_ffff };
     cpu.segs = [data; 6];
     cpu.segs[CS] = Segment { selector: 0x08, attr: data.attr | attr::CODE, ..data };
     cpu.eip = eip;
@@ -244,7 +239,9 @@ fn run_jit_with(cpu: &mut Cpu, bus: &mut FlatBus, before: impl FnOnce(&mut Jit),
         }
         match jit.run(cpu, bus).unwrap() {
             RunExit::Interp(_) if cpu.halted => break,
-            RunExit::Interp(e) if std::env::var_os("DBG").is_some() => eprintln!("exit {e:?} eip {:#x} cr2 {:#x} esp {:#x} cs {:#x}", cpu.eip, cpu.cr2, cpu.regs[4], cpu.segs[1].selector),
+            RunExit::Interp(e) if std::env::var_os("DBG").is_some() => {
+                eprintln!("exit {e:?} eip {:#x} cr2 {:#x} esp {:#x} cs {:#x}", cpu.eip, cpu.cr2, cpu.regs[4], cpu.segs[1].selector)
+            }
             _ => {}
         }
     }
@@ -286,7 +283,7 @@ fn compare(code: &[u8], setup: impl Fn(&mut Cpu)) -> Stats {
 #[test]
 fn execution_counters_count_block_entries_and_exits() {
     let code = [
-        0xb9, 0x0a, 0, 0, 0, // mov ecx, 10
+        0xb9, 0x0a, 0, 0, 0,    // mov ecx, 10
         0x49, // dec ecx
         0x75, 0xfd, // jnz 0x1005
         0xf4, // hlt
@@ -369,7 +366,14 @@ fn integer_stores_of_nans_infinities_and_huge_values_match_the_interpreter() {
     let neg_inf = x86::fpu::F80 { mant: 1 << 63, se: 0xffff };
     let huge = x86::fpu::F80 { mant: 0xffff_ffff_ffff_ffff, se: 0x7ffe };
     let two_63 = x86::fpu::F80 { mant: 1 << 63, se: 0xc03e };
-    for (name, v) in [("QNaN", qnan), ("-inf", neg_inf), ("1e30", x86::fpu::F80::from_f64(1e30)), ("-70000.5", x86::fpu::F80::from_f64(-70000.5)), ("the largest finite value", huge), ("-2^63", two_63)] {
+    for (name, v) in [
+        ("QNaN", qnan),
+        ("-inf", neg_inf),
+        ("1e30", x86::fpu::F80::from_f64(1e30)),
+        ("-70000.5", x86::fpu::F80::from_f64(-70000.5)),
+        ("the largest finite value", huge),
+        ("-2^63", two_63),
+    ] {
         let mut a = flat_cpu(0x1000, 0x8000);
         let mut b = a.clone();
         let mut bus_a = bus_with(0x1000, &code);
@@ -427,7 +431,11 @@ fn loads_of_nans_and_infinities_match_the_interpreter() {
         }
         run_interp(&mut a, &mut bus_a);
         let stats = run_jit(&mut b, &mut bus_b);
-        assert_eq!(bus_a.ram.as_slice()[0x3010..0x3024], bus_b.ram.as_slice()[0x3010..0x3024], "stores after loading {name} differ from the interpreter's");
+        assert_eq!(
+            bus_a.ram.as_slice()[0x3010..0x3024],
+            bus_b.ram.as_slice()[0x3010..0x3024],
+            "stores after loading {name} differ from the interpreter's"
+        );
         assert_eq!(a.regs[3] & 0xffff, b.regs[3] & 0xffff, "status word right after loading {name}");
         assert_eq!(a.regs[0] & 0xffff, b.regs[0] & 0xffff, "status word after storing {name}");
         assert_eq!((a.fpu.sw, a.fpu.tags), (b.fpu.sw, b.fpu.tags), "x87 stack after loading {name}");
@@ -449,7 +457,7 @@ fn fldcw_inside_a_block_takes_effect_for_the_x87_code_after_it() {
         0xdd, 0x05, 0x00, 0x30, 0, 0, // fld qword [0x3000]
         0xdc, 0x0d, 0x08, 0x30, 0, 0, // fmul qword [0x3008]
         0xd9, 0xfe, // fsin
-        0xdd, 0x1d, 0x10, 0x30, 0, 0, // fstp qword [0x3010]
+        0xdd, 0x1d, 0x10, 0x30, 0, 0,    // fstp qword [0x3010]
         0xf4, // hlt
     ];
     for x in [0.3f64, 0.7, 1.1, 2.9, -0.45, 1.3, 0.123, 2.2] {
@@ -468,7 +476,11 @@ fn fldcw_inside_a_block_takes_effect_for_the_x87_code_after_it() {
         run_jit(&mut b, &mut bus_b);
         let at = |bus: &FlatBus, o: usize| f64::from_le_bytes(bus.ram.as_slice()[o..o + 8].try_into().unwrap());
         assert_eq!(at(&bus_a, 0x3010).to_bits(), at(&bus_b, 0x3010).to_bits(), "FMUL and FSIN of {x} ignored the chop RC loaded in the same block");
-        assert_eq!(at(&bus_a, 0x3018).to_bits(), at(&bus_b, 0x3018).to_bits(), "FMUL after {x} ignored the single precision loaded in the same block");
+        assert_eq!(
+            at(&bus_a, 0x3018).to_bits(),
+            at(&bus_b, 0x3018).to_bits(),
+            "FMUL after {x} ignored the single precision loaded in the same block"
+        );
         assert_eq!(a.fpu.sw, b.fpu.sw, "status words differ for {x}");
     }
 }
@@ -571,7 +583,7 @@ fn call_and_return() {
         0x89, 0xc3, // mov ebx, eax
         0xf4, // hlt
         0x90, 0x90, 0x90, // padding
-        0xb8, 0x2a, 0, 0, 0, // mov eax, 42
+        0xb8, 0x2a, 0, 0, 0,    // mov eax, 42
         0xc3, // ret
     ];
     compare(&code, |_| {});
@@ -583,7 +595,7 @@ fn returns_deeper_than_the_prediction_ring_or_to_a_changed_address() {
         0xb9, 100, 0, 0, 0, // mov ecx, 100
         0xe8, 0x16, 0, 0, 0, // call f
         0x89, 0xc3, // mov ebx, eax
-        0xe8, 0x2f, 0, 0, 0, // call g
+        0xe8, 0x2f, 0, 0, 0,    // call g
         0x46, // inc esi, skipped by g
         0xf4, // hlt
     ];
@@ -608,7 +620,7 @@ fn returns_deeper_than_the_prediction_ring_or_to_a_changed_address() {
 fn a_return_after_its_caller_was_rewritten_runs_the_new_code() {
     let mut code = vec![
         0xe8, 0xfb, 0x0f, 0, 0, // call 0x2000
-        0xb8, 0x01, 0, 0, 0, // mov eax, 1, which the callee turns into mov eax, 2
+        0xb8, 0x01, 0, 0, 0,    // mov eax, 1, which the callee turns into mov eax, 2
         0xf4, // hlt
     ];
     code.resize(0x1000, 0x90);
@@ -631,7 +643,7 @@ fn x87_loops_keep_values_in_registers_and_check_the_stack_on_entry() {
         0xd9, 0xee, // fldz, leaving ST(1) empty for the loop
         0xb9, 3, 0, 0, 0, // mov ecx, 3
         0xe8, 0xdf, 0, 0, 0, // call 0x1105
-        0xd9, 0x1d, 0x08, 0x30, 0, 0, // fstp dword [0x3008]
+        0xd9, 0x1d, 0x08, 0x30, 0, 0,    // fstp dword [0x3008]
         0xf4, // hlt
     ];
     code.resize(0x105, 0x90);
@@ -655,7 +667,7 @@ fn calls_and_returns_with_x87_values_in_registers() {
         0xd9, 0xe8, // fld1
         0xff, 0xd0, // call eax
         0xd9, 0x1d, 0x00, 0x30, 0, 0, // fstp dword [0x3000]
-        0xd9, 0x1d, 0x04, 0x30, 0, 0, // fstp dword [0x3004]
+        0xd9, 0x1d, 0x04, 0x30, 0, 0,    // fstp dword [0x3004]
         0xf4, // hlt
     ];
     code.resize(0x20, 0x90);
@@ -741,7 +753,7 @@ fn lazy_fpu_switches_of_cr0_ts_stay_translated() {
         0x0f, 0x06, // clts
         0x0f, 0x20, 0xc1, // mov ecx, cr0
         0xd9, 0xe8, // fld1
-        0xd9, 0x1d, 0x00, 0x30, 0, 0, // fstp dword [0x3000]
+        0xd9, 0x1d, 0x00, 0x30, 0, 0,    // fstp dword [0x3000]
         0xf4, // hlt
     ];
     let stats = compare(&code, |_| {});
@@ -756,7 +768,7 @@ fn setting_cr0_ts_between_sse_instructions_of_one_block_faults_the_second() {
         0x0f, 0x20, 0xc0, // mov eax, cr0
         0x83, 0xc8, 0x08, // or eax, 8: TS
         0x0f, 0x22, 0xc0, // mov cr0, eax
-        0x0f, 0x29, 0x05, 0x00, 0x30, 0, 0, // movaps [0x3000], xmm0: #NM now
+        0x0f, 0x29, 0x05, 0x00, 0x30, 0, 0,    // movaps [0x3000], xmm0: #NM now
         0xf4, // hlt
     ]);
     code[0x40] = 0xf4;
@@ -783,7 +795,19 @@ fn a_run_of_sse_instructions_checks_once_and_keeps_xmm_in_registers() {
     }
     code.push(0xf4);
     let (_, entries) = runtime::build();
-    let c = translate::compile(0x1000, |a| code.get(a.wrapping_sub(0x1000) as usize).copied(), 0x4010_0000, 0x4000_0000, &entries, true, true, false, false, None, None);
+    let c = translate::compile(
+        0x1000,
+        |a| code.get(a.wrapping_sub(0x1000) as usize).copied(),
+        0x4010_0000,
+        0x4000_0000,
+        &entries,
+        true,
+        true,
+        false,
+        false,
+        None,
+        None,
+    );
     let (first, last) = (c.boundaries[0].0 as usize, c.boundaries[8].0 as usize);
     let words = &c.code[first..last];
     let ldr_state = |off: usize| 0xb940_0000 | ((off / 4) as u32) << 10 | 28 << 5;
@@ -806,11 +830,23 @@ fn sse_code_between_x87_instructions_keeps_the_x87_state_in_registers() {
         0xd9, 0x05, 0x04, 0x30, 0, 0, // fld dword [0x3004]
         0x0f, 0x59, 0xc1, // mulps xmm0, xmm1
         0xde, 0xc1, // faddp
-        0xd9, 0x1d, 0x08, 0x30, 0, 0, // fstp dword [0x3008]
+        0xd9, 0x1d, 0x08, 0x30, 0, 0,    // fstp dword [0x3008]
         0xf4, // hlt
     ];
     let (_, entries) = runtime::build();
-    let c = translate::compile(0x1000, |a| code.get(a.wrapping_sub(0x1000) as usize).copied(), 0x4010_0000, 0x4000_0000, &entries, true, true, false, false, None, None);
+    let c = translate::compile(
+        0x1000,
+        |a| code.get(a.wrapping_sub(0x1000) as usize).copied(),
+        0x4010_0000,
+        0x4000_0000,
+        &entries,
+        true,
+        true,
+        false,
+        false,
+        None,
+        None,
+    );
     let (first, last) = (c.boundaries[0].0 as usize, c.boundaries[6].0 as usize);
     let x87_entries = c.code[first..last].iter().filter(|&&w| w & !0x1f == 0xb940_0000 | ((state::X87_OK / 4) as u32) << 10 | 28 << 5).count();
     assert_eq!(x87_entries, 1, "SSE instructions must not make the x87 code after them enter x87 mode again");
@@ -824,7 +860,7 @@ fn sse_code_between_x87_instructions_keeps_the_x87_state_in_registers() {
 fn rep_ret_runs_translated() {
     let code = [
         0xb9, 0x40, 0, 0, 0, // mov ecx, 64
-        0xe8, 0x04, 0, 0, 0, // call +4
+        0xe8, 0x04, 0, 0, 0,    // call +4
         0x49, // dec ecx
         0x75, 0xf8, // jnz -8
         0xf4, // hlt
@@ -852,7 +888,7 @@ fn prefixed_branches_and_parity_conditions_run_translated() {
         0xf3, 0x7b, 0x01, // rep jnp +1
         0x4d, // dec ebp
         0x85, 0xc0, // test eax, eax
-        0x0f, 0x8a, 0x01, 0, 0, 0, // jp +1
+        0x0f, 0x8a, 0x01, 0, 0, 0,    // jp +1
         0x47, // inc edi
         0xf2, 0xe8, 0x0c, 0, 0, 0, // bnd call +12
     ];
@@ -1583,7 +1619,7 @@ fn pae_fills_in_the_vm_follow_every_level_and_2m_pages() {
         0xa1, 0x00, 0x30, 0x12, 0x40, // mov eax, [0x4012_3000]: PDPTE 1, PTE 0x123
         0x8b, 0x1d, 0x20, 0x43, 0x65, 0x00, // mov ebx, [0x0065_4320]: a 2 MiB page at PDE 3
         0x8b, 0x0d, 0x00, 0xf0, 0x1f, 0x00, // mov ecx, [0x001f_f000]: PTE 0x1ff
-        0xc7, 0x05, 0x04, 0x30, 0x12, 0x40, 0xaa, 0x55, 0, 0, // mov dword [0x4012_3004], 0x55aa
+        0xc7, 0x05, 0x04, 0x30, 0x12, 0x40, 0xaa, 0x55, 0, 0,    // mov dword [0x4012_3004], 0x55aa
         0xf4, // hlt
     ];
     let setup = |cpu: &mut Cpu, bus: &mut FlatBus| {
@@ -1689,7 +1725,7 @@ fn invlpg_in_the_vm_drops_the_old_mapping() {
         0x8b, 0x35, 0x00, 0x50, 0, 0, // mov esi, [0x5000]
         0xc7, 0x05, 0x14, 0x10, 0x01, 0x00, 0x07, 0x60, 0, 0, // mov dword [0x11014], 0x6007: PTE of 0x5000
         0x0f, 0x01, 0x3d, 0x00, 0x50, 0, 0, // invlpg [0x5000]
-        0x8b, 0x3d, 0x00, 0x50, 0, 0, // mov edi, [0x5000]
+        0x8b, 0x3d, 0x00, 0x50, 0, 0,    // mov edi, [0x5000]
         0xf4, // hlt
     ];
     let setup = |cpu: &mut Cpu, bus: &mut FlatBus| {
@@ -1725,7 +1761,7 @@ fn interpreted_invlpgs_drop_their_pages_without_a_full_flush() {
     code.extend([0x90; 16]);
     code.extend([
         0x8b, 0x3d, 0x00, 0x50, 0, 0, // mov edi, [0x5000]
-        0x8b, 0x1d, 0x00, 0x70, 0, 0, // mov ebx, [0x7000]
+        0x8b, 0x1d, 0x00, 0x70, 0, 0,    // mov ebx, [0x7000]
         0xf4, // hlt
     ]);
     let setup = |cpu: &mut Cpu, bus: &mut FlatBus| {
@@ -1897,7 +1933,7 @@ fn sse_results_survive_the_back_edge_of_an_x87_loop() {
         0x75, 0xf8, // jnz loop
         0xd9, 0x1d, 0x00, 0x30, 0, 0, // fstp dword [0x3000]
         0xd9, 0x1d, 0x04, 0x30, 0, 0, // fstp dword [0x3004]
-        0x0f, 0x29, 0x05, 0x10, 0x30, 0, 0, // movaps [0x3010], xmm0
+        0x0f, 0x29, 0x05, 0x10, 0x30, 0, 0,    // movaps [0x3010], xmm0
         0xf4, // hlt
     ];
     let stats = compare(&code, |c| {
@@ -1917,8 +1953,8 @@ fn untranslatable_instruction_across_a_page_end() {
 
 fn random_mmx(rng: &mut Rng, out: &mut Vec<u8>) {
     const REG_OPS: [u8; 39] = [
-        0xfc, 0xfd, 0xfe, 0xd4, 0xf8, 0xf9, 0xfa, 0xfb, 0xec, 0xed, 0xdc, 0xdd, 0xe8, 0xe9, 0xd8, 0xd9, 0x74, 0x75, 0x76, 0x64,
-        0x65, 0x66, 0xd5, 0xe0, 0xe3, 0xda, 0xde, 0xea, 0xee, 0x60, 0x61, 0x62, 0x63, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0xe5,
+        0xfc, 0xfd, 0xfe, 0xd4, 0xf8, 0xf9, 0xfa, 0xfb, 0xec, 0xed, 0xdc, 0xdd, 0xe8, 0xe9, 0xd8, 0xd9, 0x74, 0x75, 0x76, 0x64, 0x65, 0x66, 0xd5,
+        0xe0, 0xe3, 0xda, 0xde, 0xea, 0xee, 0x60, 0x61, 0x62, 0x63, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0xe5,
     ];
     const MORE_OPS: [u8; 7] = [0xe4, 0xf5, 0xdb, 0xdf, 0xeb, 0xef, 0x6f];
     let mm = rng.below(8) as u8;
@@ -2092,7 +2128,7 @@ fn fninit_and_emms_match_the_interpreter() {
         0xdb, 0xe3, // fninit
         0xd9, 0x35, 0x80, 0x30, 0, 0, // fnstenv [0x3080]
         0xd9, 0xe8, // fld1
-        0xdd, 0x1d, 0xc0, 0x30, 0, 0, // fstp qword [0x30c0]
+        0xdd, 0x1d, 0xc0, 0x30, 0, 0,    // fstp qword [0x30c0]
         0xf4, // hlt
     ];
     let stats = compare(&code, |c| {
@@ -2106,7 +2142,9 @@ fn fninit_and_emms_match_the_interpreter() {
 fn x87_sine_cosine_and_tangent_match_the_interpreter() {
     let mut exits = 0;
     let mut runs = 0;
-    for &x in &[0.5f64, -0.5, 1.0, 3.0, -7.25, 100.0, 1.0e5, -1.0e6, 1.0e-9, 0.0, -0.0, 1.0e7, std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 1.0e-30] {
+    for &x in
+        &[0.5f64, -0.5, 1.0, 3.0, -7.25, 100.0, 1.0e5, -1.0e6, 1.0e-9, 0.0, -0.0, 1.0e7, std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 1.0e-30]
+    {
         for op in [0xfe, 0xff, 0xf2, 0xfb] {
             let code = [
                 0xdd, 0x05, 0x00, 0x30, 0, 0, // fld qword [0x3000]
@@ -2156,7 +2194,7 @@ fn x87_loads_after_emms_replace_the_mmx_exponent() {
         0xdd, 0x05, 0x00, 0x30, 0, 0, // fld qword [0x3000]
         0x0f, 0x6f, 0xfc, // movq mm7, mm4
         0x0f, 0x77, // emms
-        0xdf, 0x2d, 0x08, 0x30, 0, 0, // fild qword [0x3008]: into the register MM7 shares
+        0xdf, 0x2d, 0x08, 0x30, 0, 0,    // fild qword [0x3008]: into the register MM7 shares
         0xf4, // hlt
     ];
     let mut data = 2.5f64.to_le_bytes().to_vec();
@@ -2175,13 +2213,38 @@ fn fpatan_matches_the_interpreter_without_leaving_translated_code() {
         0xdf, 0xe0, // fnstsw ax
         0xf4, // hlt
     ];
-    let normal = [(1.0f64, 2.0f64), (-3.5, 0.25), (0.25, -3.5), (-1.0e-3, -7.0), (5.0, 5.0), (-5.0, 5.0), (5.0, -5.0), (1.0e-12, 3.0), (3.0, -1.0e-12), (0.7, 0.69), (0.3, 0.6), (-0.6, -0.3), (2.0e-9, 1.0e9), (0.8, 1.0), (-1.0, 0.9), (0.45, -0.98), (3.0, 7.0), (0.6, 1.0), (0.52, 1.0), (0.66, 1.0), (0.45, 1.0), (0.613, 1.1)];
+    let normal = [
+        (1.0f64, 2.0f64),
+        (-3.5, 0.25),
+        (0.25, -3.5),
+        (-1.0e-3, -7.0),
+        (5.0, 5.0),
+        (-5.0, 5.0),
+        (5.0, -5.0),
+        (1.0e-12, 3.0),
+        (3.0, -1.0e-12),
+        (0.7, 0.69),
+        (0.3, 0.6),
+        (-0.6, -0.3),
+        (2.0e-9, 1.0e9),
+        (0.8, 1.0),
+        (-1.0, 0.9),
+        (0.45, -0.98),
+        (3.0, 7.0),
+        (0.6, 1.0),
+        (0.52, 1.0),
+        (0.66, 1.0),
+        (0.45, 1.0),
+        (0.613, 1.1),
+    ];
     for (y, x) in normal {
         let data: Vec<u8> = [y, x].iter().flat_map(|v| v.to_le_bytes()).collect();
         let stats = compare_x87(&code, &data, &format!("atan2({y:e}, {x:e})"));
         assert_eq!(stats.interp_exits, 1, "atan2({y:e}, {x:e}) should stay translated: {stats:?}");
     }
-    for (y, x) in [(0.0f64, 1.0f64), (-0.0, 1.0), (0.0, -2.0), (-0.0, -2.0), (1.0, 0.0), (-1.0, 0.0), (2.0, -0.0), (0.0, -0.0), (-0.0, -0.0), (-0.0, 0.0)] {
+    for (y, x) in
+        [(0.0f64, 1.0f64), (-0.0, 1.0), (0.0, -2.0), (-0.0, -2.0), (1.0, 0.0), (-1.0, 0.0), (2.0, -0.0), (0.0, -0.0), (-0.0, -0.0), (-0.0, 0.0)]
+    {
         let data: Vec<u8> = [y, x].iter().flat_map(|v| v.to_le_bytes()).collect();
         let stats = compare_x87(&code, &data, &format!("atan2({y:e}, {x:e})"));
         assert_eq!(stats.interp_exits, 1, "atan2({y:e}, {x:e}) with zeros should stay translated: {stats:?}");
@@ -2199,7 +2262,8 @@ fn trig_of_tiny_angles_stays_translated() {
             let code = [
                 0xdd, 0x05, 0x00, 0x30, 0, 0, // fld qword [0x3000]
                 0xd9, op, // the instruction under test
-                0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, // inc eax, past the interpreter's tail
+                0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+                0x40, // inc eax, past the interpreter's tail
                 0xdd, 0x1d, 0x08, 0x30, 0, 0, // fstp qword [0x3008]
                 0xdf, 0xe0, // fnstsw ax
                 0xf4, // hlt
@@ -2357,10 +2421,19 @@ fn random_x87_programs_match_the_interpreter_in_tier_2() {
         run_jit(&mut b, &mut bus_b);
         let hex: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
         let relaxed = 0x220;
-        let regs = |c: &Cpu| { let mut r = c.regs; r[0] &= !relaxed; r };
+        let regs = |c: &Cpu| {
+            let mut r = c.regs;
+            r[0] &= !relaxed;
+            r
+        };
         assert_eq!(regs(&a), regs(&b), "round {round} registers\ncode: {}", hex.join(" "));
         assert_eq!(a.eflags & ARITH_MASK, b.eflags & ARITH_MASK, "round {round} flags\ncode: {}", hex.join(" "));
-        assert_eq!((a.fpu.cw, a.fpu.sw & !relaxed as u16, a.fpu.tags), (b.fpu.cw, b.fpu.sw & !relaxed as u16, b.fpu.tags), "round {round} x87 control\ncode: {}", hex.join(" "));
+        assert_eq!(
+            (a.fpu.cw, a.fpu.sw & !relaxed as u16, a.fpu.tags),
+            (b.fpu.cw, b.fpu.sw & !relaxed as u16, b.fpu.tags),
+            "round {round} x87 control\ncode: {}",
+            hex.join(" ")
+        );
         for p in 0..8 {
             if a.fpu.tags & 1 << p != 0 {
                 assert_eq!(a.fpu.regs[p], b.fpu.regs[p], "round {round} R{p}\ncode: {}", hex.join(" "));
@@ -2396,9 +2469,8 @@ fn random_sse(rng: &mut Rng, out: &mut Vec<u8>) {
     let any_pfx = [0, 0x66, 0xf3, 0xf2][rng.below(4) as usize];
     let packed_pfx = [0, 0x66][rng.below(2) as usize];
     const INT_OPS: [u8; 46] = [
-        0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x74, 0x75, 0x76, 0xd4, 0xd5, 0xd8, 0xd9,
-        0xda, 0xdc, 0xdd, 0xde, 0xe0, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9, 0xea, 0xec, 0xed, 0xee, 0xf4, 0xf5, 0xf6, 0xf8, 0xf9, 0xfa, 0xfb,
-        0xfc, 0xfd, 0xfe, 0xdb,
+        0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x74, 0x75, 0x76, 0xd4, 0xd5, 0xd8, 0xd9, 0xda, 0xdc,
+        0xdd, 0xde, 0xe0, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9, 0xea, 0xec, 0xed, 0xee, 0xf4, 0xf5, 0xf6, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xdb,
     ];
     const SHIFT_OPS: [u8; 8] = [0xd1, 0xd2, 0xd3, 0xe1, 0xe2, 0xf1, 0xf2, 0xf3];
     match rng.below(28) {
@@ -2503,11 +2575,7 @@ fn fuzz_sse(seed: u64, rounds: usize, program: fn(&mut Rng, &mut Vec<u8>)) -> (u
         code.push(0xf4);
         let mut mem = vec![0u8; 0x200];
         for k in 0..64 {
-            let v = if rng.below(3) == 0 {
-                (rng.next() as u64) << 32 | rng.next() as u64
-            } else {
-                sse_value(&mut rng) as u64
-            };
+            let v = if rng.below(3) == 0 { (rng.next() as u64) << 32 | rng.next() as u64 } else { sse_value(&mut rng) as u64 };
             mem[4 * k..4 * k + 4].copy_from_slice(&(v as u32).to_le_bytes());
         }
         for (j, csr) in [0x1f80u32, 0x3f80, 0x5f80, 0x7f80, 0x9f80, 0x1fc0, 0x1fbf, 0x1fbe].iter().enumerate() {
@@ -2730,7 +2798,7 @@ fn a_segment_keeps_its_cached_base_after_its_descriptor_changes() {
         0x8e, 0xe0, // mov fs, ax
         0xc7, 0x05, 0x34, 0x40, 0, 0, 0, 0, 0, 0, // mov dword [0x4034], 0: the descriptor is gone
         0x0f, 0xa2, // cpuid: an exit to the host
-        0x64, 0x8b, 0x1d, 0, 0, 0, 0, // mov ebx, fs:[0]
+        0x64, 0x8b, 0x1d, 0, 0, 0, 0,    // mov ebx, fs:[0]
         0xf4, // hlt
     ];
     let mut a = flat_cpu(0x1000, 0x8000);
@@ -2795,14 +2863,14 @@ fn iret_within_the_kernel_and_to_user_mode_matches_the_interpreter() {
     let mut kernel = vec![
         0x9c, // pushfd
         0x6a, 0x08, // push 0x08
-        0x68, 0x0b, 0x20, 0, 0, // push 0x200b
+        0x68, 0x0b, 0x20, 0, 0,    // push 0x200b
         0xcf, // iretd, to the next instruction at CPL 0
         0x90, 0x90, // padding to 0x200b
         0x6a, 0x23, // push 0x23
         0x68, 0x00, 0x80, 0, 0, // push 0x8000
         0x68, 0x02, 0x02, 0, 0, // push 0x202 (IF)
         0x6a, 0x1b, // push 0x1b
-        0x68, 0x00, 0x10, 0, 0, // push 0x1000
+        0x68, 0x00, 0x10, 0, 0,    // push 0x1000
         0xcf, // iretd, to user mode
     ];
     kernel.resize(0x100, 0x90);
@@ -2889,7 +2957,10 @@ fn rdtsc_reads_the_host_clock_without_leaving_translated_code() {
     let after = cpu.read_tsc();
     let first = (cpu.regs[7] as u64) << 32 | cpu.regs[6] as u64;
     let second = (cpu.regs[2] as u64) << 32 | cpu.regs[0] as u64;
-    assert!(before <= first && first <= second && second <= after, "the guest TSC must agree with the host clock and never run backwards: {before} {first} {second} {after}");
+    assert!(
+        before <= first && first <= second && second <= after,
+        "the guest TSC must agree with the host clock and never run backwards: {before} {first} {second} {after}"
+    );
     assert!(cpu.regs[0] != cpu.regs[5], "back-to-back reads must differ, or Windows 7 divides by zero: {:#x}", cpu.regs[0]);
     assert_eq!(stats.interp_exits, 1, "Linux reads the TSC constantly for scheduling, so RDTSC must not exit: {stats:?}");
 }
@@ -3645,7 +3716,6 @@ fn protected_mode_writes_to_a_code_segment_fault() {
     assert_eq!((cpu.eip, cpu.regs[0] & 0xffff), (0x41, 0xa12e));
 }
 
-
 #[test]
 fn protected_mode_segment_loads_and_far_transfers_stay_in_the_vm() {
     // GDT: 0x08 code at 0x21230, 0x10 data at 0x30010 (limit 0xfff), 0x18
@@ -3783,7 +3853,6 @@ fn sixteen_bit_rotates_through_carry_imul_and_pop_to_memory_match_the_interprete
     let (stats, _) = compare_seg(&cpu, &[(0x1000, &code), (0x2010, &[0x55, 0xaa])]);
     assert!(stats.interp_exits <= 1, "rotates or multiplies left translated code: {stats:?}");
 }
-
 
 #[test]
 fn expand_down_data_segments_fault_below_their_limit() {
@@ -4087,7 +4156,7 @@ fn blocks_with_sse3_and_ssse3_match_the_interpreter() {
         0xf3, 0x0f, 0x7f, 0x05, 0x50, 0x30, 0, 0, // movdqu [0x3050], xmm0
         0xf3, 0x0f, 0x7f, 0x15, 0x60, 0x30, 0, 0, // movdqu [0x3060], xmm2
         0xf3, 0x0f, 0x7f, 0x1d, 0x70, 0x30, 0, 0, // movdqu [0x3070], xmm3
-        0xf3, 0x0f, 0x7f, 0x2d, 0x80, 0x30, 0, 0, // movdqu [0x3080], xmm5
+        0xf3, 0x0f, 0x7f, 0x2d, 0x80, 0x30, 0, 0,    // movdqu [0x3080], xmm5
         0xf4, // hlt
     ];
     code.resize(0x2090, 0);

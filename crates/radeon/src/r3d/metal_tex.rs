@@ -313,7 +313,14 @@ impl TexCache {
     }
 
     /// The images of texture `t` as planned, one per level and layer.
-    pub fn images(&mut self, device: &ProtocolObject<dyn MTLDevice>, vram_buf: &ProtocolObject<dyn MTLBuffer>, vram: &[u8], t: &Texture, k: &ImageKey) -> Option<&[MetalTexture]> {
+    pub fn images(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        vram_buf: &ProtocolObject<dyn MTLBuffer>,
+        vram: &[u8],
+        t: &Texture,
+        k: &ImageKey,
+    ) -> Option<&[MetalTexture]> {
         let epoch = self.epoch;
         let source = source(vram, t, k);
         let stale = match self.entries.get(k) {
@@ -369,7 +376,14 @@ fn upload(img: &ProtocolObject<dyn MTLTexture>, w: u32, h: u32, data: &mut [u8],
     Some(())
 }
 
-fn make(device: &ProtocolObject<dyn MTLDevice>, vram_buf: &ProtocolObject<dyn MTLBuffer>, vram: &[u8], t: &Texture, k: &ImageKey, source: &[u8]) -> Option<Entry> {
+fn make(
+    device: &ProtocolObject<dyn MTLDevice>,
+    vram_buf: &ProtocolObject<dyn MTLBuffer>,
+    vram: &[u8],
+    t: &Texture,
+    k: &ImageKey,
+    source: &[u8],
+) -> Option<Entry> {
     let pixel = MTLPixelFormat(k.pixel);
     let (bytes, bw) = super::tex::block(k.format);
     let mut images: Vec<MetalTexture> = Vec::new();
@@ -384,7 +398,9 @@ fn make(device: &ProtocolObject<dyn MTLDevice>, vram_buf: &ProtocolObject<dyn MT
             let at = off + layer as usize * k.slices[l];
             let img = match (k.image, k.origin) {
                 (Image::Alias, Origin::Vram(base)) => {
-                    let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(pixel, w as usize, h as usize, false) };
+                    let d = unsafe {
+                        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(pixel, w as usize, h as usize, false)
+                    };
                     d.setUsage(MTLTextureUsage::ShaderRead);
                     d.setResourceOptions(MTLResourceOptions::StorageModeShared);
                     vram_buf.newTextureWithDescriptor_offset_bytesPerRow(&d, base + at, pitch)?
@@ -427,7 +443,9 @@ mod tests {
 
     #[test]
     fn rgba8_holds_only_components_it_stores_exactly() {
-        for (format, exact) in [(0, true), (2, true), (3, true), (10, true), (12, true), (5, false), (6, false), (11, false), (13, false), (0xf, false)] {
+        for (format, exact) in
+            [(0, true), (2, true), (3, true), (10, true), (12, true), (5, false), (6, false), (11, false), (13, false), (0xf, false)]
+        {
             assert_eq!(fits_rgba8(format, 0), exact, "format {format:#x}");
         }
         assert!(!fits_rgba8(12, 1), "signed components need negative values");
@@ -436,7 +454,9 @@ mod tests {
     #[test]
     fn textures_metal_cannot_alias_are_copied_or_decoded() {
         let vram = 1 << 20;
-        let at = |mem: TexMem, format: u32| plan(&Texture::new(mem, 8, 8, format, 0, None, 0, 1, 0), vram, true).expect("a small texture has a plan").key.image;
+        let at = |mem: TexMem, format: u32| {
+            plan(&Texture::new(mem, 8, 8, format, 0, None, 0, 1, 0), vram, true).expect("a small texture has a plan").key.image
+        };
         assert_eq!(at(TexMem::Vram(0x1000), 12), Image::Alias);
         assert_eq!(at(TexMem::Vram(0x1004), 12), Image::Copy, "unaligned levels are copied");
         assert_eq!(at(TexMem::Vram(0x1000), 0xf), Image::Copy, "DXT has no linear layout");

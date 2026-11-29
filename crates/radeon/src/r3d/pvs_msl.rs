@@ -3,7 +3,7 @@
 //! locals the caller declares: `inp[32]`, `o[16]`, `tmp[64]`, `alt[64]`,
 //! `int4 a0`, and the constants in `consts` (`nconsts` of them).
 
-use super::pvs::{DualMath, Dst, Engine, Inst, Src};
+use super::pvs::{Dst, DualMath, Engine, Inst, Src};
 use std::fmt::Write;
 
 /// Helpers the translated code calls.

@@ -198,11 +198,7 @@ pub fn decode<E>(code32: bool, mut fetch: impl FnMut(u32) -> Result<u8, E>) -> R
         // MOV to/from control and debug registers ignores `mod` and always uses a register.
         let forced_reg = (0x120..=0x123).contains(&op);
         if md != 3 && !forced_reg {
-            insn.mem = Some(if insn.addr32 {
-                decode_mem32(md, rm, &mut || next(&mut pos))?
-            } else {
-                decode_mem16(md, rm, &mut || next(&mut pos))?
-            });
+            insn.mem = Some(if insn.addr32 { decode_mem32(md, rm, &mut || next(&mut pos))? } else { decode_mem16(md, rm, &mut || next(&mut pos))? });
         }
     }
 
@@ -240,11 +236,7 @@ pub fn decode<E>(code32: bool, mut fetch: impl FnMut(u32) -> Result<u8, E>) -> R
     Ok(insn)
 }
 
-fn decode_mem16<E>(
-    md: u8,
-    rm: u8,
-    next: &mut impl FnMut() -> Result<u8, DecodeError<E>>,
-) -> Result<MemOperand, DecodeError<E>> {
+fn decode_mem16<E>(md: u8, rm: u8, next: &mut impl FnMut() -> Result<u8, DecodeError<E>>) -> Result<MemOperand, DecodeError<E>> {
     use crate::cpu::{EBP, EBX, EDI, ESI};
     const SS: u8 = crate::cpu::SS as u8;
     const DS: u8 = crate::cpu::DS as u8;
@@ -267,11 +259,7 @@ fn decode_mem16<E>(
     Ok(MemOperand { base, index, scale: 0, disp, default_seg: seg })
 }
 
-fn decode_mem32<E>(
-    md: u8,
-    rm: u8,
-    next: &mut impl FnMut() -> Result<u8, DecodeError<E>>,
-) -> Result<MemOperand, DecodeError<E>> {
+fn decode_mem32<E>(md: u8, rm: u8, next: &mut impl FnMut() -> Result<u8, DecodeError<E>>) -> Result<MemOperand, DecodeError<E>> {
     const SS: u8 = crate::cpu::SS as u8;
     const DS: u8 = crate::cpu::DS as u8;
     let mut m = MemOperand { base: rm, index: NO_REG, scale: 0, disp: 0, default_seg: DS };

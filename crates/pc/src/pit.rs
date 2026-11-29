@@ -156,7 +156,7 @@ impl Pit {
             return s;
         }
         let value = c.latched.unwrap_or_else(|| c.count(now));
-        
+
         match c.access {
             Access::Lo => {
                 c.latched = None;
@@ -241,9 +241,7 @@ impl Pit {
                         Access::Hi => 2,
                         Access::Word => 3,
                     };
-                    c.status_latched = Some(
-                        (c.out(now) as u8) << 7 | (c.null_count as u8) << 6 | access << 4 | c.mode << 1 | c.bcd as u8,
-                    );
+                    c.status_latched = Some((c.out(now) as u8) << 7 | (c.null_count as u8) << 6 | access << 4 | c.mode << 1 | c.bcd as u8);
                 }
             }
             return;

@@ -243,11 +243,7 @@ impl Vga {
                 let blinked = blink_enabled && at & 0x80 != 0 && !blink_on;
                 let font = if at & 0x08 != 0 { font_a } else { font_b };
                 let mut glyph = self.planes((font + ch as usize * 32 + l.row_scan as usize) & 0xffff)[2] as u16;
-                glyph = if cw == 9 && line_graphics && (0xc0..=0xdf).contains(&ch) {
-                    glyph << 1 | (glyph & 1)
-                } else {
-                    glyph << 1
-                };
+                glyph = if cw == 9 && line_graphics && (0xc0..=0xdf).contains(&ch) { glyph << 1 | (glyph & 1) } else { glyph << 1 };
                 if at & 0x77 == 0x01 && l.row_scan == underline {
                     glyph = 0x1ff;
                 }

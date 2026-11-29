@@ -458,11 +458,7 @@ impl<B: Bus> Ctx<'_, B> {
         if eip > d.limit() {
             return gp(0);
         }
-        let (esp, ss) = if rpl > cpl {
-            (self.peek(3 * sz, sz)?, Some(self.peek(4 * sz, sz)? as u16))
-        } else {
-            (0, None)
-        };
+        let (esp, ss) = if rpl > cpl { (self.peek(3 * sz, sz)?, Some(self.peek(4 * sz, sz)? as u16)) } else { (0, None) };
         self.load_cs_checked(sel, &mut d, addr, rpl)?;
         self.cpu.eip = eip;
         self.write_eflags(fl, sz, cpl);

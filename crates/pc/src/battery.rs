@@ -85,7 +85,13 @@ impl Battery {
             remaining_mah: Self::FAKE_MAH * percent / 100,
             design_mv: Self::FAKE_MV,
             present_mv: Self::FAKE_MV,
-            rate_ma: Some(if charging { 2000 } else if ac_online { 0 } else { 1500 }),
+            rate_ma: Some(if charging {
+                2000
+            } else if ac_online {
+                0
+            } else {
+                1500
+            }),
             charging,
         }
     }

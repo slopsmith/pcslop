@@ -8,8 +8,8 @@ use a64::{Label, Logic, Reg, Shift, Size, Width, ZR, sysreg};
 use x86::decode::{Insn, MemOperand, NO_REG};
 
 use super::{Emit, Step, T_A, T_ADDR, T_B, T_C, T_D, T_E};
-use crate::runtime::{STATE, guest_reg};
 use crate::layout;
+use crate::runtime::{STATE, guest_reg};
 use crate::state;
 
 const ES: usize = 0;

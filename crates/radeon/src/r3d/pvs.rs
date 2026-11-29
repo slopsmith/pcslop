@@ -301,7 +301,11 @@ fn math(op: u32, a: V4, b: V4, c: V4) -> Option<V4> {
         4 => return Some(lit(a, b, c)),
         5 | 13 | 14 | 15 => x.powf(c[0]),
         6 | 7 | 19 => {
-            if op == 7 && x == 0.0 { f32::MAX } else { 1.0 / x }
+            if op == 7 && x == 0.0 {
+                f32::MAX
+            } else {
+                1.0 / x
+            }
         }
         8 | 9 | 20 => {
             let r = 1.0 / x.abs().sqrt();
@@ -368,7 +372,15 @@ impl Decoded {
             let srcs: Vec<String> = inst
                 .src
                 .iter()
-                .map(|s| format!("{}{}{}={:?}", ["t", "in", "c", "alt"][s.class as usize], s.base, s.rel.map_or(String::new(), |c| format!("+a0.{c}")), m.read(s)))
+                .map(|s| {
+                    format!(
+                        "{}{}{}={:?}",
+                        ["t", "in", "c", "alt"][s.class as usize],
+                        s.base,
+                        s.rel.map_or(String::new(), |c| format!("+a0.{c}")),
+                        m.read(s)
+                    )
+                })
                 .collect();
             m.step(inst);
             let d = &inst.dst;

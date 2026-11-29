@@ -53,14 +53,7 @@ impl Radeon {
             let (x, y) = (xy & 0xfff, (xy >> 16) & 0xfff);
             offset = offset.wrapping_add(y * pitch + x * bytes) % crate::VRAM_SIZE as u32;
         }
-        (width <= MAX_DIM && height <= MAX_DIM && height > 0).then_some(Mode {
-            width,
-            height,
-            bits,
-            pitch,
-            offset,
-            double_scan,
-        })
+        (width <= MAX_DIM && height <= MAX_DIM && height > 0).then_some(Mode { width, height, bits, pitch, offset, double_scan })
     }
 
     /// VRAM offset of a CRTC or cursor offset, which count from
@@ -105,11 +98,7 @@ impl Radeon {
             }
             self.gpu_sync();
         }
-        let pal = if m.bits == 8 {
-            self.vga.palette256()
-        } else {
-            [0; 256]
-        };
+        let pal = if m.bits == 8 { self.vga.palette256() } else { [0; 256] };
         let vram = self.vga.vram();
         let (w, h) = (m.width as usize, m.height as usize);
         out.clear();
@@ -150,14 +139,8 @@ fn convert_row(bits: u32, src: &[u8], out: &mut [u32], pal: &[u32; 256]) {
             let v = u16::from_le_bytes([b[0], b[1]]) as u32;
             *o = expand5(v >> 11) << 16 | expand6(v >> 5) << 8 | expand5(v);
         }),
-        24 => out
-            .iter_mut()
-            .zip(src.as_chunks::<3>().0)
-            .for_each(|(o, b)| *o = (b[2] as u32) << 16 | (b[1] as u32) << 8 | b[0] as u32),
-        _ => out
-            .iter_mut()
-            .zip(src.as_chunks::<4>().0)
-            .for_each(|(o, b)| *o = u32::from_le_bytes([b[0], b[1], b[2], 0])),
+        24 => out.iter_mut().zip(src.as_chunks::<3>().0).for_each(|(o, b)| *o = (b[2] as u32) << 16 | (b[1] as u32) << 8 | b[0] as u32),
+        _ => out.iter_mut().zip(src.as_chunks::<4>().0).for_each(|(o, b)| *o = u32::from_le_bytes([b[0], b[1], b[2], 0])),
     }
 }
 

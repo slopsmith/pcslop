@@ -107,7 +107,13 @@ fn describe_power(p: &Power) -> String {
     let Some(b) = p.battery else {
         return format!("{ac}, no battery");
     };
-    let direction = if b.charging { "charging" } else if p.ac_online { "idle" } else { "discharging" };
+    let direction = if b.charging {
+        "charging"
+    } else if p.ac_online {
+        "idle"
+    } else {
+        "discharging"
+    };
     let rate = b.rate_ma.map_or("unknown rate".into(), |r| format!("{r} mA"));
     format!(
         "{ac}, battery {}% {direction} at {rate}: {}/{} mAh (design {} mAh), {} mV (design {} mV)",
@@ -406,11 +412,7 @@ fn parse_args() -> Result<Args, String> {
         audio_latency: cli.audio_latency,
         nics: nic_specs,
         nics_asked,
-        battery: if cli.no_battery {
-            BatterySource::Fixed(Power::default())
-        } else {
-            cli.battery.unwrap_or(BatterySource::Host)
-        },
+        battery: if cli.no_battery { BatterySource::Fixed(Power::default()) } else { cli.battery.unwrap_or(BatterySource::Host) },
         load,
         capture_mode: cli.capture_mouse,
         boot: cli.boot.as_deref().map(parse_boot).transpose()?.unwrap_or_default(),
@@ -434,7 +436,14 @@ enum Event {
     Mouse(i32, i32, i32, u8),
     /// Host pointer: absolute position (0..=`usb::MAX_COORD` on each axis),
     /// relative motion for PS/2, buttons and wheel detents.
-    Pointer { x: u16, y: u16, dx: i32, dy: i32, buttons: u8, wheel: i32 },
+    Pointer {
+        x: u16,
+        y: u16,
+        dx: i32,
+        dy: i32,
+        buttons: u8,
+        wheel: i32,
+    },
     /// Tablet position in guest screen pixels, buttons and wheel detents.
     Tablet(u32, u32, u8, i32),
     Screenshot(PathBuf),
@@ -734,7 +743,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             });
             match &spec.network {
                 nics::Network::User(cfg) => net::start_user_network(cfg, wake),
-                nics::Network::Mcast(cfg) => net::mcast::Mcast::start(cfg, nics::mac_for(spec, index), wake).map(|m| Box::new(m) as Box<dyn net::Backend>),
+                nics::Network::Mcast(cfg) => {
+                    net::mcast::Mcast::start(cfg, nics::mac_for(spec, index), wake).map(|m| Box::new(m) as Box<dyn net::Backend>)
+                }
             }
         }
     };
@@ -834,9 +845,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             let t = Instant::now();
             let fb = board.framebuffer();
             j.set_pm_timer(board.pm_timer());
-            let r = unsafe { j.set_framebuffer(fb) }
-                .and_then(|_| j.set_shadowed_rom(board.shadowed_rom()))
-                .and_then(|_| j.run(&mut cpu, &mut board));
+            let r = unsafe { j.set_framebuffer(fb) }.and_then(|_| j.set_shadowed_rom(board.shadowed_rom())).and_then(|_| j.run(&mut cpu, &mut board));
             time.jit += t.elapsed();
             match r {
                 Ok(jit::RunExit::Kicked) => {}
@@ -1111,22 +1120,26 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             (Some(j), _) => j.profile_report(),
                         },
                         "save" if !rest.is_empty() => savestate::save(Path::new(rest), &cpu, &mut board, &media).unwrap_or_else(|e| e),
-                        "load" if !rest.is_empty() => match savestate::read(Path::new(rest)).and_then(|s| savestate::restore(&s, &mut cpu, &mut board, None)) {
-                            Ok((m, mut msg)) => {
-                                media = m;
-                                if let Some(j) = jit.as_mut() {
-                                    j.forget_guest();
+                        "load" if !rest.is_empty() => {
+                            match savestate::read(Path::new(rest)).and_then(|s| savestate::restore(&s, &mut cpu, &mut board, None)) {
+                                Ok((m, mut msg)) => {
+                                    media = m;
+                                    if let Some(j) = jit.as_mut() {
+                                        j.forget_guest();
+                                    }
+                                    keyq = KeyQueue::default();
+                                    if !args.nics.is_empty() {
+                                        board.replace_nic_backends(|k| {
+                                            start_net(&args.nics[k], k).map_err(|e| eprintln!("cannot restart network card {k}: {e}")).ok()
+                                        });
+                                        msg += ", network cards on fresh networks";
+                                    }
+                                    eprintln!("{msg}");
+                                    msg
                                 }
-                                keyq = KeyQueue::default();
-                                if !args.nics.is_empty() {
-                                    board.replace_nic_backends(|k| start_net(&args.nics[k], k).map_err(|e| eprintln!("cannot restart network card {k}: {e}")).ok());
-                                    msg += ", network cards on fresh networks";
-                                }
-                                eprintln!("{msg}");
-                                msg
+                                Err(e) => e,
                             }
-                            Err(e) => e,
-                        },
+                        }
                         "save" | "load" => format!("usage: {cmd} DIR"),
                         "capture" => {
                             let c = &shared.mouse_captured;
@@ -1217,7 +1230,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                         "poke" => {
                             let mut it = rest.split_whitespace();
                             let addr = hex_arg(it.next());
-                            let bytes = it.next().and_then(|h| (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Option<Vec<_>>>());
+                            let bytes = it.next().and_then(|h| {
+                                (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Option<Vec<_>>>()
+                            });
                             let mut other = address_space(&cpu, it.next());
                             let space = other.as_mut().unwrap_or(&mut cpu);
                             match (addr, bytes) {
@@ -1227,7 +1242,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                         .iter()
                                         .enumerate()
                                         .filter(|&(i, &v)| {
-                                            let Ok(p) = x86::interp::translate(space, &mut board, a.wrapping_add(i as u32), false) else { return false };
+                                            let Ok(p) = x86::interp::translate(space, &mut board, a.wrapping_add(i as u32), false) else {
+                                                return false;
+                                            };
                                             x86::bus::Bus::write8(&mut board, p, v);
                                             true
                                         })
@@ -1315,10 +1332,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         }
         eprintln!("string at {addr:#x}: {text}");
     }
-    eprintln!(
-        "ran {total} instructions ({jit_insns} translated) in {secs:.1}s ({:.1} MIPS)",
-        total as f64 / secs / 1e6
-    );
+    eprintln!("ran {total} instructions ({jit_insns} translated) in {secs:.1}s ({:.1} MIPS)", total as f64 / secs / 1e6);
     if let Some(j) = &jit {
         eprintln!("{:?}", j.stats);
         if j.profiling() {
@@ -1355,9 +1369,28 @@ fn format_regs(cpu: &Cpu) -> String {
         "eax={:08x} ecx={:08x} edx={:08x} ebx={:08x} esp={:08x} ebp={:08x} esi={:08x} edi={:08x}\n\
          eip={:08x} eflags={:08x} cs={:04x} ss={:04x} ds={:04x} es={:04x} fs={:04x} cr0={:08x} cr3={:08x}\n\
          fcw={:04x} fsw={:04x} ftags={:02x} mxcsr={:08x} cr4={:08x}",
-        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
-        cpu.eip, cpu.eflags, s[1].selector, s[2].selector, s[3].selector, s[0].selector, s[4].selector, cpu.cr0, cpu.cr3,
-        cpu.fpu.cw, cpu.fpu.sw, cpu.fpu.tags, cpu.mxcsr, cpu.cr4
+        r[0],
+        r[1],
+        r[2],
+        r[3],
+        r[4],
+        r[5],
+        r[6],
+        r[7],
+        cpu.eip,
+        cpu.eflags,
+        s[1].selector,
+        s[2].selector,
+        s[3].selector,
+        s[0].selector,
+        s[4].selector,
+        cpu.cr0,
+        cpu.cr3,
+        cpu.fpu.cw,
+        cpu.fpu.sw,
+        cpu.fpu.tags,
+        cpu.mxcsr,
+        cpu.cr4
     ) + &format!(
         "\nsegments (base/limit/attr): {} gdt {:08x}/{:x}",
         ["es", "cs", "ss", "ds", "fs", "gs"]
@@ -1434,7 +1467,28 @@ fn address_space(cpu: &Cpu, arg: Option<&str>) -> Option<Cpu> {
 fn run_command(line: &str, tx: &Sender<Event>) -> Option<String> {
     let cmd = line.split_whitespace().next().unwrap_or("");
     let battery_query = cmd == "battery" && line.split_whitespace().nth(1).is_none();
-    if battery_query || matches!(cmd, "screen" | "regs" | "status" | "capture" | "pause" | "resume" | "mem" | "poke" | "dump" | "profile" | "cdrom" | "fda" | "fdb" | "eject" | "save" | "load" | "stall") {
+    if battery_query
+        || matches!(
+            cmd,
+            "screen"
+                | "regs"
+                | "status"
+                | "capture"
+                | "pause"
+                | "resume"
+                | "mem"
+                | "poke"
+                | "dump"
+                | "profile"
+                | "cdrom"
+                | "fda"
+                | "fdb"
+                | "eject"
+                | "save"
+                | "load"
+                | "stall"
+        )
+    {
         let (rtx, rrx) = channel();
         tx.send(Event::Query(line.to_string(), rtx)).ok()?;
         let wait = Duration::from_secs(if matches!(cmd, "save" | "load") { 120 } else { 10 });
@@ -1565,7 +1619,19 @@ fn main() -> ExitCode {
         BatterySource::Host => host_power::read(),
         BatterySource::Fixed(p) => p,
     };
-    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, ide: args.ide, gpu, power, hpet: args.hpet, smc_osk: args.smc_osk, usb_keyboard: args.usb_keyboard };
+    let cfg = Config {
+        ram_bytes: args.ram_mb << 20,
+        bios,
+        vgabios,
+        apic: true,
+        chipset,
+        ide: args.ide,
+        gpu,
+        power,
+        hpet: args.hpet,
+        smc_osk: args.smc_osk,
+        usb_keyboard: args.usb_keyboard,
+    };
     let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
     let headless = args.headless || !cfg!(feature = "window");

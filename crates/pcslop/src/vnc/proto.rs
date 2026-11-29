@@ -29,8 +29,7 @@ pub struct PixelFormat {
 
 impl PixelFormat {
     /// The frontend's own `0x00RRGGBB` pixels, sent little-endian.
-    pub const NATIVE: PixelFormat =
-        PixelFormat { bpp: 32, depth: 24, big_endian: false, true_color: true, max: [255; 3], shift: [16, 8, 0] };
+    pub const NATIVE: PixelFormat = PixelFormat { bpp: 32, depth: 24, big_endian: false, true_color: true, max: [255; 3], shift: [16, 8, 0] };
 
     fn to_bytes(self) -> [u8; 16] {
         let [r, g, b] = self.max.map(u16::to_be_bytes);
@@ -56,14 +55,7 @@ impl PixelFormat {
 
     fn from_bytes(b: &[u8; 16]) -> PixelFormat {
         let be = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
-        PixelFormat {
-            bpp: b[0],
-            depth: b[1],
-            big_endian: b[2] != 0,
-            true_color: b[3] != 0,
-            max: [be(4), be(6), be(8)],
-            shift: [b[10], b[11], b[12]],
-        }
+        PixelFormat { bpp: b[0], depth: b[1], big_endian: b[2] != 0, true_color: b[3] != 0, max: [be(4), be(6), be(8)], shift: [b[10], b[11], b[12]] }
     }
 
     /// Whether the server can produce pixels in this format.
@@ -143,13 +135,7 @@ fn client_version(reply: &[u8; 12]) -> io::Result<u32> {
 /// Runs the handshake up to and including ServerInit. With a password, the
 /// client must answer `challenge` with `vnc_auth_response`. Returns an error
 /// if the client fails authentication or breaks the protocol.
-pub fn handshake<S: Read + Write>(
-    s: &mut S,
-    password: Option<&[u8]>,
-    challenge: [u8; 16],
-    size: (u16, u16),
-    name: &str,
-) -> io::Result<()> {
+pub fn handshake<S: Read + Write>(s: &mut S, password: Option<&[u8]>, challenge: [u8; 16], size: (u16, u16), name: &str) -> io::Result<()> {
     s.write_all(b"RFB 003.008\n")?;
     let mut reply = [0; 12];
     s.read_exact(&mut reply)?;
@@ -545,10 +531,7 @@ mod tests {
             }
         }
         b[w + 127] = 1;
-        assert_eq!(
-            changed_rects(&a, &b, w, h),
-            [Rect { x: 0, y: 0, w: 128, h: 32 }, Rect { x: 0, y: 32, w: 96, h: 64 }]
-        );
+        assert_eq!(changed_rects(&a, &b, w, h), [Rect { x: 0, y: 0, w: 128, h: 32 }, Rect { x: 0, y: 32, w: 96, h: 64 }]);
     }
 
     #[test]
@@ -566,10 +549,7 @@ mod tests {
         let mut b = a.clone();
         b[0] = 1;
         b[40 * w + 100] = 1;
-        assert_eq!(
-            changed_rects(&a, &b, w, h),
-            [Rect { x: 0, y: 0, w: 32, h: 32 }, Rect { x: 96, y: 32, w: 32, h: 32 }]
-        );
+        assert_eq!(changed_rects(&a, &b, w, h), [Rect { x: 0, y: 0, w: 32, h: 32 }, Rect { x: 96, y: 32, w: 32, h: 32 }]);
     }
 
     #[test]

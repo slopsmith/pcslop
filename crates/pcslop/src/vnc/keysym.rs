@@ -50,20 +50,20 @@ pub fn scancode(keysym: u32) -> Option<u16> {
         0xffb6 => 0x4d,
         0xffb7 => 0x47,
         0xffb8 => 0x48,
-        0xffb9 => 0x49,          // KP_9
+        0xffb9 => 0x49,                                     // KP_9
         0xffbe..=0xffc7 => 0x3b + (keysym - 0xffbe) as u16, // F1..F10
-        0xffc8 => 0x57,          // F11
-        0xffc9 => 0x58,          // F12
-        0xffe1 => 0x2a,          // Shift_L
-        0xffe2 => 0x36,          // Shift_R
-        0xffe3 => 0x1d,          // Control_L
-        0xffe4 => 0xe01d,        // Control_R
-        0xffe5 => 0x3a,          // Caps_Lock
-        0xffe7 | 0xffeb => 0xe05b, // Meta_L, Super_L
-        0xffe8 | 0xffec => 0xe05c, // Meta_R, Super_R
-        0xffe9 => 0x38,          // Alt_L
-        0xffea | 0xfe03 => 0xe038, // Alt_R, ISO_Level3_Shift (AltGr)
-        0xffff => 0xe053,        // Delete
+        0xffc8 => 0x57,                                     // F11
+        0xffc9 => 0x58,                                     // F12
+        0xffe1 => 0x2a,                                     // Shift_L
+        0xffe2 => 0x36,                                     // Shift_R
+        0xffe3 => 0x1d,                                     // Control_L
+        0xffe4 => 0xe01d,                                   // Control_R
+        0xffe5 => 0x3a,                                     // Caps_Lock
+        0xffe7 | 0xffeb => 0xe05b,                          // Meta_L, Super_L
+        0xffe8 | 0xffec => 0xe05c,                          // Meta_R, Super_R
+        0xffe9 => 0x38,                                     // Alt_L
+        0xffea | 0xfe03 => 0xe038,                          // Alt_R, ISO_Level3_Shift (AltGr)
+        0xffff => 0xe053,                                   // Delete
         _ => return None,
     })
 }

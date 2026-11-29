@@ -114,11 +114,7 @@ impl<B: Bus> Ctx<'_, B> {
 
     pub(super) fn unimplemented<T>(&self) -> Res<T> {
         let i = &self.insn;
-        let what = if i.has_modrm {
-            format!("opcode {:#05x} /{} (modrm {:#04x})", i.op, i.reg(), i.modrm)
-        } else {
-            format!("opcode {:#05x}", i.op)
-        };
+        let what = if i.has_modrm { format!("opcode {:#05x} /{} (modrm {:#04x})", i.op, i.reg(), i.modrm) } else { format!("opcode {:#05x}", i.op) };
         Err(Trap::Unimplemented(what))
     }
 
@@ -736,11 +732,8 @@ impl<B: Bus> Ctx<'_, B> {
             _ => {
                 let divisor = self.read(loc, sz)?;
                 let signed = self.insn.reg() == 7;
-                let dividend: u64 = if sz == 1 {
-                    self.cpu.reg16(EAX) as u64
-                } else {
-                    (self.get_reg(EDX, sz) as u64) << (sz * 8) | self.get_reg(EAX, sz) as u64
-                };
+                let dividend: u64 =
+                    if sz == 1 { self.cpu.reg16(EAX) as u64 } else { (self.get_reg(EDX, sz) as u64) << (sz * 8) | self.get_reg(EAX, sz) as u64 };
                 let de = || Err(Exception::new(vector::DE).into());
                 if divisor == 0 {
                     return de();

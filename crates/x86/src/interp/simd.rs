@@ -343,11 +343,7 @@ fn palignr(dst: u128, src: u128, w: u32, count: u32) -> u128 {
 
 macro_rules! fp_lanes {
     ($double:expr, $scalar:expr, $a:expr, $b:expr, |$x:ident, $y:ident| $body:expr) => {
-        if $double {
-            fp_map::<f64>($a, $b, $scalar, |$x, $y| $body)
-        } else {
-            fp_map::<f32>($a, $b, $scalar, |$x, $y| $body)
-        }
+        if $double { fp_map::<f64>($a, $b, $scalar, |$x, $y| $body) } else { fp_map::<f32>($a, $b, $scalar, |$x, $y| $body) }
     };
 }
 
@@ -549,7 +545,13 @@ impl<B: Bus> Ctx<'_, B> {
                     return ud();
                 }
                 let src = self.xmm_rm(8, false)?;
-                let v = if mem { src as u64 } else if op == 0x12 { (src >> 64) as u64 } else { src as u64 };
+                let v = if mem {
+                    src as u64
+                } else if op == 0x12 {
+                    (src >> 64) as u64
+                } else {
+                    src as u64
+                };
                 let mut d = self.cpu.xmm[reg];
                 set_lane(&mut d, (op == 0x16) as u32, 64, v);
                 self.cpu.xmm[reg] = d;
@@ -1121,12 +1123,8 @@ impl<B: Bus> Ctx<'_, B> {
     fn fxsave(&mut self, seg: usize, off: u32) -> Res<()> {
         self.fx_checks(seg, off)?;
         let f = &self.cpu.fpu;
-        let header = f.cw as u128
-            | (f.sw as u128) << 16
-            | (f.tags as u128) << 32
-            | (f.fop as u128) << 48
-            | (f.fip as u128) << 64
-            | (f.fcs as u128) << 96;
+        let header =
+            f.cw as u128 | (f.sw as u128) << 16 | (f.tags as u128) << 32 | (f.fop as u128) << 48 | (f.fip as u128) << 64 | (f.fcs as u128) << 96;
         let header2 = f.fdp as u128 | (f.fds as u128) << 32 | (self.cpu.mxcsr as u128) << 64 | (mxcsr::WRITABLE as u128) << 96;
         let osfxsr = self.cpu.cr4 & cr4::OSFXSR != 0;
         self.probe_span(seg, off, 512)?;

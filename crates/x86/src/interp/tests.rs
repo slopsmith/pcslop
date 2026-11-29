@@ -494,10 +494,7 @@ fn cmpps_predicates() {
     }
     let t = true;
     let f = false;
-    assert_eq!(
-        got,
-        [[t, f, f, f], [f, f, f, t], [t, f, f, t], [f, f, t, f], [f, t, t, t], [t, t, t, f], [f, t, t, f], [t, t, f, t]]
-    );
+    assert_eq!(got, [[t, f, f, f], [f, f, f, t], [t, f, f, t], [f, f, t, f], [f, t, t, t], [t, t, t, f], [f, t, t, f], [t, t, f, t]]);
 }
 
 #[test]
@@ -743,7 +740,11 @@ fn machine_check_msrs_report_no_banks_and_no_error() {
 
 #[test]
 fn cpuid_reports_pat() {
-    assert_ne!(crate::cpuid::cpuid(crate::cpuid::Model::Pentium4, 1, 0)[3] & crate::cpuid::edx::PAT, 0, "Vista maps RAM write-combined only through PAT");
+    assert_ne!(
+        crate::cpuid::cpuid(crate::cpuid::Model::Pentium4, 1, 0)[3] & crate::cpuid::edx::PAT,
+        0,
+        "Vista maps RAM write-combined only through PAT"
+    );
 }
 
 #[test]

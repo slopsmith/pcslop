@@ -23,9 +23,7 @@ pub fn edid() -> [u8; 128] {
     e[38..54].fill(0x01);
     e[38..44].copy_from_slice(&[0x81, 0x80, 0x81, 0x00, 0x95, 0x00]);
     e[54..72].copy_from_slice(&detailed_timing(&CVT_RB_1440X900, (410, 256)));
-    e[72..90].copy_from_slice(&[
-        0, 0, 0, 0xfd, 0, 50, 85, 30, 80, 14, 0, 0x0a, b' ', b' ', b' ', b' ', b' ', b' ',
-    ]);
+    e[72..90].copy_from_slice(&[0, 0, 0, 0xfd, 0, 50, 85, 30, 80, 14, 0, 0x0a, b' ', b' ', b' ', b' ', b' ', b' ']);
     e[90..95].copy_from_slice(&[0, 0, 0, 0xfc, 0]);
     e[95..108].copy_from_slice(b"pcslop\n      ");
     e[108..113].copy_from_slice(&[0, 0, 0, 0x10, 0]);
@@ -43,13 +41,8 @@ pub struct Timing {
 }
 
 /// 1440x900 at 59.9 Hz from VESA's CVT 1.1 reduced-blanking formula.
-pub const CVT_RB_1440X900: Timing = Timing {
-    clock_khz: 88_750,
-    h: [1440, 48, 32, 80],
-    v: [900, 3, 6, 17],
-    hsync_positive: true,
-    vsync_positive: false,
-};
+pub const CVT_RB_1440X900: Timing =
+    Timing { clock_khz: 88_750, h: [1440, 48, 32, 80], v: [900, 3, 6, 17], hsync_positive: true, vsync_positive: false };
 
 /// An EDID detailed timing descriptor, for a picture `size_mm` wide and high.
 pub fn detailed_timing(t: &Timing, size_mm: (u32, u32)) -> [u8; 18] {
@@ -113,17 +106,7 @@ pub struct Ddc {
 
 impl Default for Ddc {
     fn default() -> Self {
-        Ddc {
-            edid: edid(),
-            state: State::Idle,
-            scl: true,
-            sda: true,
-            hold: false,
-            clocks: 0,
-            shift: 0,
-            offset: 0,
-            reading_next: false,
-        }
+        Ddc { edid: edid(), state: State::Idle, scl: true, sda: true, hold: false, clocks: 0, shift: 0, offset: 0, reading_next: false }
     }
 }
 
@@ -157,9 +140,7 @@ impl Ddc {
         if scl && !old_scl {
             self.clocks += 1;
             match self.state {
-                State::Address | State::Write if self.clocks <= 8 => {
-                    self.shift = self.shift << 1 | self.sda as u8
-                }
+                State::Address | State::Write if self.clocks <= 8 => self.shift = self.shift << 1 | self.sda as u8,
                 State::Read if self.clocks == 9 && self.sda_line() => self.state = State::Ignore,
                 _ => {}
             }
@@ -188,11 +169,7 @@ impl Ddc {
                 self.clocks = 0;
                 self.shift = 0;
                 if self.state == State::Address {
-                    self.state = if self.reading_next {
-                        State::Read
-                    } else {
-                        State::Write
-                    };
+                    self.state = if self.reading_next { State::Read } else { State::Write };
                     if self.state == State::Read {
                         self.present_bit();
                     }

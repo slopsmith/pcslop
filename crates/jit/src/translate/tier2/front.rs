@@ -324,7 +324,15 @@ impl Builder<'_> {
         if (0xd8..=0xdf).contains(&op) {
             return self.x87(insn, eip).map(|_| Flow::Next);
         }
-        let size = |byte: bool| if byte { 1 } else if insn.op32 { 4 } else { 2 };
+        let size = |byte: bool| {
+            if byte {
+                1
+            } else if insn.op32 {
+                4
+            } else {
+                2
+            }
+        };
         match op {
             0x00..=0x3f if op & 7 < 6 => {
                 let alu = Alu::group1((op >> 3) as usize & 7);
@@ -338,28 +346,63 @@ impl Builder<'_> {
                         let to_rm = op & 2 == 0;
                         let (a, b) = if to_rm { (rmv, regv) } else { (regv, rmv) };
                         let reg = insn.reg();
-                        self.alu(alu, a, b, s, |e, r| {
-                            if !cmp {
-                                if to_rm { e.write_rm(loc, s, r, eip) } else { e.set_reg(reg, s, r, eip) }
-                            }
-                        }, eip)?;
+                        self.alu(
+                            alu,
+                            a,
+                            b,
+                            s,
+                            |e, r| {
+                                if !cmp {
+                                    if to_rm { e.write_rm(loc, s, r, eip) } else { e.set_reg(reg, s, r, eip) }
+                                }
+                            },
+                            eip,
+                        )?;
                     }
                     _ => {
                         let a = self.reg(0, s, eip);
                         let b = self.k(if s == 1 { insn.imm & 0xff } else { insn.imm }, eip);
-                        self.alu(alu, a, b, s, |e, r| if !cmp { e.set_reg(0, s, r, eip) }, eip)?;
+                        self.alu(
+                            alu,
+                            a,
+                            b,
+                            s,
+                            |e, r| {
+                                if !cmp {
+                                    e.set_reg(0, s, r, eip)
+                                }
+                            },
+                            eip,
+                        )?;
                     }
                 }
             }
             0x80 | 0x81 | 0x83 => {
                 let s = size(op == 0x80);
                 let imm = if op == 0x83 { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
-                let imm = if s == 2 { imm & 0xffff } else if s == 1 { imm & 0xff } else { imm };
+                let imm = if s == 2 {
+                    imm & 0xffff
+                } else if s == 1 {
+                    imm & 0xff
+                } else {
+                    imm
+                };
                 let loc = self.rm(insn, eip)?;
                 let a = self.read_rm(loc, s, eip);
                 let b = self.k(imm, eip);
                 let cmp = insn.reg() == 7;
-                self.alu(Alu::group1(insn.reg()), a, b, s, |e, r| if !cmp { e.write_rm(loc, s, r, eip) }, eip)?;
+                self.alu(
+                    Alu::group1(insn.reg()),
+                    a,
+                    b,
+                    s,
+                    |e, r| {
+                        if !cmp {
+                            e.write_rm(loc, s, r, eip)
+                        }
+                    },
+                    eip,
+                )?;
             }
             0x84 | 0x85 => {
                 let s = size(op == 0x84);

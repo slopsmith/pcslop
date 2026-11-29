@@ -14,8 +14,8 @@ use super::{Ctx, Exception, Res, ud, vector};
 use crate::bus::Bus;
 use crate::cpu::{CS, EAX, cr0, flags};
 use crate::fparith::{self, Op};
-use crate::trig;
 use crate::fpu::{F80, exc, rc, sw};
+use crate::trig;
 
 const EQ: u8 = 0;
 const LT: u8 = 1;
@@ -809,11 +809,7 @@ impl<B: Bus> Ctx<'_, B> {
                         _ if trig::atan2_fast(y, x) => trig::atan2(y, x),
                         _ => y.atan2(x),
                     };
-                    if r.is_nan() {
-                        (F80::INDEFINITE, e | exc::IE)
-                    } else {
-                        (F80::from_f64(r), e | exc::PE)
-                    }
+                    if r.is_nan() { (F80::INDEFINITE, e | exc::IE) } else { (F80::from_f64(r), e | exc::PE) }
                 };
                 if self.fpu_exc(e) {
                     self.cpu.fpu.set_st(1, r);
@@ -991,7 +987,11 @@ fn nan_result(a: F80, b: F80) -> (F80, u16) {
     let e = if a.is_snan() || b.is_snan() { exc::IE } else { 0 };
     let r = match (a.is_nan(), b.is_nan()) {
         (true, true) => {
-            if (b.mant | 1 << 62) > (a.mant | 1 << 62) { b } else { a }
+            if (b.mant | 1 << 62) > (a.mant | 1 << 62) {
+                b
+            } else {
+                a
+            }
         }
         (true, false) => a,
         _ => b,

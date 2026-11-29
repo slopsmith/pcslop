@@ -121,7 +121,15 @@ fn product_cmp(x: f64, y: f64, z: f64) -> Ordering {
     let (sy, my, ey) = decompose(y);
     let (sz, mz, ez) = decompose(z);
     let (p, ep, sp) = (mx as u128 * my as u128, ex + ey, sx != sy);
-    let signum = |nonzero: bool, neg: bool| if !nonzero { 0 } else if neg { -1 } else { 1 };
+    let signum = |nonzero: bool, neg: bool| {
+        if !nonzero {
+            0
+        } else if neg {
+            -1
+        } else {
+            1
+        }
+    };
     let (left, right) = (signum(p != 0, sp), signum(mz != 0, sz));
     if left != right || left == 0 {
         return left.cmp(&right);

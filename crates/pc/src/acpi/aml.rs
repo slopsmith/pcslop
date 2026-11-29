@@ -30,8 +30,7 @@ pub fn name_string(path: &str) -> Aml {
 
 fn name_seg(seg: &str) -> [u8; 4] {
     assert!(
-        (1..=4).contains(&seg.len())
-            && seg.bytes().enumerate().all(|(i, c)| c == b'_' || c.is_ascii_uppercase() || (i > 0 && c.is_ascii_digit())),
+        (1..=4).contains(&seg.len()) && seg.bytes().enumerate().all(|(i, c)| c == b'_' || c.is_ascii_uppercase() || (i > 0 && c.is_ascii_digit())),
         "bad ACPI name segment {seg:?}"
     );
     let mut s = *b"____";
@@ -406,10 +405,7 @@ mod tests {
     #[test]
     fn resource_template_ends_with_an_end_tag() {
         let t = res::template([res::io(0x60, 1), res::irq_no_flags(1)]);
-        assert_eq!(
-            t,
-            [0x11, 0x10, 0x0a, 0x0d, 0x47, 0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x01, 0x22, 0x02, 0x00, 0x79, 0x00]
-        );
+        assert_eq!(t, [0x11, 0x10, 0x0a, 0x0d, 0x47, 0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x01, 0x22, 0x02, 0x00, 0x79, 0x00]);
     }
 
     #[test]

@@ -191,8 +191,20 @@ fn alu(word: &[u32; 4], read: impl Fn(u32) -> V4) -> AluResult {
         1 => dp,
         2 => aa.min(ab),
         3 => aa.max(ab),
-        5 => if ac > 0.5 { aa } else { ab },
-        6 => if ac >= 0.0 { aa } else { ab },
+        5 => {
+            if ac > 0.5 {
+                aa
+            } else {
+                ab
+            }
+        }
+        6 => {
+            if ac >= 0.0 {
+                aa
+            } else {
+                ab
+            }
+        }
         7 => aa - aa.floor(),
         8 => aa.exp2(),
         9 => aa.log2(),
@@ -249,13 +261,13 @@ impl Program {
                 let Some(word) = self.alu.get(i) else { break };
                 for l in 0..4 {
                     let temps = &q.temps[l];
-                    let r = alu(word, |addr| {
-                        if addr < 32 {
-                            temps[addr as usize]
-                        } else {
-                            self.consts.get(addr as usize - 32).copied().unwrap_or([0.0; 4])
-                        }
-                    });
+                    let r =
+                        alu(
+                            word,
+                            |addr| {
+                                if addr < 32 { temps[addr as usize] } else { self.consts.get(addr as usize - 32).copied().unwrap_or([0.0; 4]) }
+                            },
+                        );
                     let [rgb_addr, _, a_addr, _] = *word;
                     let dst = ((rgb_addr >> 18) & 31) as usize;
                     let wmask = (rgb_addr >> 23) & 7;

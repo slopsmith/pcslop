@@ -88,13 +88,7 @@ mod tests {
     #[test]
     fn hostfwd_takes_explicit_addresses_and_udp() {
         let net = UserNet::parse("user,hostfwd=udp:0.0.0.0:5353-10.0.2.16:53").unwrap();
-        let want = HostFwd {
-            udp: true,
-            host_addr: Ipv4Addr::UNSPECIFIED,
-            host_port: 5353,
-            guest_addr: Ipv4Addr::new(10, 0, 2, 16),
-            guest_port: 53,
-        };
+        let want = HostFwd { udp: true, host_addr: Ipv4Addr::UNSPECIFIED, host_port: 5353, guest_addr: Ipv4Addr::new(10, 0, 2, 16), guest_port: 53 };
         assert_eq!(net.hostfwd, [want]);
     }
 

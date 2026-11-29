@@ -278,24 +278,16 @@ impl Radeon {
                 };
                 self.engine.palette = body.iter().skip(1).take(n).copied().collect();
             }
-            op::PAINT
-            | op::BITBLT
-            | op::HOSTDATA_BLT
-            | op::POLYLINE
-            | op::POLYSCANLINES
-            | op::PAINT_MULTI
-            | op::BITBLT_MULTI
-            | op::TRANS_BITBLT => self.packet_2d(mem, opcode, body),
+            op::PAINT | op::BITBLT | op::HOSTDATA_BLT | op::POLYLINE | op::POLYSCANLINES | op::PAINT_MULTI | op::BITBLT_MULTI | op::TRANS_BITBLT => {
+                self.packet_2d(mem, opcode, body)
+            }
             op::BITBLT_RECTS => self.bitblt_rects(mem, body),
             _ if self.packet_3d(mem, opcode, body) => {}
             _ => {
                 let (word, bit) = (opcode as usize / 64, 1u64 << (opcode % 64));
                 if self.cp.skipped[word] & bit == 0 {
                     self.cp.skipped[word] |= bit;
-                    self.note(&format!(
-                        "cp: skipped type-3 opcode {opcode:#04x} ({} dwords)",
-                        body.len()
-                    ));
+                    self.note(&format!("cp: skipped type-3 opcode {opcode:#04x} ({} dwords)", body.len()));
                 }
             }
         }

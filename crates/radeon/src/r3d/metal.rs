@@ -10,11 +10,11 @@
 //! see `Radeon::gpu_sync`.
 
 use super::metal_tex::{self, MetalTexture, TexCache};
-use super::vsgen::{ArraySrc, VertexJob, VsDesc};
-use super::{msl, us};
 use super::raster::{Captured, Raster};
-use super::zmask::Fill;
 use super::tex::TexMem;
+use super::vsgen::{ArraySrc, VertexJob, VsDesc};
+use super::zmask::Fill;
+use super::{msl, us};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString};
@@ -261,9 +261,8 @@ impl MetalR3d {
         }
         let queue = device.newCommandQueue()?;
         let ptr = NonNull::new(vram.as_mut_ptr().cast::<c_void>())?;
-        let vram_buf = unsafe {
-            device.newBufferWithBytesNoCopy_length_options_deallocator(ptr, vram.len(), MTLResourceOptions::StorageModeShared, None)
-        }?;
+        let vram_buf =
+            unsafe { device.newBufferWithBytesNoCopy_length_options_deallocator(ptr, vram.len(), MTLResourceOptions::StorageModeShared, None) }?;
         let counter = device.newBufferWithLength_options(4 * ZPASS_SLOTS, MTLResourceOptions::StorageModeShared)?;
         let finished = device.newSharedEvent()?;
         let textures = match device.newLibraryWithSource_options_error(&NSString::from_str(msl::TEXTURES), None) {
@@ -525,7 +524,12 @@ impl MetalR3d {
             if !images.is_empty() {
                 let refs: Vec<NonNull<ProtocolObject<dyn MTLResource>>> =
                     images.iter().map(|t| NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**t))).collect();
-                enc.useResources_count_usage_stages(NonNull::new(refs.as_ptr().cast_mut()).unwrap(), refs.len(), MTLResourceUsage::Read, MTLRenderStages::Fragment);
+                enc.useResources_count_usage_stages(
+                    NonNull::new(refs.as_ptr().cast_mut()).unwrap(),
+                    refs.len(),
+                    MTLResourceUsage::Read,
+                    MTLRenderStages::Fragment,
+                );
             }
         }
         batch.arena.keep.extend(images);
@@ -544,10 +548,17 @@ impl MetalR3d {
     /// Queues a draw whose vertices the GPU fetches and shades. False if
     /// the CPU must run its vertices instead.
     fn draw_vertices_inner(&mut self, r: &Raster, slots: &[usize], vs: &VsDesc, job: &VertexJob) -> bool {
-        let words = job.indices.len() + job.immediate.len() + job.consts.len() + job.arrays.iter().map(|(a, _)| match a {
-            ArraySrc::Copy { data, .. } => data.len(),
-            ArraySrc::Vram(_) => 0,
-        }).sum::<usize>();
+        let words = job.indices.len()
+            + job.immediate.len()
+            + job.consts.len()
+            + job
+                .arrays
+                .iter()
+                .map(|(a, _)| match a {
+                    ArraySrc::Copy { data, .. } => data.len(),
+                    ArraySrc::Vram(_) => 0,
+                })
+                .sum::<usize>();
         let bytes = 4 * words + size_of::<super::vsgen::VsUniforms>() + (job.arrays.len() + 4) * ALIGN;
         if slots.len() > MAX_SLOTS || bytes > ARENA_SIZE / 2 {
             return false;
@@ -592,7 +603,13 @@ impl MetalR3d {
                 enc.setVertexBuffer_offset_atIndex(Some(&arena.buf), 0, 1);
                 enc.setVertexBuffer_offset_atIndex(Some(&arena.buf), ub, 2);
                 enc.setVertexBuffer_offset_atIndex(Some(&arena.buf), cb, 3);
-                enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(MTLPrimitiveType::Triangle, job.indices.len(), MTLIndexType::UInt32, &arena.buf, ib);
+                enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
+                    MTLPrimitiveType::Triangle,
+                    job.indices.len(),
+                    MTLIndexType::UInt32,
+                    &arena.buf,
+                    ib,
+                );
             }
             Some(())
         });
@@ -958,9 +975,7 @@ impl MetalR3d {
     pub fn zpass_forget(&mut self) {
         self.queries.clear();
     }
-
 }
-
 
 /// Metal returns autoreleased objects (command buffers, encoders, pass
 /// descriptors). The command processor thread has no run loop to drain them,

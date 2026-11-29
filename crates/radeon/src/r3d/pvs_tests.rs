@@ -91,7 +91,11 @@ fn gpu_run(code: &str, inputs: &[f32], consts: &[f32], vertices: usize) -> Optio
         let f = lib.newFunctionWithName(&NSString::from_str("k"))?;
         let pipeline = device.newComputePipelineStateWithFunction_error(&f).ok()?;
         let buffer = |data: &[f32]| unsafe {
-            device.newBufferWithBytes_length_options(NonNull::new(data.as_ptr().cast_mut().cast())?, data.len().max(1) * 4, MTLResourceOptions::StorageModeShared)
+            device.newBufferWithBytes_length_options(
+                NonNull::new(data.as_ptr().cast_mut().cast())?,
+                data.len().max(1) * 4,
+                MTLResourceOptions::StorageModeShared,
+            )
         };
         let ins = buffer(inputs)?;
         let cs = buffer(consts)?;

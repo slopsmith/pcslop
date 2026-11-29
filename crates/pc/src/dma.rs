@@ -156,11 +156,7 @@ impl Dma {
         let mut done = 0;
         let mut tc = false;
         while done + unit <= buf.len() {
-            let addr = if wide {
-                (c.page as u32 & 0xfe) << 16 | (c.addr as u32) << 1
-            } else {
-                (c.page as u32) << 16 | c.addr as u32
-            };
+            let addr = if wide { (c.page as u32 & 0xfe) << 16 | (c.addr as u32) << 1 } else { (c.page as u32) << 16 | c.addr as u32 };
             let chunk = &mut buf[done..done + unit];
             match ty {
                 TYPE_WRITE => mem.write_phys(addr, chunk),

@@ -79,11 +79,7 @@ fn px32(r: &Radeon, x: usize, y: usize) -> u32 {
 fn ring_packets_write_registers_and_the_read_pointer_is_written_back() {
     let mut ram = Ram::new();
     let mut r = card_with_ring(&mut ram);
-    submit(
-        &mut r,
-        &mut ram,
-        &[pkt0(SCRATCH_REG0 + 8, 1), 0x1234, 0x8000_0000],
-    );
+    submit(&mut r, &mut ram, &[pkt0(SCRATCH_REG0 + 8, 1), 0x1234, 0x8000_0000]);
     assert_eq!(r.mmio_read(SCRATCH_REG0 + 8, 4), 0x1234);
     assert_eq!(r.mmio_read(CP_RB_RPTR, 4), 3);
     assert_eq!(ram.get(AGP_BUS + 0x1_0000), 3);
@@ -114,19 +110,9 @@ fn indirect_buffers_run_from_the_ring() {
     let mut ram = Ram::new();
     let mut r = card_with_ring(&mut ram);
     let ib = AGP + 0x2_0000;
-    ram.put(
-        AGP_BUS + 0x2_0000,
-        &[pkt0(SCRATCH_REG0, 2), 7, 8, 0x8000_0000],
-    );
-    submit(
-        &mut r,
-        &mut ram,
-        &[pkt0(CP_IB_BASE, 2), ib, 4, pkt0(SCRATCH_REG0 + 8, 1), 9],
-    );
-    assert_eq!(
-        [0, 4, 8].map(|o| ram.get(AGP_BUS + 0x1_0020 + o)),
-        [7, 8, 9]
-    );
+    ram.put(AGP_BUS + 0x2_0000, &[pkt0(SCRATCH_REG0, 2), 7, 8, 0x8000_0000]);
+    submit(&mut r, &mut ram, &[pkt0(CP_IB_BASE, 2), ib, 4, pkt0(SCRATCH_REG0 + 8, 1), 9]);
+    assert_eq!([0, 4, 8].map(|o| ram.get(AGP_BUS + 0x1_0020 + o)), [7, 8, 9]);
 }
 
 #[test]
@@ -254,18 +240,7 @@ fn paint_multi_packets_fill_vram() {
     let mut r = card_with_ring(&mut ram);
     let gmc = GMC_DST_PITCH_OFFSET_CNTL | 13 << 4 | 6 << 8 | 3 << 12 | 0xf0 << 16;
     let pitch_offset = (256 / 64) << 22 | 0xf000_0000 >> 10;
-    submit(
-        &mut r,
-        &mut ram,
-        &[
-            pkt3(cp::op::PAINT_MULTI, 5),
-            gmc,
-            pitch_offset,
-            0x00ff_8040,
-            2 << 16 | 1,
-            2 << 16 | 1,
-        ],
-    );
+    submit(&mut r, &mut ram, &[pkt3(cp::op::PAINT_MULTI, 5), gmc, pitch_offset, 0x00ff_8040, 2 << 16 | 1, 2 << 16 | 1]);
     assert_eq!(px32(&r, 2, 1), 0x00ff_8040);
     assert_eq!(px32(&r, 3, 1), 0x00ff_8040);
     assert_eq!(px32(&r, 4, 1), 0);
@@ -276,40 +251,15 @@ fn paint_multi_packets_fill_vram() {
 fn hostdata_blt_packets_expand_monochrome_text() {
     let mut ram = Ram::new();
     let mut r = card_with_ring(&mut ram);
-    let gmc = GMC_DST_PITCH_OFFSET_CNTL
-        | GMC_DST_CLIPPING
-        | 15 << 4
-        | 6 << 8
-        | 1 << 12
-        | 1 << 14
-        | 0xcc << 16
-        | 3 << 24;
+    let gmc = GMC_DST_PITCH_OFFSET_CNTL | GMC_DST_CLIPPING | 15 << 4 | 6 << 8 | 1 << 12 | 1 << 14 | 0xcc << 16 | 3 << 24;
     let pitch_offset = (256 / 64) << 22 | 0xf000_0000 >> 10;
-    let packet = [
-        gmc,
-        pitch_offset,
-        0,
-        2 << 16 | 4,
-        0x00ff_ffff,
-        0,
-        0,
-        2 << 16 | 32,
-        2,
-        0b0101,
-        0b1_1010,
-    ];
+    let packet = [gmc, pitch_offset, 0, 2 << 16 | 4, 0x00ff_ffff, 0, 0, 2 << 16 | 32, 2, 0b0101, 0b1_1010];
     let mut ring = vec![pkt3(cp::op::HOSTDATA_BLT, packet.len() as u32)];
     ring.extend_from_slice(&packet);
     r.vram_mut()[256 + 4 * 4..][..4].copy_from_slice(&0x77u32.to_le_bytes());
     submit(&mut r, &mut ram, &ring);
-    assert_eq!(
-        [0, 1, 2, 3].map(|x| px32(&r, x, 0)),
-        [0xff_ffff, 0, 0xff_ffff, 0]
-    );
-    assert_eq!(
-        [0, 1, 2, 3, 4].map(|x| px32(&r, x, 1)),
-        [0, 0xff_ffff, 0, 0xff_ffff, 0x77]
-    );
+    assert_eq!([0, 1, 2, 3].map(|x| px32(&r, x, 0)), [0xff_ffff, 0, 0xff_ffff, 0]);
+    assert_eq!([0, 1, 2, 3, 4].map(|x| px32(&r, x, 1)), [0, 0xff_ffff, 0, 0xff_ffff, 0x77]);
 }
 
 #[test]
@@ -385,13 +335,6 @@ fn an_empty_gui_dma_list_at_the_end_of_a_buffer_raises_the_guidma_interrupt() {
 fn base_reg_wr_writes_the_slot_base_plus_its_offset() {
     let mut ram = Ram::new();
     let mut r = card_with_ring(&mut ram);
-    submit(
-        &mut r,
-        &mut ram,
-        &[
-            pkt3(0x24, 2), 1, 0xf805_2000,
-            pkt3(0x25, 4), 1, 0x2e10_0000, 0x5_5c20, SCRATCH_REG0 >> 2,
-        ],
-    );
+    submit(&mut r, &mut ram, &[pkt3(0x24, 2), 1, 0xf805_2000, pkt3(0x25, 4), 1, 0x2e10_0000, 0x5_5c20, SCRATCH_REG0 >> 2]);
     assert_eq!(r.mmio_read(SCRATCH_REG0, 4), 0xf80a_7c20, "Vista's DWM draws read vertices from this address");
 }

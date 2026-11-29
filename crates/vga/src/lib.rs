@@ -12,8 +12,8 @@
 mod memory;
 mod render;
 mod timing;
-mod vram;
 pub mod vbe;
+mod vram;
 
 #[cfg(test)]
 mod tests;
@@ -236,7 +236,13 @@ impl Vga {
             0x3c4 => self.seq_index,
             0x3c5 => self.seq[self.seq_index as usize],
             0x3c6 => self.pel_mask,
-            0x3c7 => if self.dac_reading { 3 } else { 0 },
+            0x3c7 => {
+                if self.dac_reading {
+                    3
+                } else {
+                    0
+                }
+            }
             0x3c8 => self.dac_write,
             0x3c9 => {
                 let v = self.dac[self.dac_read as usize * 3 + self.dac_sub as usize];

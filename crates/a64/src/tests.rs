@@ -1,6 +1,6 @@
 use super::*;
-use std::process::Command;
 use Size::{W, X};
+use std::process::Command;
 
 type Case = (&'static str, fn(&mut Asm));
 
@@ -312,11 +312,7 @@ fn assemble(text: &str) -> Vec<u32> {
         .lines()
         .filter_map(|l| {
             let first = l.split_whitespace().next()?;
-            if first.len() == 8 && first.chars().all(|c| c.is_ascii_hexdigit()) {
-                u32::from_str_radix(first, 16).ok()
-            } else {
-                None
-            }
+            if first.len() == 8 && first.chars().all(|c| c.is_ascii_hexdigit()) { u32::from_str_radix(first, 16).ok() } else { None }
         })
         .collect();
     let _ = std::fs::remove_dir_all(&dir);

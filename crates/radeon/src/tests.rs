@@ -49,11 +49,7 @@ fn pll_writes_need_pll_wr_en() {
 #[test]
 fn apertures_follow_the_bars() {
     let mut r = card();
-    r.bars = Bars {
-        fb: 0xe000_0000,
-        io: 0xc000,
-        mmio: 0xfebf_0000,
-    };
+    r.bars = Bars { fb: 0xe000_0000, io: 0xc000, mmio: 0xfebf_0000 };
     assert_eq!(r.mmio_read(CONFIG_APER_0_BASE, 4), 0xe000_0000);
     assert_eq!(r.mmio_read(CONFIG_APER_1_BASE, 4), 0xe400_0000);
     assert_eq!(r.mmio_read(CONFIG_APER_SIZE, 4), 64 << 20);
@@ -73,12 +69,7 @@ fn set_640x480x16(r: &mut Radeon) {
     r.mmio_write(CRTC_V_TOTAL_DISP, 4, 0x01df_020c, &mut NoBus);
     r.mmio_write(CRTC_PITCH, 4, 0x50, &mut NoBus);
     r.mmio_write(CRTC_OFFSET, 4, 0x1000, &mut NoBus);
-    r.mmio_write(
-        CRTC_GEN_CNTL,
-        4,
-        CRTC_EN | CRTC_EXT_DISP_EN | 4 << 8,
-        &mut NoBus,
-    );
+    r.mmio_write(CRTC_GEN_CNTL, 4, CRTC_EN | CRTC_EXT_DISP_EN | 4 << 8, &mut NoBus);
 }
 
 #[test]
@@ -86,10 +77,7 @@ fn crtc_mode_from_the_vbe_registers_the_rom_writes() {
     let mut r = card();
     set_640x480x16(&mut r);
     let m = r.mode().unwrap();
-    assert_eq!(
-        (m.width, m.height, m.bits, m.pitch, m.offset),
-        (640, 480, 16, 1280, 0x1000)
-    );
+    assert_eq!((m.width, m.height, m.bits, m.pitch, m.offset), (640, 480, 16, 1280, 0x1000));
     r.vram_mut()[0x1000..0x1002].copy_from_slice(&0xf800u16.to_le_bytes());
     let mut out = Vec::new();
     assert_eq!(r.render(&mut out), Some((640, 480)));
@@ -316,10 +304,7 @@ fn edid_prefers_1440x900_at_60_hz() {
     let vblank = d[6] as u32 | (d[7] as u32 & 15) << 8;
     assert_eq!((h, v), (1440, 900));
     let refresh = clock_khz as f64 * 1000.0 / ((h + hblank) * (v + vblank)) as f64;
-    assert!(
-        (59.5..60.5).contains(&refresh),
-        "{refresh} Hz is outside the range limits we report"
-    );
+    assert!((59.5..60.5).contains(&refresh), "{refresh} Hz is outside the range limits we report");
     assert!(clock_khz <= e[81] as u32 * 10_000);
 }
 

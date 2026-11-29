@@ -290,11 +290,7 @@ impl LocalApic {
             return dest == self.id;
         }
         let ldr = (self.ldr >> 24) as u8;
-        if self.dfr >> 28 == 0xf {
-            ldr & dest != 0
-        } else {
-            ldr >> 4 == dest >> 4 && ldr & dest & 0xf != 0
-        }
+        if self.dfr >> 28 == 0xf { ldr & dest != 0 } else { ldr >> 4 == dest >> 4 && ldr & dest & 0xf != 0 }
     }
 
     /// Takes a message from the bus. Returns false if it is not for this APIC.

@@ -165,7 +165,6 @@ impl State {
     }
 }
 
-
 impl ControlHandler for State {
     fn control(&mut self, s: &Setup, data: &mut [u8]) -> Option<usize> {
         let [index, kind] = s.value.to_le_bytes();

@@ -129,7 +129,15 @@ fn bind_shared(group: SocketAddrV4) -> io::Result<UdpSocket> {
 fn set_multicast_if(socket: &UdpSocket, addr: Ipv4Addr) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let a = libc::in_addr { s_addr: u32::from(addr).to_be() };
-    let r = unsafe { libc::setsockopt(socket.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MULTICAST_IF, (&raw const a).cast(), size_of::<libc::in_addr>() as libc::socklen_t) };
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            (&raw const a).cast(),
+            size_of::<libc::in_addr>() as libc::socklen_t,
+        )
+    };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 

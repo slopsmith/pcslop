@@ -82,7 +82,28 @@ impl Emit {
         let (op, reg, rm) = (insn.op, insn.reg(), insn.rm());
         let scalar = pfx >= F3;
         let double = pfx == P66 || pfx == F2;
-        let arith = matches!(op, 0x17c | 0x17d | 0x158 | 0x159 | 0x15c | 0x15e | 0x15d | 0x15f | 0x151 | 0x1c2 | 0x12e | 0x12f | 0x12a | 0x12c | 0x12d | 0x15a | 0x152 | 0x153 | 0x15b);
+        let arith = matches!(
+            op,
+            0x17c
+                | 0x17d
+                | 0x158
+                | 0x159
+                | 0x15c
+                | 0x15e
+                | 0x15d
+                | 0x15f
+                | 0x151
+                | 0x1c2
+                | 0x12e
+                | 0x12f
+                | 0x12a
+                | 0x12c
+                | 0x12d
+                | 0x15a
+                | 0x152
+                | 0x153
+                | 0x15b
+        );
         let bail = self.a.label();
         let done = self.a.label();
         if let Some(m) = insn.mem
@@ -139,7 +160,11 @@ impl Emit {
                 let n = if pfx == F3 { 4 } else { 8 };
                 if insn.mem.is_some() {
                     let r = self.xreg(reg);
-                    if n == 4 { self.a.fmov_ws(T_A, r) } else { self.a.fmov_xd(T_A, r) }
+                    if n == 4 {
+                        self.a.fmov_ws(T_A, r)
+                    } else {
+                        self.a.fmov_xd(T_A, r)
+                    }
                     self.store(if n == 4 { Width::W } else { Width::X }, T_A);
                 } else {
                     self.xld(XA, rm);
@@ -731,7 +756,13 @@ impl Emit {
     }
 
     fn fp_src(&mut self, insn: &Insn, scalar: bool, double: bool, bail: Label) {
-        let n = if !scalar { 16 } else if double { 8 } else { 4 };
+        let n = if !scalar {
+            16
+        } else if double {
+            8
+        } else {
+            4
+        };
         self.src(insn, n, !scalar, XB, bail);
     }
 

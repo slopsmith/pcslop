@@ -43,18 +43,7 @@ pub struct Uart {
 
 impl Uart {
     pub fn new(out: Box<dyn Write + Send>) -> Self {
-        Uart {
-            ier: 0,
-            lcr: 0,
-            mcr: 0,
-            scr: 0,
-            fcr: 0,
-            divisor: 12,
-            thr_irq: false,
-            rx: VecDeque::new(),
-            input: VecDeque::new(),
-            out,
-        }
+        Uart { ier: 0, lcr: 0, mcr: 0, scr: 0, fcr: 0, divisor: 12, thr_irq: false, rx: VecDeque::new(), input: VecDeque::new(), out }
     }
 
     /// Resets the registers and keeps the output and any queued host input.

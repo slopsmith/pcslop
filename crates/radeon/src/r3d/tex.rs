@@ -61,7 +61,13 @@ pub(crate) fn block(format: u32) -> (usize, u32) {
 fn tile_size(bytes: usize, macro_tiled: bool, micro: u32) -> Option<(u32, u32)> {
     const TABLE: [[[(u32, u32); 3]; 5]; 2] = [
         [[(32, 1), (8, 4), (0, 0)], [(16, 1), (8, 2), (4, 4)], [(8, 1), (4, 2), (0, 0)], [(4, 1), (2, 2), (0, 0)], [(2, 1), (0, 0), (0, 0)]],
-        [[(256, 8), (64, 32), (0, 0)], [(128, 8), (64, 16), (32, 32)], [(64, 8), (32, 16), (0, 0)], [(32, 8), (16, 16), (0, 0)], [(16, 8), (0, 0), (0, 0)]],
+        [
+            [(256, 8), (64, 32), (0, 0)],
+            [(128, 8), (64, 16), (32, 32)],
+            [(64, 8), (32, 16), (0, 0)],
+            [(32, 8), (16, 16), (0, 0)],
+            [(16, 8), (0, 0), (0, 0)],
+        ],
     ];
     let t = *TABLE[macro_tiled as usize].get(bytes.trailing_zeros() as usize)?.get(micro as usize)?;
     (bytes.is_power_of_two() && t.0 != 0).then_some(t)
@@ -77,7 +83,17 @@ impl Texture {
     /// MACRO_TILE and MICRO_TILE (bits 2 to 4): tiled levels are padded to
     /// whole tiles, and R300 macrotiles only levels larger than a macrotile.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mem: TexMem, width: u32, height: u32, format: u32, num_levels: u32, pitch_texels: Option<u32>, kind: u32, depth: u32, tiling: u32) -> Self {
+    pub fn new(
+        mem: TexMem,
+        width: u32,
+        height: u32,
+        format: u32,
+        num_levels: u32,
+        pitch_texels: Option<u32>,
+        kind: u32,
+        depth: u32,
+        tiling: u32,
+    ) -> Self {
         let (bytes, bw) = block(format);
         let micro = (tiling >> 3) & 3;
         let macro_tile = tile_size(bytes, true, micro);
@@ -274,17 +290,14 @@ impl Texture {
             let ma = if ma > 0.0 { ma } else { 1.0 };
             return [(sc / ma + 1.0) / 2.0, (tc / ma + 1.0) / 2.0, face as f32];
         }
-        if projected && c[3] != 0.0 {
-            [c[0] / c[3], c[1] / c[3], c[2] / c[3]]
-        } else {
-            [c[0], c[1], c[2]]
-        }
+        if projected && c[3] != 0.0 { [c[0] / c[3], c[1] / c[3], c[2] / c[3]] } else { [c[0], c[1], c[2]] }
     }
 
     /// The level `sample` picks for `lod`, its layout and the block at (s, t).
     pub fn describe(&self, vram: &[u8], [s, t, _]: [f32; 3], lod: f32) -> String {
         let mip = (self.filter >> 13) & 3;
-        let level = if lod > 0.0 && mip != 0 { ((lod.round() as usize) + ((self.filter >> 17) & 0xf) as usize).min(self.levels.len() - 1) } else { 0 };
+        let level =
+            if lod > 0.0 && mip != 0 { ((lod.round() as usize) + ((self.filter >> 17) & 0xf) as usize).min(self.levels.len() - 1) } else { 0 };
         let (w, h) = ((self.width >> level).max(1), (self.height >> level).max(1));
         let (x, y) = ((s * w as f32).floor().rem_euclid(w as f32) as u32, (t * h as f32).floor().rem_euclid(h as f32) as u32);
         let (data, base) = self.bytes(vram);
@@ -367,17 +380,19 @@ fn half(h: u32) -> f32 {
     let m = (h & 0x3ff) as f32;
     s * match e {
         0 => m * (2f32).powi(-24),
-        31 => if m == 0.0 { f32::INFINITY } else { f32::NAN },
+        31 => {
+            if m == 0.0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
         _ => (1.0 + m / 1024.0) * (2f32).powi(e - 15),
     }
 }
 
 fn rgb565(c: u16) -> [f32; 3] {
-    [
-        ((c >> 11) & 31) as f32 / 31.0,
-        ((c >> 5) & 63) as f32 / 63.0,
-        (c & 31) as f32 / 31.0,
-    ]
+    [((c >> 11) & 31) as f32 / 31.0, ((c >> 5) & 63) as f32 / 63.0, (c & 31) as f32 / 31.0]
 }
 
 /// One texel of a DXT block, as (B, G, R, A) to match the component order of
@@ -436,7 +451,11 @@ mod tests {
         let t = Texture::new(TexMem::Vram(0), 256, 256, 12, 8, None, 0, 1, 0xc);
         let offsets: Vec<usize> = t.levels.iter().map(|l| l.0).collect();
         let pitches: Vec<usize> = t.levels.iter().map(|l| l.1).collect();
-        assert_eq!(offsets, [0, 0x40000, 0x50000, 0x54000, 0x55000, 0x55400, 0x55500, 0x55540, 0x55560], "ARGB8888 256x256 level offsets as Catalyst uploads them");
+        assert_eq!(
+            offsets,
+            [0, 0x40000, 0x50000, 0x54000, 0x55000, 0x55400, 0x55500, 0x55540, 0x55560],
+            "ARGB8888 256x256 level offsets as Catalyst uploads them"
+        );
         assert_eq!(pitches[6..], [16, 16, 16], "microtiled 4x4, 2x2 and 1x1 levels are four texels wide");
     }
 
@@ -444,7 +463,11 @@ mod tests {
     fn tiled_dxt_levels_align_to_tiles_of_blocks() {
         let t = Texture::new(TexMem::Vram(0), 256, 256, 0xf, 8, None, 0, 1, 0xc);
         let offsets: Vec<usize> = t.levels.iter().map(|l| l.0).collect();
-        assert_eq!(offsets, [0, 0x8000, 0xa000, 0xa800, 0xaa00, 0xaa80, 0xaaa0, 0xaac0, 0xaae0], "DXT1 256x256 level offsets as Catalyst uploads them");
+        assert_eq!(
+            offsets,
+            [0, 0x8000, 0xa000, 0xa800, 0xaa00, 0xaa80, 0xaaa0, 0xaac0, 0xaae0],
+            "DXT1 256x256 level offsets as Catalyst uploads them"
+        );
     }
 
     #[test]

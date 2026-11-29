@@ -13,8 +13,8 @@ pub mod ioapic;
 pub mod nic;
 pub mod pci;
 pub mod pic;
-pub mod pm;
 pub mod pit;
+pub mod pm;
 pub mod ram;
 pub mod rtc;
 pub mod smc;
@@ -254,11 +254,7 @@ impl Board {
             pci_irqs: 0,
             msi_raised: 0,
             sci: false,
-            pci: vec![
-                (Bdf::new(0, 0, 0), host),
-                (Bdf::new(0, piix, 0), pci::piix3_isa()),
-                (Bdf::new(0, piix, 1), pci::ide(cfg.ide)),
-            ],
+            pci: vec![(Bdf::new(0, 0, 0), host), (Bdf::new(0, piix, 0), pci::piix3_isa()), (Bdf::new(0, piix, 1), pci::ide(cfg.ide))],
             pic: pic::Pic::default(),
             lapic: cfg.apic.then(apic::LocalApic::default),
             ioapic: ioapic::IoApic::default(),
@@ -293,7 +289,14 @@ impl Board {
             gpu_bus: None,
             gtlb_epoch: 0,
             aperture_accesses: 0,
-            acpi_layout: acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx, hpet: cfg.hpet, smc: cfg.smc_osk.is_some(), hda: false, serial_ports: 1 },
+            acpi_layout: acpi::Layout {
+                piix,
+                agp: cfg.chipset == Chipset::I440bx,
+                hpet: cfg.hpet,
+                smc: cfg.smc_osk.is_some(),
+                hda: false,
+                serial_ports: 1,
+            },
             apic: cfg.apic,
         };
         match cfg.gpu {
@@ -610,7 +613,13 @@ impl Board {
         };
         let rtc = self.rtc.next_event_ns(now);
         let hpet = self.hpet.as_ref().and_then(|h| h.next_event_ns(now));
-        let others = usb.unwrap_or(u64::MAX).min(lapic.unwrap_or(u64::MAX)).min(nic.unwrap_or(u64::MAX)).min(gpu.unwrap_or(u64::MAX)).min(rtc.unwrap_or(u64::MAX)).min(hpet.unwrap_or(u64::MAX));
+        let others = usb
+            .unwrap_or(u64::MAX)
+            .min(lapic.unwrap_or(u64::MAX))
+            .min(nic.unwrap_or(u64::MAX))
+            .min(gpu.unwrap_or(u64::MAX))
+            .min(rtc.unwrap_or(u64::MAX))
+            .min(hpet.unwrap_or(u64::MAX));
         self.pit.next_irq0_ns(now).unwrap_or(1_000_000).min(others).min(1_000_000)
     }
 
@@ -843,11 +852,7 @@ impl Board {
     fn sync_display_bars(&mut self) {
         if let Display::Radeon(r) = &mut self.display {
             let c = &self.pci[DISPLAY].1;
-            let bars = radeon::Bars {
-                fb: c.read(0x10, 4) & !0xf,
-                io: (c.read(0x14, 4) & !3) as u16,
-                mmio: c.read(0x18, 4) & !0xf,
-            };
+            let bars = radeon::Bars { fb: c.read(0x10, 4) & !0xf, io: (c.read(0x14, 4) & !3) as u16, mmio: c.read(0x18, 4) & !0xf };
             r.set_bars(bars, c.data);
         }
     }
@@ -2030,7 +2035,19 @@ mod tests {
     use super::*;
 
     fn board() -> Board {
-        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, ide: IdeModel::Piix3, gpu: Gpu::StdVga, power: battery::Power::default(), hpet: false, smc_osk: None, usb_keyboard: false })
+        Board::new(Config {
+            ram_bytes: 1 << 20,
+            bios: vec![0; 0x2_0000],
+            vgabios: None,
+            apic: true,
+            chipset: Chipset::I440fx,
+            ide: IdeModel::Piix3,
+            gpu: Gpu::StdVga,
+            power: battery::Power::default(),
+            hpet: false,
+            smc_osk: None,
+            usb_keyboard: false,
+        })
     }
 
     #[test]
@@ -2388,7 +2405,18 @@ mod tests {
     #[test]
     fn nic_interrupt_reaches_irq_11_through_pirqc() {
         let mut b = board_with_nic();
-        for (port, v) in [(0x20, 0x11), (0x21, 0x08), (0x21, 0x04), (0x21, 0x01), (0x21, 0x00), (0xa0, 0x11), (0xa1, 0x70), (0xa1, 0x02), (0xa1, 0x01), (0xa1, 0x00)] {
+        for (port, v) in [
+            (0x20, 0x11),
+            (0x21, 0x08),
+            (0x21, 0x04),
+            (0x21, 0x01),
+            (0x21, 0x00),
+            (0xa0, 0x11),
+            (0xa1, 0x70),
+            (0xa1, 0x02),
+            (0xa1, 0x01),
+            (0xa1, 0x00),
+        ] {
             b.io_write(port, 1, v);
         }
         b.io_write(0x4d1, 1, 0x08);
@@ -2454,7 +2482,8 @@ mod tests {
             vgabios: None,
             apic: true,
             power: battery::Power::default(),
-            chipset: Chipset::I440bx, ide: IdeModel::Piix3,
+            chipset: Chipset::I440bx,
+            ide: IdeModel::Piix3,
             gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
             hpet: false,
             smc_osk: None,

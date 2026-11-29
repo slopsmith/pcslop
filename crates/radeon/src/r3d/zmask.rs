@@ -103,7 +103,15 @@ impl Radeon {
 /// Marks every cleared dword from `mask_offset` on whose block meets `scissor`
 /// (inclusive x0, y0, x1, y1 in pixels) uncompressed and returns the Z buffer rows it covered
 /// inside the scissor, with blocks next to each other in a row merged.
-pub(crate) fn take_cleared(z: &mut ZMask, base: usize, pitch: usize, mask_offset: usize, mask_pitch: usize, bpp: usize, scissor: [i32; 4]) -> Vec<Fill> {
+pub(crate) fn take_cleared(
+    z: &mut ZMask,
+    base: usize,
+    pitch: usize,
+    mask_offset: usize,
+    mask_pitch: usize,
+    bpp: usize,
+    scissor: [i32; 4],
+) -> Vec<Fill> {
     let per_row = mask_pitch / BLOCK_W;
     if per_row == 0 || pitch == 0 {
         return Vec::new();

@@ -13,11 +13,11 @@
 
 #[cfg(target_os = "macos")]
 pub(crate) mod metal;
-#[cfg(target_os = "macos")]
-mod metal_tex;
 #[cfg(not(target_os = "macos"))]
 #[path = "metal_none.rs"]
 pub(crate) mod metal;
+#[cfg(target_os = "macos")]
+mod metal_tex;
 mod msl;
 mod pvs;
 mod pvs_msl;
@@ -392,7 +392,10 @@ impl Radeon {
     /// True while fences or occlusion queries wait for Metal, or fences for
     /// their writeback.
     pub fn fences_pending(&self) -> bool {
-        !self.fences.queue.is_empty() || !self.fences.flips.is_empty() || !self.fences.writebacks.is_empty() || self.metal.as_ref().is_some_and(|m| m.zpass_pending())
+        !self.fences.queue.is_empty()
+            || !self.fences.flips.is_empty()
+            || !self.fences.writebacks.is_empty()
+            || self.metal.as_ref().is_some_and(|m| m.zpass_pending())
     }
 
     /// Writes the occlusion queries whose draws have finished by now,
@@ -482,7 +485,9 @@ impl Radeon {
                 let ms = self.metal.as_ref().map_or(0, |m| m.gpu_ms());
                 let (tn, td, tm, tu) = self.metal.as_ref().map_or((0, 0, 0, 0), |m| m.texture_stats());
                 let vd = self.metal.as_ref().map_or(0, |m| m.vertex_draws());
-                s += &format!(" | metal draws {d} gpu vertices {vd} cpu fallbacks {f} waits {w} command buffers {c} throttled {t} pipelines {p} compile ms {cms} gpu ms {ms} metal textures {tn} decoded {td} manual {tm} uploads {tu}")
+                s += &format!(
+                    " | metal draws {d} gpu vertices {vd} cpu fallbacks {f} waits {w} command buffers {c} throttled {t} pipelines {p} compile ms {cms} gpu ms {ms} metal textures {tn} decoded {td} manual {tm} uploads {tu}"
+                )
             }
             None => s += " | cpu",
         }
@@ -555,9 +560,7 @@ impl Radeon {
         let get = |i: usize| body.get(i).copied().unwrap_or(0);
         match opcode {
             op::DRAW_IMMD | op::DRAW_VBUF | op::DRAW_INDX => self.draw_packet(mem, get(1), body.get(2..).unwrap_or(&[])),
-            op::DRAW_IMMD_2 | op::DRAW_VBUF_2 | op::DRAW_INDX_2 | op::DRAW_128 => {
-                self.draw_packet(mem, get(0), body.get(1..).unwrap_or(&[]))
-            }
+            op::DRAW_IMMD_2 | op::DRAW_VBUF_2 | op::DRAW_INDX_2 | op::DRAW_128 => self.draw_packet(mem, get(0), body.get(1..).unwrap_or(&[])),
             op::INDX_BUFFER => {
                 let skip = bits(get(0), 16, 3) as usize;
                 let size = (get(2) & 0x7f_ffff) as usize;
@@ -621,11 +624,7 @@ impl Radeon {
         let wide = vf & (1 << 11) != 0;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let v = if wide {
-                words.get(i).copied()
-            } else {
-                words.get(i / 2).map(|w| if i % 2 == 0 { w & 0xffff } else { w >> 16 })
-            };
+            let v = if wide { words.get(i).copied() } else { words.get(i / 2).map(|w| if i % 2 == 0 { w & 0xffff } else { w >> 16 }) };
             match v {
                 Some(v) => out.push(v),
                 None => break,
@@ -810,20 +809,13 @@ impl Radeon {
                     ]
                 })
                 .collect(),
-            consts: (0..32)
-                .map(|i| [0, 1, 2, 3].map(|c| us::s16e7(self.reg(US_ALU_CONST_R_0 + 16 * i + 4 * c))))
-                .collect(),
+            consts: (0..32).map(|i| [0, 1, 2, 3].map(|c| us::s16e7(self.reg(US_ALU_CONST_R_0 + 16 * i + 4 * c)))).collect(),
         }
     }
 
     fn rect(&self, a: u32, b: u32, offset: i32) -> [i32; 4] {
         let (va, vb) = (self.reg(a), self.reg(b));
-        [
-            bits(va, 0, 13) as i32 - offset,
-            bits(va, 13, 13) as i32 - offset,
-            bits(vb, 0, 13) as i32 - offset,
-            bits(vb, 13, 13) as i32 - offset,
-        ]
+        [bits(va, 0, 13) as i32 - offset, bits(va, 13, 13) as i32 - offset, bits(vb, 0, 13) as i32 - offset, bits(vb, 13, 13) as i32 - offset]
     }
 
     fn raster_state(&mut self, mem: &mut dyn BusMemory) -> Raster {
@@ -1030,7 +1022,8 @@ impl Radeon {
         };
         let dwords = self.vertex_dwords(mem, vf, &verts);
         if self.trace.is_some() {
-            let first: Vec<String> = dwords.iter().take(4).map(|d| format!("{:?}", d.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>())).collect();
+            let first: Vec<String> =
+                dwords.iter().take(4).map(|d| format!("{:?}", d.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>())).collect();
             self.note(&format!("3d: draw vf {vf:#x}, {} vertices {}", dwords.len(), first.join(" ")));
         }
         let bypass = self.reg(VAP_CNTL_STATUS) & PVS_BYPASS != 0;
@@ -1140,13 +1133,7 @@ impl Radeon {
             }
             4 => (0..n / 3).for_each(|i| tri(&mut r, vram, 3 * i, 3 * i + 1, 3 * i + 2)),
             5 | 15 => (2..n).for_each(|i| tri(&mut r, vram, 0, i - 1, i)),
-            6 => (2..n).for_each(|i| {
-                if i % 2 == 0 {
-                    tri(&mut r, vram, i - 2, i - 1, i)
-                } else {
-                    tri(&mut r, vram, i - 1, i - 2, i)
-                }
-            }),
+            6 => (2..n).for_each(|i| if i % 2 == 0 { tri(&mut r, vram, i - 2, i - 1, i) } else { tri(&mut r, vram, i - 1, i - 2, i) }),
             13 => (0..n / 4).for_each(|i| {
                 tri(&mut r, vram, 4 * i, 4 * i + 1, 4 * i + 2);
                 tri(&mut r, vram, 4 * i, 4 * i + 2, 4 * i + 3);
@@ -1209,10 +1196,13 @@ fn dump_textures(textures: &[Option<tex::Texture>; 16], vram: &[u8]) {
     let Ok(dir) = std::env::var("PCSLOP_R3D_PROBE_DUMP") else { return };
     for (unit, t) in textures.iter().enumerate() {
         let Some(t) = t else { continue };
-        let key = (match t.mem {
-            tex::TexMem::Vram(o) => o,
-            tex::TexMem::Copy { addr, .. } => addr as usize,
-        }, t.format);
+        let key = (
+            match t.mem {
+                tex::TexMem::Vram(o) => o,
+                tex::TexMem::Copy { addr, .. } => addr as usize,
+            },
+            t.format,
+        );
         let mut done = DONE.lock().unwrap();
         if done.contains(&key) {
             continue;

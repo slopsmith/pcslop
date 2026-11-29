@@ -726,7 +726,8 @@ pub fn build() -> (Vec<u32>, Entries) {
     a.ret_to(r(16));
 
     let code = a.finish();
-    let entries = Entries { resume: resume_pos * 4, dispatch: dispatch_pos * 4, exit: exit_pos * 4, unstale: unstale_pos * 4, desc_read: desc_read_pos * 4 };
+    let entries =
+        Entries { resume: resume_pos * 4, dispatch: dispatch_pos * 4, exit: exit_pos * 4, unstale: unstale_pos * 4, desc_read: desc_read_pos * 4 };
     (code, entries)
 }
 

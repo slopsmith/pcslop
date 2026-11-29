@@ -91,9 +91,12 @@ fn threaded_card(ram: &mut Ram) -> (Card, Arc<AtomicU32>) {
     w(CP_CSQ_CNTL, 0x4000_0000);
     let wakes = Arc::new(AtomicU32::new(0));
     let counter = wakes.clone();
-    c.start_thread(Box::new(ram.for_worker()), Box::new(move || {
-        counter.fetch_add(1, Ordering::SeqCst);
-    }));
+    c.start_thread(
+        Box::new(ram.for_worker()),
+        Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
     (c, wakes)
 }
 

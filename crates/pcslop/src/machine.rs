@@ -20,7 +20,8 @@ pub fn expand(args: Vec<OsString>, cmd: &clap::Command) -> Result<Vec<OsString>,
         None => return Err("--machine needs a FILE".into()),
     };
     let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let given: Vec<String> = args.iter().filter_map(|a| a.to_str()?.strip_prefix("--").map(|f| f.split('=').next().unwrap_or(f).to_string())).collect();
+    let given: Vec<String> =
+        args.iter().filter_map(|a| a.to_str()?.strip_prefix("--").map(|f| f.split('=').next().unwrap_or(f).to_string())).collect();
     let base = Path::new(&path).parent().unwrap_or(Path::new("."));
     let from_file = options(&text, base, cmd, &given).map_err(|e| format!("{path}: {e}"))?;
     let mut out = vec![args.remove(0)];
@@ -97,8 +98,22 @@ mod tests {
 
     #[test]
     fn keys_become_options_and_paths_resolve_against_the_file() {
-        let got = opts("bios = \"/fw/bios.bin\"\nhda = \"xp.img\"\nram = 512\nheadless = true\nnic = [\"user\", \"socket,mcast=230.0.0.1:1234\"]\n", &[]).unwrap();
-        let want = ["--bios", "/fw/bios.bin", "--hda", "/vms/xp/xp.img", "--headless", "--nic", "user", "--nic", "socket,mcast=230.0.0.1:1234", "--ram", "512"];
+        let got =
+            opts("bios = \"/fw/bios.bin\"\nhda = \"xp.img\"\nram = 512\nheadless = true\nnic = [\"user\", \"socket,mcast=230.0.0.1:1234\"]\n", &[])
+                .unwrap();
+        let want = [
+            "--bios",
+            "/fw/bios.bin",
+            "--hda",
+            "/vms/xp/xp.img",
+            "--headless",
+            "--nic",
+            "user",
+            "--nic",
+            "socket,mcast=230.0.0.1:1234",
+            "--ram",
+            "512",
+        ];
         assert_eq!(got, want);
     }
 

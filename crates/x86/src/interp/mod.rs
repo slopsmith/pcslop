@@ -219,7 +219,22 @@ impl<B: Bus> Ctx<'_, B> {
         };
         eprintln!(
             "{kind} {:#x} err {:?} at {:04x}:{:08x} cr2 {:08x} eax {:08x} ecx {:08x} edx {:08x} ebx {:08x} esp {:08x} ebp {:08x} esi {:08x} edi {:08x} ss {:04x} ds {:04x} es {:04x}",
-            e.vector, e.error, c.segs[1].selector, at, c.cr2, c.regs[0], c.regs[1], c.regs[2], c.regs[3], c.regs[4], c.regs[5], c.regs[6], c.regs[7], c.segs[2].selector, c.segs[3].selector, c.segs[0].selector
+            e.vector,
+            e.error,
+            c.segs[1].selector,
+            at,
+            c.cr2,
+            c.regs[0],
+            c.regs[1],
+            c.regs[2],
+            c.regs[3],
+            c.regs[4],
+            c.regs[5],
+            c.regs[6],
+            c.regs[7],
+            c.segs[2].selector,
+            c.segs[3].selector,
+            c.segs[0].selector
         );
     }
 }

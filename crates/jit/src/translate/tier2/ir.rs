@@ -72,42 +72,113 @@ pub enum Op {
     /// The x86 flags of `op` on `a` and `b`, with `c` as in `Bin` and the
     /// result `r`. 8- and 16-bit operations work on operands shifted left by
     /// `shift`, so NZCV come out right; `bits` are the flags anything reads.
-    Flags { op: Alu, a: Val, b: Val, c: Option<Val>, r: Val, shift: u8, bits: u8 },
+    Flags {
+        op: Alu,
+        a: Val,
+        b: Val,
+        c: Option<Val>,
+        r: Val,
+        shift: u8,
+        bits: u8,
+    },
     /// Flags of INC or DEC: CF stays as in `old`.
-    IncDecFlags { dec: bool, a: Val, r: Val, old: Val },
+    IncDecFlags {
+        dec: bool,
+        a: Val,
+        r: Val,
+        old: Val,
+    },
     /// Flags of a 32-bit SHL, SHR or SAR of `a` by `n` (1 to 31) giving `r`:
     /// AF stays as in `old`.
-    ShiftFlags { op: Alu, a: Val, n: u8, r: Val, old: Val },
+    ShiftFlags {
+        op: Alu,
+        a: Val,
+        n: u8,
+        r: Val,
+        old: Val,
+    },
     /// 1 when x86 condition `cc` (the low nibble of a Jcc) holds for the flags.
     Cond(u8, Val),
     /// `v` with bits `lsb..lsb + width` sign- or zero-extended.
-    Extract { v: Val, lsb: u8, width: u8, signed: bool },
+    Extract {
+        v: Val,
+        lsb: u8,
+        width: u8,
+        signed: bool,
+    },
     /// `dst` with bits `lsb..lsb + width` replaced by the low bits of `src`.
-    Insert { dst: Val, src: Val, lsb: u8, width: u8 },
-    Load { w: Width, addr: Val },
-    Store { w: Width, addr: Val, val: Val },
+    Insert {
+        dst: Val,
+        src: Val,
+        lsb: u8,
+        width: u8,
+    },
+    Load {
+        w: Width,
+        addr: Val,
+    },
+    Store {
+        w: Width,
+        addr: Val,
+        val: Val,
+    },
     /// The FS segment base.
     FsBase,
     // x87 operations name stack slots relative to TOP at the region's entry.
-    FLoad { slot: u8, src: FSrc, addr: Val },
+    FLoad {
+        slot: u8,
+        src: FSrc,
+        addr: Val,
+    },
     /// Stores a slot as a float or, for I32 and I16, rounded to an integer.
-    FStore { slot: u8, dst: FSrc, addr: Val },
-    FCopy { dst: u8, src: u8 },
-    FConst { slot: u8, one: bool },
+    FStore {
+        slot: u8,
+        dst: FSrc,
+        addr: Val,
+    },
+    FCopy {
+        dst: u8,
+        src: u8,
+    },
+    FConst {
+        slot: u8,
+        one: bool,
+    },
     /// Slot `dst` gets slot `a` and `b` combined by the ModRM operation `reg`.
-    FArith { reg: u8, dst: u8, a: u8, b: FOperand },
+    FArith {
+        reg: u8,
+        dst: u8,
+        a: u8,
+        b: FOperand,
+    },
     /// FCHS (0), FABS (1) or FSQRT (2) on a slot.
-    FUnary { op: u8, slot: u8 },
-    FXch { a: u8, b: u8 },
+    FUnary {
+        op: u8,
+        slot: u8,
+    },
+    FXch {
+        a: u8,
+        b: u8,
+    },
     /// Sets C0, C2 and C3 of the status word from comparing slot `a` with `b`.
-    FCom { a: u8, b: FOperand },
+    FCom {
+        a: u8,
+        b: FOperand,
+    },
     /// The x86 flags FCOMI sets from comparing slot `a` with slot `b`.
-    FComi { a: u8, b: u8 },
+    FComi {
+        a: u8,
+        b: u8,
+    },
     /// The status word.
     FSw,
     /// TOP is now `d` slots from where it was at entry; `set` and `clear`
     /// are slots that became full or empty.
-    FTop { d: u8, set: u8, clear: u8 },
+    FTop {
+        d: u8,
+        set: u8,
+        clear: u8,
+    },
 }
 
 impl Op {
@@ -124,7 +195,15 @@ impl Op {
             Op::Store { addr, val, .. } => vec![addr, val],
             Op::FLoad { addr, .. } | Op::FStore { addr, .. } => vec![addr],
             Op::FArith { b: FOperand::Mem(_, addr), .. } | Op::FCom { b: FOperand::Mem(_, addr), .. } => vec![addr],
-            Op::FCopy { .. } | Op::FConst { .. } | Op::FArith { .. } | Op::FUnary { .. } | Op::FXch { .. } | Op::FCom { .. } | Op::FComi { .. } | Op::FSw | Op::FTop { .. } => vec![],
+            Op::FCopy { .. }
+            | Op::FConst { .. }
+            | Op::FArith { .. }
+            | Op::FUnary { .. }
+            | Op::FXch { .. }
+            | Op::FCom { .. }
+            | Op::FComi { .. }
+            | Op::FSw
+            | Op::FTop { .. } => vec![],
         }
     }
 
@@ -181,7 +260,17 @@ impl Op {
     pub fn is_x87(&self) -> bool {
         matches!(
             self,
-            Op::FLoad { .. } | Op::FStore { .. } | Op::FCopy { .. } | Op::FConst { .. } | Op::FArith { .. } | Op::FUnary { .. } | Op::FXch { .. } | Op::FCom { .. } | Op::FComi { .. } | Op::FSw | Op::FTop { .. }
+            Op::FLoad { .. }
+                | Op::FStore { .. }
+                | Op::FCopy { .. }
+                | Op::FConst { .. }
+                | Op::FArith { .. }
+                | Op::FUnary { .. }
+                | Op::FXch { .. }
+                | Op::FCom { .. }
+                | Op::FComi { .. }
+                | Op::FSw
+                | Op::FTop { .. }
         )
     }
 
@@ -201,7 +290,11 @@ pub struct Inst {
 pub enum Term {
     Jump(Blk),
     /// To `t` when `cond` (a `Cond` value) is 1, else to `f`.
-    Branch { cond: Val, t: Blk, f: Blk },
+    Branch {
+        cond: Val,
+        t: Blk,
+        f: Blk,
+    },
     /// Leaves the region for tier 1 at `eip`.
     Exit(u32),
 }
