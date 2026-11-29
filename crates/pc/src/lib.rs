@@ -404,6 +404,13 @@ impl Board {
         }
     }
 
+    /// Runs the disks' bus master transfers on a thread of their own from
+    /// now on. `wake` gets this board's thread to call `tick` soon, which
+    /// then completes them.
+    pub fn start_ide_thread(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
+        self.ide.start_worker(wake);
+    }
+
     /// The sound card's state, for debugging.
     pub fn describe_audio(&self) -> Option<String> {
         self.sound.as_ref().map(|(_, a)| a.shared.lock().describe())
@@ -536,6 +543,7 @@ impl Board {
         if self.pci[UHCI].1.bus_master() {
             self.uhci.run(now, &mut RamDma(&mut self.ram[..], &mut self.code_watch));
         }
+        self.poll_ide();
         if let Some((i, a)) = self.sound.as_ref() {
             let master = self.pci[*i].1.bus_master();
             a.shared.set_bus_master(master);
@@ -1182,6 +1190,7 @@ impl Board {
             Some(p) => Some(Box::new(ide::FileBackend::open(p, true)?) as Box<dyn ide::BlockBackend>),
             None => None,
         };
+        self.finish_ide();
         self.ide.attach_cdrom(1, 0, medium);
         self.cdrom = path.map(str::to_string);
         Ok(())
@@ -1267,6 +1276,7 @@ impl Board {
     /// Attaches a raw disk image as the primary master (`slot` 0) or slave (1).
     pub fn attach_disk_at(&mut self, path: &str, slot: usize) -> std::io::Result<()> {
         let b = ide::FileBackend::open(path, false)?;
+        self.finish_ide();
         self.ide.attach_disk(0, slot, Box::new(b));
         Ok(())
     }
@@ -1375,6 +1385,18 @@ impl Board {
                 self.set_irq(irq, levels & 1 << irq != 0);
             }
         }
+    }
+
+    fn poll_ide(&mut self) {
+        if self.ide.poll(&mut RamDma(&mut self.ram[..], &mut self.code_watch)) {
+            self.sync_ide();
+        }
+    }
+
+    /// Completes the disk transfer in progress, waiting for it if needed.
+    fn finish_ide(&mut self) {
+        self.ide.finish(&mut RamDma(&mut self.ram[..], &mut self.code_watch));
+        self.sync_ide();
     }
 
     fn sync_ide(&mut self) {
@@ -1821,6 +1843,7 @@ impl Bus for Board {
             return self.power.read(port - battery::BASE, size);
         }
         self.ide.set_bus_master_base(self.pci[IDE].1.io_bar(4));
+        self.poll_ide();
         if let Some(v) = self.ide.io_read(port, size) {
             self.sync_ide();
             return v;

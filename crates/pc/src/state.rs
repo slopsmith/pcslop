@@ -186,6 +186,7 @@ impl Board {
     /// Writes every device's state. Guest RAM and VRAM are left to the caller.
     pub fn save_devices(&mut self, w: &mut Writer) -> Result<()> {
         self.radeon_write(|card, bus| card.finish(bus));
+        self.finish_ide();
         w.u64(self.now_ns());
         w.put(&self.a20);
         w.put(&self.pci_addr);
@@ -268,6 +269,7 @@ impl Board {
             }
             Display::Radeon(card) => r.get(card.as_mut())?,
         }
+        self.ide.cancel();
         r.get(&mut self.ide)?;
         r.get(&mut self.uhci)?;
         get_opt(r, self.uhci.device_mut::<usb::Tablet>(0), "USB tablet")?;
@@ -322,6 +324,7 @@ impl Board {
 
     /// Writes buffered disk data to the image files.
     pub fn flush_disks(&mut self) -> std::io::Result<()> {
+        self.finish_ide();
         self.ide.flush()?;
         self.fdc.flush()
     }

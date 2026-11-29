@@ -1,7 +1,11 @@
 //! SFF-8038i bus master IDE registers and the PRD table walker.
 
+use std::sync::Arc;
+
 use crate::DmaMemory;
-use crate::channel::{Channel, DmaReq};
+use crate::backend::SharedBlocks;
+use crate::channel::{Channel, DmaReq, Pending, Stream};
+use crate::worker::{Done, Job, Op};
 
 const CMD_START: u8 = 0x01;
 const CMD_TO_MEMORY: u8 = 0x08;
@@ -28,6 +32,60 @@ impl BusMaster {
     /// The interrupt bit latches on a rising edge of the channel's INTRQ.
     pub fn irq_edge(&mut self) {
         self.status |= ST_INTR;
+    }
+}
+
+/// The memory side of a transfer, read from the PRD table when it starts.
+pub struct Plan {
+    segs: Vec<(u32, usize)>,
+    /// Bytes the table has room for, at most the request's length.
+    pub len: usize,
+    /// The table ended before the request did.
+    short: bool,
+    /// The last entry the transfer used was the one marked end of table,
+    /// and the transfer filled it.
+    table_used_up: bool,
+}
+
+impl Plan {
+    fn walk(mut prd: u32, total: usize, mem: &mut dyn DmaMemory) -> Plan {
+        let mut plan = Plan { segs: Vec::new(), len: 0, short: false, table_used_up: false };
+        while plan.len < total {
+            let mut entry = [0u8; 8];
+            mem.read_phys(prd, &mut entry);
+            let addr = u32::from_le_bytes(entry[0..4].try_into().unwrap()) & !1;
+            let flags = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+            let len = match flags & 0xfffe {
+                0 => 0x1_0000,
+                n => n as usize,
+            };
+            let n = len.min(total - plan.len);
+            plan.segs.push((addr, n));
+            plan.len += n;
+            if flags & PRD_EOT != 0 {
+                plan.table_used_up = n == len;
+                plan.short = plan.len < total;
+                break;
+            }
+            prd = prd.wrapping_add(8);
+        }
+        plan
+    }
+
+    fn gather(&self, mem: &mut dyn DmaMemory, buf: &mut [u8]) {
+        let mut pos = 0;
+        for &(addr, n) in &self.segs {
+            mem.read_phys(addr, &mut buf[pos..pos + n]);
+            pos += n;
+        }
+    }
+
+    fn scatter(&self, mem: &mut dyn DmaMemory, buf: &[u8]) {
+        let mut pos = 0;
+        for &(addr, n) in &self.segs {
+            mem.write_phys(addr, &buf[pos..pos + n]);
+            pos += n;
+        }
     }
 }
 
@@ -75,79 +133,79 @@ impl Channel {
         }
     }
 
-    /// Runs the pending DMA request to completion through the PRD table.
+    /// Moves the queued DMA request's data through the PRD table, on the
+    /// worker thread when there is one and the backend can be shared.
     pub fn run_dma(&mut self, mem: &mut dyn DmaMemory) {
         let Some((slot, req)) = self.dma.take() else { return };
-        let total = req.len();
-        let mut done = 0usize;
-        let mut prd = self.bm.prd;
-        let mut table_used_up = false;
-        let mut outcome = DmaOutcome::Done;
-        let mut chunk = Vec::new();
-        while done < total {
-            let mut entry = [0u8; 8];
-            mem.read_phys(prd, &mut entry);
-            let addr = u32::from_le_bytes(entry[0..4].try_into().unwrap()) & !1;
-            let flags = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-            let len = match flags & 0xfffe {
-                0 => 0x1_0000,
-                n => n as usize,
-            };
-            let n = len.min(total - done);
-            chunk.resize(n, 0);
-            if req.to_memory() {
-                if self.dma_source(slot, &req, done, &mut chunk).is_err() {
-                    outcome = DmaOutcome::Io;
-                    break;
-                }
-                mem.write_phys(addr, &chunk);
-            } else {
-                mem.read_phys(addr, &mut chunk);
-                if self.dma_sink(slot, &req, done, &chunk).is_err() {
-                    outcome = DmaOutcome::Io;
-                    break;
-                }
-            }
-            done += n;
-            let eot = flags & PRD_EOT != 0;
-            if eot {
-                table_used_up = n == len;
-                if done < total {
-                    outcome = DmaOutcome::ShortTable;
-                }
-                break;
-            }
-            prd = prd.wrapping_add(8);
+        let plan = Plan::walk(self.bm.prd, req.len(), mem);
+        let mut buf = std::mem::take(&mut self.dma_buf);
+        buf.clear();
+        buf.resize(plan.len, 0);
+        if !req.to_memory() {
+            plan.gather(mem, &mut buf);
         }
+        if let Some((io, op)) = self.shared_io(slot, &req) {
+            self.link.as_ref().unwrap().submit(Job { io, op, buf });
+            self.pending = Some(Pending::Dma { slot, req, plan });
+            return;
+        }
+        let res = if req.to_memory() { self.dma_source(slot, &req, &mut buf) } else { self.dma_sink(slot, &req, &buf) };
+        self.finish_dma(slot, req, plan, Done { buf, res }, mem);
+    }
+
+    /// The worker's view of the device's storage and what to do there, if
+    /// the request can run on the worker.
+    fn shared_io(&mut self, slot: usize, req: &DmaReq) -> Option<(Arc<dyn SharedBlocks>, Op)> {
+        self.link.as_ref()?;
+        let op = match req {
+            DmaReq::AtaRead { lba, .. } => Op::Read(lba * 512),
+            DmaReq::AtaWrite { lba, .. } => Op::Write(lba * 512),
+            DmaReq::AtapiIn { stream: Stream::Linear(base), .. } => Op::Read(*base),
+            _ => return None,
+        };
+        Some((self.dev[slot].backend()?.shared()?, op))
+    }
+
+    pub fn finish_dma(&mut self, slot: usize, req: DmaReq, plan: Plan, done: Done, mem: &mut dyn DmaMemory) {
+        let (moved, outcome) = match done.res {
+            Err(_) => (0, DmaOutcome::Io),
+            Ok(()) => {
+                if req.to_memory() {
+                    plan.scatter(mem, &done.buf);
+                }
+                (plan.len, if plan.short { DmaOutcome::ShortTable } else { DmaOutcome::Done })
+            }
+        };
+        self.dma_buf = done.buf;
         match outcome {
-            DmaOutcome::Done if !table_used_up => {}
+            DmaOutcome::Done if !plan.table_used_up => {}
             DmaOutcome::Done => self.bm.status &= !ST_ACTIVE,
             _ => self.bm.status = (self.bm.status & !ST_ACTIVE) | ST_ERROR,
         }
-        self.dma_bytes += done as u64;
+        self.dma_bytes += moved as u64;
         let saved = self.sel;
         self.sel = slot;
-        self.dma_finished(req, done, outcome);
+        self.dma_finished(req, moved, outcome);
         self.sel = saved;
     }
 
-    fn dma_source(&mut self, slot: usize, req: &DmaReq, pos: usize, out: &mut [u8]) -> std::io::Result<()> {
+    fn dma_source(&mut self, slot: usize, req: &DmaReq, out: &mut [u8]) -> std::io::Result<()> {
         let d = &mut self.dev[slot];
         match req {
             DmaReq::AtaRead { lba, .. } => {
                 let b = d.backend().ok_or(std::io::ErrorKind::NotFound)?;
-                b.read_at(lba * 512 + pos as u64, out)
+                b.read_at(lba * 512, out)
             }
-            DmaReq::AtapiIn { stream, .. } => d.read_stream(stream, pos, out),
+            DmaReq::AtapiIn { stream, .. } => d.read_stream(stream, 0, out),
             _ => unreachable!(),
         }
     }
 
-    fn dma_sink(&mut self, slot: usize, req: &DmaReq, pos: usize, data: &[u8]) -> std::io::Result<()> {
+    fn dma_sink(&mut self, slot: usize, req: &DmaReq, data: &[u8]) -> std::io::Result<()> {
         match req {
             DmaReq::AtaWrite { lba, .. } => {
                 let b = self.dev[slot].backend().ok_or(std::io::ErrorKind::NotFound)?;
-                b.write_at(lba * 512 + pos as u64, data)
+                b.write_at(lba * 512, data)
             }
             DmaReq::AtapiOut { .. } => Ok(()),
             _ => unreachable!(),

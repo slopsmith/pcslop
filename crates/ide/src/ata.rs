@@ -3,6 +3,7 @@
 use crate::DmaMemory;
 use crate::busmaster::DmaOutcome;
 use crate::channel::*;
+use crate::worker::{Job, Op};
 
 /// Where a read or write command starts and how many sectors it covers.
 struct Range {
@@ -252,6 +253,14 @@ impl Channel {
     }
 
     fn ata_flush(&mut self) {
+        if self.link.is_some()
+            && let Some(io) = self.disk().backend.shared()
+        {
+            self.dev[self.sel].status = ST_BSY | ST_DRDY | ST_DSC;
+            self.link.as_ref().unwrap().submit(Job { io, op: Op::Flush, buf: Vec::new() });
+            self.pending = Some(Pending::Flush { slot: self.sel });
+            return;
+        }
         if self.disk().backend.flush().is_err() {
             self.abort();
         } else {

@@ -6,8 +6,9 @@ mod atapi;
 mod backend;
 mod busmaster;
 mod channel;
+mod worker;
 
-pub use backend::{BlockBackend, FileBackend, MemBackend};
+pub use backend::{BlockBackend, FileBackend, MemBackend, SharedBlocks};
 
 use channel::Channel;
 
@@ -38,6 +39,8 @@ pub struct Ide {
     /// Data port accesses, for the status report.
     #[snap(skip)]
     pio_accesses: u64,
+    #[snap(skip)]
+    worker: Option<worker::Worker>,
 }
 
 impl Default for Ide {
@@ -48,7 +51,45 @@ impl Default for Ide {
 
 impl Ide {
     pub fn new() -> Self {
-        Ide { ch: [Channel::new(), Channel::new()], bm_base: None, pio_accesses: 0 }
+        Ide { ch: [Channel::new(), Channel::new()], bm_base: None, pio_accesses: 0, worker: None }
+    }
+
+    /// Moves backend I/O of bus master transfers and FLUSH CACHE onto a
+    /// thread, for drives whose backend can be shared. A transfer then ends
+    /// in a later [`Ide::poll`]; `wake` is called when one can.
+    pub fn start_worker(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
+        for ch in &mut self.ch {
+            ch.cancel();
+        }
+        let w = worker::Worker::spawn(wake);
+        for (i, ch) in self.ch.iter_mut().enumerate() {
+            ch.link = Some(w.link(i));
+        }
+        self.worker = Some(w);
+    }
+
+    /// Completes the transfers the worker has finished. True if any did,
+    /// so the interrupt lines may have changed.
+    pub fn poll(&mut self, mem: &mut dyn DmaMemory) -> bool {
+        let a = self.ch[0].poll(mem);
+        let b = self.ch[1].poll(mem);
+        a || b
+    }
+
+    /// Waits for the worker and completes what it was doing, for a
+    /// snapshot or a medium change.
+    pub fn finish(&mut self, mem: &mut dyn DmaMemory) {
+        for ch in &mut self.ch {
+            ch.settle(mem);
+        }
+    }
+
+    /// Waits for the worker and forgets what it was doing, before the
+    /// whole state is replaced.
+    pub fn cancel(&mut self) {
+        for ch in &mut self.ch {
+            ch.cancel();
+        }
     }
 
     pub fn attach_disk(&mut self, channel: usize, slot: usize, b: Box<dyn BlockBackend>) {
@@ -66,7 +107,8 @@ impl Ide {
         self.ch[channel].attach_cdrom(slot, b);
     }
 
-    /// Writes buffered data of every disk to its backend's storage.
+    /// Writes buffered data of every disk to its backend's storage. Call
+    /// [`Ide::finish`] first, or a transfer on the worker may still be going.
     pub fn flush(&mut self) -> std::io::Result<()> {
         for ch in &mut self.ch {
             for d in &mut ch.dev {
@@ -130,13 +172,17 @@ impl Ide {
         None
     }
 
-    /// false if the port is not ours. DMA may run during this call.
+    /// false if the port is not ours. DMA may run during this call, and a
+    /// write to a channel waits for its transfer on the worker first.
     pub fn io_write(&mut self, port: u16, size: u8, value: u32, mem: &mut dyn DmaMemory) -> bool {
         for (c, ch) in self.ch.iter_mut().enumerate() {
             if !ch.enabled {
                 continue;
             }
             let base = CMD_BASE[c];
+            if port >= base && port < base + 8 || port == CTL_PORT[c] {
+                ch.settle(mem);
+            }
             if port == base {
                 self.pio_accesses += 1;
                 ch.write_data(size, value, mem);
@@ -160,6 +206,7 @@ impl Ide {
             for i in 0..size.min(4) as u16 {
                 let off = (port - bm + i) as usize;
                 if off < 16 {
+                    self.ch[off / 8].settle(mem);
                     self.ch[off / 8].bm_write(off % 8, (value >> (8 * i)) as u8, mem);
                 }
             }

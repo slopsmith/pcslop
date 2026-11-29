@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Byte-addressed storage for a disk or CD image.
 pub trait BlockBackend: Send {
@@ -17,12 +18,28 @@ pub trait BlockBackend: Send {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The same storage for another thread, which reads and writes it only
+    /// while the owner leaves it alone. None keeps all I/O on the owner.
+    fn shared(&self) -> Option<Arc<dyn SharedBlocks>> {
+        None
+    }
+}
+
+/// Storage that a worker thread can reach through a shared reference.
+pub trait SharedBlocks: Send + Sync {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()>;
+    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()>;
+    fn flush(&self) -> io::Result<()>;
 }
 
 /// A raw image file.
 pub struct FileBackend {
-    file: File,
+    io: Arc<FileIo>,
     len: u64,
+}
+
+struct FileIo {
+    file: File,
     read_only: bool,
 }
 
@@ -30,7 +47,24 @@ impl FileBackend {
     pub fn open(path: impl AsRef<Path>, read_only: bool) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
         let len = file.metadata()?.len();
-        Ok(FileBackend { file, len, read_only })
+        Ok(FileBackend { io: Arc::new(FileIo { file, read_only }), len })
+    }
+}
+
+impl SharedBlocks for FileIo {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.file.read_exact_at(buf, off)
+    }
+
+    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only image"));
+        }
+        self.file.write_all_at(buf, off)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        if self.read_only { Ok(()) } else { self.file.sync_data() }
     }
 }
 
@@ -40,24 +74,25 @@ impl BlockBackend for FileBackend {
     }
 
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.file.read_exact_at(buf, off)
+        self.io.read_at(off, buf)
     }
 
     fn write_at(&mut self, off: u64, buf: &[u8]) -> io::Result<()> {
-        if self.read_only {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only image"));
-        }
-        self.file.write_all_at(buf, off)?;
+        self.io.write_at(off, buf)?;
         self.len = self.len.max(off + buf.len() as u64);
         Ok(())
     }
 
     fn read_only(&self) -> bool {
-        self.read_only
+        self.io.read_only
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.read_only { Ok(()) } else { self.file.sync_data() }
+        self.io.flush()
+    }
+
+    fn shared(&self) -> Option<Arc<dyn SharedBlocks>> {
+        Some(self.io.clone())
     }
 }
 

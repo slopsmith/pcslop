@@ -759,6 +759,16 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             }
         }));
     }
+    if std::env::var_os("PCSLOP_IDE_SYNC").is_none() {
+        let emu = std::thread::current();
+        let kicker = jit.as_ref().map(|j| j.kicker());
+        board.start_ide_thread(Box::new(move || {
+            emu.unpark();
+            if let Some(k) = &kicker {
+                k.kick();
+            }
+        }));
+    }
     if args.gpu_thread {
         let emu = std::thread::current();
         let kicker = jit.as_ref().map(|j| j.kicker());

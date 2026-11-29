@@ -7,7 +7,8 @@ use std::mem;
 use crate::DmaMemory;
 use crate::atapi::{Cdrom, sense};
 use crate::backend::BlockBackend;
-use crate::busmaster::BusMaster;
+use crate::busmaster::{BusMaster, Plan};
+use crate::worker::{Done, Link};
 
 pub const ST_BSY: u8 = 0x80;
 pub const ST_DRDY: u8 = 0x40;
@@ -339,6 +340,19 @@ pub struct Channel {
     /// Bytes moved by bus master DMA, for the status report.
     #[snap(skip)]
     pub dma_bytes: u64,
+    #[snap(skip)]
+    pub link: Option<Link>,
+    /// The job on the worker; snapshots are taken only without one.
+    #[snap(skip)]
+    pub pending: Option<Pending>,
+    #[snap(skip)]
+    pub dma_buf: Vec<u8>,
+}
+
+/// What a channel waits for the worker to finish.
+pub enum Pending {
+    Dma { slot: usize, req: DmaReq, plan: Plan },
+    Flush { slot: usize },
 }
 
 impl Channel {
@@ -354,10 +368,56 @@ impl Channel {
             dma: None,
             enabled: true,
             dma_bytes: 0,
+            link: None,
+            pending: None,
+            dma_buf: Vec::new(),
+        }
+    }
+
+    /// Completes the worker's job if it has finished. True if it did.
+    pub fn poll(&mut self, mem: &mut dyn DmaMemory) -> bool {
+        if self.pending.is_none() {
+            return false;
+        }
+        let Some(done) = self.link.as_ref().and_then(Link::try_take) else { return false };
+        self.complete_pending(done, mem);
+        true
+    }
+
+    /// Waits for the worker's job and completes it.
+    pub fn settle(&mut self, mem: &mut dyn DmaMemory) {
+        if self.pending.is_some() {
+            let done = self.link.as_ref().unwrap().wait();
+            self.complete_pending(done, mem);
+        }
+    }
+
+    /// Waits for the worker's job and drops its result.
+    pub fn cancel(&mut self) {
+        if self.pending.take().is_some() {
+            self.dma_buf = self.link.as_ref().unwrap().wait().buf;
+        }
+    }
+
+    fn complete_pending(&mut self, done: Done, mem: &mut dyn DmaMemory) {
+        match self.pending.take() {
+            Some(Pending::Dma { slot, req, plan }) => self.finish_dma(slot, req, plan, done, mem),
+            Some(Pending::Flush { slot }) => {
+                let saved = self.sel;
+                self.sel = slot;
+                if done.res.is_err() {
+                    self.abort();
+                } else {
+                    self.complete(ST_DSC);
+                }
+                self.sel = saved;
+            }
+            None => {}
         }
     }
 
     pub fn attach_disk(&mut self, slot: usize, backend: Box<dyn BlockBackend>) {
+        self.cancel();
         let sectors = backend.len() / 512;
         let (cyls, heads, spt) = default_geometry(sectors);
         let d = &mut self.dev[slot];
@@ -367,10 +427,12 @@ impl Channel {
     }
 
     pub fn detach(&mut self, slot: usize) {
+        self.cancel();
         self.dev[slot] = Device::new();
     }
 
     pub fn attach_cdrom(&mut self, slot: usize, medium: Option<Box<dyn BlockBackend>>) {
+        self.cancel();
         let d = &mut self.dev[slot];
         if let Kind::Cdrom(c) = &mut d.kind {
             c.change_medium(medium);
@@ -382,6 +444,7 @@ impl Channel {
     }
 
     pub fn hard_reset(&mut self) {
+        self.cancel();
         for d in &mut self.dev {
             d.hard_reset();
         }
