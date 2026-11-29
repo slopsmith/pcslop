@@ -2,6 +2,7 @@
 
 mod eeprom;
 pub mod mcast;
+pub mod ne2000;
 pub mod rtl8139;
 #[cfg(slirp)]
 pub mod slirp;
@@ -11,6 +12,7 @@ pub mod user;
 use libc as _;
 
 pub use eeprom::Eeprom93c46;
+pub use ne2000::Ne2000;
 pub use rtl8139::Rtl8139;
 
 /// Guest physical memory as a bus-mastering card sees it.
