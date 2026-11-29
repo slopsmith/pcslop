@@ -40,7 +40,22 @@ By default the guest runs translated code in the VM and gets an AC'97 sound card
 
 `--gpu radeon --vga-rom ROM` swaps the stdvga for an ATI Radeon 9700 Pro on a 440BX board's AGP bus, running the card's own video BIOS, which you supply. It must come from a 9700 Pro (PCI device `4E44`): with a plain Radeon 9700's video BIOS (`4E45`) the machine never shows a picture. `--gpu-trace PATH` logs the card's register accesses, and `--gpu-3d cpu` draws its 3D engine on the CPU instead of with Metal. See [docs/gpu.md](docs/gpu.md).
 
-The network card sits on a user-mode network (no host privileges needed), with QEMU's addresses: the guest is 10.0.2.15 and the gateway 10.0.2.2. `--net user,hostfwd=tcp::2222-:22` forwards a host port into the guest. It needs libslirp, so build inside `nix develop`, which provides it through pkg-config. A plain `cargo build` still works, but leaves the network card out.
+The network card sits on a user-mode network (no host privileges needed), with QEMU's addresses: the guest is 10.0.2.15 and the gateway 10.0.2.2. `--nic user,hostfwd=tcp::2222-:22` forwards a host port into the guest. It needs libslirp, so build inside `nix develop`, which provides it through pkg-config. A plain `cargo build` still works, but leaves the network card out.
+
+`--nic` takes QEMU's `-nic` syntax and may repeat, up to eight cards. Each one is `user[,hostfwd=...]` or `socket,mcast=230.0.0.1:1234[,localaddr=ADDR]`, followed by `model=rtl8139` (the default) or `model=ne2k_pci` (an RTL8029, which DOS, Windows 95 and NT 4 drive) and optionally `mac=52:54:00:12:34:57`. Without `mac=`, each card gets QEMU's 52:54:00:12:34:56 plus its index. `--nic none` leaves out the default card, and `--net` is an alias for `--nic`. All the `socket,mcast=` cards on one multicast group share one Ethernet hub: run two VMs with `--nic socket,mcast=230.0.0.1:1234,mac=...` (each with its own MAC) and they see each other. The hub reaches other hosts on the same LAN segment too (TTL 1), and anyone there can join it. `localaddr=` picks the interface. QEMU on Linux can join the same group; QEMU on macOS receives but cannot send, because it binds the multicast address.
+
+`--serial` connects COM1 and, when repeated, COM2 to COM4: a file path, `-` for stderr, `none`, or `tcp:HOST:PORT`, which dials a TCP server and dials again whenever the line drops. `--serial - --serial tcp:127.0.0.1:5300` puts a modem from `softmodem wire --tcp 127.0.0.1:5300` on COM2. TCP carries no modem control lines, so the guest always sees DCD, DSR and CTS asserted.
+
+`--machine vm.toml` reads options from a TOML file whose keys are the long option names, so one file describes one VM. Repeating options take a list. Options given on the command line replace the file's, and relative paths for disks, ISOs, firmware and snapshots start at the file's directory:
+
+```toml
+bios = "seabios/bios.bin"
+vgabios = "seabios/vgabios.bin"
+hda = "xp.img"
+ram = 512
+nic = ["user,hostfwd=tcp::3389-:3389", "socket,mcast=230.0.0.1:1234,model=ne2k_pci,mac=52:54:00:00:00:02"]
+serial = ["-", "tcp:127.0.0.1:5300"]
+```
 
 The window resizes itself to each new guest resolution, scaled down to fit the screen, unless it is maximized or in full screen. Its green button puts it in macOS full screen, with the picture centred between black bars. Keys map by position on a US layout; Cmd is the Windows key, and holding a key repeats it in the guest at the Mac's key repeat rate. Cmd+Q and Cmd+H go to the guest too, so close the window to quit.
 

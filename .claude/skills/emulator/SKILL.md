@@ -52,6 +52,13 @@ scripts/vm stop xp
 - **Kill only your own runs.** `scripts/vm stop` kills by socket path. Never `pkill -f pcslop` or anything broad.
 - **Defaults.** The JIT, AC'97 sound, the RTL8139 network card and the battery mirror are on by default. `scripts/vm start` adds `--no-audio`, so tests don't play sound on the user's Mac; set `VM_AUDIO=1` to keep sound. To check what the guest plays without sound, pass `--audio-silent --audio-wav PATH`: the WAV is what the speaker would play, gaps included, and `status` shows how often the host ring ran dry. Opt-outs: `--no-jit`, `--no-net`, `--no-battery`. `pcslop --help` lists everything.
 
+## Several VMs, NICs and serial ports
+
+- `--nic` repeats (QEMU's `-nic` syntax): `--nic user --nic socket,mcast=230.0.0.1:1234,model=ne2k_pci`. Two VMs on one `mcast=` group share a hub. A copy loaded from the same snapshot has the same MAC, so pass it `mac=52:54:00:12:34:57` on the `--nic` and run `ifconfig eth0 hw ether 52:54:00:12:34:57` in the guest; frames with a card's own MAC are dropped.
+- Use a group nobody else uses for tests (e.g. `239.255.86.x`), because the hub reaches the whole LAN segment and the user's own VMs.
+- `--serial` repeats for COM2 to COM4; `tcp:HOST:PORT` dials a server. On macOS `nc -l` closes on stdin EOF, so use a small Python listener.
+- `--machine FILE` takes the options from TOML; the command line overrides it.
+
 ## Save states: skip repeated boots
 
 - **Save:** `scripts/vm ctl NAME "save $SCRATCH/snap"` takes about 0.2 s. It writes `state.bin` plus an APFS clone of the disk (`hda.img`).
