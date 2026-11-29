@@ -1610,9 +1610,10 @@ struct RamDma<'a>(&'a mut [u8], &'a mut CodeWatch);
 
 impl ide::DmaMemory for RamDma<'_> {
     fn read_phys(&mut self, addr: u32, buf: &mut [u8]) {
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = self.0.get(addr as usize + i).copied().unwrap_or(0xff);
-        }
+        let start = (addr as usize).min(self.0.len());
+        let n = buf.len().min(self.0.len() - start);
+        buf[..n].copy_from_slice(&self.0[start..start + n]);
+        buf[n..].fill(0xff);
     }
 
     fn write_phys(&mut self, addr: u32, buf: &[u8]) {
@@ -1621,11 +1622,9 @@ impl ide::DmaMemory for RamDma<'_> {
             self.1.note_write(page);
             page += 0x1000;
         }
-        for (i, &b) in buf.iter().enumerate() {
-            if let Some(slot) = self.0.get_mut(addr as usize + i) {
-                *slot = b;
-            }
-        }
+        let start = (addr as usize).min(self.0.len());
+        let n = buf.len().min(self.0.len() - start);
+        self.0[start..start + n].copy_from_slice(&buf[..n]);
     }
 }
 
