@@ -70,6 +70,7 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
         crate::pm::Pm::SCHEMA,
         ac97::Ac97::SCHEMA,
         net::Rtl8139::SCHEMA,
+        net::Ne2000::SCHEMA,
         snapshot::fnv(b"several network cards"),
         crate::battery::PowerDevice::SCHEMA,
     ],

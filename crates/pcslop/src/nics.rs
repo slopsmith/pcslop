@@ -23,7 +23,7 @@ pub enum NicArg {
     None,
 }
 
-pub const USAGE: &str = "user[,hostfwd=...] | socket,mcast=ADDR:PORT[,localaddr=ADDR] | none, then [,model=rtl8139][,mac=XX:XX:XX:XX:XX:XX]";
+pub const USAGE: &str = "user[,hostfwd=...] | socket,mcast=ADDR:PORT[,localaddr=ADDR] | none, then [,model=rtl8139|ne2k_pci][,mac=XX:XX:XX:XX:XX:XX]";
 
 pub fn parse(spec: &str) -> Result<NicArg, String> {
     let mut parts = spec.split(',');
