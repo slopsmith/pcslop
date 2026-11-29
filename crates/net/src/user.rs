@@ -34,8 +34,13 @@ impl UserNet {
         if parts.next() != Some("user") {
             return Err(format!("unknown network {spec:?}; only `user` is supported"));
         }
+        UserNet::from_opts(parts)
+    }
+
+    /// Parses the options after `user`.
+    pub fn from_opts<'a>(opts: impl IntoIterator<Item = &'a str>) -> Result<UserNet, String> {
         let mut net = UserNet::default();
-        for opt in parts {
+        for opt in opts {
             match opt.split_once('=') {
                 Some(("hostfwd", rule)) => net.hostfwd.push(parse_hostfwd(rule)?),
                 _ => return Err(format!("unknown network option {opt:?}")),
