@@ -66,9 +66,22 @@ struct MachineTests {
         #expect(config.problems(radeonROM: nil, smcKey: key, fileExists: { _ in true }).isEmpty)
     }
 
-    @Test func unknownOSKindsReadAsOther() throws {
-        let json = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "M", "os": "beos"}"#
-        #expect(try MachineStore.decoder.decode(Machine.self, from: Data(json.utf8)).os == .other)
+    private func os(_ raw: String) throws -> OSKind {
+        let json = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "M", "os": "\#(raw)"}"#
+        return try MachineStore.decoder.decode(Machine.self, from: Data(json.utf8)).os
+    }
+
+    @Test func systemsKeepTheirNamesForLogosAddedLater() throws {
+        #expect(try os("BeOS") == OSKind("BeOS"))
+        #expect(try os("Windows 7") == OSKind("Windows 7"))
+    }
+
+    @Test func oldSystemIDsBecomeLogoNames() throws {
+        #expect(try os("windows-xp") == .windowsXP)
+        #expect(try os("windows-2000") == OSKind("Windows 98"))
+        #expect(try os("windows-vista") == OSKind("Windows 7"))
+        #expect(try os("linux") == OSKind("Linux"))
+        #expect(try os("other") == .other)
     }
 
     @Test func theRadeonWithoutAVideoBIOSIsAProblem() {

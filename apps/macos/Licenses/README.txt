@@ -18,5 +18,5 @@ This app also contains:
 - libslirp, under the BSD 3-Clause license (libslirp (BSD-3-Clause).txt).
 - Rust crates, each under its own license, listed in Rust crates.txt.
 - System logos shown next to machines. They are trademarks of their owners.
-  The Windows, Ubuntu, Debian and Fedora logos are public domain on Wikimedia
-  Commons. Tux is by Larry Ewing (lewing@isc.tamu.edu), drawn with The GIMP.
+  The Windows XP and Windows 7 logos are Microsoft's. The Windows 98, Ubuntu,
+  Debian and Fedora logos are public domain on Wikimedia Commons. Tux is by Larry Ewing (lewing@isc.tamu.edu), drawn with The GIMP.

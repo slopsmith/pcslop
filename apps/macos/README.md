@@ -81,13 +81,21 @@ check. Settings turns the launch check off.
 
 ## Logos
 
-The system logos in `Sources/Manager/Logos` were rendered from SVGs on
-Wikimedia Commons. They are trademarks of their owners and are only used to
-show which system a machine runs.
+The system logos are the PNGs in `Sources/Manager/Logos`. The machine settings
+list every PNG there, named after its file, so a new system needs only a new
+file, about 256 pixels on its longer side. DOS, Mac OS X and Other have no file
+and show a symbol instead, unless a PNG with that name is added. A machine
+stores the name, and the screen behind its logo takes the logo's average colour.
 
-- `windows-9x.png`, `windows-xp.png`: Microsoft Windows logos, public domain on
-  Commons ("Windows logo - 1992.svg", "Windows logo - 2002–2012 (Multicolored).svg").
-- `ubuntu.png`: Canonical's Ubuntu Circle of Friends, public domain on Commons ("UbuntuCoF.svg").
-- `debian.png`: the Debian open use logo, public domain on Commons ("Openlogo-debianV2.svg").
-- `fedora.png`: the Fedora logo, public domain on Commons ("Fedora icon (2021).svg").
-- `tux.png`: Tux by Larry Ewing (lewing@isc.tamu.edu), drawn with The GIMP ("Tux.svg").
+The logos are trademarks of their owners and are only used to show which
+system a machine runs.
+
+- `Windows 98.png`: the Microsoft Windows logo of 1992-2001, public domain on
+  Wikimedia Commons ("Windows Logo (1992-2001).svg").
+- `Windows XP.png`, `Windows 7.png`: Microsoft's Windows XP and Windows 7 logos,
+  rendered from the BetaWiki SVGs ("Windows XP logo and wordmark.svg",
+  "Windows 7.svg") without the wordmark and the trademark sign.
+- `Ubuntu.png`: Canonical's Ubuntu Circle of Friends, public domain on Commons ("UbuntuCoF.svg").
+- `Debian.png`: the Debian open use logo, public domain on Commons ("Openlogo-debianV2.svg").
+- `Fedora.png`: the Fedora logo, public domain on Commons ("Fedora icon (2021).svg").
+- `Linux.png`: Tux by Larry Ewing (lewing@isc.tamu.edu), drawn with The GIMP ("Tux.svg").

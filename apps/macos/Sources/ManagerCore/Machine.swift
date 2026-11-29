@@ -1,40 +1,35 @@
 import Foundation
 
-public enum OSKind: String, Sendable, Hashable, Codable, CaseIterable {
-    case windows98 = "windows-98"
-    case windows2000 = "windows-2000"
-    case windowsXP = "windows-xp"
-    case windowsVista = "windows-vista"
-    case windows7 = "windows-7"
-    case macOSX = "mac-os-x"
-    case ubuntu
-    case debian
-    case fedora
-    case linux
-    case dos
-    case other
+// A machine's system, by name: the name of its logo in the app's Logos folder, if it has one.
+public struct OSKind: Sendable, Hashable, Codable {
+    public var name: String
+
+    public init(_ name: String) {
+        self.name = name
+    }
+
+    public static let other = OSKind("Other")
+    public static let windowsXP = OSKind("Windows XP")
+    public static let ubuntu = OSKind("Ubuntu")
+
+    // The ids machines were saved with before systems were named after their logos.
+    private static let legacy = [
+        "windows-98": "Windows 98", "windows-2000": "Windows 98", "windows-xp": "Windows XP",
+        "windows-vista": "Windows 7", "windows-7": "Windows 7", "mac-os-x": "Mac OS X", "ubuntu": "Ubuntu",
+        "debian": "Debian", "fedora": "Fedora", "linux": "Linux", "dos": "DOS", "other": "Other",
+    ]
 
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
-        self = OSKind(rawValue: raw) ?? .other
+        name = Self.legacy[raw] ?? raw
     }
 
-    public var label: String {
-        switch self {
-        case .windows98: "Windows 98"
-        case .windows2000: "Windows 2000"
-        case .windowsXP: "Windows XP"
-        case .windowsVista: "Windows Vista"
-        case .windows7: "Windows 7"
-        case .macOSX: "Mac OS X"
-        case .ubuntu: "Ubuntu"
-        case .debian: "Debian"
-        case .fedora: "Fedora"
-        case .linux: "Linux"
-        case .dos: "DOS"
-        case .other: "Other"
-        }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(name)
     }
+
+    public var label: String { name }
 }
 
 public enum Board: String, Sendable, Hashable, Codable, CaseIterable {

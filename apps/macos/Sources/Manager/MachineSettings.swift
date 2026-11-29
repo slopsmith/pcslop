@@ -588,7 +588,7 @@ struct OSPicker: View {
 
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.fixed(78), spacing: 6), count: 5), spacing: 6) {
-            ForEach(OSKind.allCases, id: \.self) { os in
+            ForEach(OSKind.all, id: \.self) { os in
                 Button {
                     selection = os
                 } label: {

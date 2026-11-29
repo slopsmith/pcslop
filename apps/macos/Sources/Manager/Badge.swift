@@ -3,46 +3,31 @@ import ManagerCore
 import SwiftUI
 
 extension OSKind {
-    var tint: Color {
-        switch self {
-        case .windows98, .windows2000: .teal
-        case .windowsXP, .windowsVista, .windows7: .blue
-        case .macOSX: .gray
-        case .ubuntu: .orange
-        case .debian: .pink
-        case .fedora: .cyan
-        case .linux: .yellow
-        case .dos: .gray
-        case .other: .indigo
-        }
+    // Systems without a logo file, drawn with a symbol instead. A logo with the same name wins.
+    private static let symbols = [("DOS", "apple.terminal"), ("Mac OS X", "apple.logo"), ("Other", "pc")]
+
+    // Every logo in the Logos folder, then the symbol-only systems, with Other last.
+    @MainActor static var all: [OSKind] {
+        let logos = Logos.names
+        return (logos + symbols.map(\.0).filter { !logos.contains($0) }).map(OSKind.init)
     }
 
     var symbol: String {
-        switch self {
-        case .dos: "apple.terminal"
-        case .macOSX: "apple.logo"
-        default: "pc"
-        }
+        Self.symbols.first { $0.0 == name }?.1 ?? "pc"
     }
 
-    var logoName: String? {
-        switch self {
-        case .windows98, .windows2000: "windows-9x"
-        case .windowsXP, .windowsVista, .windows7: "windows-xp"
-        case .ubuntu: "ubuntu"
-        case .debian: "debian"
-        case .fedora: "fedora"
-        case .linux: "tux"
-        case .dos, .macOSX, .other: nil
-        }
-    }
+    @MainActor var logo: NSImage? { Logos.image(name) }
 
-    @MainActor var logo: NSImage? { logoName.flatMap(Logos.image) }
+    @MainActor var tint: Color {
+        if let color = Logos.tint(name) { return color }
+        return name == "Other" ? .indigo : .gray
+    }
 }
 
 @MainActor
 enum Logos {
     private static var cache: [String: NSImage] = [:]
+    private static var tints: [String: Color] = [:]
 
     // SwiftPM puts resources in a bundle next to the executable; bundle-app copies it into Resources.
     private static let folder: URL? = {
@@ -55,6 +40,14 @@ enum Logos {
             .first { FileManager.default.fileExists(atPath: $0.path) }
     }()
 
+    static let names: [String] = {
+        guard let folder, let files = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+            return []
+        }
+        return files.filter { $0.hasSuffix(".png") }.map { String($0.dropLast(4)) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }()
+
     static func image(_ name: String) -> NSImage? {
         if let hit = cache[name] { return hit }
         guard let url = folder?.appendingPathComponent("\(name).png"), let image = NSImage(contentsOf: url) else {
@@ -62,6 +55,31 @@ enum Logos {
         }
         cache[name] = image
         return image
+    }
+
+    // The average colour of the logo's opaque pixels, for the screen behind it.
+    static func tint(_ name: String) -> Color? {
+        if let hit = tints[name] { return hit }
+        guard let cg = image(name)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let side = 16
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard
+            let context = CGContext(
+                data: &pixels, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var sum = (r: 0.0, g: 0.0, b: 0.0, a: 0.0)
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            sum.r += Double(pixels[i])
+            sum.g += Double(pixels[i + 1])
+            sum.b += Double(pixels[i + 2])
+            sum.a += Double(pixels[i + 3])
+        }
+        guard sum.a > 0 else { return nil }
+        let color = Color(red: sum.r / sum.a, green: sum.g / sum.a, blue: sum.b / sum.a)
+        tints[name] = color
+        return color
     }
 }
 
