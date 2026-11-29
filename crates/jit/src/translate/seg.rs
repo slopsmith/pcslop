@@ -299,6 +299,47 @@ impl Emit {
                 self.a.bfi(Size::W, guest_reg(0), T_A, 0, 8);
                 Step::Next
             }
+            0xa4..=0xa7 | 0xaa..=0xaf => {
+                self.seg_string(insn);
+                Step::Next
+            }
+            0xd0 | 0xd1 if matches!(insn.reg(), 2 | 3) => {
+                let bits = match (op, insn.op32) {
+                    (0xd0, _) => 8,
+                    (_, false) => 16,
+                    _ => 32,
+                };
+                self.rotate_carry1(insn, bits)?;
+                Step::Next
+            }
+            0x8f if insn.reg() == 0 && insn.mem.is_some_and(|m| m.base != 4 && m.index != 4) => {
+                let m = insn.mem.unwrap();
+                self.stack_at(0);
+                self.load(w, T_A);
+                self.ea(insn, &m);
+                self.store(w, T_A);
+                self.a.add_imm(Size::W, T_B, guest_reg(4), if insn.op32 { 4 } else { 2 });
+                self.set_sp(T_B);
+                Step::Next
+            }
+            0xf7 if matches!(insn.reg(), 6 | 7) => {
+                if !self.div32(insn, eip, insn.reg() == 7) {
+                    return Some(Step::Unsupported);
+                }
+                Step::Next
+            }
+            _ => return None,
+        })
+    }
+
+    /// Translates 16-bit and 8-bit operand forms that flat and segmented code
+    /// share; None leaves `insn` to the other translators.
+    pub(super) fn narrow_insn(&mut self, insn: &Insn, eip: u32) -> Option<Step> {
+        if insn.rep != Rep::None {
+            return None;
+        }
+        let op = insn.op;
+        Some(match op {
             0x98 if !insn.op32 => {
                 self.a.sxtb(Size::W, T_A, guest_reg(0));
                 self.a.bfi(Size::W, guest_reg(0), T_A, 0, 16);
@@ -319,55 +360,32 @@ impl Emit {
             }
             0xf6 | 0xf7 if matches!(insn.reg(), 4 | 5) && !(op == 0xf7 && insn.op32) => {
                 let bits = if op == 0xf6 { 8 } else { 16 };
-                self.mul_narrow(insn, bits)?;
+                if self.mul_narrow(insn, bits).is_none() {
+                    return Some(Step::Unsupported);
+                }
                 Step::Next
             }
             0xf6 | 0xf7 if matches!(insn.reg(), 6 | 7) && !(op == 0xf7 && insn.op32) => {
                 let bits = if op == 0xf6 { 8 } else { 16 };
-                self.div_narrow(insn, eip, bits)?;
-                Step::Next
-            }
-            0xa4..=0xa7 | 0xaa..=0xaf => {
-                self.seg_string(insn);
-                Step::Next
-            }
-            0xd0 | 0xd1 if matches!(insn.reg(), 2 | 3) => {
-                let bits = match (op, insn.op32) {
-                    (0xd0, _) => 8,
-                    (_, false) => 16,
-                    _ => 32,
-                };
-                self.rotate_carry1(insn, bits)?;
+                if self.div_narrow(insn, eip, bits).is_none() {
+                    return Some(Step::Unsupported);
+                }
                 Step::Next
             }
             0x69 | 0x6b | 0x1af if !insn.op32 => {
-                let b = self.rm_w(insn, Ow::H, false)?;
+                let Some(b) = self.rm_w(insn, Ow::H, false) else { return Some(Step::Unsupported) };
                 self.a.sxth(Size::W, T_D, b);
                 if op == 0x1af {
                     self.a.sxth(Size::W, T_C, guest_reg(insn.reg()));
                 } else {
-                    let imm = if op == 0x6b { rel8 } else { insn.imm as u16 as i16 as i32 as u32 };
+                    let imm = if op == 0x6b { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm as u16 as i16 as i32 as u32 };
                     self.a.mov_imm(Size::W, T_C, imm as u64);
                 }
                 self.imul16(insn.reg());
                 Step::Next
             }
-            0x8f if insn.reg() == 0 && insn.mem.is_some_and(|m| m.base != 4 && m.index != 4) => {
-                let m = insn.mem.unwrap();
-                self.stack_at(0);
-                self.load(w, T_A);
-                self.ea(insn, &m);
-                self.store(w, T_A);
-                self.a.add_imm(Size::W, T_B, guest_reg(4), if insn.op32 { 4 } else { 2 });
-                self.set_sp(T_B);
-                Step::Next
-            }
-            0x102 | 0x103 if seg.kind == SegKind::Pm => {
-                self.lar_lsl(insn, eip)?;
-                Step::Next
-            }
-            0xf7 if matches!(insn.reg(), 6 | 7) => {
-                if !self.div32(insn, eip, insn.reg() == 7) {
+            0x102 | 0x103 if self.seg.is_none_or(|s| s.kind == SegKind::Pm) => {
+                if self.lar_lsl(insn, eip).is_none() {
                     return Some(Step::Unsupported);
                 }
                 Step::Next

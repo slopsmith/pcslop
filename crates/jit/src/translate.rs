@@ -1436,6 +1436,9 @@ impl Emit {
         let next = eip.wrapping_add(insn.len as u32);
         let op = insn.op;
         let op32 = insn.op32;
+        if let Some(step) = self.narrow_insn(insn, eip) {
+            return step;
+        }
         if self.seg.is_some() {
             if let Some(step) = self.seg_insn(insn, eip) {
                 return step;

@@ -1037,7 +1037,34 @@ fn random_insn(rng: &mut Rng, out: &mut Vec<u8>) {
         out.push(reg << 3 | 5);
         out.extend((0x3000 + slot * 4).to_le_bytes());
     };
-    match rng.below(40) {
+    match rng.below(41) {
+        40 => match rng.below(6) {
+            0 => out.extend([0x66, [0x98, 0x99][rng.below(2) as usize]]),
+            1 => out.extend([0x66, [0x91, 0x92, 0x93, 0x95, 0x96, 0x97][rng.below(6) as usize]]),
+            2 => out.extend([0x66, 0x6b, modrm_rr(rng.reg(), rng.reg()), rng.next() as u8]),
+            3 => out.extend([0x66, 0x0f, 0xaf, modrm_rr(rng.reg(), rng.reg())]),
+            4 => {
+                if rng.below(2) == 0 {
+                    out.extend([0x66, 0xf7]);
+                } else {
+                    out.push(0xf6);
+                }
+                out.push(modrm_rr(4 + rng.below(2) as u8, rng.reg()));
+            }
+            _ => {
+                let signed = rng.below(2) as u8;
+                let wide = rng.below(2) == 0;
+                if wide {
+                    out.extend(if signed == 1 { vec![0x66, 0x99] } else { vec![0x66, 0x31, 0xd2] });
+                    out.extend([0x66, 0xbb]);
+                    out.extend(((rng.next() as u16 & 0x7fff) | 1).to_le_bytes());
+                    out.extend([0x66, 0xf7, 0xf3 | signed << 3]);
+                } else {
+                    out.extend(if signed == 1 { vec![0x66, 0x98] } else { vec![0x66, 0x25, 0xff, 0x00] });
+                    out.extend([0xb3, (rng.next() as u8 & 0x7f) | 1, 0xf6, 0xf3 | signed << 3]);
+                }
+            }
+        },
         38 | 39 => match rng.below(8) {
             6 => out.push([0x9e, 0x9f][rng.below(2) as usize]),
             0 => out.extend([[0x06, 0x0e, 0x1e][rng.below(3) as usize], 0x58 + rng.reg()]),
@@ -3918,6 +3945,31 @@ fn lar_and_lsl_read_descriptors_in_the_vm() {
     let (stats, cpu) = compare_seg(&cpu, &chunks);
     assert_eq!((cpu.regs[3] & 0xffff, cpu.regs[2], cpu.regs[1] & 0xffff), (0xfff, 0x9300, 0x0101));
     assert!(stats.interp_exits <= 1, "LAR or LSL left the VM: {stats:?}");
+}
+
+#[test]
+fn lar_and_lsl_read_descriptors_in_flat_code() {
+    let code = [
+        0xb8, 0x10, 0x00, 0x00, 0x00, // mov eax, 0x10
+        0x0f, 0x03, 0xd8, // lsl ebx, eax
+        0x0f, 0x94, 0xc1, // setz cl
+        0x0f, 0x02, 0xd0, // lar edx, eax
+        0x0f, 0x94, 0xc5, // setz ch
+        0xb8, 0x40, 0x00, 0x00, 0x00, // mov eax, 0x40: past the GDT's limit
+        0x0f, 0x03, 0xf0, // lsl esi, eax
+        0x0f, 0x94, 0xc4, // setz ah
+        0x31, 0xc0, // xor eax, eax
+        0x0f, 0x03, 0xf8, // lsl edi, eax: null
+        0xf4, // hlt
+    ];
+    let mut cpu = flat_cpu(0x1000, 0x8000);
+    cpu.gdtr.base = 0x500;
+    cpu.gdtr.limit = 0x1f;
+    let gdt: [u64; 3] = [0, 0x00cf_9b00_0000_ffff, 0x0040_9300_0000_0fff];
+    let gdt: Vec<u8> = gdt.iter().flat_map(|d| d.to_le_bytes()).collect();
+    let (stats, cpu) = compare_seg(&cpu, &[(0x500, &gdt), (0x1000, &code)]);
+    assert_eq!((cpu.regs[3], cpu.regs[2], cpu.regs[1] & 0xffff), (0xfff, 0x0040_9300, 0x0101));
+    assert_eq!((stats.translated_insns, stats.interp_exits), (10, 1), "LAR or LSL left the VM");
 }
 
 #[test]
