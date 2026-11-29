@@ -46,9 +46,16 @@ impl FwCfg {
         self.items.insert(key, data);
     }
 
+    /// Adds a file, or replaces the contents of the one with this name.
     pub fn add_file(&mut self, name: &str, data: Vec<u8>) {
-        let key = key::FILE_FIRST + self.files.len() as u16;
-        self.files.push((name.to_string(), key));
+        let key = match self.files.iter().find(|(n, _)| n == name) {
+            Some(&(_, key)) => key,
+            None => {
+                let key = key::FILE_FIRST + self.files.len() as u16;
+                self.files.push((name.to_string(), key));
+                key
+            }
+        };
         self.set(key, data);
         self.rebuild_dir();
     }

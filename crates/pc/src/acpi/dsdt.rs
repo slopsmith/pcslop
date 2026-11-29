@@ -67,8 +67,15 @@ fn pci_root(ram_bytes: u32, layout: super::Layout) -> Aml {
             isa_bridge(layout),
         ]
         .into_iter()
-        .chain(layout.agp.then(agp_bridge)),
+        .chain(layout.agp.then(agp_bridge))
+        .chain(layout.hda.then(hd_audio)),
     )
+}
+
+// AppleHDAController only drives a controller whose IORegistry name, taken
+// from its ACPI node, is HDEF.
+fn hd_audio() -> Aml {
+    aml::device("HDEF", [aml::name("_ADR", aml::int(0x0004_0000))])
 }
 
 /// The AGP bridge at 00:01 and the card behind it, whose pins the board

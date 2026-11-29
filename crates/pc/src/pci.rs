@@ -104,6 +104,32 @@ impl ConfigSpace {
         off
     }
 
+    /// Adds a 64-bit MSI capability with one message at `off` (PCI 2.3, 6.8.1).
+    pub fn add_msi(&mut self, off: usize) {
+        self.add_capability(off, CAP_MSI);
+        self.data[off + 2] = MSI_64BIT;
+        self.writable[off + 2] = MSI_ENABLE;
+        self.writable[off + 4] = 0xfc;
+        self.writable[off + 5..off + 12].fill(0xff);
+        self.writable[off + 12..off + 14].fill(0xff);
+    }
+
+    /// The address and data of the function's MSI, if it has one and it is enabled.
+    pub fn msi(&self) -> Option<(u32, u16)> {
+        let mut p = self.data[CAP_PTR] as usize;
+        while p != 0 && self.data[STATUS] & STATUS_CAP_LIST != 0 {
+            if self.data[p] == CAP_MSI {
+                if self.data[p + 2] & MSI_ENABLE == 0 {
+                    return None;
+                }
+                let data_off = if self.data[p + 2] & MSI_64BIT != 0 { p + 12 } else { p + 8 };
+                return Some((self.read(p + 4, 4), self.read(data_off, 2) as u16));
+            }
+            p = self.data[p + 1] as usize;
+        }
+        None
+    }
+
     pub fn read(&self, off: usize, size: usize) -> u32 {
         let mut v = 0u32;
         for i in 0..size {
@@ -126,6 +152,9 @@ const STATUS_CAP_LIST: u8 = 0x10;
 const CAP_PTR: usize = 0x34;
 pub const CAP_PM: u8 = 0x01;
 pub const CAP_AGP: u8 = 0x02;
+pub const CAP_MSI: u8 = 0x05;
+const MSI_ENABLE: u8 = 0x01;
+const MSI_64BIT: u8 = 0x80;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BarKind {
@@ -373,6 +402,26 @@ pub const PAM0: usize = 0x59;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msi_is_off_until_the_guest_enables_it() {
+        let mut c = ConfigSpace::new(0x8086, 0x27d8, 0x04_03_00, 1, 0);
+        c.add_msi(0x60);
+        assert_eq!(c.msi(), None);
+        c.write(0x64, 4, 0xfee0_1000);
+        c.write(0x6c, 2, 0x4041);
+        c.write(0x62, 2, 1);
+        assert_eq!(c.msi(), Some((0xfee0_1000, 0x4041)));
+    }
+
+    #[test]
+    fn msi_capability_is_found_through_the_list() {
+        let mut c = ConfigSpace::new(0x8086, 0x27d8, 0x04_03_00, 1, 0);
+        c.add_msi(0x60);
+        assert_eq!(c.read(0x34, 1), 0x60);
+        assert_eq!(c.read(0x60, 2), 0x05);
+        assert_ne!(c.read(0x06, 1) & 0x10, 0);
+    }
 
     #[test]
     fn bar_sizing_and_decode() {

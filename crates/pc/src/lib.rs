@@ -143,6 +143,8 @@ pub struct Board {
     pci: Vec<(Bdf, ConfigSpace)>,
     /// ISA IRQs currently held high by PCI interrupt lines and the SCI.
     pci_irqs: u16,
+    /// Functions, by index in `pci`, whose interrupt was raised when last looked at.
+    msi_raised: u64,
     sci: bool,
     pub pic: pic::Pic,
     pub lapic: Option<apic::LocalApic>,
@@ -192,6 +194,8 @@ pub struct Board {
     gtlb_epoch: u64,
     /// Guest accesses to the aperture that the board translated itself.
     pub aperture_accesses: u64,
+    acpi_layout: acpi::Layout,
+    apic: bool,
 }
 
 const LEGACY_START: u32 = 0xa_0000;
@@ -245,6 +249,7 @@ impl Board {
             a20: true,
             pci_addr: 0,
             pci_irqs: 0,
+            msi_raised: 0,
             sci: false,
             pci: vec![
                 (Bdf::new(0, 0, 0), host),
@@ -285,6 +290,8 @@ impl Board {
             gpu_bus: None,
             gtlb_epoch: 0,
             aperture_accesses: 0,
+            acpi_layout: acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx, hpet: cfg.hpet, smc: cfg.smc_osk.is_some(), hda: false },
+            apic: cfg.apic,
         };
         match cfg.gpu {
             Gpu::StdVga => {
@@ -331,10 +338,7 @@ impl Board {
         let e820 = fw_cfg::e820(&[(0, ram_bytes as u64, 1)]);
         b.fw_cfg.add_file("etc/e820", e820);
         b.fw_cfg.set(fw_cfg::key::SMBIOS_ENTRIES, fw_cfg::smbios_fields(SMBIOS));
-        let acpi = acpi::build(ram_bytes, cfg.apic, acpi::Layout { piix, agp: cfg.chipset == Chipset::I440bx, hpet: cfg.hpet, smc: cfg.smc_osk.is_some() });
-        b.fw_cfg.add_file(acpi::TABLES_FILE, acpi.tables);
-        b.fw_cfg.add_file(acpi::RSDP_FILE, acpi.rsdp);
-        b.fw_cfg.add_file(acpi::LOADER_FILE, acpi.loader);
+        b.install_acpi();
         if cfg.apic {
             b.fw_cfg.add_file("etc/irq0-override", 1u32.to_le_bytes().to_vec());
         }
@@ -358,13 +362,23 @@ impl Board {
         self.sound = Some((self.pci.len() - 1, audio::Audio::new(audio::Card::Ac97(ac97::Ac97::new(out)))));
     }
 
+    fn install_acpi(&mut self) {
+        let acpi = acpi::build(self.ram.len() as u32, self.apic, self.acpi_layout);
+        self.fw_cfg.add_file(acpi::TABLES_FILE, acpi.tables);
+        self.fw_cfg.add_file(acpi::RSDP_FILE, acpi.rsdp);
+        self.fw_cfg.add_file(acpi::LOADER_FILE, acpi.loader);
+    }
+
     /// Adds an ICH7 HD Audio controller at 00:04.0 that plays into `out`.
     pub fn add_hda(&mut self, out: Box<dyn sound::AudioOut>) {
+        self.acpi_layout.hda = true;
+        self.install_acpi();
         let mut c = ConfigSpace::new(hda::PCI_VENDOR, hda::PCI_DEVICE, hda::PCI_CLASS_CODE, hda::PCI_REVISION, 0x00);
         // The Core Duo Mac mini's controller carries its codec's ID as subsystem,
         // which Linux's quirk tables key on.
         c.set32(0x2c, hda::codec::VENDOR_ID.rotate_left(16));
         c.add_bar(0, pci::BarKind::Mem, hda::MMIO_LEN);
+        c.add_msi(0x60);
         c.writable[0x04] |= 0x04;
         c.data[pci::INTERRUPT_PIN] = 1;
         c.data[hda::PCI_HDCTL] = 1;
@@ -1294,8 +1308,17 @@ impl Board {
         let route = &self.pci[PIIX3_ISA].1.data[pci::PIRQRC..pci::PIRQRC + 4];
         let mut levels = (self.sci as u16) << pm::SCI_IRQ;
         let mut pirqs = 0u8;
+        let mut msis = Vec::new();
         for (i, (bdf, cfg)) in self.pci.iter().enumerate() {
             let pin = cfg.data[pci::INTERRUPT_PIN];
+            if let Some(msi) = cfg.msi() {
+                let raised = self.intx(i);
+                if raised && self.msi_raised & 1 << i == 0 {
+                    msis.push(msi);
+                }
+                self.msi_raised = self.msi_raised & !(1 << i) | (raised as u64) << i;
+                continue;
+            }
             if pin == 0 || !self.intx(i) {
                 continue;
             }
@@ -1305,6 +1328,17 @@ impl Board {
             pirqs |= 1 << pirq;
             if let Some(irq) = pci::pirq_route(route[pirq]) {
                 levels |= 1 << irq;
+            }
+        }
+        if let Some(l) = self.lapic.as_mut() {
+            for (addr, data) in msis {
+                l.accept(apic::Message {
+                    vector: data as u8,
+                    mode: (data >> 8) as u8 & 7,
+                    dest: (addr >> 12) as u8,
+                    logical: addr & 4 != 0,
+                    level: false,
+                });
             }
         }
         if self.lapic.is_some() {

@@ -33,17 +33,18 @@ const CPU_ID: u8 = 0;
 
 /// Where the board's PCI functions sit: the PIIX3's slot, and whether an
 /// AGP bridge occupies slot 1. `hpet` adds the HPET's table and device,
-/// `smc` the Apple SMC's device.
+/// `smc` the Apple SMC's device, `hda` names the HD Audio function HDEF.
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub piix: u8,
     pub agp: bool,
     pub hpet: bool,
     pub smc: bool,
+    pub hda: bool,
 }
 
 impl Layout {
-    pub const I440FX: Layout = Layout { piix: 1, agp: false, hpet: false, smc: false };
+    pub const I440FX: Layout = Layout { piix: 1, agp: false, hpet: false, smc: false, hda: false };
 }
 
 pub struct Files {
@@ -370,6 +371,13 @@ mod tests {
     }
 
     #[test]
+    fn hd_audio_function_is_named_hdef_for_apple_hda() {
+        let t = dsdt(512 << 20, Layout { hda: true, ..Layout::I440FX });
+        let hdef = aml::device("HDEF", [aml::name("_ADR", aml::int(0x0004_0000))]);
+        assert!(t.windows(hdef.len()).any(|w| w == hdef));
+    }
+
+    #[test]
     fn a_board_without_an_hpet_gets_no_hpet_table() {
         assert!(rsdt_tables(&load()).iter().all(|t| &t[..4] != b"HPET"));
     }
@@ -406,7 +414,7 @@ mod tests {
 
     #[test]
     fn on_the_440bx_the_isa_bridge_moves_and_the_agp_slot_gets_routes() {
-        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true, hpet: false, smc: false });
+        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true, hpet: false, smc: false, hda: false });
         let has = |needle: &[u8]| bx.windows(needle.len()).any(|w| w == needle);
         assert!(has(&aml::name("_ADR", aml::int(0x0007_0000))), "the link registers live in the PIIX3's config space");
         let card_inta = aml::package([aml::int(0xffff), aml::int(0), aml::path("LNKA"), aml::int(0)]);
