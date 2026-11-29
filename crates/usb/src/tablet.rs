@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use crate::control::{ControlHandler, ControlPipe, Setup};
+use crate::control::{ControlHandler, ControlPipe, Setup, put, string_descriptor};
 use crate::{Pid, Reply, UsbDevice};
 
 /// Largest coordinate the tablet reports on either axis.
@@ -165,22 +165,6 @@ impl State {
     }
 }
 
-fn put(data: &mut [u8], src: &[u8]) -> Option<usize> {
-    let n = src.len().min(data.len());
-    data[..n].copy_from_slice(&src[..n]);
-    Some(n)
-}
-
-fn string_descriptor(index: u8, data: &mut [u8]) -> Option<usize> {
-    if index == 0 {
-        return put(data, &[4, 0x03, 0x09, 0x04]);
-    }
-    let s = string(index)?;
-    let mut d = vec![0, 0x03];
-    d.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
-    d[0] = d.len() as u8;
-    put(data, &d)
-}
 
 impl ControlHandler for State {
     fn control(&mut self, s: &Setup, data: &mut [u8]) -> Option<usize> {
@@ -192,7 +176,7 @@ impl ControlHandler for State {
             (0x80, 0x06) => match kind {
                 0x01 => put(data, &DEVICE_DESCRIPTOR),
                 0x02 if index == 0 => put(data, &CONFIG_DESCRIPTOR),
-                0x03 => string_descriptor(index, data),
+                0x03 => string_descriptor(index, string, data),
                 _ => None,
             },
             (0x81, 0x06) => match kind {

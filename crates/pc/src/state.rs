@@ -77,7 +77,7 @@ const DEVICES_SCHEMA: u64 = snapshot::mix(
 const MORE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"more board devices v1"), &[crate::dma::Dma::SCHEMA, crate::fdc::State::SCHEMA]);
 
 /// The schema of everything `save_late_devices` writes.
-const LATE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"late board devices v1"), &[crate::hpet::Hpet::SCHEMA, crate::smc::Smc::SCHEMA]);
+const LATE_DEVICES_SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"late board devices v1"), &[crate::hpet::Hpet::SCHEMA, crate::smc::Smc::SCHEMA, usb::Keyboard::SCHEMA]);
 
 fn put_opt<T: Snap>(w: &mut Writer, v: Option<&T>) {
     w.put(&v.is_some());
@@ -129,10 +129,11 @@ impl Board {
         LATE_DEVICES_SCHEMA
     }
 
-    /// Writes the HPET and the SMC, which snapshots from before them lack.
+    /// Writes the HPET, the SMC and the USB keyboard.
     pub fn save_late_devices(&mut self, w: &mut Writer) {
         put_opt(w, self.hpet.as_ref());
         put_opt(w, self.smc.as_ref());
+        put_opt(w, self.uhci.device::<usb::Keyboard>(crate::KEYBOARD_PORT));
     }
 
     /// Loads what `save_late_devices` wrote, or with `None`, the power-on state.
@@ -148,6 +149,7 @@ impl Board {
         };
         get_opt(r, self.hpet.as_mut(), "HPET")?;
         get_opt(r, self.smc.as_mut(), "SMC")?;
+        get_opt(r, self.uhci.device_mut::<usb::Keyboard>(crate::KEYBOARD_PORT), "USB keyboard")?;
         if !r.is_empty() {
             return Err(Error::new("late device state has trailing data"));
         }
@@ -347,6 +349,7 @@ mod tests {
             power: battery::Power::default(),
             hpet: false,
             smc_osk: None,
+            usb_keyboard: false,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
@@ -431,6 +434,7 @@ mod tests {
             power: battery::Power::default(),
             hpet: false,
             smc_osk: None,
+            usb_keyboard: false,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         assert!(b.load_devices(&mut Reader::new(&saved)).is_err());
@@ -450,6 +454,7 @@ mod tests {
             power: battery::Power::default(),
             hpet: false,
             smc_osk: None,
+            usb_keyboard: false,
         });
         b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
         b.attach_nic(net::DEFAULT_MAC, Box::new(Silent));
@@ -470,6 +475,7 @@ mod tests {
                 gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
                 hpet: false,
                 smc_osk: None,
+                usb_keyboard: false,
             })
         };
         let mut a = radeon();

@@ -64,6 +64,7 @@ struct Args {
     boot_menu: bool,
     hpet: bool,
     smc_osk: Option<[u8; pc::smc::OSK_LEN]>,
+    usb_keyboard: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -239,6 +240,10 @@ struct Cli {
     /// Dont Steal Mac OS X needs to run Apple's protected programs.
     #[arg(long, value_name = "KEY", value_parser = parse_osk)]
     smc_osk: Option<[u8; pc::smc::OSK_LEN]>,
+    /// Plug in a USB keyboard. Keys go to it while the guest polls it and
+    /// to the PS/2 keyboard otherwise. Mac OS X has no PS/2 driver.
+    #[arg(long)]
+    usb_keyboard: bool,
     /// Start from the snapshot in DIR (made with the control socket's save) instead of booting.
     #[arg(long, value_name = "DIR", conflicts_with = "hda")]
     load: Option<PathBuf>,
@@ -380,6 +385,7 @@ fn parse_args() -> Result<Args, String> {
         boot_menu: cli.boot_menu,
         hpet: cli.hpet,
         smc_osk: cli.smc_osk,
+        usb_keyboard: cli.usb_keyboard,
     })
 }
 
@@ -1528,7 +1534,7 @@ fn main() -> ExitCode {
         BatterySource::Host => host_power::read(),
         BatterySource::Fixed(p) => p,
     };
-    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, ide: args.ide, gpu, power, hpet: args.hpet, smc_osk: args.smc_osk };
+    let cfg = Config { ram_bytes: args.ram_mb << 20, bios, vgabios, apic: true, chipset, ide: args.ide, gpu, power, hpet: args.hpet, smc_osk: args.smc_osk, usb_keyboard: args.usb_keyboard };
     let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
     let headless = args.headless || !cfg!(feature = "window");

@@ -2,11 +2,13 @@
 //! and the devices plugged into its root ports.
 
 mod control;
+mod keyboard;
 mod tablet;
 mod uhci;
 
 use std::any::Any;
 
+pub use keyboard::Keyboard;
 pub use tablet::{MAX_COORD, Tablet};
 pub use uhci::Uhci;
 

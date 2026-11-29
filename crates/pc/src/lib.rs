@@ -44,6 +44,8 @@ pub struct Config {
     pub hpet: bool,
     /// Adds an Apple SMC that hands out this OSK.
     pub smc_osk: Option<[u8; smc::OSK_LEN]>,
+    /// Plugs a USB keyboard into the second USB port.
+    pub usb_keyboard: bool,
 }
 
 /// The PCI identity of the AC'97 function; drivers pick it by ID.
@@ -202,6 +204,7 @@ const PM: usize = 5;
 /// Only on the 440BX.
 const AGP_BRIDGE: usize = 6;
 const UHCI_PORTS: u16 = 32;
+const KEYBOARD_PORT: usize = 1;
 const NIC_SLOT: u8 = 3;
 const LEGACY_END: u32 = 0x10_0000;
 /// The I/O APIC input that ISA IRQ 0 drives. QEMU wires it the same way
@@ -319,6 +322,9 @@ impl Board {
         b.sync_display_bars();
         b.enable_agp();
         b.uhci.attach(0, Box::new(usb::Tablet::new()));
+        if cfg.usb_keyboard {
+            b.uhci.attach(KEYBOARD_PORT, Box::new(usb::Keyboard::new()));
+        }
         b.ide.attach_cdrom(1, 0, None);
         b.setup_cmos(ram_bytes);
         b.fw_cfg.set(fw_cfg::key::RAM_SIZE, (ram_bytes as u64).to_le_bytes().to_vec());
@@ -729,7 +735,16 @@ impl Board {
         self.set_irq(4, self.com1.irq());
     }
 
+    /// Presses or releases a key: on the USB keyboard while the guest polls
+    /// it, otherwise on the PS/2 keyboard.
     pub fn key(&mut self, code: u16, pressed: bool) {
+        if self.uhci.running()
+            && let Some(k) = self.uhci.device_mut::<usb::Keyboard>(KEYBOARD_PORT)
+            && k.in_use()
+        {
+            k.key(code, pressed);
+            return;
+        }
         self.kbc.key(code, pressed);
         self.sync_kbc();
     }
@@ -1963,7 +1978,7 @@ mod tests {
     use super::*;
 
     fn board() -> Board {
-        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, ide: IdeModel::Piix3, gpu: Gpu::StdVga, power: battery::Power::default(), hpet: false, smc_osk: None })
+        Board::new(Config { ram_bytes: 1 << 20, bios: vec![0; 0x2_0000], vgabios: None, apic: true, chipset: Chipset::I440fx, ide: IdeModel::Piix3, gpu: Gpu::StdVga, power: battery::Power::default(), hpet: false, smc_osk: None, usb_keyboard: false })
     }
 
     #[test]
@@ -2344,6 +2359,7 @@ mod tests {
             gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
             hpet: false,
             smc_osk: None,
+            usb_keyboard: false,
         })
     }
 
@@ -2360,6 +2376,7 @@ mod tests {
             power: battery::Power::default(),
             hpet: false,
             smc_osk: None,
+            usb_keyboard: false,
         });
         let mut read = |off: u32| {
             b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | off);

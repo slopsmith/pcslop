@@ -36,6 +36,25 @@ impl Setup {
     }
 }
 
+/// Copies as much of `src` as fits into `data` and returns how much that was.
+pub fn put(data: &mut [u8], src: &[u8]) -> Option<usize> {
+    let n = src.len().min(data.len());
+    data[..n].copy_from_slice(&src[..n]);
+    Some(n)
+}
+
+/// Answers GET_DESCRIPTOR(STRING): index 0 lists US English, the rest come from `string`.
+pub fn string_descriptor(index: u8, string: fn(u8) -> Option<&'static str>, data: &mut [u8]) -> Option<usize> {
+    if index == 0 {
+        return put(data, &[4, 0x03, 0x09, 0x04]);
+    }
+    let s = string(index)?;
+    let mut d = vec![0, 0x03];
+    d.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+    d[0] = d.len() as u8;
+    put(data, &d)
+}
+
 pub trait ControlHandler {
     /// Handles a request. For device-to-host requests, writes the answer into
     /// `data` (sized to wLength) and returns its length. For host-to-device
