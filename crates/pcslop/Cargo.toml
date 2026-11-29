@@ -22,6 +22,7 @@ jit = { path = "../jit" }
 net = { path = "../net" }
 x86 = { path = "../x86" }
 jpeg-encoder = "0.7"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }

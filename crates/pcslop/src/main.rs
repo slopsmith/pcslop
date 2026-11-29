@@ -2,6 +2,7 @@ mod audio;
 mod capture;
 mod host_power;
 mod keys;
+mod machine;
 mod nics;
 mod savestate;
 mod serial;
@@ -251,6 +252,10 @@ struct Cli {
     /// to the PS/2 keyboard otherwise. Mac OS X has no PS/2 driver.
     #[arg(long)]
     usb_keyboard: bool,
+    /// Take options from a TOML file whose keys are these options' long names,
+    /// e.g. hda = "xp.img" or nic = ["user"]. The command line overrides it.
+    #[arg(long, value_name = "FILE")]
+    machine: Option<PathBuf>,
     /// Start from the snapshot in DIR (made with the control socket's save) instead of booting.
     #[arg(long, value_name = "DIR", conflicts_with = "hda")]
     load: Option<PathBuf>,
@@ -332,7 +337,9 @@ fn parse_screenshot(v: &str) -> Result<(f64, PathBuf), String> {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let cli = <Cli as clap::Parser>::parse();
+    let cmd = <Cli as clap::CommandFactory>::command();
+    let argv = machine::expand(std::env::args_os().collect(), &cmd)?;
+    let cli = <Cli as clap::Parser>::parse_from(argv);
     let radeon = cli.gpu == "radeon";
     if radeon {
         if cli.board == Some(pc::Chipset::I440fx) {
