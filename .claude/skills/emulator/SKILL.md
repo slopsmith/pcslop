@@ -39,7 +39,7 @@ scripts/vm stop xp
 - `screen`, `status`, `regs`, `mem HEXADDR [LEN [CR3|phys]]` (CR3 picks the address space, `phys` reads physical memory; `regs` can be stale while the JIT runs)
 - `dump HEXADDR HEXLEN PATH [CR3]` writes guest memory to a host file (unmapped bytes read as `cc`); `poke HEXADDR HEXBYTES [CR3]` writes bytes, write protection ignored, so a process's copy-on-write data and code can be patched for an experiment
 - `profile on|off`, `pause`, `resume`
-- `shot PATH`, `type TEXT`, `serial LINE`, `key NAME[+NAME]`, `down NAME`, `up NAME` (hold a key between them)
+- `shot PATH`, `type TEXT`, `serial LINE`, `key NAME[+NAME]`, `down NAME`, `up NAME` (hold a key between them); `type`, `key`, `down` and `up` share one queue paced at 25 ms per key event and answer only once their keys reached the guest, so `type dir` then `key enter` stay in order
 - `mouse DX DY [BUTTONS]`, `tablet X Y [BUTTONS [WHEEL]]`
 - `power`, `battery [host|off|PERCENT[:ac]]`
 - `cdrom [ISO]`, `fda [IMG]`, `fdb [IMG]`, `eject [cdrom|fda|fdb]`, `save DIR`, `load DIR`, `quit`

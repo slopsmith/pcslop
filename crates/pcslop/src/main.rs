@@ -428,8 +428,11 @@ fn parse_osk(s: &str) -> Result<[u8; pc::smc::OSK_LEN], String> {
 }
 
 enum Event {
+    /// A key the window or VNC client pressed (true) or released, straight away.
     Key(u16, bool),
-    Type(String),
+    /// Scancodes to press (true) and release, in order at a typing pace; the
+    /// sender hears "ok" once the last one reached the guest.
+    Keys(Vec<(u16, bool)>, Sender<String>),
     /// Bytes for the guest to receive on a COM port, counted from 0.
     Serial(usize, Vec<u8>),
     /// PS/2 mouse motion (positive dy is up), wheel detents and buttons.
@@ -579,21 +582,10 @@ impl Script {
                 eprintln!("script: saw {rest:?}");
                 ScriptAction::Idle
             }
-            "key" => {
-                for name in rest.split('+') {
-                    if let Some(c) = keys::by_name(name) {
-                        keyq.pending.push_back((c, true));
-                    }
+            "key" | "type" => {
+                if let Ok(Some(keys)) = input_keys(&step) {
+                    keyq.pending.extend(keys.into_iter().map(|(c, down)| Queued::Key(c, down)));
                 }
-                for name in rest.split('+').rev() {
-                    if let Some(c) = keys::by_name(name) {
-                        keyq.pending.push_back((c, false));
-                    }
-                }
-                ScriptAction::Idle
-            }
-            "type" => {
-                rest.chars().for_each(|c| keyq.push_char(c));
                 ScriptAction::Idle
             }
             "sleep" => {
@@ -612,36 +604,71 @@ impl Script {
     }
 }
 
-/// Keys from `type` commands, released into the guest at a human pace.
+enum Queued {
+    Key(u16, bool),
+    Done(Sender<String>),
+}
+
+/// Keys from scripts and control commands, released into the guest at a human pace.
 #[derive(Default)]
 struct KeyQueue {
-    pending: VecDeque<(u16, bool)>,
+    pending: VecDeque<Queued>,
     next: Option<Instant>,
 }
 
 impl KeyQueue {
-    fn push_char(&mut self, c: char) {
-        let Some((code, shift)) = keys::char_key(c) else { return };
-        if shift {
-            self.pending.push_back((0x2a, true));
-        }
-        self.pending.push_back((code, true));
-        self.pending.push_back((code, false));
-        if shift {
-            self.pending.push_back((0x2a, false));
-        }
-    }
-
     fn poll(&mut self, board: &mut Board) {
-        let now = Instant::now();
-        if self.next.is_some_and(|t| now < t) {
-            return;
-        }
-        if let Some((code, down)) = self.pending.pop_front() {
-            board.key(code, down);
-            self.next = Some(now + Duration::from_millis(25));
+        loop {
+            match self.pending.front() {
+                Some(Queued::Done(_)) => {
+                    if let Some(Queued::Done(tx)) = self.pending.pop_front() {
+                        tx.send("ok".into()).ok();
+                    }
+                }
+                Some(&Queued::Key(code, down)) => {
+                    let now = Instant::now();
+                    if self.next.is_some_and(|t| now < t) {
+                        return;
+                    }
+                    self.pending.pop_front();
+                    board.key(code, down);
+                    self.next = Some(now + Duration::from_millis(25));
+                }
+                None => return,
+            }
         }
     }
+}
+
+/// The scancodes a `type`, `key`, `down` or `up` command presses and
+/// releases, or None for any other command.
+fn input_keys(line: &str) -> Result<Option<Vec<(u16, bool)>>, String> {
+    let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+    Ok(Some(match cmd {
+        "type" => {
+            let mut out = Vec::new();
+            for (code, shift) in rest.chars().filter_map(keys::char_key) {
+                if shift {
+                    out.push((0x2a, true));
+                }
+                out.extend([(code, true), (code, false)]);
+                if shift {
+                    out.push((0x2a, false));
+                }
+            }
+            out
+        }
+        "key" => {
+            let codes: Option<Vec<u16>> = rest.split('+').map(keys::by_name).collect();
+            let codes = codes.ok_or_else(|| format!("unknown key in {rest}"))?;
+            codes.iter().map(|&c| (c, true)).chain(codes.iter().rev().map(|&c| (c, false))).collect()
+        }
+        "down" | "up" => {
+            let code = keys::by_name(rest.trim()).ok_or_else(|| format!("unknown key {rest}"))?;
+            vec![(code, cmd == "down")]
+        }
+        _ => return Ok(None),
+    }))
 }
 
 // Guest speed follows this thread's core: keep it off the efficiency cores.
@@ -950,7 +977,10 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         while let Ok(ev) = events.try_recv() {
             match ev {
                 Event::Key(code, down) => board.key(code, down),
-                Event::Type(text) => text.chars().for_each(|c| keyq.push_char(c)),
+                Event::Keys(keys, done) => {
+                    keyq.pending.extend(keys.into_iter().map(|(c, down)| Queued::Key(c, down)));
+                    keyq.pending.push_back(Queued::Done(done));
+                }
                 Event::Serial(port, bytes) => board.serial_input(port, &bytes),
                 Event::Mouse(dx, dy, wheel, b) => board.mouse_motion(dx, dy, wheel, b),
                 // With a tablet driver, PS/2 too would move the cursor and click twice.
@@ -1504,6 +1534,16 @@ fn run_command(line: &str, tx: &Sender<Event>) -> Option<String> {
         let wait = Duration::from_secs(if matches!(cmd, "save" | "load") { 120 } else { 10 });
         return Some(rrx.recv_timeout(wait).unwrap_or_else(|_| "no answer".into()));
     }
+    match input_keys(line) {
+        Ok(Some(keys)) => {
+            let wait = Duration::from_secs(10) + Duration::from_millis(25) * keys.len() as u32;
+            let (rtx, rrx) = channel();
+            tx.send(Event::Keys(keys, rtx)).ok()?;
+            return Some(rrx.recv_timeout(wait).unwrap_or_else(|_| "no answer".into()));
+        }
+        Err(e) => return Some(e),
+        Ok(None) => {}
+    }
     Some(match command_event(line) {
         Ok(evs) => {
             for e in evs {
@@ -1515,24 +1555,12 @@ fn run_command(line: &str, tx: &Sender<Event>) -> Option<String> {
     })
 }
 
-/// Parses an input command (`shot`, `type`, `serial`, `key`, `down`, `up`, `mouse`, `tablet`, `power`, `quit`) into events.
+/// Parses an input command (`shot`, `serial`, `mouse`, `tablet`, `power`, `quit`) into events.
 fn command_event(line: &str) -> Result<Vec<Event>, String> {
     let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
     Ok(match cmd {
         "shot" => vec![Event::Screenshot(PathBuf::from(if rest.is_empty() { "screen.png" } else { rest }))],
-        "type" => vec![Event::Type(rest.to_string())],
         "serial" => vec![Event::Serial(0, format!("{rest}\r").into_bytes())],
-        "key" => {
-            let codes: Option<Vec<u16>> = rest.split('+').map(keys::by_name).collect();
-            let codes = codes.ok_or_else(|| format!("unknown key in {rest}"))?;
-            let mut evs: Vec<Event> = codes.iter().map(|&c| Event::Key(c, true)).collect();
-            evs.extend(codes.iter().rev().map(|&c| Event::Key(c, false)));
-            evs
-        }
-        "down" | "up" => {
-            let code = keys::by_name(rest.trim()).ok_or_else(|| format!("unknown key {rest}"))?;
-            vec![Event::Key(code, cmd == "down")]
-        }
         "mouse" => {
             let v: Vec<i32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
             match v.as_slice() {
@@ -1704,6 +1732,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_and_key_commands_become_ordered_presses_and_releases() {
+        assert_eq!(input_keys("type aB"), Ok(Some(vec![(0x1e, true), (0x1e, false), (0x2a, true), (0x30, true), (0x30, false), (0x2a, false)])));
+        assert_eq!(input_keys("key ctrl+c"), Ok(Some(vec![(0x1d, true), (0x2e, true), (0x2e, false), (0x1d, false)])));
+        assert_eq!(input_keys("down shift"), Ok(Some(vec![(0x2a, true)])));
+        assert_eq!(input_keys("status"), Ok(None), "only input commands wait for the guest");
+        assert!(input_keys("key nosuchkey").is_err());
+    }
 
     fn fixed(spec: &str) -> Power {
         match parse_battery(spec) {
