@@ -1275,7 +1275,14 @@ impl Board {
 
     /// Attaches a raw disk image as the primary master (`slot` 0) or slave (1).
     pub fn attach_disk_at(&mut self, path: &str, slot: usize) -> std::io::Result<()> {
-        let b = ide::FileBackend::open(path, false)?;
+        let mut b = ide::FileBackend::open(path, false)?;
+        let mut mbr = [0u8; 512];
+        let len = ide::BlockBackend::len(&b);
+        if len >= 512 {
+            ide::BlockBackend::read_at(&mut b, 0, &mut mbr)?;
+        }
+        let shift = 2 * slot;
+        self.rtc.ram[0x39] = self.rtc.ram[0x39] & !(3 << shift) | disk_translation(&mbr, len) << shift;
         self.finish_ide();
         self.ide.attach_disk(0, slot, Box::new(b));
         Ok(())
@@ -2052,6 +2059,28 @@ impl Bus for Board {
     }
 }
 
+const TRANSLATION_NONE: u8 = 0;
+const TRANSLATION_LBA: u8 = 1;
+
+// After QEMU's hd_geometry_guess (hw/block/hd-geometry.c, Fabrice Bellard, Markus
+// Armbruster), minus its 16383-cylinder cap: 16-head tables on 8 GB disks stay untranslated.
+fn disk_translation(mbr: &[u8; 512], len: u64) -> u8 {
+    let sectors = len / 512;
+    if mbr[510..] == [0x55, 0xaa] {
+        for p in mbr[446..510].chunks(16) {
+            let (end_head, end_sector) = (p[5] as u64, (p[6] & 63) as u64);
+            let size = u32::from_le_bytes(p[12..16].try_into().unwrap());
+            if size == 0 || end_head == 0 || end_sector == 0 {
+                continue;
+            }
+            if sectors >= (end_head + 1) * end_sector {
+                return if end_head >= 16 { TRANSLATION_LBA } else { TRANSLATION_NONE };
+            }
+        }
+    }
+    if sectors > 1024 * 16 * 63 { TRANSLATION_LBA } else { TRANSLATION_NONE }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2083,6 +2112,44 @@ mod tests {
         let status = b.io_read(0x1f7, 1);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(status & 0x09, 0x08, "the slave must hand over IDENTIFY data, or the guest never sees the second disk: status {status:#x}");
+    }
+
+    fn mbr_ending_on_head(end_head: u8) -> [u8; 512] {
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = 0x07;
+        mbr[446 + 5] = end_head;
+        mbr[446 + 6] = 0xff;
+        mbr[446 + 7] = 0xff;
+        mbr[446 + 12..446 + 16].copy_from_slice(&1_000_000u32.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xaa;
+        mbr
+    }
+
+    #[test]
+    fn disk_translation_follows_the_partition_table_or_the_disk_size() {
+        const GIB4: u64 = 4 << 30;
+        assert_eq!(disk_translation(&[0; 512], GIB4), TRANSLATION_LBA, "a blank disk past 504 MB");
+        assert_eq!(disk_translation(&[0; 512], 100 << 20), TRANSLATION_NONE, "a blank disk within 1024 cylinders");
+        assert_eq!(disk_translation(&mbr_ending_on_head(15), GIB4), TRANSLATION_NONE, "partitioned with 16 heads");
+        assert_eq!(disk_translation(&mbr_ending_on_head(254), GIB4), TRANSLATION_LBA, "partitioned with 255 heads");
+        assert_eq!(disk_translation(&mbr_ending_on_head(15), 8 << 30), TRANSLATION_NONE, "16 heads past 16383 cylinders");
+    }
+
+    #[test]
+    fn the_cmos_tells_seabios_each_disks_translation() {
+        let dir = std::env::temp_dir();
+        let (a, b_) = (dir.join(format!("pcslop-tr0-{}.img", std::process::id())), dir.join(format!("pcslop-tr1-{}.img", std::process::id())));
+        let mut big = vec![0u8; 512];
+        big.resize(1 << 20, 0);
+        std::fs::write(&a, &big).unwrap();
+        std::fs::File::create(&b_).unwrap().set_len(4 << 30).unwrap();
+        let mut b = board();
+        b.attach_disk_at(a.to_str().unwrap(), 0).unwrap();
+        b.attach_disk_at(b_.to_str().unwrap(), 1).unwrap();
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b_).unwrap();
+        assert_eq!(b.rtc.ram[0x39], TRANSLATION_LBA << 2);
     }
 
     #[test]
