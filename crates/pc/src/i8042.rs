@@ -250,10 +250,13 @@ impl I8042 {
             }
             Pending::KbdOutput => self.kbd_reply(&[v]),
             Pending::AuxOutput => self.aux_reply(&[v]),
-            Pending::AuxWrite => match self.mouse.expect_arg.take() {
-                Some(cmd) => self.mouse_arg(cmd, v),
-                None => self.mouse_command(v),
-            },
+            Pending::AuxWrite => {
+                self.command_byte &= !CB_AUX_OFF;
+                match self.mouse.expect_arg.take() {
+                    Some(cmd) => self.mouse_arg(cmd, v),
+                    None => self.mouse_command(v),
+                }
+            }
             Pending::KbdArg(cmd) => self.kbd_arg(cmd, v),
             Pending::None => self.kbd_command(v),
         }
@@ -485,6 +488,16 @@ mod tests {
             total += packet_delta(read_n(&mut k)).0;
         }
         assert!(total > MAX_PENDING && total < 40 * 200, "{total}");
+    }
+
+    #[test]
+    fn writing_to_the_mouse_enables_the_aux_interface() {
+        let mut k = I8042::default();
+        k.write(0x64, 0x60);
+        k.write(0x60, CB_AUX_OFF | CB_TRANSLATE);
+        k.write(0x64, 0xd4);
+        k.write(0x60, 0xff);
+        assert_eq!(read_n(&mut k), [0xfa, 0xaa, 0x00]);
     }
 
     #[test]
