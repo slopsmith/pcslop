@@ -176,6 +176,9 @@ struct Emit {
     xmm: XmmCache,
     /// Whether a conditional branch may leave through a side exit and go on.
     superblock: bool,
+    /// Translating the instruction after STI: its exits must let a pending
+    /// interrupt in, as Windows 98's VMM runs `sti; jmp; cli` waiting for one.
+    sti_shadow: bool,
     /// The memory operand `load` and `store` use instead of T_ADDR, set by `ea_fold`.
     fold: Option<Fold>,
     /// Whether `ea_fold` may fold: self-checking blocks need T_ADDR after a store.
@@ -307,7 +310,7 @@ impl Emit {
         if self.page == Some(self.lin(eip) & !0xfff) {
             let slow = self.a.label();
             // Only a backward jump can close a loop of chained blocks.
-            if eip <= self.at {
+            if eip <= self.at || self.sti_shadow {
                 self.a.ldr(Width::W, CHAIN_TMP, STATE, state::PENDING as i32);
                 self.a.cbnz(Size::W, CHAIN_TMP, slow);
             }
@@ -382,6 +385,16 @@ impl Emit {
             return self.flushed(|e| e.goto_indirect(eip));
         }
         self.goto_indirect(eip);
+    }
+
+    fn sti(&mut self) {
+        self.a.movz(Size::W, T_B, 1, 0);
+        self.a.str(Width::W, T_B, STATE, state::IF_FLAG as i32);
+        let none = self.a.label();
+        self.a.ldr(Width::W, T_C, STATE, state::IRQ as i32);
+        self.a.cbz(Size::W, T_C, none);
+        self.a.str(Width::W, T_B, STATE, state::PENDING as i32);
+        self.a.bind(none);
     }
 
     /// Jumps through the dispatcher even within the page, so it can check for interrupts.
@@ -1650,8 +1663,7 @@ impl Emit {
             0xfa | 0xfb if self.user => return Step::Unsupported,
             0xfa => self.a.str(Width::W, ZR, STATE, state::IF_FLAG as i32),
             0xfb => {
-                self.a.movz(Size::W, T_B, 1, 0);
-                self.a.str(Width::W, T_B, STATE, state::IF_FLAG as i32);
+                self.sti();
                 return Step::Sti;
             }
             0x98 if op32 => self.a.sxth(Size::W, guest_reg(0), guest_reg(0)),
@@ -3084,6 +3096,7 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool 
         mmx_known: None,
         xmm: XmmCache::default(),
         superblock: false,
+        sti_shadow: false,
         fold: None,
         fold_ok: false,
         at: 0,
@@ -3262,6 +3275,7 @@ fn compile_pass(
         mmx_known: None,
         xmm: XmmCache::default(),
         superblock: false,
+        sti_shadow: false,
         fold: None,
         fold_ok: false,
         at: 0,
@@ -3371,6 +3385,7 @@ fn compile_pass(
         e.stored = false;
         e.need = need.get(insns).copied().unwrap_or(flags::ALL);
         e.superblock = superblock && sti.is_none();
+        e.sti_shadow = sti.is_some();
         e.at = pc;
         let step = e.insn(&insn, pc);
         if self_check && e.stored && matches!(step, Step::Next | Step::Sti) {

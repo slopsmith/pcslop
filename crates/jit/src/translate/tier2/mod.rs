@@ -51,6 +51,7 @@ pub fn compile_region(
         mmx_known: None,
         xmm: Default::default(),
         superblock: false,
+        sti_shadow: false,
         fold: None,
         fold_ok: false,
         at: eip,

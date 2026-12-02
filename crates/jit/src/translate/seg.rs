@@ -284,8 +284,7 @@ impl Emit {
                     self.a.str(Width::W, ZR, STATE, state::IF_FLAG as i32);
                     Step::Next
                 } else {
-                    self.a.movz(Size::W, T_B, 1, 0);
-                    self.a.str(Width::W, T_B, STATE, state::IF_FLAG as i32);
+                    self.sti();
                     Step::Sti
                 }
             }

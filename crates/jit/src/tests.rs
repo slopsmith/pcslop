@@ -4350,3 +4350,89 @@ fn fxsave_after_mmx_code_matches_the_interpreter() {
     ];
     compare_fx(&code);
 }
+
+/// A flat bus with one external interrupt, vector 0x20, held until acknowledged.
+struct IrqBus {
+    flat: FlatBus,
+    irq: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Bus for IrqBus {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.flat.read8(addr)
+    }
+
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.flat.write8(addr, value)
+    }
+
+    fn io_read(&mut self, port: u16, size: u8) -> u32 {
+        self.flat.io_read(port, size)
+    }
+
+    fn io_write(&mut self, port: u16, size: u8, value: u32) {
+        self.flat.io_write(port, size, value)
+    }
+
+    fn intr(&mut self) -> bool {
+        self.irq.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn inta(&mut self) -> u8 {
+        self.irq.store(false, std::sync::atomic::Ordering::Relaxed);
+        0x20
+    }
+}
+
+#[test]
+fn an_interrupt_arrives_in_the_shadow_of_sti_before_a_jump() {
+    let code = [
+        0xfa, // cli
+        0xfb, // sti
+        0xeb, 0x00, // jmp $+2: the one instruction an interrupt waits for
+        0xfa, // cli
+        0x41, // inc ecx
+        0xeb, 0xf9, // jmp to the sti
+    ];
+    let mut cpu = flat_cpu(0x1000, 0x8000);
+    cpu.gdtr = x86::cpu::DescriptorTable { base: 0x2000, limit: 0x17 };
+    cpu.idtr = x86::cpu::DescriptorTable { base: 0x3000, limit: 0x7ff };
+    let irq = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut bus = IrqBus { flat: bus_with(0x1000, &code), irq: irq.clone() };
+    let mem = bus.flat.ram.as_mut_slice();
+    for (i, d) in [0u64, 0x00cf_9b00_0000_ffff, 0x00cf_9300_0000_ffff].iter().enumerate() {
+        mem[0x2000 + 8 * i..0x2008 + 8 * i].copy_from_slice(&d.to_le_bytes());
+    }
+    let gate: u64 = 0x5000 | 0x08 << 16 | 0x8e << 40;
+    mem[0x3000 + 0x20 * 8..0x3008 + 0x20 * 8].copy_from_slice(&gate.to_le_bytes());
+    mem[0x5000] = 0xf4;
+    let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut jit = unsafe { Jit::new(bus.flat.ram.as_ptr(), RAM).unwrap() };
+    let kicker = jit.kicker();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    // The interrupt comes once the loop's blocks are chained to each other.
+    let kicks = std::thread::spawn(move || {
+        for n in 0.. {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if n == 10 {
+                irq.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            kicker.kick();
+        }
+    });
+    let start = std::time::Instant::now();
+    while !cpu.halted && start.elapsed() < std::time::Duration::from_secs(2) {
+        if cpu.flag(x86::cpu::flags::IF) && bus.intr() {
+            interp::step(&mut cpu, &mut bus);
+        } else {
+            jit.run(&mut cpu, &mut bus).unwrap();
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    kicks.join().unwrap();
+    assert_eq!((cpu.halted, cpu.eip), (true, 0x5001), "Windows 98's VMM waits for its timer in this loop");
+}
