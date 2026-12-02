@@ -56,13 +56,18 @@ pub struct Cdrom {
     unit_attention: Option<Sense>,
     /// Pending GET EVENT STATUS NOTIFICATION media event code.
     media_event: u8,
+    /// The media event reported after `media_event`.
+    next_media_event: u8,
+    /// A disc went in: the next command reports no medium, then the
+    /// unit attention, as a tray cycle would.
+    changed: bool,
     packet_dma: bool,
     bcl: u16,
 }
 
 impl Cdrom {
     pub fn new(medium: Option<Box<dyn BlockBackend>>) -> Self {
-        Cdrom { medium, tray_open: false, locked: false, sense: sense::NONE, unit_attention: None, media_event: 0, packet_dma: false, bcl: 0 }
+        Cdrom { medium, tray_open: false, locked: false, sense: sense::NONE, unit_attention: None, media_event: 0, next_media_event: 0, changed: false, packet_dma: false, bcl: 0 }
     }
 
     pub fn medium(&mut self) -> Option<&mut Box<dyn BlockBackend>> {
@@ -89,14 +94,23 @@ impl Cdrom {
         self.tray_open = false;
         self.unit_attention = self.medium.is_some().then_some(sense::POWER_ON_RESET);
         self.media_event = 0;
+        self.next_media_event = 0;
+        self.changed = false;
     }
 
+    /// Puts `medium` in the drive, or empties it. The guest sees the drive
+    /// empty once first, as QEMU's hw/ide/atapi.c (cdrom_changed) does:
+    /// Windows ignores a new disc unless it saw the old one leave.
     pub fn change_medium(&mut self, medium: Option<Box<dyn BlockBackend>>) {
+        let swapped = self.present();
         self.tray_open = false;
-        self.media_event = if medium.is_some() { 2 } else { 3 };
-        if medium.is_some() {
-            self.unit_attention = Some(sense::MEDIUM_CHANGED);
-        }
+        self.unit_attention = None;
+        self.changed = medium.is_some();
+        (self.media_event, self.next_media_event) = match (swapped, medium.is_some()) {
+            (true, true) => (3, 2),
+            (false, true) => (2, 0),
+            (_, false) => (3, 0),
+        };
         self.medium = medium;
     }
 
@@ -369,6 +383,12 @@ impl Channel {
         if op != 0x03 {
             c.sense = sense::NONE;
         }
+        if !allow_ua && c.changed && c.present() {
+            c.changed = false;
+            c.unit_attention = Some(sense::MEDIUM_CHANGED);
+            self.atapi_error(sense::NO_MEDIUM_TRAY_CLOSED);
+            return;
+        }
         if !allow_ua && let Some(ua) = c.unit_attention.take() {
             self.atapi_error(ua);
             return;
@@ -471,6 +491,7 @@ impl Channel {
         if c.tray_open == start {
             c.tray_open = !start;
             c.media_event = if start { 2 } else { 3 };
+            c.next_media_event = 0;
         }
         self.atapi_ok();
     }
@@ -728,8 +749,8 @@ impl Channel {
         let alloc = be16(&cdb[7..]);
         let c = self.cd();
         let out = if cdb[4] & 0x10 != 0 {
-            let event = std::mem::take(&mut c.media_event);
-            let status = (c.present() as u8) << 1 | c.tray_open as u8;
+            let event = std::mem::replace(&mut c.media_event, std::mem::take(&mut c.next_media_event));
+            let status = ((c.present() && event != 3) as u8) << 1 | c.tray_open as u8;
             vec![0, 6, 0x04, 0x10, event, status, 0, 0]
         } else {
             vec![0, 2, 0x80, 0x10]

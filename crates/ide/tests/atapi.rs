@@ -73,6 +73,9 @@ fn media_change_raises_unit_attention() {
     pc.ide.attach_cdrom(1, 0, Some(pattern_cd(32)));
     let (_, st) = pc.packet(SEC, &read10(0, 1), 2048);
     assert_eq!(st & 0x01, 0x01);
+    assert_eq!(pc.request_sense(SEC), (2, 0x3a, 0x01), "XP's polling notices a swap only when the drive reads empty in between");
+    let (_, st) = pc.packet(SEC, &read10(0, 1), 2048);
+    assert_eq!(st & 0x01, 0x01);
     assert_eq!(pc.request_sense(SEC), (6, 0x28, 0));
     assert_eq!(pc.packet_data(SEC, &read10(31, 1), 2048), cd_sector(31));
 }
@@ -289,10 +292,12 @@ fn get_configuration_with_rt_2_returns_one_feature() {
 }
 
 #[test]
-fn event_status_reports_new_media_once() {
+fn event_status_reports_a_swap_as_removal_then_new_media() {
     let mut pc = pc_with_cd(16);
     pc.ide.attach_cdrom(1, 0, Some(pattern_cd(16)));
     let cdb = [0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8, 0];
+    let d = pc.packet_data(SEC, &cdb, 0xfffe);
+    assert_eq!(d, [0, 6, 4, 0x10, 3, 0, 0, 0], "the old disc leaves first");
     let d = pc.packet_data(SEC, &cdb, 0xfffe);
     assert_eq!(d, [0, 6, 4, 0x10, 2, 2, 0, 0]);
     let d = pc.packet_data(SEC, &cdb, 0xfffe);
