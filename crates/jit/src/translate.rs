@@ -1754,6 +1754,7 @@ impl Emit {
                 self.goto(next.wrapping_add(rel));
                 return Step::End;
             }
+            0xe2 if insn.imm as u8 == 0xfe => return Step::Unsupported,
             0xe0..=0xe2 if insn.addr32 && op32 => {
                 self.loop_cx(insn, next, next.wrapping_add(insn.imm as u8 as i8 as i32 as u32));
                 return Step::End;

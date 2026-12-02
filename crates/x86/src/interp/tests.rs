@@ -1479,3 +1479,20 @@ fn ssse3_mmx_forms_switch_the_fpu_to_mmx_and_honour_cr0() {
     mc.cpu.cr0 |= cr0::EM;
     assert_eq!(mc.run(&[0x0f, 0x38, 0x1c, 0xc1]), Err(Exception::new(vector::UD)));
 }
+
+#[test]
+fn a_loop_to_itself_takes_real_time_in_slices() {
+    use crate::cpu::ECX;
+    let mut mc = Machine::new();
+    mc.put(0x5000, &[0xe2, 0xfe]);
+    mc.cpu.eip = 0x5000;
+    mc.cpu.regs[ECX] = 10_000;
+    let start = std::time::Instant::now();
+    let mut steps = 0;
+    while mc.cpu.eip == 0x5000 {
+        step(&mut mc).unwrap();
+        steps += 1;
+    }
+    assert_eq!((mc.cpu.eip, mc.cpu.regs[ECX], steps), (0x5002, 0, 3), "interrupts get a chance between slices");
+    assert!(start.elapsed() >= std::time::Duration::from_micros(100), "Windows 95's IOS times a million of these");
+}

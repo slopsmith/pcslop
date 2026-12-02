@@ -79,6 +79,24 @@ impl<B: Bus> Ctx<'_, B> {
         }
     }
 
+    // Windows 95's IOS divides 10^10 by the milliseconds a million `LOOP $`
+    // passes take; at JIT speed that overflows, so each pass costs real time.
+    fn delay_loop(&mut self, addr32: bool) {
+        const SLICE: u32 = 4096;
+        const NS_PER_PASS: u64 = 10;
+        let mask = if addr32 { u32::MAX } else { 0xffff };
+        let left = self.count_reg().wrapping_sub(1) & mask;
+        let passes = left.min(SLICE - 1) + 1;
+        self.set_count_reg(left.wrapping_sub(passes - 1) & mask);
+        if left >= SLICE {
+            self.cpu.eip = self.start_eip;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_nanos(passes as u64 * NS_PER_PASS);
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+
     fn count_reg(&self) -> u32 {
         if self.insn.addr32 { self.cpu.regs[ECX] } else { self.cpu.regs[ECX] & 0xffff }
     }
@@ -553,6 +571,7 @@ impl<B: Bus> Ctx<'_, B> {
                 self.cpu.set_reg8(0, v as u8);
             }
             0xd8..=0xdf => self.x87()?,
+            0xe2 if insn.imm as u8 == 0xfe => self.delay_loop(insn.addr32),
             0xe0..=0xe2 => {
                 let count = self.count_reg().wrapping_sub(1);
                 self.set_count_reg(count);

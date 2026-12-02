@@ -173,6 +173,7 @@ impl Emit {
                 self.ret_predicted(T_A);
                 Step::End
             }
+            0xe2 if insn.imm as u8 == 0xfe => Step::Unsupported,
             0xe0..=0xe3 => {
                 let Some(t) = target(rel8) else { return Some(Step::Unsupported) };
                 self.loop_cx(insn, next, t);
