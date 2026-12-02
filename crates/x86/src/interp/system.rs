@@ -790,7 +790,15 @@ impl<B: Bus> Ctx<'_, B> {
                 let ss = self.read_sys(tr.base.wrapping_add(off + 4), 2)? as u16;
                 Ok((ss, esp))
             }
-            _ => Err(Trap::Unimplemented("16-bit TSS stack switch".into())),
+            _ => {
+                let off = 2 + cpl as u32 * 4;
+                if off + 3 > tr.limit {
+                    return Err(Exception::with_error(vector::TS, sel_error(tr.selector)).into());
+                }
+                let sp = self.read_sys(tr.base.wrapping_add(off), 2)?;
+                let ss = self.read_sys(tr.base.wrapping_add(off + 2), 2)? as u16;
+                Ok((ss, sp))
+            }
         }
     }
 

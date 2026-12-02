@@ -977,6 +977,23 @@ fn call_through_a_16bit_gate_to_ring0_switches_stacks_and_copies_parameters() {
 }
 
 #[test]
+fn a_16bit_tss_supplies_the_inner_stack() {
+    use crate::cpu::{CS, ESP, SS};
+    let mut mc = ring3_machine_with_gates();
+    const TSS16: u32 = 0x4800;
+    mc.put(0x3000 + 0x28, &descriptor(TSS16, 0x2b, 0x83, 0));
+    mc.put(TSS16 + 2, &0x9000u16.to_le_bytes());
+    mc.put(TSS16 + 4, &0x10u16.to_le_bytes());
+    mc.cpu.tr = Segment { selector: 0x28, attr: 0x83, base: TSS16, limit: 0x2b };
+    mc.cpu.regs[ESP] = 0x8000;
+    mc.put(0x5000, &[0x9a, 0x00, 0x00, 0x33, 0x00]);
+    mc.cpu.eip = 0x5000;
+    assert_eq!(step(&mut mc), Ok(()), "Windows 95 Setup's ScanDisk runs under a 286 TSS");
+    assert_eq!((mc.cpu.segs[CS].selector, mc.cpu.cpl()), (0x08, 0));
+    assert_eq!((mc.cpu.segs[SS].selector, mc.cpu.regs[ESP]), (0x10, 0x9000 - 12));
+}
+
+#[test]
 fn retf_with_parameter_bytes_returns_from_a_ring0_gate_call() {
     use crate::cpu::{CS, ESP, SS};
     let mut mc = ring3_machine_with_gates();
