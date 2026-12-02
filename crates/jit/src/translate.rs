@@ -367,6 +367,10 @@ impl Emit {
             let ok = self.a.logic_imm(Logic::And, Size::W, top, top, layout::RSTACK_BYTES as u64 - 1);
             assert!(ok);
             self.a.str(Width::W, top, STATE, state::RS_TOP as i32);
+            // An interrupt a TPR write just unmasked must arrive before the caller
+            // runs on: NT 4 completes synchronous IRPs in the APC it triggers.
+            self.a.ldr(Width::W, top, STATE, state::PENDING as i32);
+            self.a.cbnz(Size::W, top, miss);
             self.a.ldr(Width::W, top, STATE, state::VEPOCH as i32);
             self.a.mov_imm(Size::X, tag, (self.user as u64) << 32);
             self.a.logic_shift(Logic::Orr, false, Size::X, tag, tag, eip, Shift::Lsl, 0);
