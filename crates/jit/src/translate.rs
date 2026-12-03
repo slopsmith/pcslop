@@ -66,12 +66,13 @@ pub struct Seg {
 }
 
 /// Where a branch to `next + rel` goes, or None when its operand size is not
-/// the code's default (a 16-bit branch in 32-bit code or the reverse).
+/// the code's default (a 16-bit branch in 32-bit code) or a 32-bit branch in
+/// 16-bit code leaves the 64 KiB segment, which faults.
 fn rel_target(code16: bool, insn: &Insn, next: u32, rel: u32) -> Option<u32> {
-    if insn.op32 == code16 {
-        return None;
-    }
     let t = next.wrapping_add(rel);
+    if insn.op32 == code16 {
+        return (code16 && t <= 0xffff).then_some(t);
+    }
     Some(if code16 { t & 0xffff } else { t })
 }
 

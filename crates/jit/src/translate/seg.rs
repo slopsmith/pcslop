@@ -164,6 +164,18 @@ impl Emit {
                 self.call_predicted(next, |e| e.goto(t));
                 Step::End
             }
+            0xc2 | 0xc3 if insn.op32 && code16 => {
+                let slow = self.a.label();
+                self.stack_at(0);
+                self.load(Width::W, T_A);
+                self.a.lsr_imm(Size::W, T_B, T_A, 16);
+                self.a.cbnz(Size::W, T_B, slow);
+                self.cold_exit(slow, eip);
+                self.add_const(T_B, guest_reg(4), 4 + if op == 0xc2 { insn.imm & 0xffff } else { 0 });
+                self.set_sp(T_B);
+                self.ret_predicted(T_A);
+                Step::End
+            }
             0xc2 | 0xc3 if insn.op32 != code16 => {
                 self.pop_n(T_A, w);
                 if op == 0xc2 && insn.imm & 0xffff != 0 {
@@ -180,11 +192,17 @@ impl Emit {
                 Step::End
             }
             0xff if matches!(insn.reg(), 2 | 4) => {
-                if insn.op32 == code16 {
+                if !insn.op32 && !code16 {
                     return Some(Step::Unsupported);
                 }
                 let t = self.rm_w(insn, ow, false)?;
                 self.a.mov(Size::W, T_C, t);
+                if insn.op32 && code16 {
+                    let slow = self.a.label();
+                    self.a.lsr_imm(Size::W, T_B, T_C, 16);
+                    self.a.cbnz(Size::W, T_B, slow);
+                    self.cold_exit(slow, eip);
+                }
                 if insn.reg() == 2 {
                     self.a.mov_imm(Size::W, T_B, next as u64);
                     self.push_n(T_B, w);
@@ -697,7 +715,7 @@ impl Emit {
     fn real_iret(&mut self, eip: u32) {
         use x86::cpu::flags;
         let (slow, sel, off, base, fl) = (self.a.label(), T_A, T_RES, r(3), r(4));
-        self.stack_at(0);
+                self.stack_at(0);
         self.load(Width::H, off);
         self.stack_at(2);
         self.load(Width::H, sel);

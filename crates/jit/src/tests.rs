@@ -4060,6 +4060,47 @@ fn real_mode_interrupts_and_iret_stay_in_the_vm() {
 }
 
 #[test]
+fn real_mode_32_bit_near_branches_stay_in_the_vm() {
+    let code = [
+        0x66, 0xe8, 0x1a, 0x00, 0x00, 0x00, // 00: call dword 0x20
+        0x66, 0xb9, 0x30, 0x00, 0x00, 0x00, // 06: mov ecx, 0x30
+        0x66, 0x6a, 0x00, // 0c: push dword 0
+        0x66, 0xff, 0xd1, // 0f: call ecx
+        0x66, 0xe9, 0x28, 0x00, 0x00, 0x00, // 12: jmp dword 0x40
+        0xf4, // 18: hlt
+    ];
+    let mut image = vec![0u8; 0x60];
+    image[..code.len()].copy_from_slice(&code);
+    image[0x20..0x23].copy_from_slice(&[0x40, 0x66, 0xc3]); // inc ax; retd
+    image[0x30..0x35].copy_from_slice(&[0x43, 0x66, 0xc2, 0x04, 0x00]); // inc bx; retd 4
+    image[0x40..0x49].copy_from_slice(&[0x66, 0xb9, 0x50, 0x00, 0x00, 0x00, 0x66, 0xff, 0xe1]); // mov ecx, 0x50; jmp ecx
+    image[0x50] = 0xf4;
+    let mut cpu = real_cpu(0x100, 0);
+    cpu.segs[SS] = Segment::real(0x800);
+    cpu.regs[4] = 0x100;
+    let (stats, cpu) = compare_seg(&cpu, &[(0x1000, &image)]);
+    assert_eq!((cpu.regs[0] & 0xffff, cpu.regs[3] & 0xffff, cpu.regs[4]), (1, 1, 0x100));
+    assert_eq!(cpu.eip, 0x51);
+    assert!(stats.interp_exits <= 1, "a 32-bit near branch left the VM: {stats:?}");
+}
+
+#[test]
+fn real_mode_32_bit_near_branches_past_the_segment_fault_like_the_interpreter() {
+    let programs: [&[u8]; 3] = [
+        &[0x66, 0xb9, 0x00, 0x00, 0x01, 0x00, 0x66, 0xff, 0xd1],
+        &[0x66, 0x68, 0x05, 0x00, 0x01, 0x00, 0x66, 0xc3],
+        &[0x66, 0xe8, 0x00, 0x00, 0x01, 0x00],
+    ];
+    for code in programs {
+        let mut cpu = real_cpu(0x100, 0);
+        cpu.segs[SS] = Segment::real(0x800);
+        cpu.regs[4] = 0x100;
+        let ivt = [0x00u8, 0x00, 0x00, 0x03];
+        compare_seg(&cpu, &[(0x1000, code), (0x3000, &[0xf4]), (0x34, &ivt)]);
+    }
+}
+
+#[test]
 fn descriptor_reads_walk_the_page_tables_when_the_vm_does_not_fill() {
     // The GDT sits on a page whose linear address is not its physical one,
     // and the in-VM fill is off, so the descriptor read finishes in the walk.
