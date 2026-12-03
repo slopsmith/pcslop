@@ -23,6 +23,7 @@
             CONFIG_QEMU=y
             CONFIG_QEMU_HARDWARE=y
             CONFIG_PERMIT_UNALIGNED_PCIROM=y
+            CONFIG_PNPBIOS=n
             CONFIG
             make olddefconfig
           '';
