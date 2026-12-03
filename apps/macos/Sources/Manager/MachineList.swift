@@ -7,24 +7,21 @@ struct MachineList: View {
     @Environment(Library.self) private var library
     @Environment(Sessions.self) private var sessions
     @Environment(EditorRequest.self) private var editor
+    @State private var folderName = ""
 
     var body: some View {
-        List(selection: $selection) {
-            ForEach(library.machines) { machine in
-                MachineRow(machine: machine)
-                    .tag(machine.id)
+        SidebarOutline(
+            selection: $selection, library: library, sessions: sessions, editor: editor,
+            onOpen: { id in
+                guard let machine = library.machine(id), !sessions.isRunning(id) else { return }
+                sessions.start(machine, settings: launchSettings(), folder: library.store.folder(of: id))
+            },
+            onNewFolder: {
+                library.updateLayout { editor.renamingFolder = $0.addFolder(named: "New Folder", containing: []) }
             }
-        }
-        .contextMenu(forSelectionType: Machine.ID.self) { ids in
-            if let machine = library.machine(ids.first) {
-                MachineMenu(machine: machine)
-            }
-        } primaryAction: { ids in
-            guard let machine = library.machine(ids.first), !sessions.isRunning(machine.id) else { return }
-            sessions.start(machine, settings: launchSettings(), folder: library.store.folder(of: machine.id))
-        }
+        )
         .overlay {
-            if library.machines.isEmpty {
+            if library.layout.items.isEmpty {
                 VStack(spacing: 6) {
                     Text("No Machines").font(.headline)
                     Text("Make one with the + button.")
@@ -35,6 +32,46 @@ struct MachineList: View {
                 .padding()
             }
         }
+        .alert("Rename Folder", isPresented: renaming) {
+            TextField("Name", text: $folderName)
+            Button("Rename") {
+                let name = folderName.trimmingCharacters(in: .whitespaces)
+                if let id = editor.renamingFolder, !name.isEmpty {
+                    library.updateLayout { $0.renameFolder(id, to: name) }
+                }
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) {}
+        }
+        .onChange(of: editor.renamingFolder) { _, id in
+            folderName = id.flatMap { library.layout.folder($0)?.name } ?? ""
+        }
+    }
+
+    private var renaming: Binding<Bool> {
+        Binding(get: { editor.renamingFolder != nil }, set: { if !$0 { editor.renamingFolder = nil } })
+    }
+}
+
+struct FolderRow: View {
+    let folder: SidebarFolder
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "folder")
+                .font(.system(size: 17))
+                .foregroundStyle(.tint)
+                .frame(width: 22)
+            Text(folder.name)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(folder.machines.count, format: .number)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .frame(minHeight: 27)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -112,12 +149,37 @@ struct MachineMenu: View {
         Divider()
         Button("Edit…", systemImage: "slider.horizontal.3") { editor.edit(machine) }
         Button("Duplicate", systemImage: "plus.square.on.square") { _ = library.duplicate(machine) }
+        moveMenu
         Button("Show in Finder", systemImage: "folder") {
             NSWorkspace.shared.activateFileViewerSelecting([library.store.folder(of: machine.id)])
         }
         Divider()
         Button("Delete…", systemImage: "trash", role: .destructive) { confirmDelete(machine, library: library) }
             .disabled(sessions.isRunning(machine.id))
+    }
+
+    private var moveMenu: some View {
+        let place = library.layout.place(of: machine.id)
+        return Menu("Move To", systemImage: "folder") {
+            ForEach(library.layout.folders) { folder in
+                Button(folder.name) {
+                    library.updateLayout { $0.insert([machine.id], into: .folder(folder.id), at: .max) }
+                }
+                .disabled(place == .folder(folder.id))
+            }
+            if case .folder(let id) = place {
+                Button("Out of the Folder") {
+                    library.updateLayout { layout in
+                        let after = (layout.items.firstIndex { $0.id == id } ?? layout.items.count - 1) + 1
+                        layout.insert([machine.id], into: .top, at: after)
+                    }
+                }
+            }
+            Divider()
+            Button("New Folder…") {
+                library.updateLayout { editor.renamingFolder = $0.addFolder(named: "New Folder", containing: [machine.id]) }
+            }
+        }
     }
 }
 

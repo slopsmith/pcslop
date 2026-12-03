@@ -28,6 +28,10 @@ struct ManagerApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("New Machine…") { editor.newMachine() }
                     .keyboardShortcut("n")
+                Button("New Folder") {
+                    library.updateLayout { editor.renamingFolder = $0.addFolder(named: "New Folder", containing: []) }
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
                 Divider()
                 Button("Open Machines Folder") { openMachinesFolder(library.store) }
             }
@@ -128,6 +132,7 @@ struct NewMachineRequest: Identifiable {
 final class EditorRequest {
     var creating: NewMachineRequest?
     var editing: Machine?
+    var renamingFolder: SidebarFolder.ID?
 
     func newMachine(_ request: NewMachineRequest = NewMachineRequest()) {
         creating = request

@@ -7,6 +7,7 @@ import Observation
 final class Library {
     let store: MachineStore
     private(set) var machines: [Machine] = []
+    private(set) var layout = SidebarLayout()
     private(set) var states: [Machine.ID: [SavedState]] = [:]
     private(set) var thumbnailVersion = 0
     var lastError: String?
@@ -15,6 +16,9 @@ final class Library {
         self.store = store
         machines = store.loadAll()
         for machine in machines { states[machine.id] = store.states(of: machine.id) }
+        let saved = store.loadLayout()
+        layout = saved.reconciled(with: machines)
+        if layout != saved { saveLayout() }
     }
 
     func machine(_ id: Machine.ID?) -> Machine? {
@@ -22,6 +26,10 @@ final class Library {
     }
 
     func save(_ machine: Machine) {
+        save(machine, after: nil)
+    }
+
+    private func save(_ machine: Machine, after neighbour: Machine.ID?) {
         do {
             try store.save(machine)
         } catch {
@@ -34,6 +42,9 @@ final class Library {
             machines.append(machine)
         }
         machines.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if layout.place(of: machine.id) == nil {
+            updateLayout { $0.add(machine.id, after: neighbour) }
+        }
     }
 
     func duplicate(_ machine: Machine) -> Machine {
@@ -41,7 +52,7 @@ final class Library {
         copy.id = UUID()
         copy.name = "\(machine.name) copy"
         copy.created = .now
-        save(copy)
+        save(copy, after: machine.id)
         return copy
     }
 
@@ -54,6 +65,23 @@ final class Library {
         }
         machines.removeAll { $0.id == id }
         states[id] = nil
+        updateLayout { $0 = $0.reconciled(with: machines) }
+    }
+
+    func updateLayout(_ change: (inout SidebarLayout) -> Void) {
+        var next = layout
+        change(&next)
+        guard next != layout else { return }
+        layout = next
+        saveLayout()
+    }
+
+    private func saveLayout() {
+        do {
+            try store.saveLayout(layout)
+        } catch {
+            lastError = "Cannot save the sidebar: \(error.localizedDescription)"
+        }
     }
 
     func refreshStates(of id: Machine.ID) {
