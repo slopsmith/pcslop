@@ -883,7 +883,7 @@ impl Emit {
             self.a.sub_imm(Size::X, T_D, T_D, 1);
         } else {
             self.a.lsr_imm(Size::X, T_D, T_E, 32);
-            self.andw(T_D, T_D, 0x00f0_ff00);
+            self.andw(T_D, T_D, 0x00ff_ff00);
         }
         self.write_gpr(if insn.op32 { Ow::D } else { Ow::H }, insn.reg(), T_D);
         self.a.movz(Size::W, T_C, 4, 0);

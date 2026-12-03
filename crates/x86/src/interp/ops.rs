@@ -1285,7 +1285,7 @@ impl<B: Bus> Ctx<'_, B> {
         if !d.conforming() && (d.dpl() < cpl || d.dpl() < rpl) {
             return Ok(None);
         }
-        Ok(Some(if lsl { d.limit() } else { d.hi & 0x00f0_ff00 }))
+        Ok(Some(if lsl { d.limit() } else { d.hi & 0x00ff_ff00 }))
     }
 
     fn rdmsr(&mut self, msr: u32) -> Res<u64> {

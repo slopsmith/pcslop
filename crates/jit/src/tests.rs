@@ -3965,10 +3965,10 @@ fn lar_and_lsl_read_descriptors_in_flat_code() {
     let mut cpu = flat_cpu(0x1000, 0x8000);
     cpu.gdtr.base = 0x500;
     cpu.gdtr.limit = 0x1f;
-    let gdt: [u64; 3] = [0, 0x00cf_9b00_0000_ffff, 0x0040_9300_0000_0fff];
+    let gdt: [u64; 3] = [0, 0x00cf_9b00_0000_ffff, 0x0041_9300_0000_0fff];
     let gdt: Vec<u8> = gdt.iter().flat_map(|d| d.to_le_bytes()).collect();
     let (stats, cpu) = compare_seg(&cpu, &[(0x500, &gdt), (0x1000, &code)]);
-    assert_eq!((cpu.regs[3], cpu.regs[2], cpu.regs[1] & 0xffff), (0xfff, 0x0040_9300, 0x0101));
+    assert_eq!((cpu.regs[3], cpu.regs[2], cpu.regs[1] & 0xffff), (0x1_0fff, 0x0041_9300, 0x0101));
     assert_eq!((stats.translated_insns, stats.interp_exits), (10, 1), "LAR or LSL left the VM");
 }
 
