@@ -4101,6 +4101,30 @@ fn real_mode_32_bit_near_branches_past_the_segment_fault_like_the_interpreter() 
 }
 
 #[test]
+fn real_mode_iret_to_a_segment_only_the_interpreter_entered_stays_in_the_vm() {
+    let main = [
+        0xb9, 0x14, 0x00, // mov cx, 20
+        0xcd, 0x21, // loop: int 0x21
+        0xe2, 0xfc, // loop loop
+        0xf4, // hlt
+    ];
+    let handler = [
+        0x89, 0xe5, // mov bp, sp
+        0xc7, 0x46, 0x00, 0x00, 0x00, // mov word [bp], 0
+        0xc7, 0x46, 0x02, 0x00, 0x05, // mov word [bp+2], 0x500
+        0xcf, // iret
+    ];
+    let back = [0xea, 0x05, 0x00, 0x00, 0x01]; // jmp 0x100:5
+    let mut cpu = real_cpu(0x100, 0);
+    cpu.segs[SS] = Segment::real(0x800);
+    cpu.regs[4] = 0x100;
+    let ivt = [0x00u8, 0x00, 0x00, 0x03];
+    let (stats, cpu) = compare_seg(&cpu, &[(0x1000, &main), (0x3000, &handler), (0x5000, &back), (0x84, &ivt)]);
+    assert_eq!(cpu.regs[1] & 0xffff, 0);
+    assert!(stats.interp_exits <= 4, "IRET left the VM for a segment the interpreter entered: {stats:?}");
+}
+
+#[test]
 fn descriptor_reads_walk_the_page_tables_when_the_vm_does_not_fill() {
     // The GDT sits on a page whose linear address is not its physical one,
     // and the in-VM fill is off, so the descriptor read finishes in the walk.

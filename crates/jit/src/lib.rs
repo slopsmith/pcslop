@@ -1200,6 +1200,18 @@ impl Jit {
         self.seg_gen + i
     }
 
+    /// Puts the context the interpreter just entered in `layout::CTX_TABLE`, so
+    /// translated far transfers to it stay in the VM even when it never ran
+    /// translated code: the interpreter may leave it again before returning to the VM.
+    fn register_ctx(&mut self, cpu: &Cpu) {
+        let Ctx::Seg(g) = ctx(cpu) else { return };
+        let c = epoch_key(&g, cpu.cpl() == 3);
+        if !self.seg_index.contains_key(&c) && self.seg_index.len() as u32 + 1 >= SEG_STRIDE {
+            return;
+        }
+        self.seg_epoch(c);
+    }
+
     /// Clears the dispatcher cache and the return predictions, so epochs can start over.
     fn recycle_epochs(&mut self) {
         let m = self.mem.as_mut_slice();
@@ -2314,7 +2326,7 @@ impl Jit {
             };
             *p.entry(key).or_default() += 1;
             // Port I/O through DX: the port matters more than the HAL helper's EIP.
-            let site = if matches!(i.op, 0xec..=0xef) { 0xffff_0000 | (cpu.regs[2] & 0xffff) } else { eip };
+            let site = if matches!(i.op, 0xec..=0xef) { 0xffff_0000 | (cpu.regs[2] & 0xffff) } else { cpu.segs[CS].base.wrapping_add(eip) };
             self.interp_sites.entry((key, site)).or_default().0 += 1;
             return Some((key, site));
         }
@@ -2419,9 +2431,13 @@ impl Jit {
     /// Steps the interpreter, and once more while an STI, MOV SS or POP SS
     /// holds off interrupts, since the dispatcher does not know about that.
     fn step_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> interp::Exit {
+        let cs = cpu.segs[CS].base;
         let mut e = interp::step(cpu, bus);
         while e == interp::Exit::Continue && cpu.interrupt_shadow && !cpu.halted {
             e = interp::step(cpu, bus);
+        }
+        if cpu.segs[CS].base != cs {
+            self.register_ctx(cpu);
         }
         for page in bus.take_written_code_pages() {
             self.invalidate_code_page(page << 12);
