@@ -49,6 +49,8 @@ pub struct I8042 {
     kbd_enabled: bool,
     mouse: Mouse,
     pub reset_requested: bool,
+    #[snap(skip)]
+    last: u8,
 }
 
 #[derive(Default, snapshot::Snap)]
@@ -95,6 +97,7 @@ impl Default for I8042 {
             kbd_enabled: true,
             mouse: Mouse { sample_rate: 100, resolution: 2, ..Default::default() },
             reset_requested: false,
+            last: 0,
         }
     }
 }
@@ -222,10 +225,8 @@ impl I8042 {
             }
             return s;
         }
-        let v = match self.out.take() {
-            Some((b, _)) => b,
-            None => 0,
-        };
+        let Some((v, _)) = self.out.take() else { return self.last };
+        self.last = v;
         self.refill();
         v
     }
@@ -414,6 +415,14 @@ mod tests {
         k.key(0xe048, true);
         assert_eq!(k.read(0x60), 0xe0);
         assert_eq!(k.read(0x60), 0x48);
+    }
+
+    #[test]
+    fn rereading_an_empty_output_buffer_repeats_the_last_byte() {
+        let mut k = I8042::default();
+        k.key(0x1c, true);
+        assert_eq!(k.read(0x60), 0x1c);
+        assert_eq!(k.read(0x60), 0x1c, "a chained IRQ1 handler reads port 0x60 again");
     }
 
     #[test]
