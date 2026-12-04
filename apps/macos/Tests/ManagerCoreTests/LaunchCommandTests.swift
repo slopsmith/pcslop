@@ -172,6 +172,14 @@ struct LaunchCommandTests {
         #expect(!(try args(config).contains("--smc-osk")))
     }
 
+    @Test func rtcBaseGoesInAsLocalTime() throws {
+        var config = MachineConfig()
+        #expect(!(try args(config).contains("--rtc-base")))
+        config.rtcBase = Calendar(identifier: .gregorian).date(
+            from: DateComponents(timeZone: .current, year: 2001, month: 8, day: 24, hour: 13, minute: 5))
+        #expect(try args(config).contains(sequence: ["--rtc-base", "2001-08-24T13:05:00"]))
+    }
+
     @Test func floppyDriveBGoesInWithItsDisk() throws {
         var config = MachineConfig()
         config.floppyDriveB = true

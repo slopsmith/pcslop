@@ -63,7 +63,8 @@ fn options(text: &str, base: &Path, cmd: &clap::Command, given: &[String]) -> Re
                 toml::Value::String(s) => s,
                 toml::Value::Integer(i) => i.to_string(),
                 toml::Value::Float(f) => f.to_string(),
-                other => return Err(format!("{key} = {} is not a string, number or true/false", other.type_str())),
+                toml::Value::Datetime(d) => d.to_string(),
+                other => return Err(format!("{key} = {} is not a string, number, date or true/false", other.type_str())),
             };
             let text = if PATH_OPTIONS.contains(&long.as_str()) && !text.is_empty() && Path::new(&text).is_relative() {
                 base.join(&text).to_string_lossy().into_owned()

@@ -21,6 +21,7 @@ struct MachineTests {
         config.hpet = true
         config.smc = true
         config.usbKeyboard = true
+        config.rtcBase = Date(timeIntervalSince1970: 998_658_300)
         config.audio = false
         config.battery = .fixed(percent: 55, ac: true)
         config.jit = false

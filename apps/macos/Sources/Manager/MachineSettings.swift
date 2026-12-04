@@ -172,6 +172,12 @@ struct MachineSettings: View {
         }
     }
 
+    private var rtcBaseEnabled: Binding<Bool> {
+        Binding(
+            get: { machine.config.rtcBase != nil },
+            set: { machine.config.rtcBase = $0 ? (machine.config.rtcBase ?? Date()) : nil })
+    }
+
     private var system: some View {
         Group {
             Section {
@@ -204,6 +210,16 @@ struct MachineSettings: View {
                 MemoryField(mib: $machine.config.ramMiB)
             } footer: {
                 Text("Windows XP runs well with 512 MB. More than 3 GB does not fit below the PCI hole.")
+            }
+            Section {
+                Toggle("Start the clock at a fixed date", isOn: rtcBaseEnabled)
+                if let base = machine.config.rtcBase {
+                    DatePicker(
+                        "Date", selection: Binding(get: { base }, set: { machine.config.rtcBase = $0 }),
+                        in: Date(timeIntervalSince1970: -2_208_988_800)...)
+                }
+            } footer: {
+                Text("The clock starts there on every boot and runs on, for betas that expire on a fixed date. Turn off the guest's internet time sync too.")
             }
             Section("Mac hardware") {
                 Toggle("HPET", isOn: $machine.config.hpet)

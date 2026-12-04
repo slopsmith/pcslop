@@ -100,12 +100,47 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Parses `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS` (a space
+/// may stand in for the `T`) into seconds since 1970, read as local time.
+pub fn parse_date(s: &str) -> Result<i64, String> {
+    let bad = || format!("expected YYYY-MM-DD[THH:MM[:SS]], not {s:?}");
+    let (date, time) = match s.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+    let num = |v: &str, max: u32| v.parse::<u32>().ok().filter(|&n| n <= max).ok_or_else(bad);
+    let mut d = date.split('-');
+    let (Some(y), Some(mo), Some(day), None) = (d.next(), d.next(), d.next(), d.next()) else {
+        return Err(bad());
+    };
+    let (y, mo, day) = (num(y, 9999)?, num(mo, 12)?, num(day, 31)?);
+    if y < 1900 || mo == 0 || day == 0 || civil_from_days(days_from_civil(y as i64, mo, day)) != (y as i64, mo, day) {
+        return Err(format!("{date} is not a valid date from 1900 to 9999"));
+    }
+    let mut secs = 0;
+    if let Some(time) = time {
+        let parts: Vec<&str> = time.split(':').collect();
+        if !(2..=3).contains(&parts.len()) {
+            return Err(bad());
+        }
+        secs = num(parts[0], 23)? * 3600 + num(parts[1], 59)? * 60 + parts.get(2).map_or(Ok(0), |p| num(p, 59))?;
+    }
+    Ok(days_from_civil(y as i64, mo, day) * 86_400 + secs as i64)
+}
+
 impl Rtc {
     /// Host time in seconds since 1970 in the local time zone, since PC
     /// operating systems (Windows in particular) keep the RTC in local time.
     fn host_seconds() -> i64 {
         let utc = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         utc + local_offset(utc)
+    }
+
+    /// Starts the clock at `local_seconds` (seconds since 1970 in local
+    /// time, as [`parse_date`] gives) from now on, as if the guest had set it.
+    pub fn set_base(&mut self, local_seconds: i64) {
+        self.offset = local_seconds - Self::host_seconds();
+        self.last_second = None;
     }
 
     fn enc(&self, v: u32) -> u8 {
@@ -423,6 +458,27 @@ mod tests {
         ack(&mut rtc);
         assert_eq!(rtc.next_event_ns(2 * period), Some(0));
         assert!(rtc.poll_periodic(2 * period));
+    }
+
+    #[test]
+    fn dates_parse_with_and_without_a_time() {
+        assert_eq!(parse_date("1970-01-02"), Ok(86_400));
+        assert_eq!(parse_date("2001-08-24T13:05"), Ok(998_658_300));
+        assert_eq!(parse_date("2001-08-24 13:05:09"), Ok(998_658_309));
+        for bad in ["2001-02-29", "2001-13-01", "2001-08-24T24:00", "2001-08", "2001-08-24T13", "1899-12-31"] {
+            assert!(parse_date(bad).is_err(), "{bad} would start the guest clock on a date that does not exist");
+        }
+    }
+
+    #[test]
+    fn base_date_shows_in_the_time_registers() {
+        let mut rtc = Rtc::default();
+        rtc.set_base(parse_date("2001-08-24T13:05").unwrap());
+        let mut read = |reg: u8| {
+            rtc.write(0x70, reg);
+            rtc.read(0x71)
+        };
+        assert_eq!([read(0x32), read(0x09), read(0x08), read(0x07), read(0x04)], [0x20, 0x01, 0x08, 0x24, 0x13]);
     }
 
     #[test]

@@ -62,6 +62,7 @@ public enum LaunchCommand {
         if config.hpet { args.append("--hpet") }
         if config.smc, let key = firmware.smcKey, !key.isEmpty { args += ["--smc-osk", key] }
         if config.usbKeyboard { args.append("--usb-keyboard") }
+        if let base = config.rtcBase { args += ["--rtc-base", rtcArgument(base)] }
         if !config.audio {
             args.append("--no-audio")
         } else if config.sound != .ac97 {
@@ -79,6 +80,16 @@ public enum LaunchCommand {
         args += ["--control", control]
         args += try ShellWords.split(config.extraArgs).get()
         return args
+    }
+
+    // pcslop reads the date as the guest's local time, which is this Mac's.
+    static func rtcArgument(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return f.string(from: date)
     }
 
     // sun_path holds 104 bytes on macOS.

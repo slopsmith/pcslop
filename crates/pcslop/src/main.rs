@@ -71,6 +71,7 @@ struct Args {
     hpet: bool,
     smc_osk: Option<[u8; pc::smc::OSK_LEN]>,
     usb_keyboard: bool,
+    rtc_base: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +259,10 @@ struct Cli {
     /// to the PS/2 keyboard otherwise. Mac OS X has no PS/2 driver.
     #[arg(long)]
     usb_keyboard: bool,
+    /// Start the guest's clock at this local date and time instead of the Mac's
+    /// (also over a --load snapshot's), e.g. for betas that expire.
+    #[arg(long, value_name = "YYYY-MM-DD[THH:MM[:SS]]", value_parser = pc::rtc::parse_date)]
+    rtc_base: Option<i64>,
     /// Take options from a TOML file whose keys are these options' long names,
     /// e.g. hda = "xp.img" or nic = ["user"]. The command line overrides it.
     #[arg(long, value_name = "FILE")]
@@ -420,6 +425,7 @@ fn parse_args() -> Result<Args, String> {
         hpet: cli.hpet,
         smc_osk: cli.smc_osk,
         usb_keyboard: cli.usb_keyboard,
+        rtc_base: cli.rtc_base,
     })
 }
 
@@ -843,6 +849,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                 return ExitCode::FAILURE;
             }
         }
+    }
+    if let Some(base) = args.rtc_base {
+        board.rtc.set_base(base);
     }
     let started = Instant::now();
     let mut executed: u64 = 0;

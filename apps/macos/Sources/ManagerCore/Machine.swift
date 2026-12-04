@@ -264,6 +264,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
     public var hpet = false
     public var smc = false
     public var usbKeyboard = false
+    public var rtcBase: Date?
     public var audio = true
     public var ac97: AC97Controller = .ich
     public var sound: SoundCard = .ac97
@@ -308,6 +309,7 @@ public struct MachineConfig: Sendable, Hashable, Codable {
         hpet = try c.decodeIfPresent(Bool.self, forKey: .hpet) ?? d.hpet
         smc = try c.decodeIfPresent(Bool.self, forKey: .smc) ?? d.smc
         usbKeyboard = try c.decodeIfPresent(Bool.self, forKey: .usbKeyboard) ?? d.usbKeyboard
+        rtcBase = try c.decodeIfPresent(Date.self, forKey: .rtcBase)
         audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? d.audio
         ac97 = try c.decodeIfPresent(AC97Controller.self, forKey: .ac97) ?? d.ac97
         sound = try c.decodeIfPresent(SoundCard.self, forKey: .sound) ?? d.sound
