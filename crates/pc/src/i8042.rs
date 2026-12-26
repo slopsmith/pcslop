@@ -52,6 +52,11 @@ pub struct I8042 {
     pub reset_requested: bool,
     #[snap(skip)]
     last: u8,
+    #[snap(skip)]
+    now_ns: u64,
+    /// When the keyboard can have sent its next byte.
+    #[snap(skip)]
+    kbd_ready_ns: u64,
     /// It runs AMI's firmware, which has commands of its own.
     #[snap(skip)]
     ami: bool,
@@ -85,6 +90,11 @@ impl Motion {
     }
 }
 
+/// Sending a byte over the keyboard's cable takes about this long. Until then
+/// port 0x60 repeats the last byte, which AMI's BIOS relies on to read each
+/// byte several times.
+const KBD_BYTE_NS: u64 = 1_000_000;
+
 const AUX_QUEUE_LIMIT: usize = 32;
 const MAX_PENDING: i32 = 4096;
 
@@ -102,6 +112,8 @@ impl Default for I8042 {
             mouse: Mouse { sample_rate: 100, resolution: 2, ..Default::default() },
             reset_requested: false,
             last: 0,
+            now_ns: 0,
+            kbd_ready_ns: 0,
             ami: false,
         }
     }
@@ -145,6 +157,7 @@ impl I8042 {
             return;
         }
         if self.command_byte & CB_KBD_OFF == 0
+            && self.now_ns >= self.kbd_ready_ns
             && let Some(b) = self.kbd_queue.pop_front()
         {
             self.out = Some((b, Src::Kbd));
@@ -164,8 +177,19 @@ impl I8042 {
         self.kbd_queue.push_front(b);
         let saved = self.command_byte;
         self.command_byte &= !CB_KBD_OFF;
+        self.kbd_ready_ns = 0;
         self.refill();
         self.command_byte = saved;
+    }
+
+    pub fn tick(&mut self, now_ns: u64) {
+        self.now_ns = now_ns;
+        self.refill();
+    }
+
+    pub fn next_event_ns(&self, now_ns: u64) -> Option<u64> {
+        let waiting = self.out.is_none() && self.command_byte & CB_KBD_OFF == 0 && !self.kbd_queue.is_empty();
+        waiting.then(|| self.kbd_ready_ns.saturating_sub(now_ns))
     }
 
     fn kbd_reply(&mut self, bytes: &[u8]) {
@@ -249,8 +273,11 @@ impl I8042 {
             }
             return s;
         }
-        let Some((v, _)) = self.out.take() else { return self.last };
+        let Some((v, src)) = self.out.take() else { return self.last };
         self.last = v;
+        if src == Src::Kbd {
+            self.kbd_ready_ns = self.now_ns + KBD_BYTE_NS;
+        }
         self.refill();
         v
     }
@@ -438,10 +465,19 @@ mod tests {
         k.write(0x60, 0xff);
         assert_eq!(k.irqs(), (true, false));
         assert_eq!(k.read(0x60), 0xfa);
+        k.tick(KBD_BYTE_NS);
         assert_eq!(k.read(0x60), 0xaa);
         assert_eq!(k.irqs(), (false, false));
+    }
+
+    #[test]
+    fn a_byte_can_be_read_again_until_the_next_one_arrives() {
+        let mut k = I8042::default();
         k.key(0xe048, true);
-        assert_eq!(k.read(0x60), 0xe0);
+        assert_eq!((k.read(0x60), k.read(0x60)), (0xe0, 0xe0), "AMI's BIOS takes the arrow keys for digits");
+        assert_eq!(k.next_event_ns(0), Some(KBD_BYTE_NS));
+        k.tick(KBD_BYTE_NS);
+        assert_eq!(k.irqs(), (true, false));
         assert_eq!(k.read(0x60), 0x48);
     }
 

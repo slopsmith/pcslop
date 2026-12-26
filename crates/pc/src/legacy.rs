@@ -347,6 +347,7 @@ impl Device for I8042 {
     }
 
     fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
+        I8042::tick(self, core.now_ns());
         let v = self.read(at.port);
         if at.port == 0x60 {
             // Reading the output buffer drops IRQ 1/12; dropping them here gives the
@@ -359,8 +360,22 @@ impl Device for I8042 {
     }
 
     fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
+        I8042::tick(self, core.now_ns());
         self.write(at.port, v);
         self.drive_lines(core);
+    }
+
+    fn ticks(&self) -> bool {
+        true
+    }
+
+    fn tick(&mut self, now: u64, core: &mut Core) {
+        I8042::tick(self, now);
+        self.drive_lines(core);
+    }
+
+    fn next_event_ns(&self, now: u64, _core: &Core) -> Option<u64> {
+        I8042::next_event_ns(self, now)
     }
 
     fn reset(&mut self, core: &mut Core) {
