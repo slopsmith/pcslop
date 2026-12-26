@@ -453,6 +453,12 @@ impl Board {
         (std::mem::take(&mut irq.wake) | smi) & !(1 << irq.cpu)
     }
 
+    /// Whether an SMI waits for the CPU being served. SMI# goes to CPU 0 alone: the ABIT BP6's
+    /// BIOS gives every CPU that takes one the same SMBASE, and so the same save area.
+    pub fn smi_due(&self) -> bool {
+        self.core.irq.cpu == 0 && self.core.smi
+    }
+
     /// Takes what others asked of the CPU being served.
     pub fn take_signals(&mut self) -> Signals {
         let n = self.core.irq.cpu;
@@ -586,9 +592,14 @@ impl Board {
         self.devices.get_mut(self.parts.ide).finish(&mut self.core);
     }
 
-    /// Inserts an ISO image into the CD-ROM drive on the secondary master.
+    /// Puts an ISO image in the CD-ROM drive on the secondary master before
+    /// the machine starts. The guest sees a disc that was there at power-on,
+    /// not a medium change: the ABIT BP6 BIOS doesn't boot from a drive that
+    /// says it is empty first.
     pub fn attach_cdrom(&mut self, path: &str) -> std::io::Result<()> {
-        self.change_cdrom(Some(path))
+        self.change_cdrom(Some(path))?;
+        self.devices.get_mut(self.parts.ide).ide.reset();
+        Ok(())
     }
 
     /// Puts the ISO at `path` in the CD-ROM drive, or empties it with `None`.
@@ -739,6 +750,8 @@ impl Board {
                 }
             } else if core.shadow_at(addr).write_ram {
                 core.mem.ram[addr as usize] = v;
+            } else if addr >= 0xe_0000 {
+                core.rom_write(core.rom_base() + core.rom.len() as u32 - 0x2_0000 + (addr - 0xe_0000), v);
             }
             return;
         }
@@ -981,8 +994,14 @@ impl Bus for Board {
         }
     }
 
+    fn time_passed(&mut self) {
+        if self.core.irq.cpu == 0 { self.tick() } else { self.tick_cpu() }
+    }
+
     fn take_smi(&mut self) -> bool {
-        self.core.irq.cpu == 0 && std::mem::take(&mut self.core.smi)
+        let due = self.smi_due();
+        self.core.smi &= !due;
+        due
     }
 
     fn set_smm(&mut self, smm: bool) {

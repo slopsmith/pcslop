@@ -137,6 +137,10 @@ pub fn deliver_fault<B: Bus>(cpu: &mut Cpu, bus: &mut B, e: Exception) -> Exit {
 
 impl<B: Bus> Ctx<'_, B> {
     fn step(&mut self) -> Exit {
+        if !self.cpu.smm && self.bus.take_smi() {
+            crate::smm::enter(self.cpu, self.bus);
+            return Exit::Continue;
+        }
         if self.cpu.interrupt_shadow {
             self.cpu.interrupt_shadow = false;
         } else if self.cpu.flag(flags::IF) && self.bus.intr() {

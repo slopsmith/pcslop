@@ -79,6 +79,12 @@ impl Device for Ide {
         self.follow_bus_master_bar(core);
     }
 
+    fn reset(&mut self, core: &mut Core) {
+        self.finish(core);
+        self.ide.reset();
+        self.drive_irqs(core);
+    }
+
     fn ticks(&self) -> bool {
         true
     }

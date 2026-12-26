@@ -161,6 +161,18 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **DRAM setup** (`chipset/i440.rs`): the BIOS tries DRAM types and row sizes until memory answers. Our RAM always answers, so the row boundaries and the DRAM type are fixed to what fits the modules, as in 86Box.
 - **Keyboard controller** (`i8042.rs`): AMI's firmware, whose extra commands the BIOS waits for.
 
+### ABIT BP6
+
+`--board bp6` is an Intel 440BX (82443BX, PIIX4E) board with two sockets for the Celeron, running ABIT's Award BIOS RU unmodified. It shares the bridges with the P3B-F and adds an I/O APIC, so Windows can use both CPUs. `boards/abit_bp6.rs` follows 86Box's machine.
+
+- **SMM:** SMI# goes to CPU 0 alone. The BIOS gives every CPU that enters SMM the same SMBASE, so two of them would share one save area.
+- **Timers during delay loops** (`Bus::time_passed`): the BIOS arms the PIT and expects its interrupt within one `loop` instruction, which we run as a single delay.
+- **ACPI** (off by default in ABIT's Setup): the tables put PM1_CNT at port 0x4040, which no chip decodes. The PIIX4's device monitor 13 (`chipset/piix4.rs`) raises an SMI for it, and the BIOS's handler repeats the access on the real register with the value from the saved EAX.
+- **Resets:** the BIOS restarts the board with a write to port 0xD90.
+- **Second IDE controller** (`hpt366.rs`): the HighPoint HPT366, with nothing connected to it.
+- **Super I/O** (`super_io.rs`): the BIOS turns the serial and parallel ports off and reports a conflict if they still answer.
+- **Flash chip** (`flash.rs`): a Winbond W29C020, which is written in pages of 128 bytes. The BIOS writes it below 1 MiB, too.
+
 ### ASUS A7V133
 
 `--board a7v133` is a VIA KT133A (VT8363A, VT82C686B) board for Socket A Athlons, running ASUS's Award BIOS 1009 unmodified. It has no I/O APIC. The BIOS never touches the local APIC, which an Athlon starts with switched off in `APIC_BASE`, so Windows needs an installation with the PIC HAL. The Promise IDE controller of some A7V133s and the south bridge's modem function are left out.

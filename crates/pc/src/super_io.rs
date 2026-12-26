@@ -1,12 +1,13 @@
 //! A Super I/O chip: its configuration registers, through which
 //! firmware and ACPI methods set up and describe the serial, parallel,
 //! keyboard and floppy ports. The ports themselves are devices of their own
-//! that always answer at the standard addresses. Also the parallel port,
-//! with nothing connected to it.
+//! at the standard addresses. The chip can switch the serial and parallel
+//! ports off, but not move them. Also the parallel port, with nothing
+//! connected to it.
 
 use snapshot::{Reader, Result, Snap, Writer};
 
-use crate::core::Core;
+use crate::core::{Core, IsaPorts};
 use crate::device::{Claims, Device, Io};
 use crate::pci_bus::PciBus;
 
@@ -16,6 +17,7 @@ const CONTROL: u8 = 0x02;
 const LOGICAL_DEVICE: u8 = 0x07;
 /// Registers from here on exist once per logical device.
 const PER_DEVICE: u8 = 0x30;
+const ACTIVE: u8 = 0x30;
 const DEVICES: usize = 16;
 
 /// A kind of Super I/O chip.
@@ -26,6 +28,10 @@ pub(crate) struct Model {
     exit_key: Option<u8>,
     /// A set bit here closes them in a write to the control register.
     exit_bit: u8,
+    /// Logical devices of COM1 and COM2.
+    serial: [usize; 2],
+    /// Logical device of the parallel port.
+    parallel: usize,
     /// Global registers and their values after a reset.
     global: &'static [(u8, u8)],
     /// Logical device, register and value after a reset.
@@ -36,6 +42,8 @@ pub(crate) const ITE: Model = Model {
     index: 0x2e,
     exit_key: None,
     exit_bit: 1 << 1,
+    serial: [1, 2],
+    parallel: 3,
     global: &[],
     devices: &[
         (0, 0x60, 0x03),
@@ -69,6 +77,8 @@ pub(crate) const W83977EF: Model = Model {
     index: 0x3f0,
     exit_key: Some(0xaa),
     exit_bit: 1 << 1,
+    serial: [2, 3],
+    parallel: 1,
     global: &[(0x03, 0x03), (0x20, 0x52), (0x21, 0xf0), (0x22, 0xff), (0x23, 0xfe), (0x24, 0x80)],
     devices: &[
         (0, 0x30, 1),
@@ -122,6 +132,8 @@ pub(crate) const W83627THF: Model = Model {
     index: 0x2e,
     exit_key: Some(0xaa),
     exit_bit: 1 << 1,
+    serial: [2, 3],
+    parallel: 1,
     global: &[(0x20, 0x82), (0x21, 0x84), (0x22, 0xff), (0x24, 0x40)],
     devices: W83627_DEVICES,
 };
@@ -131,6 +143,8 @@ pub(crate) const W83627HF: Model = Model {
     index: 0x2e,
     exit_key: Some(0xaa),
     exit_bit: 1 << 1,
+    serial: [2, 3],
+    parallel: 1,
     global: &[(0x20, 0x52), (0x21, 0x17), (0x22, 0xff), (0x24, 0x40)],
     devices: W83627_DEVICES,
 };
@@ -203,6 +217,11 @@ impl SuperIo {
         self.keys == 2
     }
 
+    fn switch_ports(&self, core: &mut Core) {
+        let on = |device: usize| self.devices[device][ACTIVE as usize] & 1 != 0;
+        core.isa_ports = IsaPorts { serial: self.model.serial.map(on), parallel: on(self.model.parallel) };
+    }
+
     fn read_register(&self) -> u8 {
         match self.index {
             LOGICAL_DEVICE => self.device,
@@ -243,18 +262,22 @@ impl Device for SuperIo {
         }
     }
 
-    fn io_write8(&mut self, at: Io, v: u8, _core: &mut Core) {
+    fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
         match at.off {
             0 if self.open() && self.model.exit_key == Some(v) => self.keys = 0,
             0 if self.open() => self.index = v,
             0 => self.keys = if v == KEY { self.keys + 1 } else { 0 },
-            _ if self.open() => self.write_register(v),
+            _ if self.open() => {
+                self.write_register(v);
+                self.switch_ports(core);
+            }
             _ => {}
         }
     }
 
-    fn reset(&mut self, _core: &mut Core) {
+    fn reset(&mut self, core: &mut Core) {
         *self = SuperIo::new(self.model);
+        self.switch_ports(core);
     }
 
     fn schema(&self) -> u64 {
@@ -267,6 +290,10 @@ impl Device for SuperIo {
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
         r.get(self)
+    }
+
+    fn loaded(&mut self, core: &mut Core) {
+        self.switch_ports(core);
     }
 }
 
@@ -290,16 +317,18 @@ impl Device for ParallelPort {
         c.ports(0, LPT1..LPT1 + 3);
     }
 
-    fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {
+    fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
         match at.off {
+            _ if !core.isa_ports.parallel => 0xff,
             0 => self.data,
             1 => NOTHING_CONNECTED,
             _ => self.control | 0xc0,
         }
     }
 
-    fn io_write8(&mut self, at: Io, v: u8, _core: &mut Core) {
+    fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
         match at.off {
+            _ if !core.isa_ports.parallel => {}
             0 => self.data = v,
             2 => self.control = v & 0x3f,
             _ => {}

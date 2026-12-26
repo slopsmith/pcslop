@@ -19,6 +19,7 @@ pub mod fdc;
 mod flash;
 pub mod fw_cfg;
 pub mod hpet;
+mod hpt366;
 pub mod i8042;
 mod interrupts;
 pub mod ioapic;

@@ -24,6 +24,8 @@ pub enum Model {
     AthlonXp,
     /// Pentium III "Coppermine" 1 GHz on a 133 MHz bus (family 6, model 8, stepping 6), for Socket 370.
     PentiumIIIFsb133,
+    /// Celeron "Mendocino" 533 MHz on a 66 MHz bus (family 6, model 6, stepping 5), for Socket 370.
+    Celeron,
 }
 
 impl Model {
@@ -32,6 +34,7 @@ impl Model {
             Model::Pentium4 | Model::Pentium4Fsb400 => 0x0000_0f27,
             Model::Core2 => 0x0000_06f6,
             Model::PentiumII => 0x0000_0652,
+            Model::Celeron => 0x0000_0665,
             Model::PentiumIII | Model::PentiumIIIFsb133 => 0x0000_0686,
             Model::Athlon => 0x0000_0644,
             Model::AthlonXp => 0x0000_0662,
@@ -44,6 +47,7 @@ impl Model {
             Model::Pentium4Fsb400 => 2.4e9,
             Model::Core2 => CORE2_BUS_HZ * CORE2_RATIO as f64,
             Model::PentiumII => 450e6,
+            Model::Celeron => 1.6e9 / 3.0,
             Model::PentiumIII | Model::PentiumIIIFsb133 => 1e9,
             Model::Athlon => 4.0e9 / 3.0,
             Model::AthlonXp => 4.6e9 / 3.0,
@@ -62,7 +66,7 @@ impl Model {
 
     /// Whether it is an Intel family 6 part from before the Pentium 4.
     pub fn p6(self) -> bool {
-        matches!(self, Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133)
+        matches!(self, Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133)
     }
 
     /// The instruction set extensions it has.
@@ -71,7 +75,7 @@ impl Model {
         const P4: Isa = P3.or(Isa::Sse2);
         const K7: Isa = Isa::Mmx.or(Isa::MmxExt).or(Isa::ThreeDNow).or(Isa::ThreeDNowExt).or(Isa::Syscall);
         match self {
-            Model::PentiumII => Isa::Mmx,
+            Model::Celeron | Model::PentiumII => Isa::Mmx,
             Model::PentiumIII | Model::PentiumIIIFsb133 => P3,
             Model::Pentium4 | Model::Pentium4Fsb400 => P4,
             Model::Core2 => P4.or(Isa::Sse3).or(Isa::Ssse3),
@@ -81,13 +85,14 @@ impl Model {
     }
 
     /// The multiplier and bus frequency in MSR_EBL_CR_POWERON on a P6: bits 27
-    /// and 25:22 encode the ratio, bits 19:18 hold 2 for a 100 MHz bus and 1 for 133 MHz (the
+    /// and 25:22 encode the ratio, bits 19:18 hold 0 for a 66 MHz bus, 2 for 100 MHz and 1 for 133 MHz (the
     /// ratio codes are the ones in Linux's speedstep-lib.c, by Dominik
     /// Brodowski).
     pub fn bus_straps(self) -> u64 {
         const BUS_100: u64 = 2 << 18;
         const BUS_133: u64 = 1 << 18;
         match self {
+            Model::Celeron => 0x0a << 22,
             Model::PentiumII => 0x06 << 22 | BUS_100,
             Model::PentiumIII => 0x2b << 22 | BUS_100,
             Model::PentiumIIIFsb133 => 0x0d << 22 | BUS_133,
@@ -98,7 +103,7 @@ impl Model {
     /// IA32_MCG_CAP: the P6 has five machine check banks and MCG_CTL, the K7 four.
     pub fn mcg_cap(self) -> u64 {
         match self {
-            Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => 0x105,
+            Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => 0x105,
             Model::Athlon | Model::AthlonXp => 0x104,
             _ => 0,
         }
@@ -111,7 +116,7 @@ impl Model {
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => base,
             Model::Core2 | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp => base | cr4::MCE | cr4::PAE,
-            Model::PentiumII | Model::Athlon => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
+            Model::Celeron | Model::PentiumII | Model::Athlon => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
         }
     }
 
@@ -119,7 +124,7 @@ impl Model {
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => FEATURES_EDX,
             Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
-            Model::PentiumII | Model::Athlon => P6_FEATURES_EDX,
+            Model::Celeron | Model::PentiumII | Model::Athlon => P6_FEATURES_EDX,
             Model::AthlonXp => P6_FEATURES_EDX | edx::SSE,
             Model::PentiumIII | Model::PentiumIIIFsb133 => P6_FEATURES_EDX | edx::PSN | edx::SSE,
         }
@@ -291,10 +296,10 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
         },
         // Leaves above the highest one, the extended ones too, return the
         // highest one's data. The cache descriptors are AP-485's for the part.
-        Model::PentiumII => match leaf {
+        Model::Celeron | Model::PentiumII => match leaf {
             0 => [2, vendor[0], vendor[1], vendor[2]],
             1 => [model.signature(), 0, 0, model.features_edx()],
-            _ => [0x0302_0101, 0, 0, 0x0c04_0843],
+            _ => [0x0302_0101, 0, 0, if model == Model::Celeron { 0x0c04_0841 } else { 0x0c04_0843 }],
         },
         Model::PentiumIII | Model::PentiumIIIFsb133 => match leaf {
             0 => [3, vendor[0], vendor[1], vendor[2]],

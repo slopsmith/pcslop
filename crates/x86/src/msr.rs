@@ -84,7 +84,7 @@ const STORED: usize = 96;
 fn slot(model: Model, msr: u32) -> Option<usize> {
     let own = match model {
         Model::Pentium4 | Model::Pentium4Fsb400 => PENTIUM4,
-        Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => P6,
+        Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => P6,
         Model::Core2 => &[],
         Model::Athlon | Model::AthlonXp => K7,
     };
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn every_register_of_every_model_has_its_own_place() {
-        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Core2, Model::Athlon, Model::AthlonXp] {
+        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Celeron, Model::Core2, Model::Athlon, Model::AthlonXp] {
             let slots: Vec<usize> = (0..0x1000).chain(0xc000_0000..0xc000_1000).chain(0xc001_0000..0xc001_2000).filter_map(|m| slot(model, m)).collect();
             let mut unique = slots.clone();
             unique.sort_unstable();

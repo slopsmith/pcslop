@@ -404,6 +404,10 @@ impl Device for I8042 {
 pub(crate) struct SerialPorts(pub Vec<Uart>);
 
 impl SerialPorts {
+    fn answers(port: usize, core: &Core) -> bool {
+        core.isa_ports.serial.get(port).copied().unwrap_or(true)
+    }
+
     fn drive_irq(&self, port: usize, core: &mut Core) {
         let irq = uart::PORTS[port].1;
         let level = self.0.iter().zip(uart::PORTS).any(|(u, (_, i))| i == irq && u.irq());
@@ -432,6 +436,9 @@ impl Device for SerialPorts {
 
     fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
         let port = at.region as usize;
+        if !Self::answers(port, core) {
+            return 0xff;
+        }
         let v = self.0[port].read(at.off);
         self.drive_irq(port, core);
         v
@@ -439,8 +446,10 @@ impl Device for SerialPorts {
 
     fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
         let port = at.region as usize;
-        self.0[port].write(at.off, v);
-        self.drive_irq(port, core);
+        if Self::answers(port, core) {
+            self.0[port].write(at.off, v);
+            self.drive_irq(port, core);
+        }
     }
 
     fn reset(&mut self, _core: &mut Core) {

@@ -96,6 +96,7 @@ impl<B: Bus> Ctx<'_, B> {
         while std::time::Instant::now() < until {
             std::hint::spin_loop();
         }
+        self.bus.time_passed();
     }
 
     fn count_reg(&self) -> u32 {

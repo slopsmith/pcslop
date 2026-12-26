@@ -35,6 +35,8 @@ mod save {
     pub const IDT_BASE: u32 = 0x7f58;
     pub const IDT_LIMIT: u32 = 0x7f54;
     pub const CR4: u32 = 0x7f14;
+    /// The CPU was halted, and RSM halts it again unless the handler clears this.
+    pub const AUTO_HALT: u32 = 0x7f02;
     pub const REVISION: u32 = 0x7efc;
     pub const SMBASE: u32 = 0x7ef8;
 }
@@ -84,6 +86,7 @@ pub fn enter<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
         put_seg(bus, s + seg_slot(i), &seg);
     }
     bus.write32(s + save::CR4, cpu.cr4);
+    bus.write16(s + save::AUTO_HALT, cpu.halted as u16);
     bus.write32(s + save::REVISION, REVISION);
     bus.write32(s + save::SMBASE, cpu.smbase);
 
@@ -132,6 +135,7 @@ pub fn rsm<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
     if bus.read32(s + save::REVISION) & SMBASE_RELOCATION != 0 {
         cpu.smbase = bus.read32(s + save::SMBASE) & !0x7fff;
     }
+    cpu.halted = bus.read16(s + save::AUTO_HALT) & 1 != 0;
     cpu.smm = false;
     bus.set_smm(false);
     cpu.tlb.flush();

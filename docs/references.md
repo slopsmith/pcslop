@@ -69,6 +69,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | GPU | Radeon 9700 Pro video BIOS (`ati-r300/ATI.9700NP.128.Infineon.021216.rom`) | ATI's copyrighted firmware, COMBIOS, PCI ID `1002:4E44`. Never committed or shipped |
 | GPU | OpenGL `ARB_vertex_program`, `ARB_fragment_program` specs ([Khronos registry](https://registry.khronos.org/OpenGL/index_gl.php)) | The semantics R300's shader units were designed around |
 | Firmware | ASUS P3B-F BIOS 1008 beta 004 (`references/bios/1008.004.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
+| Firmware | ABIT BP6 BIOS RU (`references/bios/abit-bp6/BP6_RU.BIN`, from the bp6.com archive's `bp6ru.exe`) | ABIT's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ASUS A7V133 BIOS 1009 (`references/bios/asus-a7v133/1009.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ASUS P4B BIOS 1012 (`references/bios/asus-p4b/1012.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ASUS P4P800 BIOS 1019 (`references/bios/asus-p4p800/P4P81019.rom`) | ASUS's and AMI's copyrighted firmware. Never committed here or shipped |

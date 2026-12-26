@@ -74,7 +74,7 @@ start)
 	nohup timeout "${VM_TIMEOUT:-1800}" "$bin" \
 		--seabios "$refs/seabios/share/seabios/bios.bin" \
 		--roms "$refs/bios" --roms "$refs/docs/ati-r300" \
-		--vgabios "$refs/seavgabios/share/seabios/vgabios.bin" \
+		--vgabios "${VM_VGABIOS:-$refs/seavgabios/share/seabios/vgabios.bin}" \
 		--headless --control "$s" "${extra[@]}" "$@" </dev/null >"$l" 2>&1 &
 	# Stops the run if its memory footprint passes VM_MAX_MEM_GB (default 6),
 	# so a leak can't run the Mac out of memory.

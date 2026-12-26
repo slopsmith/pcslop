@@ -36,6 +36,22 @@ fn a_disk_attached_as_the_primary_slave_answers_identify() {
 }
 
 #[test]
+fn a_timer_that_runs_out_during_a_delay_loop_interrupts_at_its_end() {
+    let mut b = board();
+    b.io_write(0x43, 1, 0x30);
+    b.io_write(0x40, 1, 8);
+    b.io_write(0x40, 1, 0);
+    let mut cpu = x86::cpu::Cpu::new();
+    cpu.segs[x86::cpu::CS].base = 0;
+    cpu.eip = 0x5000;
+    cpu.regs[x86::cpu::ECX] = 0x1000;
+    b.write16(0x5000, 0xfee2);
+    assert_eq!(b.pic().registers()[0].0 & 1, 0);
+    x86::interp::step(&mut cpu, &mut b);
+    assert_eq!((cpu.eip, b.pic().registers()[0].0 & 1), (0x5002, 1));
+}
+
+#[test]
 fn the_cmos_tells_seabios_each_disks_translation() {
     let dir = std::env::temp_dir();
     let (a, b_) = (dir.join(format!("pcslop-tr0-{}.img", std::process::id())), dir.join(format!("pcslop-tr1-{}.img", std::process::id())));
@@ -545,6 +561,39 @@ fn the_cdrom_drive_is_there_without_a_disc_and_takes_one_later() {
     std::fs::remove_file(iso).unwrap();
 }
 
+/// The sense data the CD-ROM drive has after a TEST UNIT READY.
+fn cdrom_sense(b: &mut Board) -> (u8, u8) {
+    b.io_write(0x376, 1, 2);
+    let mut packet = |cdb: [u16; 6]| {
+        b.io_write(0x176, 1, 0xa0);
+        b.io_write(0x174, 1, 18);
+        b.io_write(0x175, 1, 0);
+        b.io_write(0x177, 1, 0xa0);
+        cdb.iter().for_each(|w| b.io_write(0x170, 2, *w as u32));
+    };
+    packet([0; 6]);
+    packet([0x03, 0, 18, 0, 0, 0]);
+    let data: Vec<u8> = (0..9).flat_map(|_| (b.io_read(0x170, 2) as u16).to_le_bytes()).collect();
+    (data[2], data[12])
+}
+
+#[test]
+fn a_disc_from_before_the_start_or_a_reset_is_no_medium_change() {
+    let mut b = board();
+    let iso = std::env::temp_dir().join(format!("pcslop-cdrom-start-{}.iso", std::process::id()));
+    std::fs::write(&iso, vec![0u8; 2048 * 16]).unwrap();
+    let path = iso.to_str().unwrap();
+    b.attach_cdrom(path).unwrap();
+    assert_eq!(cdrom_sense(&mut b), (6, 0x29));
+    assert_eq!(cdrom_sense(&mut b), (0, 0));
+    b.change_cdrom(Some(path)).unwrap();
+    assert_eq!(cdrom_sense(&mut b), (2, 0x3a));
+    b.change_cdrom(Some(path)).unwrap();
+    b.reset();
+    assert_eq!(cdrom_sense(&mut b), (6, 0x29));
+    std::fs::remove_file(iso).unwrap();
+}
+
 #[test]
 fn agp_bus_answers_at_the_bridge_secondary_number() {
     let mut b = bx_board();
@@ -678,6 +727,10 @@ fn rx360ds_config() -> Config {
     Config { board: BoardModel::SonyPcvRx360ds, cpu: x86::cpuid::Model::PentiumIIIFsb133, memory: vec![128, 256], ..p4b_config() }
 }
 
+fn bp6_config() -> Config {
+    Config { board: BoardModel::AbitBp6, cpu: x86::cpuid::Model::Celeron, cpus: 2, ..p4b_config() }
+}
+
 fn function_config(b: &mut Board, func: u32, off: u32, v: u32) {
     b.io_write(0xcf8, 4, 0x8000_0000 | 0x1f << 11 | func << 8 | off & 0xfc);
     b.io_write(0xcfc, 4, v);
@@ -714,6 +767,27 @@ fn the_p3b_f_has_isa_era_parts_and_no_sound() {
         b.io_write(0x3f0, 1, v);
     }
     assert_eq!(b.io_read(0x3f1, 1), 0x52, "the W83977EF's ID");
+}
+
+#[test]
+fn the_bp6_takes_two_celerons_and_has_a_second_ide_controller() {
+    for misfit in [
+        Config { cpus: 3, ..bp6_config() },
+        Config { memory: vec![64; 4], ..bp6_config() },
+        Config { memory: vec![512], ..bp6_config() },
+    ] {
+        assert!(Board::new(misfit).is_err());
+    }
+    let mut b = Board::new(bp6_config()).unwrap();
+    for func in 0..2 {
+        assert_eq!(config_read(&mut b, 0, 0x13, func << 8), 0x0004_1103);
+    }
+    config_write(&mut b, 0, 0x13, 0x10, 0xd000);
+    config_write(&mut b, 0, 0x13, 0x04, 1);
+    assert_eq!(b.io_read(0xd007, 1), 0x7f, "a channel without drives is not busy");
+    assert!(!b.reset_requested());
+    b.io_write(0xd90, 1, 0);
+    assert!(b.reset_requested());
 }
 
 #[test]
@@ -914,6 +988,30 @@ fn cmos_and_flash_last_over_restarts_and_belong_to_one_bios_version() {
     let mut other_version = start(0xfe);
     assert_eq!(other_version.read8(HIGH_ROM + 0x100), 0xfe);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_port_that_the_super_io_switches_off_does_not_answer() {
+    let mut b = Board::new(p3bf_config()).unwrap();
+    let scratch = |b: &mut Board, port: u16| {
+        b.io_write(port, 1, 0x5a);
+        b.io_read(port, 1)
+    };
+    let activate = |b: &mut Board, device: u32, on: u32| {
+        for (port, v) in [(0x3f0, 0x87), (0x3f0, 0x87), (0x3f0, 7), (0x3f1, device), (0x3f0, 0x30), (0x3f1, on), (0x3f0, 0xaa)] {
+            b.io_write(port, 1, v);
+        }
+    };
+    for (device, port) in [(1, 0x378), (2, 0x3ff), (3, 0x2ff)] {
+        assert_eq!(scratch(&mut b, port), 0x5a);
+        activate(&mut b, device, 0);
+        assert_eq!(scratch(&mut b, port), 0xff);
+        activate(&mut b, device, 1);
+        assert_eq!(scratch(&mut b, port), 0x5a);
+    }
+    activate(&mut b, 1, 0);
+    b.reset();
+    assert_eq!(scratch(&mut b, 0x378), 0x5a);
 }
 
 #[test]

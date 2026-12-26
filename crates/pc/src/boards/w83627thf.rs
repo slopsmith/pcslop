@@ -1,6 +1,6 @@
 //! The hardware monitor in the Winbond W83627THF Super I/O chip, behind an
 //! index and a data port (datasheet revision 1.0, chapter 7), and the
-//! similar one in the W83627HF.
+//! similar ones in the W83627HF and the W83782D.
 
 use snapshot::{Reader, Result, Snap, Writer};
 
@@ -34,26 +34,31 @@ pub(super) struct HardwareMonitor {
 
 impl HardwareMonitor {
     pub fn w83627thf() -> HardwareMonitor {
-        HardwareMonitor::new(0x90, [0x5f, 0xba, 0xba])
+        HardwareMonitor::new(0x90, [0x5f, 0xc3, 0xba, 0xba])
     }
 
     /// With a Pentium III at 1.70 V. Its inputs 5 and 6 are -12 V and -5 V.
     pub fn w83627hf() -> HardwareMonitor {
-        HardwareMonitor::new(0x21, [0x6a, 0x23, 0x36])
+        HardwareMonitor::new(0x21, [0x6a, 0xc3, 0x23, 0x36])
+    }
+
+    /// A W83782D of its own on the ABIT BP6, with Celerons at 2.00 V and a bus termination voltage of 1.50 V.
+    pub fn w83782d() -> HardwareMonitor {
+        HardwareMonitor::new(0x30, [0x7d, 0x5e, 0x23, 0x36])
     }
 
     /// The monitor on a healthy board, which measures `volts` at its inputs
-    /// 0, 5 and 6. One step is 16 mV after the board's dividers.
-    fn new(chip_id: u8, volts: [u8; 3]) -> HardwareMonitor {
+    /// 0, 1, 5 and 6. One step is 16 mV after the board's dividers.
+    fn new(chip_id: u8, volts: [u8; 4]) -> HardwareMonitor {
         let mut regs = [0; 256];
         for (reg, v) in [
             (0x20, volts[0]),
-            (0x21, 0xc3),
+            (0x21, volts[1]),
             (0x22, 0xce),
             (0x23, 0xba),
             (0x24, 0xc3),
-            (0x25, volts[1]),
-            (0x26, volts[2]),
+            (0x25, volts[2]),
+            (0x26, volts[3]),
             (0x27, TEMPERATURE),
             (0x40, 0x01),
             (FAN_DIVISOR as usize, 0x50),

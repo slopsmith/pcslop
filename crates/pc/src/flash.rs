@@ -1,14 +1,18 @@
 //! A JEDEC flash chip with SST's software data protection sequences: AA/55 unlock cycles at 0x5555 and 0x2AAA, then
-//! a command. Firmware reprograms it to keep ESCD and its own records.
+//! a command. Firmware reprograms it to keep ESCD and its own records. Winbond's W29C020 takes the same commands but
+//! writes a page of 128 bytes at a time, which it erases by itself.
 
 const SECTOR: usize = 0x1000;
 const BLOCK: usize = 0x1_0000;
-const MANUFACTURER: u8 = 0xbf;
+const PAGE: usize = 0x80;
+const SST: u8 = 0xbf;
+const WINBOND: u8 = 0xda;
 
 /// The device ID bytes of the chips on the boards.
 pub(crate) const SST_49LF002A: u8 = 0x57;
 pub(crate) const SST_49LF004A: u8 = 0x60;
 pub(crate) const SST_39SF020: u8 = 0xb6;
+pub(crate) const WINBOND_W29C020: u8 = 0x45;
 
 #[derive(snapshot::Snap)]
 pub(crate) struct Flash {
@@ -25,6 +29,8 @@ enum State {
     Unlock1,
     Unlock2,
     Program,
+    /// The rest of a page, from its address on, and how many bytes are still to come.
+    Page { start: u32, left: u8 },
     EraseSetup,
     EraseUnlock1,
     EraseUnlock2,
@@ -48,7 +54,7 @@ impl Flash {
     /// What the chip answers at `off` instead of its contents.
     pub fn id_byte(&self, off: usize) -> Option<u8> {
         match off & (BLOCK - 1) {
-            0 if self.id_mode => Some(MANUFACTURER),
+            0 if self.id_mode => Some(if self.device == WINBOND_W29C020 { WINBOND } else { SST }),
             1 if self.id_mode => Some(self.device),
             _ => None,
         }
@@ -59,12 +65,25 @@ impl Flash {
         if trace() {
             eprintln!("flash: write {off:05x} <- {v:02x} in {:?}", self.state);
         }
+        if let Page { start, left } = self.state {
+            if off & !(PAGE - 1) == start as usize && left > 0 {
+                rom[off] = v;
+                self.state = Page { start, left: left - 1 };
+                return;
+            }
+            self.state = Read;
+        }
         let mut erase = |len: usize| {
             let start = off & !(len - 1);
             rom[start..start + len].fill(0xff);
             Read
         };
         self.state = match (self.state, off & 0x7fff, v) {
+            (Program, _, _) if self.device == WINBOND_W29C020 => {
+                erase(PAGE);
+                rom[off] = v;
+                Page { start: (off & !(PAGE - 1)) as u32, left: (PAGE - 1) as u8 }
+            }
             (Program, _, _) => {
                 rom[off] &= v;
                 Read
@@ -129,11 +148,25 @@ mod tests {
     }
 
     #[test]
+    fn a_winbond_chip_replaces_whole_pages() {
+        let mut rom = vec![0u8; 0x4_0000];
+        let mut f = Flash::new(WINBOND_W29C020);
+        for page in [0x5500, 0x5580] {
+            command(&mut f, &mut rom, 0xa0);
+            (0..PAGE).for_each(|i| f.write(&mut rom, page + i, i as u8));
+        }
+        assert!((0..2 * PAGE).all(|i| rom[0x5500 + i] == (i % PAGE) as u8));
+        command(&mut f, &mut rom, 0xa0);
+        f.write(&mut rom, 0x5501, 0x77);
+        assert_eq!(rom[0x5500..0x5504], [0xff, 0x77, 0xff, 0xff], "bytes that are not loaded get erased");
+    }
+
+    #[test]
     fn identifies_itself_until_told_to_go_back_to_reading() {
         let mut rom = vec![0xffu8; 0x4_0000];
         let mut f = Flash::new(SST_49LF002A);
         command(&mut f, &mut rom, 0x90);
-        assert_eq!((f.id_byte(0), f.id_byte(1), f.id_byte(2)), (Some(MANUFACTURER), Some(SST_49LF002A), None));
+        assert_eq!((f.id_byte(0), f.id_byte(1), f.id_byte(2)), (Some(SST), Some(SST_49LF002A), None));
         f.write(&mut rom, 0, 0xf0);
         assert_eq!(f.id_byte(0), None);
     }

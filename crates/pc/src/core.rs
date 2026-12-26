@@ -225,6 +225,20 @@ pub(crate) struct Core {
     /// The guest asked for soft off.
     pub power_off_requested: bool,
     pub post_code: u8,
+    pub isa_ports: IsaPorts,
+}
+
+/// Which of the ports behind the Super I/O chip answer at their standard
+/// addresses. All do on a board without such a chip.
+pub(crate) struct IsaPorts {
+    pub serial: [bool; 2],
+    pub parallel: bool,
+}
+
+impl Default for IsaPorts {
+    fn default() -> Self {
+        IsaPorts { serial: [true; 2], parallel: true }
+    }
 }
 
 impl Core {
@@ -256,6 +270,7 @@ impl Core {
             cpu_reset_armed: false,
             power_off_requested: false,
             post_code: 0,
+            isa_ports: IsaPorts::default(),
         }
     }
 

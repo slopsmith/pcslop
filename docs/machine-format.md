@@ -50,7 +50,7 @@ Later sources win: the file, then its `host.args`, then the command line's optio
 
 | Key | Value |
 | --- | --- |
-| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `asus-a7v133`, `asus-p4b`, `asus-p4p800` or `sony-pcv-rx360ds` |
+| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `abit-bp6`, `asus-a7v133`, `asus-p4b`, `asus-p4p800` or `sony-pcv-rx360ds` |
 | `board.ide` | `piix3` (default) or `ich7` |
 | `board.hpet`, `board.smc` | `true` adds an HPET or an Apple SMC. The SMC's key is not in the file: it comes from `PCSLOP_SMC_OSK` or `--smc-osk` |
 | `board.battery` | `"host"` mirrors the Mac's battery, `"none"` (default), or `{ "percent": 40, "ac": true }` |

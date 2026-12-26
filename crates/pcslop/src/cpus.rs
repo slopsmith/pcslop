@@ -262,6 +262,10 @@ impl Bus for CpuBus {
         Bus::aperture_epoch(&**self)
     }
 
+    fn time_passed(&mut self) {
+        Bus::time_passed(&mut **self)
+    }
+
     fn take_smi(&mut self) -> bool {
         Bus::take_smi(&mut **self)
     }
@@ -511,7 +515,7 @@ fn run_slice(a: &mut Another, jit: &mut Option<Jit>, bus: &mut CpuBus, interpret
         return Ok(Some(IDLE));
     }
     bus.tick_cpu();
-    let irq_due = cpu.flag(flags::IF) && bus.intr();
+    let irq_due = cpu.flag(flags::IF) && bus.intr() || !cpu.smm && bus.smi_due();
     let mut outcome = Exit::Continue;
     if let Some(j) = jit.as_mut()
         && jit::supported(cpu)

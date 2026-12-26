@@ -114,11 +114,14 @@ impl Device for IsaBridge {
 
 const PM_REGION: u8 = 0;
 const APM_REGION: u8 = 1;
+const MONITOR_REGION: u8 = 2;
 /// PM I/O registers from here on are not in `Pm`.
 const EXTRA: u16 = 0x0c;
 const GLBSTS: u16 = 0x18;
+const DEVSTS: u16 = 0x1c;
 const GLBEN: u16 = 0x20;
 const GLBCTL: u16 = 0x28;
+const DEVCTL: u16 = 0x2c;
 const GPIREG: u16 = 0x30;
 
 /// GLBSTS and GLBEN bits.
@@ -127,6 +130,7 @@ mod global {
     pub const BIOS: u32 = 1 << 0;
     pub const BIOS_EN: u32 = 1 << 1;
     pub const LEGACY_USB_STS: u32 = 1 << 1;
+    pub const DEV_STS: u32 = 1 << 4;
     pub const APM_STS: u32 = 1 << 5;
 }
 
@@ -141,6 +145,21 @@ mod control {
 
 /// DEVACTB: a write to the APM control port raises an SMI.
 const APMC_EN: u32 = 1 << 25;
+/// PCI configuration: the I/O range of device monitor 13, with the address
+/// bits it ignores in 19:16.
+const DEVRESG: usize = 0x70;
+const IO_EN_DEV13: u32 = 1 << 20;
+/// DEVCTL and DEVSTS: device monitor 13 raises an SMI, and did.
+const TRP_EN_DEV13: u32 = 1 << 25;
+const TRP_STS_DEV13: u32 = 1 << 29;
+
+/// The ports that device monitor 13 watches.
+fn monitored(cfg: &ConfigSpace) -> Option<(u16, u16)> {
+    let v = cfg.read(DEVRESG, 4);
+    let ignored = (v >> 16) as u16 & 0xf;
+    (v & IO_EN_DEV13 != 0 && (ignored + 1).is_power_of_two()).then_some((v as u16 & !ignored, ignored + 1))
+}
+
 /// A reserved SLP_TYP value that ASUS's ACPI tables use for S4 and S5.
 const RESERVED_SOFF: u16 = 7;
 /// PM1_CNT: the OS releases the global lock.
@@ -193,7 +212,7 @@ impl PowerManagement {
     fn pending_smi(&self) -> bool {
         let status = self.reg32(GLBSTS);
         let lock = status & global::BIOS != 0 && self.reg32(GLBEN) & global::BIOS_EN != 0;
-        lock || status & (global::LEGACY_USB_STS | global::APM_STS) != 0
+        lock || status & (global::LEGACY_USB_STS | global::DEV_STS | global::APM_STS) != 0
     }
 
     fn raise_smi(&mut self, core: &mut Core) {
@@ -218,10 +237,26 @@ impl PowerManagement {
         self.set_reg32(GLBSTS, self.reg32(GLBSTS) | bit);
     }
 
-    /// LEGACY_USB_STS follows the USB controller's request; software cannot clear it.
-    fn follow_usb(&mut self, core: &Core) {
-        let status = self.reg32(GLBSTS) & !global::LEGACY_USB_STS;
-        self.set_reg32(GLBSTS, if core.usb_smi != 0 { status | global::LEGACY_USB_STS } else { status });
+    /// These bits follow the USB controller's request and the device status; software cannot clear them.
+    fn follow_sources(&mut self, core: &Core) {
+        let mut status = self.reg32(GLBSTS) & !(global::LEGACY_USB_STS | global::DEV_STS);
+        if core.usb_smi != 0 {
+            status |= global::LEGACY_USB_STS;
+        }
+        if self.reg32(DEVSTS) != 0 {
+            status |= global::DEV_STS;
+        }
+        self.set_reg32(GLBSTS, status);
+    }
+
+    /// An access to the monitored ports. ABIT's ACPI tables put PM1_CNT there,
+    /// and the SMI handler carries the access out from the CPU's saved EAX.
+    fn trap(&mut self, core: &mut Core) {
+        if self.reg32(DEVCTL) & TRP_EN_DEV13 != 0 {
+            self.set_reg32(DEVSTS, self.reg32(DEVSTS) | TRP_STS_DEV13);
+            self.follow_sources(core);
+            self.raise_smi(core);
+        }
     }
 
     /// Power management events reach the SCI only once an ACPI OS took over;
@@ -244,6 +279,9 @@ impl Device for PowerManagement {
     fn claims(&self, pci: &PciBus, c: &mut Claims) {
         c.ports(APM_REGION, pm::PORT_APM_CNT..pm::PORT_APM_STS + 1);
         c.movable_ports(PM_REGION, pm::io_base(pci.cfg(self.function)), pm::IO_LEN);
+        if let Some((base, len)) = monitored(pci.cfg(self.function)) {
+            c.movable_ports(MONITOR_REGION, Some(base), len);
+        }
     }
 
     fn io_read(&mut self, at: Io, core: &mut Core) -> Option<u32> {
@@ -253,15 +291,23 @@ impl Device for PowerManagement {
                 Some(core.clock.pm_timer() >> (8 * (at.off - pm::reg::PM_TMR)) & floating(at.size))
             }
             PM_REGION if at.off >= EXTRA => {
-                self.follow_usb(core);
+                self.follow_sources(core);
                 Some(bytes_le(at.size, |i| self.regs.get((at.off - EXTRA) as usize + i).copied().unwrap_or(0)))
             }
             PM_REGION => Some(self.pm.read(at.off, at.size, core.now_ns())),
+            MONITOR_REGION => {
+                self.trap(core);
+                Some(floating(at.size))
+            }
             _ => None,
         }
     }
 
     fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
+        if at.region == MONITOR_REGION {
+            self.trap(core);
+            return true;
+        }
         if at.region != PM_REGION {
             return false;
         }
@@ -286,7 +332,7 @@ impl Device for PowerManagement {
             core.power_off_requested |= self.pm.power_off_requested;
             self.drive_sci(core);
         }
-        self.follow_usb(core);
+        self.follow_sources(core);
         self.drive_smi(core);
         true
     }
@@ -309,7 +355,7 @@ impl Device for PowerManagement {
 
     fn tick(&mut self, now: u64, core: &mut Core) {
         core.irq.sci = self.sci(now);
-        self.follow_usb(core);
+        self.follow_sources(core);
         if core.usb_smi != 0 && !core.in_smm() {
             self.drive_smi(core);
         }
@@ -570,6 +616,26 @@ mod tests {
         write(&mut p, &mut core, GLBSTS, global::APM_STS);
         write(&mut p, &mut core, GLBCTL, control::SMI_EN | control::EOS);
         assert!(!core.smi);
+    }
+
+    #[test]
+    fn an_access_to_the_monitored_ports_raises_an_smi() {
+        let (mut p, mut core) = pm_with_core();
+        core.pci.cfg_mut(p.function).set32(DEVRESG, 0x0011_4040);
+        assert_eq!(monitored(core.pci.cfg(p.function)), Some((0x4040, 2)));
+        let port = Io { port: 0x4040, off: 0, region: MONITOR_REGION, size: 2 };
+        write(&mut p, &mut core, GLBCTL, control::SMI_EN | control::EOS);
+        assert_eq!(p.io_read(port, &mut core), Some(0xffff));
+        assert!(!core.smi, "the trap is off");
+        write(&mut p, &mut core, DEVCTL, TRP_EN_DEV13);
+        assert_eq!(p.io_read(port, &mut core), Some(0xffff));
+        assert!(std::mem::take(&mut core.smi));
+        assert_ne!(p.reg32(GLBSTS) & global::DEV_STS, 0);
+        write(&mut p, &mut core, DEVSTS, TRP_STS_DEV13);
+        write(&mut p, &mut core, GLBCTL, control::SMI_EN | control::EOS);
+        assert!(!core.smi);
+        assert!(p.io_write(port, 0x2000, &mut core));
+        assert!(core.smi);
     }
 
     #[test]

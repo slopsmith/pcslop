@@ -219,7 +219,8 @@ fn card_by_id(id: &str) -> Option<Card> {
 }
 
 /// Each CPU with its names in machine files and on the command line.
-pub const CPUS: [(&str, &str, &str, Cpu); 8] = [
+pub const CPUS: [(&str, &str, &str, Cpu); 9] = [
+    ("celeron", "celeron", "Intel Celeron 533 MHz", Cpu::Celeron),
     ("pentium2", "p2", "Intel Pentium II 450 MHz", Cpu::PentiumII),
     ("pentium3", "p3", "Intel Pentium III 1 GHz", Cpu::PentiumIII),
     ("pentium3-133", "p3-133", "Intel Pentium III 1 GHz, 133 MHz bus", Cpu::PentiumIIIFsb133),

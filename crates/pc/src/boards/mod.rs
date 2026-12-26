@@ -9,6 +9,7 @@ use crate::smc;
 
 mod as99127f;
 mod asus_a7v133;
+mod abit_bp6;
 mod asus_p3bf;
 mod asus_p4b;
 mod asus_p4p800;
@@ -79,6 +80,8 @@ pub enum BoardModel {
     AsusP4P800,
     /// A Sony VAIO PCV-RX360DS: ASUS's CUSL-LV with an Intel 815E and ICH2, Socket 370, running Sony's BIOS.
     SonyPcvRx360ds,
+    /// An ABIT BP6: Intel 440BX and PIIX4E, two Socket 370s, running ABIT's own BIOS.
+    AbitBp6,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,7 +201,7 @@ impl Spec {
 }
 
 impl BoardModel {
-    pub const ALL: [BoardModel; 7] = [
+    pub const ALL: [BoardModel; 8] = [
         BoardModel::VirtualI440fx,
         BoardModel::VirtualI440bx,
         BoardModel::AsusP3bF,
@@ -206,6 +209,7 @@ impl BoardModel {
         BoardModel::AsusP4b,
         BoardModel::AsusP4P800,
         BoardModel::SonyPcvRx360ds,
+        BoardModel::AbitBp6,
     ];
 
     pub fn spec(self) -> &'static Spec {
@@ -217,6 +221,7 @@ impl BoardModel {
             BoardModel::AsusP4b => &asus_p4b::SPEC,
             BoardModel::AsusP4P800 => &asus_p4p800::SPEC,
             BoardModel::SonyPcvRx360ds => &sony_pcv_rx360ds::SPEC,
+            BoardModel::AbitBp6 => &abit_bp6::SPEC,
         }
     }
 
@@ -268,5 +273,6 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         BoardModel::AsusP4b => asus_p4b::build(cfg),
         BoardModel::AsusP4P800 => asus_p4p800::build(cfg),
         BoardModel::SonyPcvRx360ds => sony_pcv_rx360ds::build(cfg),
+        BoardModel::AbitBp6 => Ok(abit_bp6::build(cfg)),
     }
 }
