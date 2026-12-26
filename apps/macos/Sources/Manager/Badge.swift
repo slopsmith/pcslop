@@ -172,44 +172,68 @@ struct OSIcon: View {
     }
 }
 
+enum IDEController {
+    static func name(_ id: String?) -> String {
+        id == "ich7" ? "Intel ICH7" : "Intel PIIX3"
+    }
+}
+
+extension String {
+    var firstUppercased: String { prefix(1).uppercased() + dropFirst() }
+}
+
 extension MachineConfig {
-    var summary: String {
-        let board = gpu == .radeon || board == .bx ? "440BX" : "440FX"
-        let display = gpu == .radeon ? "Radeon 9700 Pro" : "Standard VGA"
-        return [board, display, Self.memory(ramMiB)].joined(separator: " · ")
+    @MainActor var summary: String {
+        let board = Hardware.shared.catalog.board(hardware.board.model)?.name.firstUppercased ?? hardware.board.model
+        return [board, hasRadeon ? "Radeon 9700 Pro" : "Standard VGA", Self.memory(ramMiB)].joined(separator: " · ")
     }
 
     var shortSummary: String {
-        [gpu == .radeon ? "Radeon 9700 Pro" : "VGA", Self.memory(ramMiB)].joined(separator: " · ")
+        [hasRadeon ? "Radeon 9700 Pro" : "VGA", Self.memory(ramMiB)].joined(separator: " · ")
+    }
+
+    var memorySummary: String {
+        let total = Self.memory(ramMiB)
+        return hardware.memory.count < 2 ? total : "\(total) (\(hardware.memory.map(String.init).joined(separator: " + ")) MB)"
     }
 
     var networkSummary: String {
-        guard !networkCards.isEmpty else { return "Off" }
-        return networkCards.map { card in
-            let model = card.model == .rtl8139 ? "RTL8139" : "NE2000"
-            switch card.kind {
+        guard !networkSlots.isEmpty else { return "Off" }
+        return networkSlots.compactMap { hardware.slots[$0] }.map { card in
+            let model = card.card == CardID.rtl8139 ? "RTL8139" : "NE2000"
+            guard let network = card.network else { return "\(model), not connected" }
+            switch network.kind {
             case .user:
-                let rules = card.hostForwards.filter { !$0.isEmpty }
-                return rules.isEmpty ? "\(model), user mode" : "\(model), user mode, \(rules.joined(separator: ", "))"
+                return ([model, "user mode"] + (network.forward.isEmpty ? [] : [network.forward.joined(separator: ", ")])).joined(separator: ", ")
             case .hub:
-                return "\(model), hub \(card.group)"
+                return "\(model), hub \(network.group)"
             }
         }.joined(separator: "; ")
     }
 
     var serialSummary: String? {
-        let ports = serialPorts.prefix(SerialPort.maxCount).enumerated().compactMap { n, port -> String? in
+        let ports = hardware.serial.sorted { $0.key < $1.key }.compactMap { id, port -> String? in
             switch port.kind {
             case .none: nil
-            case .file: "COM\(n + 1) to \(fileName(port.target) ?? "nowhere")"
-            case .tcp: "COM\(n + 1) to \(port.target)"
+            case .stderr: "\(id.uppercased()) to the output"
+            case .file: "\(id.uppercased()) to \(fileName(port.target) ?? "nowhere")"
+            case .tcp: "\(id.uppercased()) to \(port.target)"
             }
         }
         return ports.isEmpty ? nil : ports.joined(separator: "; ")
     }
 
+    func soundSummary(_ board: HardwareCatalog.Board?, _ catalog: HardwareCatalog) -> String {
+        let card = hardware.slots["sound"].map { catalog.cardName($0.card) }
+        let name = card ?? (board?.ownBIOS == true ? "On the board" : "Off")
+        return host.audio == .silent && name != "Off" ? "\(name), silent" : name
+    }
+
     var macHardwareSummary: String? {
-        let parts = [hpet ? "HPET" : nil, smc ? "Apple SMC" : nil, usbKeyboard ? "USB keyboard" : nil].compactMap { $0 }
+        let parts = [
+            hardware.board.hpet == true ? "HPET" : nil, hardware.board.smc == true ? "Apple SMC" : nil,
+            hardware.usb?.contains("keyboard") == true ? "USB keyboard" : nil,
+        ].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 

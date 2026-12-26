@@ -207,7 +207,7 @@ mod tests {
 
     fn board() -> Board {
         let mut b = Board::new(Config {
-            ram_bytes: 4 << 20,
+            memory: vec![4],
             bios: vec![0; 0x2_0000],
             vgabios: None,
             apic: true,
@@ -218,9 +218,10 @@ mod tests {
             hpet: false,
             smc_osk: None,
             usb_keyboard: false,
+            cdrom_drive: true,
         }).unwrap();
         b.add_ac97(Some(crate::Ac97Model::Ich), Box::new(ac97::NullOut)).unwrap();
-        b.attach_nic(crate::nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+        b.attach_nic(0, crate::nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
         b
     }
 
@@ -293,7 +294,7 @@ mod tests {
         let mut a = board();
         let saved = save(&mut a);
         let mut b = Board::new(Config {
-            ram_bytes: 4 << 20,
+            memory: vec![4],
             bios: vec![0; 0x2_0000],
             vgabios: None,
             apic: true,
@@ -304,6 +305,7 @@ mod tests {
             hpet: false,
             smc_osk: None,
             usb_keyboard: false,
+            cdrom_drive: true,
         }).unwrap();
         b.add_ac97(Some(crate::Ac97Model::Ich), Box::new(ac97::NullOut)).unwrap();
         assert!(b.load_devices(&mut Reader::new(&saved)).is_err());
@@ -314,7 +316,7 @@ mod tests {
     fn machines_differ_by_ram_size_and_bios() {
         let a = board();
         let mut b = Board::new(Config {
-            ram_bytes: 8 << 20,
+            memory: vec![8],
             bios: vec![1; 0x2_0000],
             vgabios: None,
             apic: true,
@@ -325,9 +327,10 @@ mod tests {
             hpet: false,
             smc_osk: None,
             usb_keyboard: false,
+            cdrom_drive: true,
         }).unwrap();
         b.add_ac97(Some(crate::Ac97Model::Ich), Box::new(ac97::NullOut)).unwrap();
-        b.attach_nic(crate::nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+        b.attach_nic(0, crate::nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
         assert_eq!(a.machine().differences(&b.machine()).len(), 2);
         assert!(a.machine().differences(&board().machine()).is_empty());
     }
@@ -336,7 +339,7 @@ mod tests {
     fn the_radeon_registers_come_back_after_a_restore() {
         let radeon = || {
             Board::new(Config {
-                ram_bytes: 64 << 20,
+                memory: vec![64],
                 bios: vec![0; 0x2_0000],
                 vgabios: None,
                 apic: true,
@@ -347,6 +350,7 @@ mod tests {
                 hpet: false,
                 smc_osk: None,
                 usb_keyboard: false,
+                cdrom_drive: true,
             }).unwrap()
         };
         let mut a = radeon();

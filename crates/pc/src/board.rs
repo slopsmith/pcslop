@@ -47,6 +47,7 @@ pub(crate) struct Parts {
     pub display: Handle<Display>,
     pub sound: Option<Handle<Audio>>,
     pub nics: Vec<Handle<nic::Card>>,
+    pub cdrom_drive: bool,
     /// The board resets a CPU that halted for good.
     pub watchdog: bool,
 }
@@ -69,7 +70,7 @@ pub(crate) enum Sound {
 /// Where expansion cards go.
 pub(crate) struct Slots {
     pub sound: Sound,
-    pub nics: &'static [Bdf],
+    pub pci: &'static [Bdf],
 }
 
 pub struct Board {
@@ -236,11 +237,14 @@ impl Board {
         self.devices.get(self.parts.display).describe()
     }
 
-    /// Plugs a network card into the board's next free slot, cabled
-    /// to `backend`. Call it before the guest starts, so the firmware sees the card.
-    pub fn attach_nic(&mut self, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
-        let slots = self.slots.nics;
-        let at = *slots.get(self.parts.nics.len()).ok_or_else(|| format!("at most {} network cards fit", slots.len()))?;
+    /// Plugs a network card into a PCI slot, counted from 0, cabled to
+    /// `backend`. Call it before the guest starts, so the firmware sees the card.
+    pub fn attach_nic(&mut self, slot: usize, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
+        let slots = self.slots.pci;
+        let at = *slots.get(slot).ok_or_else(|| format!("the {} has {} PCI slots", self.model.spec().name, slots.len()))?;
+        if self.core.pci.functions().iter().any(|f| f.at == at) {
+            return Err(format!("PCI slot {} is taken", slot + 1));
+        }
         let card = nic::Nic::new(model, mac, backend);
         let h = self.devices.add_pci(&mut self.core, at, nic::Nic::config_space(model), |f| nic::Card::new(card, f));
         self.parts.nics.push(h);
@@ -488,6 +492,9 @@ impl Board {
     /// The guest sees a medium change, as if someone swapped the disc, even
     /// if it had locked the tray.
     pub fn change_cdrom(&mut self, path: Option<&str>) -> std::io::Result<()> {
+        if !self.parts.cdrom_drive {
+            return if path.is_none() { Ok(()) } else { Err(std::io::Error::other("the machine has no CD-ROM drive")) };
+        }
         let medium = match path {
             Some(p) => Some(Box::new(ide::FileBackend::open(p, true)?) as Box<dyn ide::BlockBackend>),
             None => None,

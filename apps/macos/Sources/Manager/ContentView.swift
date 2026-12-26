@@ -115,7 +115,7 @@ struct ContentView: View {
         case "preferences": openSettings()
         case "start":
             if let machine = library.machine(selection) {
-                sessions.start(machine, settings: launchSettings(), folder: library.store.folder(of: machine.id))
+                sessions.start(machine, settings: launchSettings(), store: library.store)
             }
         case "settings": if let machine = library.machine(selection) { editor.edit(machine) }
         default: break

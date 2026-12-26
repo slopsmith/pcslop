@@ -12,7 +12,8 @@ mod virtual_i440;
 
 pub struct Config {
     pub board: BoardModel,
-    pub ram_bytes: u32,
+    /// The size of each memory module in MiB.
+    pub memory: Vec<u32>,
     pub bios: Vec<u8>,
     pub vgabios: Option<Vec<u8>>,
     /// Adds a local APIC and an I/O APIC.
@@ -26,6 +27,14 @@ pub struct Config {
     pub smc_osk: Option<[u8; smc::OSK_LEN]>,
     /// Plugs a USB keyboard into the second USB port.
     pub usb_keyboard: bool,
+    /// Puts a CD-ROM drive on the secondary master.
+    pub cdrom_drive: bool,
+}
+
+impl Config {
+    pub(crate) fn ram_bytes(&self) -> u32 {
+        self.memory.iter().sum::<u32>() << 20
+    }
 }
 
 /// The PCI identity of the IDE function. Both are the same controller with
@@ -50,18 +59,105 @@ pub enum BoardModel {
     AsusP4b,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SlotKind {
+    Agp,
+    Pci,
+    /// The virtual boards' own places for a VGA and a sound card.
+    Video,
+    Sound,
+}
+
+pub struct Slot {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub kind: SlotKind,
+}
+
+const fn slot(id: &'static str, name: &'static str, kind: SlotKind) -> Slot {
+    Slot { id, name, kind }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemorySlots {
+    /// One module of any size.
+    Any,
+    /// `count` slots for modules of a power of two between the sizes, in MiB.
+    Dimms { count: usize, smallest: u32, largest: u32 },
+}
+
+/// 4 GiB less the room that PCI devices need below it.
+const MAX_MEMORY_MIB: u32 = 3584;
+
+impl MemorySlots {
+    pub fn check(self, modules: &[u32]) -> Result<(), String> {
+        match self {
+            MemorySlots::Any => match modules {
+                [mib] if (1..=MAX_MEMORY_MIB).contains(mib) => Ok(()),
+                [_] => Err(format!("takes 1 to {MAX_MEMORY_MIB} MiB")),
+                _ => Err("takes one memory module of any size".into()),
+            },
+            MemorySlots::Dimms { count, smallest, largest } => {
+                let fits = |m: &u32| m.is_power_of_two() && (smallest..=largest).contains(m);
+                let ok = (1..=count).contains(&modules.len()) && modules.iter().all(fits);
+                ok.then_some(()).ok_or_else(|| format!("takes 1 to {count} memory modules of {} MiB", self.sizes().join(", ")))
+            }
+        }
+    }
+
+    fn sizes(self) -> Vec<String> {
+        self.modules().iter().map(u32::to_string).collect()
+    }
+
+    /// The module sizes to choose from, or none when any size fits.
+    pub fn modules(self) -> Vec<u32> {
+        match self {
+            MemorySlots::Any => Vec::new(),
+            MemorySlots::Dimms { smallest, largest, .. } => {
+                std::iter::successors(Some(smallest), |m| Some(m * 2)).take_while(|&m| m <= largest).collect()
+            }
+        }
+    }
+
+    /// The fewest modules that together hold `mib`. They may still not fit.
+    pub fn split(self, mib: u32) -> Vec<u32> {
+        let MemorySlots::Dimms { largest, .. } = self else { return vec![mib] };
+        let mut left = mib;
+        let mut out = Vec::new();
+        while left > 0 {
+            let module = (1 << left.ilog2()).min(largest);
+            out.push(module);
+            left -= module;
+        }
+        out
+    }
+}
+
 /// What a board is and what fits on it.
 pub struct Spec {
-    /// The name on the command line.
+    /// The name in machine files.
     pub id: &'static str,
+    /// The name on the command line.
+    pub short: &'static str,
     pub name: &'static str,
     /// The board's own firmware, newest first. Empty for the virtual boards, which run SeaBIOS.
     pub roms: &'static [Rom],
     /// The CPUs it takes, the default one first.
     pub cpus: &'static [x86::cpuid::Model],
-    pub agp: bool,
-    /// Slots for network cards.
-    pub nic_slots: usize,
+    pub memory: MemorySlots,
+    pub slots: &'static [Slot],
+    pub serial_ports: usize,
+}
+
+impl Spec {
+    pub fn has(&self, kind: SlotKind) -> bool {
+        self.slots.iter().any(|s| s.kind == kind)
+    }
+
+    /// Where the PCI slot `id` comes in the order that [`Board::attach_nic`] counts.
+    pub fn pci_slot(&self, id: &str) -> Option<usize> {
+        self.slots.iter().filter(|s| s.kind == SlotKind::Pci).position(|s| s.id == id)
+    }
 }
 
 impl BoardModel {
@@ -89,9 +185,10 @@ impl BoardModel {
 fn check(cfg: &Config) -> Result<(), String> {
     let spec = cfg.board.spec();
     let name = spec.name;
-    if matches!(cfg.gpu, Gpu::Radeon { .. }) && !spec.agp {
+    if matches!(cfg.gpu, Gpu::Radeon { .. }) && !spec.has(SlotKind::Agp) {
         return Err(format!("the Radeon is an AGP card, and the {name} has no AGP slot"));
     }
+    spec.memory.check(&cfg.memory).map_err(|e| format!("the {name} {e}"))?;
     if !cfg.board.vendor_bios() {
         return Ok(());
     }

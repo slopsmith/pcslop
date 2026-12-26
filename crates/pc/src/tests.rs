@@ -5,7 +5,7 @@ use crate::*;
 
 fn board() -> Board {
     Board::new(Config {
-        ram_bytes: 1 << 20,
+        memory: vec![1],
         bios: vec![0; 0x2_0000],
         vgabios: None,
         apic: true,
@@ -16,6 +16,7 @@ fn board() -> Board {
         hpet: false,
         smc_osk: None,
         usb_keyboard: false,
+        cdrom_drive: true,
     }).unwrap()
 }
 
@@ -311,7 +312,7 @@ fn pci_read(b: &mut Board, dev: u32, reg: u32) -> u32 {
 /// would place them, and PIRQC routed to IRQ 11.
 fn board_with_nic() -> Board {
     let mut b = board();
-    b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+    b.attach_nic(0, nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
     pci_write_sized(&mut b, 3, 0x10, 4, 0xc100);
     pci_write_sized(&mut b, 3, 0x14, 4, 0xfebf_1000);
     pci_write_sized(&mut b, 3, 0x04, 2, 0x07);
@@ -328,7 +329,7 @@ fn nic_is_absent_unless_attached() {
 #[test]
 fn nic_sits_at_slot_3_with_an_io_and_a_memory_bar() {
     let mut b = board();
-    b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+    b.attach_nic(0, nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
     assert_eq!(pci_read(&mut b, 3, 0), 0x8139_10ec);
     assert_eq!(pci_read(&mut b, 3, 0x08), 0x0200_0020);
     assert_eq!(pci_read(&mut b, 3, 0x3c) >> 8 & 0xff, 1, "INTA#");
@@ -364,21 +365,23 @@ fn com3_input_raises_irq_4() {
 }
 
 #[test]
-fn further_nics_take_the_next_free_slots() {
+fn each_pci_slot_has_its_own_address_and_holds_one_card() {
     let mut b = board();
-    for _ in 0..3 {
-        b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+    for slot in [0, 2] {
+        b.attach_nic(slot, nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
     }
-    for dev in [3, 5, 6] {
-        assert_eq!(pci_read(&mut b, dev, 0), 0x8139_10ec, "slot {dev} holds no card");
+    for (dev, id) in [(3, 0x8139_10ec), (4, 0xffff_ffff), (5, 0xffff_ffff), (6, 0x8139_10ec)] {
+        assert_eq!(pci_read(&mut b, dev, 0), id, "device {dev}");
     }
-    assert_eq!(pci_read(&mut b, 4, 0), 0xffff_ffff);
+    for slot in [2, 8] {
+        assert!(b.attach_nic(slot, nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).is_err());
+    }
 }
 
 #[test]
 fn each_nic_answers_at_its_own_bar() {
     let mut b = board_with_nic();
-    b.attach_nic(nic::Model::Rtl8139, [2, 0, 0, 0, 0, 9], Box::new(Silent)).unwrap();
+    b.attach_nic(1, nic::Model::Rtl8139, [2, 0, 0, 0, 0, 9], Box::new(Silent)).unwrap();
     pci_write_sized(&mut b, 5, 0x10, 4, 0xc200);
     pci_write_sized(&mut b, 5, 0x04, 2, 0x07);
     assert_eq!(b.io_read(0xc100, 1), 0x52);
@@ -469,7 +472,7 @@ fn reset_keeps_apic_access_counters_running() {
 
 fn bx_board() -> Board {
     Board::new(Config {
-        ram_bytes: 64 << 20,
+        memory: vec![64],
         bios: vec![0; 0x2_0000],
         vgabios: None,
         apic: true,
@@ -480,13 +483,14 @@ fn bx_board() -> Board {
         hpet: false,
         smc_osk: None,
         usb_keyboard: false,
+        cdrom_drive: true,
     }).unwrap()
 }
 
 #[test]
 fn ich7_ide_model_reports_its_id_with_both_channels_decoding() {
     let mut b = Board::new(Config {
-        ram_bytes: 1 << 20,
+        memory: vec![1],
         bios: vec![0; 0x2_0000],
         vgabios: None,
         apic: true,
@@ -497,6 +501,7 @@ fn ich7_ide_model_reports_its_id_with_both_channels_decoding() {
         hpet: false,
         smc_osk: None,
         usb_keyboard: false,
+        cdrom_drive: true,
     }).unwrap();
     let mut read = |off: u32| {
         b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | off);
@@ -634,7 +639,7 @@ fn radeon_scratch_writeback_reaches_ram_through_the_aperture() {
 
 fn p4b_config() -> Config {
     Config {
-        ram_bytes: 64 << 20,
+        memory: vec![64],
         bios: vec![0xff; 0x4_0000],
         vgabios: None,
         apic: true,
@@ -645,6 +650,7 @@ fn p4b_config() -> Config {
         hpet: false,
         smc_osk: None,
         usb_keyboard: false,
+        cdrom_drive: true,
     }
 }
 
@@ -660,7 +666,7 @@ fn a_real_board_takes_only_parts_that_fit() {
         Config { hpet: true, ..p4b_config() },
         Config { ide: IdeModel::Ich7, ..p4b_config() },
         Config { smc_osk: Some([0; smc::OSK_LEN]), ..p4b_config() },
-        Config { ram_bytes: 32 << 20, ..p4b_config() },
+        Config { memory: vec![32], ..p4b_config() },
     ] {
         assert!(Board::new(misfit).is_err());
     }

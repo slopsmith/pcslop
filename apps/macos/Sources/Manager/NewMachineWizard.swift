@@ -18,7 +18,7 @@ extension Preset {
         }
     }
 
-    func hardware(radeon: Bool) -> String {
+    @MainActor func hardware(radeon: Bool) -> String {
         machine(name: "", disk: nil, cdrom: nil, radeon: radeon).config.summary
     }
 }
@@ -49,7 +49,6 @@ struct NewMachineWizard: View {
     @State private var diskGiB: UInt64
     @State private var existingDisk: String?
     @State private var cdrom: String?
-    @AppStorage(Defaults.radeonROM) private var radeonROM = ""
     @State private var name: String
     @State private var error: String?
 
@@ -127,7 +126,7 @@ struct NewMachineWizard: View {
             if !hasRadeon {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: "info.circle")
-                    Text("Windows XP and Ubuntu get 3D acceleration once you choose a Radeon 9700 Pro video BIOS in Settings.")
+                    Text("Windows XP and Ubuntu get 3D acceleration once you add a Radeon 9700 Pro video BIOS in Settings.")
                     Spacer(minLength: 8)
                     SettingsLink { Text("Open Settings…") }
                 }
@@ -197,7 +196,7 @@ struct NewMachineWizard: View {
         .scrollContentBackground(.hidden)
     }
 
-    private var hasRadeon: Bool { !radeonROM.isEmpty }
+    private var hasRadeon: Bool { Hardware.shared.mac.hasRadeonROM }
 
     private var diskSummary: String {
         switch diskChoice {
@@ -253,7 +252,8 @@ struct NewMachineWizard: View {
             cdrom: cdrom, radeon: hasRadeon)
         if diskChoice == .new {
             do {
-                machine.config.hda = try library.store.createDisk(for: machine.id, mebibytes: diskGiB * 1024).path
+                let disk = try library.store.createDisk(for: machine.id, mebibytes: diskGiB * 1024)
+                machine.config.setImage("primary-master", .disk, disk.path)
             } catch {
                 self.error = error.localizedDescription
                 return

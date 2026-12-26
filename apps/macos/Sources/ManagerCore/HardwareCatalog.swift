@@ -1,0 +1,113 @@
+import Foundation
+
+// The boards pcslop has and what fits on each, as `pcslop --list-hardware` prints them.
+public struct HardwareCatalog: Sendable, Hashable, Decodable {
+    public struct Named: Sendable, Hashable, Decodable, Identifiable {
+        public var id: String
+        public var name: String
+    }
+
+    public struct Slot: Sendable, Hashable, Decodable, Identifiable {
+        public var id: String
+        public var name: String
+        public var cards: [String]
+    }
+
+    public struct Memory: Sendable, Hashable, Decodable {
+        public var slots: Int
+        // Nil when one module of any size fits.
+        public var modules: [Int]?
+    }
+
+    public struct Board: Sendable, Hashable, Decodable, Identifiable {
+        public var id: String
+        public var name: String
+        public var cpus: [String]
+        public var memory: Memory
+        public var slots: [Slot]
+        public var serial: [String]
+        public var options: [String]
+        public var ownBIOS: Bool
+        public var hasBIOS: Bool
+
+        public func slot(for card: String) -> String? {
+            slots.first { $0.cards.contains(card) }?.id
+        }
+
+        public var networkSlots: [Slot] { slots.filter { $0.id.hasPrefix("pci") } }
+        public var soundCards: [String] { slots.first { $0.id == "sound" }?.cards ?? [] }
+    }
+
+    public var boards: [Board]
+    public var cpus: [Named]
+    public var cards: [Named]
+    public var drives: [Named]
+    public var hasRadeonBIOS: Bool
+
+    public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [], hasRadeonBIOS: false)
+    static let displayCards = [CardID.stdvga, CardID.radeon]
+
+    public func board(_ id: String) -> Board? { boards.first { $0.id == id } }
+    public func cpuName(_ id: String) -> String { cpus.first { $0.id == id }?.name ?? id }
+    public func cardName(_ id: String) -> String { cards.first { $0.id == id }?.name ?? id }
+
+    public static func ask(_ pcslop: URL) throws -> HardwareCatalog {
+        let child = Process()
+        child.executableURL = pcslop
+        child.arguments = ["--list-hardware"]
+        child.standardInput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        child.standardOutput = pipe
+        try child.run()
+        // Not waitUntilExit: it runs the run loop, so views would redraw while they wait for this.
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return try JSONDecoder().decode(HardwareCatalog.self, from: data)
+    }
+}
+
+extension MachineConfig {
+    public var displayCard: String {
+        HardwareCatalog.displayCards.first { id in hardware.slots.values.contains { $0.card == id } } ?? CardID.stdvga
+    }
+
+    public mutating func setDisplay(_ card: String, on board: HardwareCatalog.Board) {
+        guard let slot = board.slot(for: card) else { return }
+        hardware.slots = hardware.slots.filter { !HardwareCatalog.displayCards.contains($0.value.card) }
+        hardware.slots[slot] = SlotCard(card: card)
+    }
+
+    // Puts the machine's parts on another board, without those that do not fit there.
+    public mutating func move(to board: HardwareCatalog.Board) {
+        let display = displayCard
+        let sound = hardware.slots["sound"]
+        let had = hardware.board
+        hardware.board = BoardConfig(model: board.id)
+        if board.options.contains("ide") { hardware.board.ide = had.ide }
+        if board.options.contains("hpet") { hardware.board.hpet = had.hpet }
+        if board.options.contains("smc") { hardware.board.smc = had.smc }
+        if board.options.contains("boot") { hardware.board.boot = had.boot }
+        if board.options.contains("battery") { hardware.board.battery = had.battery ?? .host }
+        if let cpu = hardware.cpu?.model, !board.cpus.contains(cpu) { hardware.cpu = board.cpus.first.map { CPUConfig(model: $0) } }
+        hardware.slots = hardware.slots.filter { slot, card in
+            board.networkSlots.contains { $0.id == slot && $0.cards.contains(card.card) }
+        }
+        setDisplay(board.slot(for: display) == nil ? CardID.stdvga : display, on: board)
+        if let card = sound?.card ?? board.soundCards.first, board.soundCards.contains(card) {
+            hardware.slots["sound"] = SlotCard(card: card)
+        }
+        hardware.serial = hardware.serial.filter { board.serial.contains($0.key) }
+        hardware.memory = board.memory.modules.map { Self.modules($0, slots: board.memory.slots, near: ramMiB) } ?? [ramMiB]
+    }
+
+    // The largest modules that together hold no more than `mib`, or one of the smallest.
+    static func modules(_ sizes: [Int], slots: Int, near mib: Int) -> [Int] {
+        var left = mib
+        var out: [Int] = []
+        while out.count < slots, let size = sizes.last(where: { $0 <= left }) {
+            out.append(size)
+            left -= size
+        }
+        return out.isEmpty ? sizes.prefix(1).map { $0 } : out
+    }
+}

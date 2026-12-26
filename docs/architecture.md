@@ -143,17 +143,19 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **`pci_bus.rs`:** the PCI functions, the buses behind bridges, and the way from an interrupt pin through a board's wiring and its chipset's router to an IRQ.
 - **`chipset/`:** the host bridges and south bridges, with the registers that change how the rest of the board behaves (PAM, PIRQ routing, AGP).
 - **`boards/`:** one file for each board family, saying which chipset, devices and slots it has.
-  `boards/mod.rs` has a `Spec` per board (its ROMs, CPUs and slots) and refuses parts that do not fit. The virtual boards run SeaBIOS and take anything we have; a real board takes what its slots and sockets take.
+  `boards/mod.rs` has a `Spec` per board (its ROMs, CPUs, memory slots, card slots and serial ports) and refuses parts that do not fit. The virtual boards run SeaBIOS and take anything we have; a real board takes what its slots and sockets take.
 - **`seabios.rs`:** what SeaBIOS needs from a board and a vendor BIOS does not: the `fw_cfg` files, ACPI tables and CMOS contents.
 - **`roms.rs`:** finds ROM images in the ROM folders by length and SHA-256, so file names do not matter.
 - **`nonvolatile.rs`:** keeps what a real board has while it is off, as files in the `--nvram` directory: CMOS, standby state, and the flash chip once the guest changed it. A file is written within a second of a change. A run that continues from a snapshot keeps nothing.
 - **`board.rs`:** the assembled board. It implements the CPU's `Bus` and what the host does to a machine: keys, disks, frames, save states.
 
+**From a file to a board:** `crates/pcslop/src/machine.rs` reads [machine files](machine-format.md). The file, the options and `--set` all become changes to one JSON value, which is then checked once against the board's `Spec`. `--list-hardware` prints the same specs, and the Mac app builds its settings from that, so a new board shows up there without Swift code.
+
 ### ASUS P4B
 
 `--board p4b` is an Intel 845 (82845 MCH, ICH2) board running ASUS's Award BIOS 1012 unmodified. The BIOS finds everything by probing, so the board has what it probes for:
 
-- **SMBus** (`boards/asus_p4b.rs`): SPD EEPROMs that describe `--ram` as PC133 DIMMs, the clock generator that JumperFree programs, the ASB100 hardware monitor, and ASUS's own ASIC. The ASIC remembers in standby that the board has booted; without that the BIOS assumes a new CPU and stops at its CPU speed menu. The BIOS's SMI handler also cuts the power through it at the end of an ACPI shutdown.
+- **SMBus** (`boards/asus_p4b.rs`): SPD EEPROMs that describe the machine's memory modules as PC133 DIMMs, the clock generator that JumperFree programs, the ASB100 hardware monitor, and ASUS's own ASIC. The ASIC remembers in standby that the board has booted; without that the BIOS assumes a new CPU and stops at its CPU speed menu. The BIOS's SMI handler also cuts the power through it at the end of an ACPI shutdown.
 - **SMM** (`x86::smm`): SMIs come from the APM port, from sleep requests and from the USB controllers. The BIOS takes the USB interrupts as SMIs through the USB legacy support register (0xC0), which also turns their INTx off. SMM code runs in the interpreter, and SMRAM is the RAM behind the VGA window.
 - **Flash** (`flash.rs`): the BIOS keeps its ESCD in the ROM chip and reprograms it with SST's command sequences.
 - **Super I/O** (`super_io.rs`): the configuration registers that the BIOS and the ACPI methods use to describe the ports. The ports themselves are fixed.

@@ -6,118 +6,133 @@ import Testing
 struct MachineTests {
     @Test func everySettingSurvivesAJSONRoundTrip() throws {
         var config = MachineConfig()
-        config.board = .bx
-        config.gpu = .radeon
-        config.renderer = .cpu
-        config.ramMiB = 768
-        config.hda = "/a.img"
-        config.hdb = "/b.img"
-        config.cdrom = "/c.iso"
-        config.networkCards = [NetworkCard(model: .ne2kPCI, kind: .hub)]
-        config.networkCards[0].mac = "52:54:00:00:00:02"
-        config.serialPorts = [SerialPort(kind: .tcp, target: "localhost:5300")]
-        config.floppyDriveB = true
-        config.fdb = "/b.img"
-        config.hpet = true
-        config.smc = true
-        config.usbKeyboard = true
-        config.rtcBase = Date(timeIntervalSince1970: 998_658_300)
-        config.audio = false
-        config.battery = .fixed(percent: 55, ac: true)
-        config.jit = false
-        config.captureMouse = .auto
-        config.extraArgs = "--serial -"
+        config.hardware.board = BoardConfig(
+            model: BoardID.bx, ide: "ich7", hpet: true, smc: true, battery: .fixed(percent: 55, ac: true),
+            boot: BootConfig(order: ["floppy-a"], menu: true))
+        config.hardware.cpu = CPUConfig(model: "core2", count: 1)
+        config.hardware.memory = [768]
+        var hub = NetworkConfig(kind: .hub)
+        hub.localAddress = "10.0.0.2"
+        var user = NetworkConfig()
+        user.forward = ["tcp::2222-:22"]
+        config.hardware.slots = [
+            "agp": SlotCard(card: CardID.radeon), "pci1": SlotCard(card: CardID.rtl8139, network: user),
+            "pci2": SlotCard(card: CardID.rtl8139), "pci4": SlotCard(card: CardID.ne2k, mac: "52:54:00:00:00:02", network: hub),
+        ]
+        config.hardware.drives = ["primary-master": Drive(type: .disk, image: "/a.img"), "floppy-b": Drive(type: .floppy)]
+        config.hardware.serial = [
+            "com1": SerialPort(kind: .stderr), "com2": SerialPort(kind: .tcp, target: "localhost:5300"),
+            "com3": SerialPort(kind: .file, target: "com3.log"),
+        ]
+        config.hardware.usb = ["keyboard"]
+        config.hardware.clock = ClockConfig(date: Date(timeIntervalSince1970: 998_658_300))
+        config.host.renderer = .cpu
+        config.host.captureMouse = .auto
+        config.host.audio = .silent
+        config.host.jit = false
+        config.host.args = ["--vnc", "5900"]
         let machine = Machine(
-            name: "XP", os: .windowsXP, notes: "SP3", config: config,
-            created: Date(timeIntervalSince1970: 1_700_000_000))
+            name: "XP", os: .windowsXP, notes: "SP3", config: config, created: Date(timeIntervalSince1970: 1_700_000_000))
         let data = try MachineStore.encoder.encode(machine)
         #expect(try MachineStore.decoder.decode(Machine.self, from: data) == machine)
     }
 
-    @Test func missingKeysTakeTheDefaults() throws {
-        let json = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "Old", "config": {"ramMiB": 64}}"#
-        let machine = try MachineStore.decoder.decode(Machine.self, from: Data(json.utf8))
-        var expected = MachineConfig()
-        expected.ramMiB = 64
-        #expect(machine.config == expected)
-        #expect(machine.os == .other)
-    }
-
-    @Test func oldNetworkSettingsBecomeACard() throws {
-        let on = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "M", "config": {"hostForwards": ["tcp::22-:22"]}}"#
-        let card = try MachineStore.decoder.decode(Machine.self, from: Data(on.utf8)).config.networkCards
-        #expect(card.count == 1 && card[0].kind == .user && card[0].hostForwards == ["tcp::22-:22"])
-        let off = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "M", "config": {"network": false}}"#
-        #expect(try MachineStore.decoder.decode(Machine.self, from: Data(off.utf8)).config.networkCards.isEmpty)
-    }
-
     @Test func badHubsMacsSerialTargetsAndMissingOSKAreProblems() {
         var config = MachineConfig()
-        var card = NetworkCard(kind: .hub)
-        card.group = "10.0.0.1:1234"
-        card.mac = "01:00:00:00:00:00"
-        config.networkCards = [card]
-        config.serialPorts = [SerialPort(kind: .tcp, target: "5300")]
-        config.smc = true
-        let problems = config.problems(radeonROM: nil, smcKey: "short", fileExists: { _ in true })
-        #expect(problems.count == 4, "\(problems)")
-        config.networkCards = [NetworkCard(kind: .hub)]
-        config.serialPorts = [SerialPort(kind: .tcp, target: "127.0.0.1:5300")]
+        var network = NetworkConfig(kind: .hub)
+        network.group = "10.0.0.1:1234"
+        config.hardware.slots["pci1"] = SlotCard(card: CardID.rtl8139, mac: "01:00:00:00:00:00", network: network)
+        config.hardware.serial["com1"] = SerialPort(kind: .tcp, target: "5300")
+        config.hardware.board.smc = true
+        #expect(config.problems(on: .init(smcKey: "short", fileExists: { _ in true })).count == 4)
+        config.hardware.slots["pci1"] = SlotCard(card: CardID.rtl8139, network: NetworkConfig(kind: .hub))
+        config.hardware.serial["com1"] = SerialPort(kind: .tcp, target: "127.0.0.1:5300")
         let key = String(repeating: "k", count: MachineConfig.smcKeyLength)
-        #expect(config.problems(radeonROM: nil, smcKey: key, fileExists: { _ in true }).isEmpty)
+        #expect(config.problems(on: .init(smcKey: key, fileExists: { _ in true })).isEmpty)
     }
 
-    private func os(_ raw: String) throws -> OSKind {
-        let json = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "M", "os": "\#(raw)"}"#
-        return try MachineStore.decoder.decode(Machine.self, from: Data(json.utf8)).os
-    }
-
-    @Test func systemsKeepTheirNamesForLogosAddedLater() throws {
-        #expect(try os("BeOS") == OSKind("BeOS"))
-        #expect(try os("Windows 7") == OSKind("Windows 7"))
-    }
-
-    @Test func oldSystemIDsBecomeLogoNames() throws {
-        #expect(try os("windows-xp") == .windowsXP)
-        #expect(try os("windows-2000") == OSKind("Windows 98"))
-        #expect(try os("windows-vista") == OSKind("Windows 7"))
-        #expect(try os("linux") == OSKind("Linux"))
-        #expect(try os("other") == .other)
-    }
-
-    @Test func theRadeonWithoutAVideoBIOSIsAProblem() {
+    @Test func theRadeonNeedsAVideoBIOSFromTheFolderOrAFile() {
         var config = MachineConfig()
-        config.gpu = .radeon
-        #expect(config.problems(radeonROM: nil, fileExists: { _ in true }).count == 1)
-        #expect(config.problems(radeonROM: "", fileExists: { _ in true }).count == 1)
-    }
-
-    @Test func theRadeonWithAVideoBIOSHasNoProblems() {
-        var config = MachineConfig()
-        config.gpu = .radeon
-        #expect(config.problems(radeonROM: "/r.rom", fileExists: { _ in true }).isEmpty)
-    }
-
-    @Test func aMissingVideoBIOSFileIsAProblem() {
-        var config = MachineConfig()
-        config.gpu = .radeon
-        #expect(config.problems(radeonROM: "/gone.rom", fileExists: { _ in false }).count == 1)
-    }
-
-    @Test func standardVGAIgnoresTheRadeonVideoBIOS() {
-        #expect(MachineConfig().problems(radeonROM: "/gone.rom", fileExists: { _ in false }).isEmpty)
+        config.hardware.slots = ["agp": SlotCard(card: CardID.radeon)]
+        #expect(config.problems(on: .init(fileExists: { _ in true })).count == 1)
+        #expect(config.problems(on: .init(radeonROM: "", fileExists: { _ in true })).count == 1)
+        #expect(config.problems(on: .init(radeonROM: "/gone.rom", fileExists: { _ in false })).count == 1)
+        #expect(config.problems(on: .init(radeonROM: "/r.rom", fileExists: { _ in true })).isEmpty)
+        #expect(config.problems(on: .init(hasRadeonROM: true, fileExists: { _ in true })).isEmpty)
+        #expect(MachineConfig().problems(on: .init(radeonROM: "/gone.rom", fileExists: { _ in false })).isEmpty)
     }
 
     @Test func missingDriveFilesAreProblems() {
         var config = MachineConfig()
-        config.hda = "/gone.img"
-        config.cdrom = "/here.iso"
-        let problems = config.problems(radeonROM: nil, fileExists: { $0 == "/here.iso" })
-        #expect(problems.count == 1)
+        config.setImage("primary-master", .disk, "/gone.img")
+        config.setImage("secondary-master", .cdrom, "/here.iso")
+        #expect(config.problems(on: .init(fileExists: { $0 == "/here.iso" })).count == 1)
     }
 
-    @Test func aDefaultMachineHasNoProblems() {
-        #expect(MachineConfig().problems(radeonROM: nil, fileExists: { _ in false }).isEmpty)
+    @Test func aDiskGoesWithItsImageButADriveStays() {
+        var config = MachineConfig()
+        config.setImage("primary-master", .disk, "/d.img")
+        config.setImage("primary-master", .disk, nil)
+        config.setImage("secondary-master", .cdrom, nil)
+        #expect(config.hardware.drives == ["secondary-master": Drive(type: .cdrom)])
+    }
+}
+
+struct HardwareCatalogTests {
+    static let catalog = try! JSONDecoder().decode(
+        HardwareCatalog.self,
+        from: Data(
+            """
+            {"boards": [
+              {"id": "virtual-i440bx", "name": "virtual 440BX", "cpus": ["pentium4", "core2"], "memory": {"slots": 1},
+               "slots": [{"id": "agp", "name": "AGP", "cards": ["radeon-9700-pro"]}, {"id": "video", "name": "Video", "cards": ["stdvga"]},
+                         {"id": "sound", "name": "Sound", "cards": ["ac97-ich", "hda-ich7"]},
+                         {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}, {"id": "pci8", "name": "PCI 8", "cards": ["rtl8139", "ne2k-pci"]}],
+               "serial": ["com1", "com2", "com3", "com4"], "options": ["ide", "hpet", "smc", "battery", "boot"], "ownBIOS": false, "hasBIOS": true},
+              {"id": "asus-p4b", "name": "ASUS P4B", "cpus": ["pentium4-400"], "memory": {"slots": 3, "modules": [64, 128, 256, 512]},
+               "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
+               "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": false}],
+             "cpus": [], "cards": [], "drives": [], "hasRadeonBIOS": false}
+            """.utf8))
+
+    @Test func movingToARealBoardKeepsWhatFits() throws {
+        let p4b = try #require(Self.catalog.board("asus-p4b"))
+        var config = MachineConfig()
+        config.hardware.board.hpet = true
+        config.hardware.memory = [768]
+        config.hardware.slots["pci8"] = SlotCard(card: CardID.ne2k)
+        config.hardware.serial = ["com2": SerialPort(kind: .stderr), "com4": SerialPort(kind: .stderr)]
+        config.move(to: p4b)
+        #expect(config.hardware.board == BoardConfig(model: "asus-p4b"))
+        #expect(config.hardware.cpu?.model == "pentium4-400")
+        #expect(config.hardware.memory == [512, 256])
+        #expect(config.hardware.slots.keys.sorted() == ["agp", "pci1"])
+        #expect(config.displayCard == CardID.stdvga)
+        #expect(config.hardware.serial.keys.sorted() == ["com2"])
+        #expect(config.problems(on: .init(catalog: Self.catalog)).count == 1, "the board has no BIOS here")
+    }
+
+    @Test func movingBackToAVirtualBoardGivesASoundCardAndOneModule() throws {
+        let (p4b, bx) = (try #require(Self.catalog.board("asus-p4b")), try #require(Self.catalog.board("virtual-i440bx")))
+        var config = MachineConfig()
+        config.move(to: p4b)
+        config.setDisplay(CardID.radeon, on: p4b)
+        config.hardware.memory = [512, 512]
+        config.move(to: bx)
+        #expect(config.hardware.memory == [1024])
+        #expect(config.hasRadeon && config.hardware.slots["video"] == nil)
+        #expect(config.hardware.slots["sound"]?.card == "ac97-ich")
+        #expect(config.hardware.board.battery == .host)
+    }
+
+    @Test func oddMemorySizesRoundDownToModules() {
+        #expect(HardwareCatalogTests.modules(4096) == [512, 512, 512])
+        #expect(HardwareCatalogTests.modules(100) == [64])
+        #expect(HardwareCatalogTests.modules(16) == [64])
+    }
+
+    private static func modules(_ mib: Int) -> [Int] {
+        MachineConfig.modules([64, 128, 256, 512], slots: 3, near: mib)
     }
 }
 
@@ -138,5 +153,10 @@ struct ShellWordsTests {
     @Test(arguments: ["'open", #""open"#, #"end\"#])
     func rejectsUnfinishedText(text: String) {
         #expect(throws: ShellWordsError.self) { try ShellWords.split(text).get() }
+    }
+
+    @Test(arguments: [["a", "b c", "", "it's", #"q"\"#], []])
+    func joinedWordsSplitBackIntoThemselves(words: [String]) throws {
+        #expect(try ShellWords.split(ShellWords.join(words)).get() == words)
     }
 }

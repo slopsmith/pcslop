@@ -6,6 +6,7 @@ struct RunningControls: View {
     let machine: Machine
     let session: MachineSession
     @Environment(Library.self) private var library
+    private var hasFloppy: Bool { machine.config.hardware.drives["floppy-a"] != nil }
 
     var body: some View {
         DetailSection("Machine") {
@@ -25,8 +26,8 @@ struct RunningControls: View {
                 } else {
                     InfoRow("hourglass", "Status", "Waiting for the machine")
                 }
-                InfoRow("opticaldisc", "CD-ROM", session.cdrom.flatMap(fileName) ?? "Empty", last: !machine.config.floppyDrive)
-                if machine.config.floppyDrive {
+                InfoRow("opticaldisc", "CD-ROM", session.cdrom.flatMap(fileName) ?? "Empty", last: !hasFloppy)
+                if hasFloppy {
                     InfoRow(
                         "square.and.arrow.down.on.square", "Floppy", session.floppy.flatMap(fileName) ?? "Empty", last: true)
                 }
@@ -78,7 +79,7 @@ struct SavedStates: View {
                     } else {
                         Button("Start", systemImage: "play.fill") {
                             sessions.start(
-                                machine, settings: launchSettings(), folder: library.store.folder(of: machine.id),
+                                machine, settings: launchSettings(), store: library.store,
                                 load: state)
                         }
                         .help("Start the machine from this state")

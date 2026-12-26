@@ -37,16 +37,17 @@ final class MachineSession {
         self.machineID = machineID
     }
 
-    func launch(_ machine: Machine, settings: LaunchSettings, folder: URL, thumbnail: URL, load: SavedState?) throws {
+    func launch(_ machine: Machine, settings: LaunchSettings, file: URL, thumbnail: URL, load: SavedState?) throws {
         guard process == nil else { return }
         let control = LaunchCommand.socketPath(id: UUID().uuidString)
-        let args = try LaunchCommand.arguments(
-            for: machine.config, firmware: settings.firmware, control: control, load: load?.folder)
+        let args = LaunchCommand.arguments(
+            for: machine.config, file: file, firmware: settings.firmware, control: control, load: load?.folder)
 
         let child = Process()
         child.executableURL = settings.binary
         child.arguments = args
-        child.currentDirectoryURL = folder
+        child.environment = LaunchCommand.environment(for: machine.config, firmware: settings.firmware)
+        child.currentDirectoryURL = file.deletingLastPathComponent()
         child.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         child.standardOutput = pipe
@@ -79,8 +80,8 @@ final class MachineSession {
         startedAt = .now
         isPaused = false
         status = nil
-        cdrom = load == nil ? machine.config.cdrom : nil
-        floppy = machine.config.floppyDrive ? machine.config.fda : nil
+        cdrom = load == nil ? machine.config.image("secondary-master") : nil
+        floppy = machine.config.image("floppy-a")
         drainTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
@@ -273,14 +274,15 @@ final class Sessions {
 
     func isRunning(_ id: Machine.ID) -> Bool { all[id]?.isRunning ?? false }
 
-    func start(_ machine: Machine, settings: LaunchSettings?, folder: URL, load: SavedState? = nil) {
+    func start(_ machine: Machine, settings: LaunchSettings?, store: MachineStore, load: SavedState? = nil) {
         guard !isRunning(machine.id) else { return }
         guard let settings else {
             lastError =
                 "pcslop or its BIOS was not found. Set them in Settings, set PCSLOP_BIN, or build target/release/pcslop."
             return
         }
-        let problems = machine.config.problems(radeonROM: appRadeonROM(), smcKey: appSMCKey())
+        Hardware.shared.refresh()
+        let problems = machine.config.problems(on: Hardware.shared.mac)
         if load == nil, !problems.isEmpty {
             lastError = problems.joined(separator: "\n")
             return
@@ -291,12 +293,8 @@ final class Sessions {
         session.onThumbnail = { [weak self] in self?.onThumbnail?(id) }
         all[machine.id] = session
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try session.launch(
-                machine, settings: settings, folder: folder,
-                thumbnail: folder.appendingPathComponent(MachineStore.thumbnailFile), load: load)
-        } catch let error as ShellWordsError {
-            lastError = "Extra arguments: \(error.message)"
+                machine, settings: settings, file: store.file(of: machine.id), thumbnail: store.thumbnail(of: machine.id), load: load)
         } catch {
             lastError = "Cannot start pcslop: \(error.localizedDescription)"
         }

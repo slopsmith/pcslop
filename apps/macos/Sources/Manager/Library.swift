@@ -14,7 +14,9 @@ final class Library {
 
     init(store: MachineStore) {
         self.store = store
-        machines = store.loadAll()
+        let loaded = store.load()
+        machines = loaded.machines
+        if !loaded.problems.isEmpty { lastError = loaded.problems.joined(separator: "\n") }
         for machine in machines { states[machine.id] = store.states(of: machine.id) }
         let saved = store.loadLayout()
         layout = saved.reconciled(with: machines)

@@ -14,7 +14,7 @@ struct MachineList: View {
             selection: $selection, library: library, sessions: sessions, editor: editor,
             onOpen: { id in
                 guard let machine = library.machine(id), !sessions.isRunning(id) else { return }
-                sessions.start(machine, settings: launchSettings(), folder: library.store.folder(of: id))
+                sessions.start(machine, settings: launchSettings(), store: library.store)
             },
             onNewFolder: {
                 library.updateLayout { editor.renamingFolder = $0.addFolder(named: "New Folder", containing: []) }
@@ -125,7 +125,7 @@ struct MachineRow: View {
         if running {
             session?.stop(thumbnail: library.store.thumbnail(of: machine.id))
         } else {
-            sessions.start(machine, settings: launchSettings(), folder: library.store.folder(of: machine.id))
+            sessions.start(machine, settings: launchSettings(), store: library.store)
         }
     }
 }
@@ -143,7 +143,7 @@ struct MachineMenu: View {
             }
         } else {
             Button("Start", systemImage: "play.fill") {
-                sessions.start(machine, settings: launchSettings(), folder: library.store.folder(of: machine.id))
+                sessions.start(machine, settings: launchSettings(), store: library.store)
             }
         }
         Divider()

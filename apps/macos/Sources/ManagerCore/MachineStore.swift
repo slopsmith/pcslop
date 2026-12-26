@@ -49,20 +49,72 @@ public struct MachineStore: Sendable {
         folder(of: id).appendingPathComponent("states", isDirectory: true)
     }
 
+    public func file(of id: Machine.ID) -> URL {
+        folder(of: id).appendingPathComponent(Self.machineFile)
+    }
+
     public func loadAll() -> [Machine] {
+        load().machines
+    }
+
+    // Converts machine files of older versions on the way, keeping each original next to the new file.
+    public func load() -> (machines: [Machine], problems: [String]) {
         let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return [] }
-        let decoder = Self.decoder
-        return dirs.compactMap { dir in
-            guard let data = try? Data(contentsOf: dir.appendingPathComponent(Self.machineFile)) else { return nil }
-            return try? decoder.decode(Machine.self, from: data)
+        let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        var machines: [Machine] = []
+        var problems: [String] = []
+        for dir in dirs {
+            let file = dir.appendingPathComponent(Self.machineFile)
+            guard let data = try? Data(contentsOf: file) else { continue }
+            do {
+                machines.append(try read(data, in: dir))
+            } catch let error as MachineFileError {
+                problems.append("\(file.path) \(error.message)")
+            } catch {
+                problems.append("\(file.path) cannot be read: \(error)")
+            }
         }
-        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return (machines.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, problems)
+    }
+
+    private func read(_ data: Data, in dir: URL) throws -> Machine {
+        struct Version: Decodable { var version: Int? }
+        switch try Self.decoder.decode(Version.self, from: data).version {
+        case Machine.fileVersion:
+            var machine = try Self.decoder.decode(Machine.self, from: data)
+            machine.mapImages { $0.hasPrefix("/") ? $0 : dir.appendingPathComponent($0).path }
+            return machine
+        case nil:
+            let machine = try Self.decoder.decode(MachineV1.self, from: data).machine
+            try backUp(data, in: dir)
+            try write(machine, in: dir)
+            return machine
+        case let version?:
+            throw MachineFileError(message: "has version \(version), from a newer pcslop.")
+        }
+    }
+
+    private func backUp(_ data: Data, in dir: URL) throws {
+        var url = dir.appendingPathComponent("machine.v1.json")
+        var n = 2
+        while let kept = try? Data(contentsOf: url) {
+            if kept == data { return }
+            url = dir.appendingPathComponent("machine.v1-\(n).json")
+            n += 1
+        }
+        try data.write(to: url, options: .withoutOverwriting)
     }
 
     public func save(_ machine: Machine) throws {
         let dir = folder(of: machine.id)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try write(machine, in: dir)
+    }
+
+    private func write(_ machine: Machine, in dir: URL) throws {
+        var machine = machine
+        let inside = dir.path + "/"
+        machine.mapImages { $0.hasPrefix(inside) ? String($0.dropFirst(inside.count)) : $0 }
         try Self.encoder.encode(machine).write(to: dir.appendingPathComponent(Self.machineFile), options: .atomic)
     }
 
@@ -112,7 +164,7 @@ public struct MachineStore: Sendable {
 
     static var encoder: JSONEncoder {
         let e = JSONEncoder()
-        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         e.dateEncodingStrategy = .iso8601
         return e
     }
@@ -124,7 +176,22 @@ public struct MachineStore: Sendable {
     }
 }
 
+struct MachineFileError: Error {
+    var message: String
+}
+
+extension Machine {
+    mutating func mapImages(_ change: (String) -> String) {
+        for bay in config.hardware.drives.keys {
+            if let image = config.hardware.drives[bay]?.image { config.hardware.drives[bay]?.image = change(image) }
+        }
+    }
+}
+
 public enum Paths {
+    // pcslop always looks here.
+    public static var romFolder: URL { supportFolder.appendingPathComponent("roms", isDirectory: true) }
+
     public static var supportFolder: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/pcslop", isDirectory: true)

@@ -13,14 +13,27 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
-                FileField(
-                    title: "Video BIOS", path: $radeonROM.optional, placeholder: "None",
-                    message: "Choose a ROM image of a Radeon 9700 Pro's video BIOS.", detail: fileSize(radeonROM))
+                LabeledContent("ROM folder") {
+                    HStack {
+                        Button("Show in Finder") { showROMFolder() }
+                        Button("Look Again") { Hardware.shared.refresh() }
+                    }
+                }
+                ForEach(Hardware.shared.catalog.boards.filter(\.ownBIOS)) { board in
+                    FirmwareRow(name: "\(board.name) BIOS", found: board.hasBIOS)
+                }
+                FirmwareRow(name: "Radeon 9700 Pro video BIOS", found: Hardware.shared.mac.hasRadeonROM)
+                if !radeonROM.isEmpty {
+                    FileField(
+                        title: "Video BIOS from a file", path: $radeonROM.optional, placeholder: "None",
+                        message: "Choose a ROM image of a Radeon 9700 Pro's video BIOS.", detail: fileSize(radeonROM))
+                }
+                Link("Get the ROMs", destination: URL(string: "https://github.com/slopsmith/pcslop-roms")!)
             } header: {
-                Text("ATI Radeon 9700 Pro")
+                Text("Firmware")
             } footer: {
                 Text(
-                    "Machines can use an emulated Radeon 9700 Pro for 2D and 3D acceleration. It needs a ROM image of a real 9700 Pro's video BIOS, which pcslop can't include. A plain Radeon 9700's video BIOS does not work: the machine never shows a picture. Until you choose one, machines use standard VGA."
+                    "Real boards and the Radeon run their makers' own firmware. pcslop finds it in the ROM folder by its contents, so names and subfolders don't matter."
                 )
             }
             Section {
@@ -67,7 +80,27 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
+        .onAppear { Hardware.shared.refresh() }
+        .onChange(of: binary) { Hardware.shared.refresh() }
     }
+}
+
+private struct FirmwareRow: View {
+    let name: String
+    let found: Bool
+
+    var body: some View {
+        LabeledContent(name) {
+            Label(found ? "Found" : "Missing", systemImage: found ? "checkmark.circle.fill" : "xmark.circle")
+                .foregroundStyle(found ? .green : .secondary)
+        }
+    }
+}
+
+@MainActor
+private func showROMFolder() {
+    try? FileManager.default.createDirectory(at: Paths.romFolder, withIntermediateDirectories: true)
+    NSWorkspace.shared.open(Paths.romFolder)
 }
 
 private struct ComponentField: View {

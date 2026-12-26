@@ -32,56 +32,16 @@ public struct OSKind: Sendable, Hashable, Codable {
     public var label: String { name }
 }
 
-public enum Board: String, Sendable, Hashable, Codable, CaseIterable {
-    case fx, bx
+public enum BoardID {
+    public static let fx = "virtual-i440fx"
+    public static let bx = "virtual-i440bx"
 }
 
-public enum CPUModel: String, Sendable, Hashable, Codable, CaseIterable {
-    case p4, core2
-
-    public var name: String {
-        switch self {
-        case .p4: "Intel Pentium 4"
-        case .core2: "Intel Core 2 Duo E6700, one core"
-        }
-    }
-}
-
-public enum IDEController: String, Sendable, Hashable, Codable, CaseIterable {
-    case piix3, ich
-
-    public var name: String {
-        switch self {
-        case .piix3: "Intel PIIX3"
-        case .ich: "Intel ICH7"
-        }
-    }
-}
-
-public enum AC97Controller: String, Sendable, Hashable, Codable, CaseIterable {
-    case ich, ich2
-
-    public var name: String {
-        switch self {
-        case .ich: "Intel ICH"
-        case .ich2: "Intel ICH2"
-        }
-    }
-}
-
-public enum SoundCard: String, Sendable, Hashable, Codable, CaseIterable {
-    case ac97, hda
-
-    public var name: String {
-        switch self {
-        case .ac97: "AC'97"
-        case .hda: "HD Audio"
-        }
-    }
-}
-
-public enum GPU: String, Sendable, Hashable, Codable, CaseIterable {
-    case stdvga, radeon
+public enum CardID {
+    public static let stdvga = "stdvga"
+    public static let radeon = "radeon-9700-pro"
+    public static let rtl8139 = "rtl8139"
+    public static let ne2k = "ne2k-pci"
 }
 
 public enum Renderer: String, Sendable, Hashable, Codable, CaseIterable {
@@ -92,99 +52,136 @@ public enum CaptureMode: String, Sendable, Hashable, Codable, CaseIterable {
     case key, click, auto
 }
 
-public enum BootOrder: String, Sendable, Hashable, Codable, CaseIterable {
-    case firmware, hardDisk, cdrom, floppy
+public enum HostAudio: String, Sendable, Hashable, Codable {
+    case play, silent
+}
+
+public struct CPUConfig: Sendable, Hashable, Codable {
+    public var model: String
+    public var count: Int?
+
+    public init(model: String, count: Int? = nil) {
+        self.model = model
+        self.count = count
+    }
+}
+
+public struct BootConfig: Sendable, Hashable, Codable {
+    public var order: [String]?
+    public var menu: Bool?
+
+    public init(order: [String]? = nil, menu: Bool? = nil) {
+        self.order = order
+        self.menu = menu
+    }
+}
+
+public enum BatteryMode: Sendable, Hashable, Codable {
+    case host
+    case none
+    case fixed(percent: Int, ac: Bool)
+
+    private enum Keys: String, CodingKey { case percent, ac }
 
     public init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = BootOrder(rawValue: raw) ?? .firmware
+        if let name = try? decoder.singleValueContainer().decode(String.self) {
+            switch name {
+            case "host": self = .host
+            case "none": self = .none
+            default:
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "unknown battery \(name)"))
+            }
+        } else {
+            let c = try decoder.container(keyedBy: Keys.self)
+            self = .fixed(percent: try c.decode(Int.self, forKey: .percent), ac: try c.decodeIfPresent(Bool.self, forKey: .ac) ?? false)
+        }
     }
 
-    // pcslop's --boot letters: a is floppy A:, c the primary disk, d the CD-ROM.
-    public var argument: String? {
+    public func encode(to encoder: Encoder) throws {
+        var name = encoder.singleValueContainer()
         switch self {
-        case .firmware: nil
-        case .hardDisk: "cda"
-        case .cdrom: "dca"
-        case .floppy: "acd"
+        case .host: try name.encode("host")
+        case .none: try name.encode("none")
+        case .fixed(let percent, let ac):
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode(percent, forKey: .percent)
+            try c.encode(ac, forKey: .ac)
         }
     }
 }
 
-public enum NICModel: String, Sendable, Hashable, Codable, CaseIterable {
-    case rtl8139
-    case ne2kPCI = "ne2k_pci"
-
-    public var name: String {
-        switch self {
-        case .rtl8139: "Realtek RTL8139"
-        case .ne2kPCI: "NE2000 PCI (Realtek RTL8029)"
-        }
-    }
+public struct BoardConfig: Sendable, Hashable, Codable {
+    public var model: String
+    public var ide: String?
+    public var hpet: Bool?
+    public var smc: Bool?
+    public var battery: BatteryMode?
+    public var boot: BootConfig?
 }
 
 public enum NetworkKind: String, Sendable, Hashable, Codable, CaseIterable {
-    case user
-    case hub
+    case user, hub
 }
 
-public struct NetworkCard: Sendable, Hashable, Codable {
-    public var model: NICModel = .rtl8139
-    public var kind: NetworkKind = .user
-    public var hostForwards: [String] = []
-    public var group = NetworkCard.defaultGroup
-    // Empty lets the system pick the hub's interface.
-    public var localAddress = ""
-    // Empty gives pcslop's default, 52:54:00:12:34:56 plus the card's index.
-    public var mac = ""
+public struct NetworkConfig: Sendable, Hashable, Codable {
+    public var kind: NetworkKind
+    public var forward: [String] = []
+    public var group = NetworkConfig.defaultGroup
+    // Nil lets the system pick the hub's interface.
+    public var localAddress: String?
 
     public static let defaultGroup = "230.0.0.1:1234"
-    public static let maxCount = 8
 
-    public init(model: NICModel = .rtl8139, kind: NetworkKind = .user) {
-        self.model = model
+    public init(kind: NetworkKind = .user) {
         self.kind = kind
     }
 
+    private enum Keys: String, CodingKey { case type, forward, group, localAddress }
+
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = NetworkCard()
-        model = try c.decodeIfPresent(NICModel.self, forKey: .model) ?? d.model
-        kind = try c.decodeIfPresent(NetworkKind.self, forKey: .kind) ?? d.kind
-        hostForwards = try c.decodeIfPresent([String].self, forKey: .hostForwards) ?? d.hostForwards
-        group = try c.decodeIfPresent(String.self, forKey: .group) ?? d.group
-        localAddress = try c.decodeIfPresent(String.self, forKey: .localAddress) ?? d.localAddress
-        mac = try c.decodeIfPresent(String.self, forKey: .mac) ?? d.mac
+        let c = try decoder.container(keyedBy: Keys.self)
+        kind = try c.decode(NetworkKind.self, forKey: .type)
+        forward = try c.decodeIfPresent([String].self, forKey: .forward) ?? []
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? Self.defaultGroup
+        localAddress = try c.decodeIfPresent(String.self, forKey: .localAddress)
     }
 
-    public var argument: String {
-        var parts: [String]
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(kind, forKey: .type)
         switch kind {
         case .user:
-            let rules = hostForwards.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            parts = ["user"] + rules.map { "hostfwd=\($0)" }
+            if !forward.isEmpty { try c.encode(forward, forKey: .forward) }
         case .hub:
-            parts = ["socket", "mcast=\(group.trimmingCharacters(in: .whitespaces))"]
-            let local = localAddress.trimmingCharacters(in: .whitespaces)
-            if !local.isEmpty { parts.append("localaddr=\(local)") }
+            try c.encode(group.trimmingCharacters(in: .whitespaces), forKey: .group)
+            try c.encodeIfPresent(localAddress?.nonBlank, forKey: .localAddress)
         }
-        if model != .rtl8139 { parts.append("model=\(model.rawValue)") }
-        let mac = mac.trimmingCharacters(in: .whitespaces)
-        if !mac.isEmpty { parts.append("mac=\(mac)") }
-        return parts.joined(separator: ",")
+    }
+}
+
+public struct SlotCard: Sendable, Hashable, Codable {
+    public var card: String
+    // Nil gives pcslop's default, 52:54:00:12:34:56 plus the slot's number less one.
+    public var mac: String?
+    // A network card without one has no cable.
+    public var network: NetworkConfig?
+
+    public init(card: String, mac: String? = nil, network: NetworkConfig? = nil) {
+        self.card = card
+        self.mac = mac
+        self.network = network
     }
 
     public var problems: [String] {
         var out: [String] = []
-        if kind == .hub {
-            let parts = group.trimmingCharacters(in: .whitespaces).split(separator: ":")
+        if let network, network.kind == .hub {
+            let parts = network.group.trimmingCharacters(in: .whitespaces).split(separator: ":")
             let octets = parts.first.map { $0.split(separator: ".").compactMap { UInt8($0) } } ?? []
             if parts.count != 2 || UInt16(parts[1]) == nil || octets.count != 4 || !(224...239).contains(octets[0]) {
-                out.append("The hub's group \(group) is not a multicast ADDR:PORT, such as \(Self.defaultGroup).")
+                out.append("The hub's group \(network.group) is not a multicast ADDR:PORT, such as \(NetworkConfig.defaultGroup).")
             }
         }
-        let mac = mac.trimmingCharacters(in: .whitespaces)
-        if !mac.isEmpty {
+        if let mac = mac?.nonBlank {
             let bytes = mac.split(separator: ":", omittingEmptySubsequences: false).map { UInt8($0, radix: 16) }
             if bytes.count != 6 || bytes.contains(nil) || (bytes[0] ?? 0) & 1 != 0 {
                 out.append("The MAC address \(mac) is not six hex bytes of a unicast address, such as 52:54:00:12:34:57.")
@@ -194,178 +191,231 @@ public struct NetworkCard: Sendable, Hashable, Codable {
     }
 }
 
+public enum DriveKind: String, Sendable, Hashable, Codable {
+    case disk, cdrom, floppy
+}
+
+public struct Drive: Sendable, Hashable, Codable {
+    public var type: DriveKind
+    // An absolute path here. In the file, one in the machine's folder is relative to it.
+    public var image: String?
+
+    public init(type: DriveKind, image: String? = nil) {
+        self.type = type
+        self.image = image
+    }
+}
+
 public enum SerialKind: String, Sendable, Hashable, Codable, CaseIterable {
-    case none, file, tcp
+    case none, stderr, file, tcp
 }
 
 public struct SerialPort: Sendable, Hashable, Codable {
-    public var kind: SerialKind = .none
+    public var kind: SerialKind
     // A log file's path, or HOST:PORT for TCP.
-    public var target = ""
-
-    public static let maxCount = 4
+    public var target: String
 
     public init(kind: SerialKind = .none, target: String = "") {
         self.kind = kind
         self.target = target
     }
 
-    public var argument: String {
-        let t = target.trimmingCharacters(in: .whitespaces)
+    private enum Keys: String, CodingKey { case type, path, address }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        kind = try c.decode(SerialKind.self, forKey: .type)
+        target =
+            switch kind {
+            case .none, .stderr: ""
+            case .file: try c.decode(String.self, forKey: .path)
+            case .tcp: try c.decode(String.self, forKey: .address)
+            }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(kind, forKey: .type)
+        let target = target.trimmingCharacters(in: .whitespaces)
         switch kind {
-        case .none: return "none"
-        case .file: return t.isEmpty ? "none" : "file:\(t)"
-        case .tcp: return "tcp:\(t)"
+        case .none, .stderr: break
+        case .file: try c.encode(target, forKey: .path)
+        case .tcp: try c.encode(target, forKey: .address)
         }
     }
 
     public func problem(name: String) -> String? {
-        guard kind == .tcp else { return nil }
         let t = target.trimmingCharacters(in: .whitespaces)
-        guard let colon = t.lastIndex(of: ":"), colon != t.startIndex, UInt16(t[t.index(after: colon)...]) != nil else {
-            return "\(name): enter the HOST:PORT to connect to."
-        }
-        return nil
-    }
-}
-
-public enum BatteryMode: Sendable, Hashable, Codable {
-    case host
-    case none
-    case fixed(percent: Int, ac: Bool)
-
-    public var argument: String? {
-        switch self {
-        case .host: "host"
-        case .none: nil
-        case .fixed(let percent, let ac): ac ? "\(percent):ac" : "\(percent)"
+        switch kind {
+        case .none, .stderr: return nil
+        case .file: return t.isEmpty ? "\(name): enter the log file's path." : nil
+        case .tcp:
+            guard let colon = t.lastIndex(of: ":"), colon != t.startIndex, UInt16(t[t.index(after: colon)...]) != nil else {
+                return "\(name): enter the HOST:PORT to connect to."
+            }
+            return nil
         }
     }
 }
 
-public struct MachineConfig: Sendable, Hashable, Codable {
-    public var cpu: CPUModel = .p4
-    public var board: Board = .fx
-    public var ide: IDEController = .piix3
-    public var gpu: GPU = .stdvga
-    public var renderer: Renderer = .metal
-    public var ramMiB: Int = 256
-    public var hda: String?
-    public var hdb: String?
-    public var cdrom: String?
-    public var floppyDrive = false
-    public var fda: String?
-    public var bootOrder: BootOrder = .firmware
-    public var bootMenu = false
-    public var floppyDriveB = false
-    public var fdb: String?
-    public var networkCards: [NetworkCard] = [NetworkCard()]
-    public var serialPorts: [SerialPort] = []
-    public var hpet = false
-    public var smc = false
-    public var usbKeyboard = false
-    public var rtcBase: Date?
-    public var audio = true
-    public var ac97: AC97Controller = .ich
-    public var sound: SoundCard = .ac97
-    public var battery: BatteryMode = .host
-    public var jit = true
-    public var captureMouse: CaptureMode = .key
-    public var extraArgs = ""
+public struct ClockConfig: Sendable, Hashable, Codable {
+    // The guest's local time, as YYYY-MM-DDTHH:MM:SS.
+    public var start: String
+
+    public init(date: Date) {
+        start = Self.format.string(from: date)
+    }
+
+    public var date: Date? { Self.format.date(from: start) }
+
+    private static var format: DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return f
+    }
+}
+
+public struct HardwareConfig: Sendable, Hashable, Codable {
+    public var board = BoardConfig(model: BoardID.fx, battery: .host)
+    public var cpu: CPUConfig? = CPUConfig(model: "pentium4")
+    // MiB in each module.
+    public var memory = [256]
+    public var slots = [
+        "video": SlotCard(card: CardID.stdvga),
+        "sound": SlotCard(card: "ac97-ich"),
+        "pci1": SlotCard(card: CardID.rtl8139, network: NetworkConfig()),
+    ]
+    public var drives = ["secondary-master": Drive(type: .cdrom)]
+    public var serial: [String: SerialPort] = [:]
+    public var usb: [String]?
+    public var clock: ClockConfig?
 
     public init() {}
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = MachineConfig()
-        cpu = try c.decodeIfPresent(CPUModel.self, forKey: .cpu) ?? d.cpu
-        board = try c.decodeIfPresent(Board.self, forKey: .board) ?? d.board
-        ide = try c.decodeIfPresent(IDEController.self, forKey: .ide) ?? d.ide
-        gpu = try c.decodeIfPresent(GPU.self, forKey: .gpu) ?? d.gpu
-        renderer = try c.decodeIfPresent(Renderer.self, forKey: .renderer) ?? d.renderer
-        ramMiB = try c.decodeIfPresent(Int.self, forKey: .ramMiB) ?? d.ramMiB
-        hda = try c.decodeIfPresent(String.self, forKey: .hda)
-        hdb = try c.decodeIfPresent(String.self, forKey: .hdb)
-        cdrom = try c.decodeIfPresent(String.self, forKey: .cdrom)
-        floppyDrive = try c.decodeIfPresent(Bool.self, forKey: .floppyDrive) ?? d.floppyDrive
-        fda = try c.decodeIfPresent(String.self, forKey: .fda)
-        bootOrder = try c.decodeIfPresent(BootOrder.self, forKey: .bootOrder) ?? d.bootOrder
-        bootMenu = try c.decodeIfPresent(Bool.self, forKey: .bootMenu) ?? d.bootMenu
-        floppyDriveB = try c.decodeIfPresent(Bool.self, forKey: .floppyDriveB) ?? d.floppyDriveB
-        fdb = try c.decodeIfPresent(String.self, forKey: .fdb)
-        if let cards = try c.decodeIfPresent([NetworkCard].self, forKey: .networkCards) {
-            networkCards = cards
-        } else {
-            let old = try decoder.container(keyedBy: LegacyKeys.self)
-            if try old.decodeIfPresent(Bool.self, forKey: .network) == false {
-                networkCards = []
-            } else {
-                var card = NetworkCard()
-                card.hostForwards = try old.decodeIfPresent([String].self, forKey: .hostForwards) ?? []
-                networkCards = [card]
-            }
+        board = try c.decode(BoardConfig.self, forKey: .board)
+        cpu = try c.decodeIfPresent(CPUConfig.self, forKey: .cpu)
+        memory = try c.decode([Int].self, forKey: .memory)
+        slots = try c.decodeIfPresent([String: SlotCard].self, forKey: .slots) ?? [:]
+        drives = try c.decodeIfPresent([String: Drive].self, forKey: .drives) ?? [:]
+        serial = try c.decodeIfPresent([String: SerialPort].self, forKey: .serial) ?? [:]
+        usb = try c.decodeIfPresent([String].self, forKey: .usb)
+        clock = try c.decodeIfPresent(ClockConfig.self, forKey: .clock)
+    }
+
+    private enum CodingKeys: String, CodingKey { case board, cpu, memory, slots, drives, serial, usb, clock }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(board, forKey: .board)
+        try c.encodeIfPresent(cpu, forKey: .cpu)
+        try c.encode(memory, forKey: .memory)
+        try c.encode(slots, forKey: .slots)
+        try c.encode(drives, forKey: .drives)
+        if !serial.isEmpty { try c.encode(serial, forKey: .serial) }
+        try c.encodeIfPresent(usb, forKey: .usb)
+        try c.encodeIfPresent(clock, forKey: .clock)
+    }
+}
+
+public struct HostConfig: Sendable, Hashable, Codable {
+    public var renderer: Renderer?
+    public var captureMouse: CaptureMode?
+    public var audio: HostAudio?
+    public var jit: Bool?
+    public var args: [String]?
+
+    public init() {}
+}
+
+public struct MachineConfig: Sendable, Hashable {
+    public static let smcKeyLength = 64
+
+    public var hardware = HardwareConfig()
+    public var host = HostConfig()
+
+    public init() {}
+
+    public var hasRadeon: Bool { hardware.slots["agp"]?.card == CardID.radeon }
+    public var ramMiB: Int { hardware.memory.reduce(0, +) }
+    public var networkSlots: [String] {
+        hardware.slots.keys.filter { $0.hasPrefix("pci") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    public func image(_ bay: String) -> String? {
+        hardware.drives[bay]?.image?.nonBlank
+    }
+
+    // A disk goes away with its image; the other drives stay, empty.
+    public mutating func setImage(_ bay: String, _ type: DriveKind, _ path: String?) {
+        let path = path?.nonBlank
+        hardware.drives[bay] = type == .disk && path == nil ? nil : Drive(type: type, image: path)
+    }
+
+    public struct Host {
+        public var hasRadeonROM: Bool
+        public var radeonROM: String?
+        public var smcKey: String?
+        public var catalog: HardwareCatalog
+        public var fileExists: (String) -> Bool
+
+        public init(
+            hasRadeonROM: Bool = false, radeonROM: String? = nil, smcKey: String? = nil, catalog: HardwareCatalog = .empty,
+            fileExists: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+        ) {
+            self.hasRadeonROM = hasRadeonROM || radeonROM?.nonBlank != nil
+            self.radeonROM = radeonROM?.nonBlank
+            self.smcKey = smcKey
+            self.catalog = catalog
+            self.fileExists = fileExists
         }
-        serialPorts = try c.decodeIfPresent([SerialPort].self, forKey: .serialPorts) ?? d.serialPorts
-        hpet = try c.decodeIfPresent(Bool.self, forKey: .hpet) ?? d.hpet
-        smc = try c.decodeIfPresent(Bool.self, forKey: .smc) ?? d.smc
-        usbKeyboard = try c.decodeIfPresent(Bool.self, forKey: .usbKeyboard) ?? d.usbKeyboard
-        rtcBase = try c.decodeIfPresent(Date.self, forKey: .rtcBase)
-        audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? d.audio
-        ac97 = try c.decodeIfPresent(AC97Controller.self, forKey: .ac97) ?? d.ac97
-        sound = try c.decodeIfPresent(SoundCard.self, forKey: .sound) ?? d.sound
-        battery = try c.decodeIfPresent(BatteryMode.self, forKey: .battery) ?? d.battery
-        jit = try c.decodeIfPresent(Bool.self, forKey: .jit) ?? d.jit
-        captureMouse = try c.decodeIfPresent(CaptureMode.self, forKey: .captureMouse) ?? d.captureMouse
-        extraArgs = try c.decodeIfPresent(String.self, forKey: .extraArgs) ?? d.extraArgs
     }
 
-    // Machines saved before networkCards existed.
-    private enum LegacyKeys: String, CodingKey {
-        case network, hostForwards
-    }
-
-    public func problems(
-        radeonROM: String?, smcKey: String? = nil, fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
-    ) -> [String] {
+    public func problems(on mac: Host) -> [String] {
         var out: [String] = []
-        if gpu == .radeon, radeonROM?.isEmpty ?? true {
-            out.append("The Radeon 9700 Pro needs its video BIOS. Choose it in Settings, or switch to standard VGA.")
+        if let board = mac.catalog.board(hardware.board.model), !board.hasBIOS {
+            out.append("The \(board.name) needs its own BIOS in the ROM folder.")
+        }
+        if hasRadeon, !mac.hasRadeonROM {
+            out.append("The Radeon 9700 Pro needs its video BIOS in the ROM folder. Add it, or switch to standard VGA.")
+        }
+        if hasRadeon, let rom = mac.radeonROM, !mac.fileExists(rom) {
+            out.append("The Radeon video BIOS \(rom) is missing.")
         }
         if ramMiB < 4 { out.append("The machine needs at least 4 MiB of RAM.") }
-        let files: [(String, String?)] = [
-            ("Radeon video BIOS", gpu == .radeon ? radeonROM : nil), ("primary disk", hda),
-            ("secondary disk", hdb), ("CD-ROM image", cdrom), ("floppy image", floppyDrive ? fda : nil),
-            ("floppy image for B:", floppyDriveB ? fdb : nil),
-        ]
-        for (what, path) in files {
-            if let path, !path.isEmpty, !fileExists(path) {
-                out.append("The \(what) \(path) is missing.")
+        for (bay, drive) in hardware.drives.sorted(by: { $0.key < $1.key }) {
+            if let path = drive.image?.nonBlank, !mac.fileExists(path) {
+                let what = mac.catalog.drives.first { $0.id == bay }?.name ?? bay
+                out.append("The image for \(what), \(path), is missing.")
             }
         }
-        if smc, smcKey?.count != MachineConfig.smcKeyLength {
-            out.append("The Apple SMC needs the \(MachineConfig.smcKeyLength)-character OSK. Enter it in Settings, or turn the SMC off.")
+        if hardware.board.smc == true, mac.smcKey?.count != Self.smcKeyLength {
+            out.append("The Apple SMC needs the \(Self.smcKeyLength)-character OSK. Enter it in Settings, or turn the SMC off.")
         }
-        if networkCards.count > NetworkCard.maxCount {
-            out.append("At most \(NetworkCard.maxCount) network cards fit.")
+        for slot in networkSlots {
+            out += (hardware.slots[slot]?.problems ?? []).map { "\(slot.uppercased()): \($0)" }
         }
-        for (n, card) in networkCards.enumerated() {
-            out += card.problems.map { networkCards.count > 1 ? "Network card \(n + 1): \($0)" : $0 }
-        }
-        for (n, port) in serialPorts.prefix(SerialPort.maxCount).enumerated() {
-            if let problem = port.problem(name: "COM\(n + 1)") { out.append(problem) }
-        }
-        if case .failure(let error) = ShellWords.split(extraArgs) {
-            out.append("Extra arguments: \(error.message)")
+        for (port, config) in hardware.serial.sorted(by: { $0.key < $1.key }) {
+            if let problem = config.problem(name: port.uppercased()) { out.append(problem) }
         }
         return out
     }
 }
 
-extension MachineConfig {
-    public static let smcKeyLength = 64
+extension String {
+    var nonBlank: String? {
+        let t = trimmingCharacters(in: .whitespaces)
+        return t.isEmpty ? nil : t
+    }
 }
 
 public struct Machine: Sendable, Hashable, Codable, Identifiable {
+    static let fileVersion = 2
+
     public var id: UUID
     public var name: String
     public var os: OSKind
@@ -386,14 +436,36 @@ public struct Machine: Sendable, Hashable, Codable, Identifiable {
         self.created = Date(timeIntervalSince1970: created.timeIntervalSince1970.rounded(.down))
     }
 
+    private enum Keys: String, CodingKey { case version, info, hardware, host }
+
+    // Older managers need an id and a name at the top. Without them they leave the file alone.
+    private struct Info: Codable {
+        var id: UUID
+        var name: String
+        var os: OSKind?
+        var notes: String?
+        var created: Date?
+    }
+
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
-        name = try c.decode(String.self, forKey: .name)
-        os = try c.decodeIfPresent(OSKind.self, forKey: .os) ?? .other
-        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
-        config = try c.decodeIfPresent(MachineConfig.self, forKey: .config) ?? MachineConfig()
-        created = try c.decodeIfPresent(Date.self, forKey: .created) ?? .distantPast
+        let c = try decoder.container(keyedBy: Keys.self)
+        let info = try c.decode(Info.self, forKey: .info)
+        id = info.id
+        name = info.name
+        os = info.os ?? .other
+        notes = info.notes ?? ""
+        created = info.created ?? .distantPast
+        config = MachineConfig()
+        config.hardware = try c.decode(HardwareConfig.self, forKey: .hardware)
+        config.host = try c.decodeIfPresent(HostConfig.self, forKey: .host) ?? HostConfig()
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(Self.fileVersion, forKey: .version)
+        try c.encode(Info(id: id, name: name, os: os, notes: notes, created: created), forKey: .info)
+        try c.encode(config.hardware, forKey: .hardware)
+        try c.encode(config.host, forKey: .host)
     }
 
     public func matches(_ query: String) -> Bool {

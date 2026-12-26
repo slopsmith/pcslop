@@ -27,21 +27,22 @@ public enum Preset: String, Sendable, Hashable, CaseIterable, Identifiable {
 
     public func machine(name: String, disk: String?, cdrom: String?, radeon: Bool) -> Machine {
         var config = MachineConfig()
-        config.hda = disk
-        config.cdrom = cdrom
+        config.setImage("primary-master", .disk, disk)
+        config.setImage("secondary-master", .cdrom, cdrom)
         switch self {
         case .windowsXPRadeon:
-            config.ramMiB = 512
-            config.captureMouse = .auto
+            config.hardware.memory = [512]
+            config.host.captureMouse = .auto
         case .ubuntuRadeon:
-            config.ramMiB = 512
-            config.captureMouse = .click
+            config.hardware.memory = [512]
+            config.host.captureMouse = .click
         case .custom:
             break
         }
         if wantsRadeon && radeon {
-            config.board = .bx
-            config.gpu = .radeon
+            config.hardware.board.model = BoardID.bx
+            config.hardware.slots["video"] = nil
+            config.hardware.slots["agp"] = SlotCard(card: CardID.radeon)
         }
         return Machine(name: name, os: os, config: config)
     }

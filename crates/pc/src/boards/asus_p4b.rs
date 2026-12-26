@@ -5,7 +5,7 @@
 use x86::cpuid::Model;
 
 use crate::board::{Ac97Model, Board, Parts, Slots, Sound};
-use crate::boards::{BoardModel, Config, Spec};
+use crate::boards::{self, BoardModel, Config, MemorySlots, SlotKind, Spec};
 use crate::chipset::ich2::{self, Chip, Lpc, Smbus};
 use crate::chipset::i845::{self, Mch};
 use crate::core::Core;
@@ -26,12 +26,22 @@ use crate::uart::Uart;
 use crate::usb_host::UsbHost;
 
 pub(crate) const SPEC: Spec = Spec {
-    id: "p4b",
+    id: "asus-p4b",
+    short: "p4b",
     name: "ASUS P4B",
     roms: &[Rom { name: "1012", len: 0x4_0000, sha256: "a48f15af3be1753b8fdd7942172f602d45ddca43ec2bd5a6625567b8adae776d" }],
     cpus: &[Model::Pentium4Fsb400],
-    agp: true,
-    nic_slots: SLOTS.nics.len(),
+    memory: MemorySlots::Dimms { count: 3, smallest: 64, largest: 512 },
+    slots: &[
+        boards::slot("agp", "AGP", SlotKind::Agp),
+        boards::slot("pci1", "PCI 1", SlotKind::Pci),
+        boards::slot("pci2", "PCI 2", SlotKind::Pci),
+        boards::slot("pci3", "PCI 3", SlotKind::Pci),
+        boards::slot("pci4", "PCI 4", SlotKind::Pci),
+        boards::slot("pci5", "PCI 5", SlotKind::Pci),
+        boards::slot("pci6", "PCI 6", SlotKind::Pci),
+    ],
+    serial_ports: 2,
 };
 
 const HOST: usize = 0;
@@ -42,7 +52,7 @@ const AGP_BRIDGE_DEVICE: u8 = 1;
 
 const SLOTS: Slots = Slots {
     sound: Sound::Onboard { at: Bdf::new(0, ich2::DEVICE, ich2::AC97), pin: 2, model: Ac97Model::Ich2 },
-    nics: &[slot(9), slot(10), slot(11), slot(12), slot(13), slot(14)],
+    pci: &[slot(9), slot(10), slot(11), slot(12), slot(13), slot(14)],
 };
 
 const fn slot(dev: u8) -> Bdf {
@@ -61,21 +71,24 @@ fn pirq(at: Bdf, pin: u8) -> Option<usize> {
 }
 
 pub(crate) fn build(cfg: Config) -> Result<Board, String> {
-    let dimms = dimms(cfg.ram_bytes).ok_or("the ASUS P4B takes one to three DIMMs of 64 to 512 MiB")?;
-    let mut core = Core::new(cfg.ram_bytes, cfg.bios, Interrupts::new(cfg.apic), PciBus::new(ich2::wiring(LPC, pirq)));
+    let ram_bytes = cfg.ram_bytes();
+    let dimms = cfg.memory.iter().map(|&mib| ranks(mib)).collect();
+    let mut core = Core::new(ram_bytes, cfg.bios, Interrupts::new(cfg.apic), PciBus::new(ich2::wiring(LPC, pirq)));
     core.flash = Some(Flash::default());
     core.firmware_msrs = Some(FirmwareMsrs::default());
     let mut d = Devices::default();
 
     // The MCH also resets the AGP bridge, the last function of the chipset below.
     const AGP_BRIDGE: usize = 7;
-    d.add_pci(&mut core, Bdf::new(0, 0, 0), i845::config_space(cfg.ram_bytes), |f| Mch::new(f, AGP_BRIDGE));
+    d.add_pci(&mut core, Bdf::new(0, 0, 0), i845::config_space(ram_bytes), |f| Mch::new(f, AGP_BRIDGE));
     let hub = |func| Bdf::new(0, ich2::DEVICE, func);
     let reset: Vec<ich2::ResetConfig> =
         vec![(LPC, ich2::lpc), (2, ich2::ide), (3, ich2::usb1), (4, ich2::smbus), (5, ich2::usb2), (6, ich2::hub_bridge)];
     d.add_pci(&mut core, hub(ich2::LPC), ich2::lpc(), |f| Lpc::new(f, reset));
     let ide = d.add_pci(&mut core, hub(ich2::IDE), ich2::ide(), Ide::new);
-    d.get_mut(ide).ide.attach_cdrom(1, 0, None);
+    if cfg.cdrom_drive {
+        d.get_mut(ide).ide.attach_cdrom(1, 0, None);
+    }
     let usb = d.add_pci(&mut core, hub(ich2::USB1), ich2::usb1(), |f| UsbHost::new(f, cfg.usb_keyboard).with_legacy_support());
     d.add_pci(&mut core, hub(ich2::SMBUS), ich2::smbus(), |f| Smbus::new(f, chips(dimms)));
     d.add_pci(&mut core, hub(ich2::USB2), ich2::usb2(), |f| UsbHost::empty(f).with_legacy_support());
@@ -119,6 +132,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         display,
         sound: None,
         nics: Vec::new(),
+        cdrom_drive: cfg.cdrom_drive,
         // JumperFree halts after it reprograms the clock generator, and the ASIC resets the board.
         watchdog: true,
     };
@@ -130,17 +144,9 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
 
 const MIB: u32 = 1 << 20;
 
-/// The sizes in ranks of up to three DIMMs that together hold `ram_bytes`.
-fn dimms(ram_bytes: u32) -> Option<Vec<(u32, u8)>> {
-    let mut left = ram_bytes;
-    let mut out = Vec::new();
-    while left >= 64 * MIB && out.len() < 3 {
-        let rank = (1u32 << left.ilog2()).min(256 * MIB);
-        let ranks = if left >= 2 * rank { 2 } else { 1 };
-        out.push((rank, ranks));
-        left -= rank * ranks as u32;
-    }
-    (left == 0 && !out.is_empty()).then_some(out)
+/// The size and number of the ranks on a DIMM of `mib`.
+fn ranks(mib: u32) -> (u32, u8) {
+    if mib > 256 { (mib / 2 * MIB, 2) } else { (mib * MIB, 1) }
 }
 
 fn chips(dimms: Vec<(u32, u8)>) -> Vec<(u8, Box<dyn Chip>)> {
@@ -366,11 +372,14 @@ mod tests {
 
     #[test]
     fn ram_has_to_fit_in_three_dimms() {
-        assert_eq!(dimms(768 * MIB), Some(vec![(256 * MIB, 2), (256 * MIB, 1)]));
-        assert_eq!(dimms(1536 * MIB).map(|d| d.len()), Some(3));
-        for mib in [0, 32, 100, 2048] {
-            assert_eq!(dimms(mib * MIB), None, "{mib} MiB");
+        let memory = SPEC.memory;
+        assert_eq!(memory.split(768), [512, 256]);
+        assert_eq!(memory.split(1536), [512; 3]);
+        for modules in [vec![], vec![32], vec![96], vec![1024], vec![64; 4]] {
+            assert!(memory.check(&modules).is_err(), "{modules:?}");
         }
+        assert!(memory.check(&[64, 512, 128]).is_ok());
+        assert_eq!((ranks(512), ranks(128)), ((256 * MIB, 2), (128 * MIB, 1)));
     }
 
     #[test]

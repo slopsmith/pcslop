@@ -4,7 +4,7 @@
 use crate::acpi;
 use crate::battery::PowerDevice;
 use crate::board::{Battery, Board, Parts, Slots, Sound};
-use crate::boards::{BoardModel, Config, Spec};
+use crate::boards::{self, BoardModel, Config, MemorySlots, SlotKind, Spec};
 use crate::chipset::{i440::HostBridge, piix};
 use crate::core::Core;
 use crate::device::Devices;
@@ -21,12 +21,21 @@ use crate::rtc::Rtc;
 use crate::seabios::SeaBios;
 use crate::smc::Smc;
 use crate::storage::Ide;
-use crate::uart::Uart;
+use crate::uart::{PORTS, Uart};
 use crate::usb_host::UsbHost;
 use x86::cpuid::Model;
 
-pub(crate) const FX: Spec = Spec { id: "fx", name: "virtual 440FX", roms: &[], cpus: CPUS, agp: false, nic_slots: SLOTS.nics.len() };
-pub(crate) const BX: Spec = Spec { id: "bx", name: "virtual 440BX", roms: &[], cpus: CPUS, agp: true, nic_slots: SLOTS.nics.len() };
+pub(crate) const FX: Spec = Spec {
+    id: "virtual-i440fx",
+    short: "fx",
+    name: "virtual 440FX",
+    roms: &[],
+    cpus: CPUS,
+    memory: MemorySlots::Any,
+    slots: PCI_SLOTS,
+    serial_ports: PORTS.len(),
+};
+pub(crate) const BX: Spec = Spec { id: "virtual-i440bx", short: "bx", name: "virtual 440BX", slots: AGP_AND_PCI_SLOTS, ..FX };
 
 const CPUS: &[Model] = &[Model::Pentium4, Model::Pentium4Fsb400, Model::Core2];
 const HOST: usize = 0;
@@ -34,21 +43,37 @@ const ISA: usize = 1;
 const AGP_BUS: u8 = 1;
 const SLOTS: Slots = Slots {
     sound: Sound::Slot(slot(4)),
-    nics: &[slot(3), slot(5), slot(6), slot(8), slot(9), slot(10), slot(11), slot(12)],
+    pci: &[slot(3), slot(5), slot(6), slot(8), slot(9), slot(10), slot(11), slot(12)],
 };
+
+const AGP_AND_PCI_SLOTS: &[boards::Slot] = &[
+    boards::slot("agp", "AGP", SlotKind::Agp),
+    boards::slot("video", "Video", SlotKind::Video),
+    boards::slot("sound", "Sound", SlotKind::Sound),
+    boards::slot("pci1", "PCI 1", SlotKind::Pci),
+    boards::slot("pci2", "PCI 2", SlotKind::Pci),
+    boards::slot("pci3", "PCI 3", SlotKind::Pci),
+    boards::slot("pci4", "PCI 4", SlotKind::Pci),
+    boards::slot("pci5", "PCI 5", SlotKind::Pci),
+    boards::slot("pci6", "PCI 6", SlotKind::Pci),
+    boards::slot("pci7", "PCI 7", SlotKind::Pci),
+    boards::slot("pci8", "PCI 8", SlotKind::Pci),
+];
+const PCI_SLOTS: &[boards::Slot] = AGP_AND_PCI_SLOTS.split_at(1).1;
 
 const fn slot(dev: u8) -> Bdf {
     Bdf::new(0, dev, 0)
 }
 
 pub(crate) fn build(cfg: Config) -> Board {
+    let ram_bytes = cfg.ram_bytes();
     let agp = cfg.board == BoardModel::VirtualI440bx;
     let piix = if agp { 7 } else { 1 };
-    let mut core = Core::new(cfg.ram_bytes, cfg.bios, Interrupts::new(cfg.apic), PciBus::new(piix::wiring(ISA)));
+    let mut core = Core::new(ram_bytes, cfg.bios, Interrupts::new(cfg.apic), PciBus::new(piix::wiring(ISA)));
     let mut d = Devices::default();
 
     let (host_cfg, host) = if agp {
-        (pci::i440bx_host(cfg.ram_bytes), HostBridge::i440bx(HOST))
+        (pci::i440bx_host(ram_bytes), HostBridge::i440bx(HOST))
     } else {
         (pci::host_bridge(), HostBridge::i440fx(HOST))
     };
@@ -70,7 +95,9 @@ pub(crate) fn build(cfg: Config) -> Board {
     d.add(DebugPort(Box::new(std::io::stdout())));
 
     let ide = d.add_pci(&mut core, Bdf::new(0, piix, 1), pci::ide(cfg.ide), Ide::new);
-    d.get_mut(ide).ide.attach_cdrom(1, 0, None);
+    if cfg.cdrom_drive {
+        d.get_mut(ide).ide.attach_cdrom(1, 0, None);
+    }
     let usb = d.add_pci(&mut core, Bdf::new(0, piix, 2), pci::piix3_uhci(), |f| UsbHost::new(f, cfg.usb_keyboard));
     let pm = d.add_pci(&mut core, Bdf::new(0, piix, 3), pm::config_space(), PowerManagement::new);
     if agp {
@@ -105,6 +132,7 @@ pub(crate) fn build(cfg: Config) -> Board {
         display,
         sound: None,
         nics: Vec::new(),
+        cdrom_drive: cfg.cdrom_drive,
         watchdog: false,
     };
     Board::assemble(cfg.board, d, core, parts, SLOTS, Some(seabios))

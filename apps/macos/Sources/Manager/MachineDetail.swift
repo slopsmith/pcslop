@@ -8,7 +8,6 @@ struct MachineDetail: View {
     @Environment(Sessions.self) private var sessions
     @Environment(EditorRequest.self) private var editor
     @State private var showsOutput = false
-    @AppStorage(Defaults.radeonROM) private var radeonROM = ""
 
     private var session: MachineSession? { sessions.session(for: machine.id) }
     private var running: Bool { session?.isRunning ?? false }
@@ -82,7 +81,7 @@ struct MachineDetail: View {
                         }
                         Button("Eject CD", systemImage: "eject") { Task { await session.changeCD(nil) } }
                             .disabled(session.cdrom == nil)
-                        if machine.config.floppyDrive {
+                        if machine.config.hardware.drives["floppy-a"] != nil {
                             Button("Change Floppy…", systemImage: "square.and.arrow.down.on.square") {
                                 if let image = FilePicker.open(kinds: FileKind.floppyImage) {
                                     Task { await session.changeFloppy(image.path) }
@@ -131,7 +130,7 @@ struct MachineDetail: View {
     }
 
     @ViewBuilder private var problems: some View {
-        let problems = machine.config.problems(radeonROM: radeonROM.isEmpty ? nil : radeonROM, smcKey: appSMCKey())
+        let problems = machine.config.problems(on: Hardware.shared.mac)
         if !problems.isEmpty {
             DetailSection("Needs Attention") {
                 ForEach(problems, id: \.self) { problem in
@@ -145,23 +144,30 @@ struct MachineDetail: View {
 
     private var details: some View {
         let c = machine.config
+        let h = c.hardware
+        let catalog = Hardware.shared.catalog
+        let board = catalog.board(h.board.model)
         return DetailSection("Hardware") {
             VStack(spacing: 0) {
-                InfoRow("cpu", "Processor", c.cpu.name)
-                InfoRow("cpu", "Board", c.gpu == .radeon || c.board == .bx ? "Intel 440BX with AGP" : "Intel 440FX")
-                InfoRow("internaldrive", "IDE controller", c.ide.name)
-                InfoRow("memorychip", "Memory", MachineConfig.memory(c.ramMiB))
+                InfoRow("cpu", "Board", board?.name.firstUppercased ?? h.board.model)
+                InfoRow("cpu", "Processor", catalog.cpuName(h.cpu?.model ?? board?.cpus.first ?? ""))
+                if board?.options.contains("ide") ?? true {
+                    InfoRow("internaldrive", "IDE controller", IDEController.name(h.board.ide))
+                }
+                InfoRow("memorychip", "Memory", c.memorySummary)
                 InfoRow(
                     "display", "Display",
-                    c.gpu == .radeon ? "ATI Radeon 9700 Pro, \(c.renderer == .metal ? "Metal" : "CPU") 3D" : "Standard VGA")
-                InfoRow("internaldrive", "Primary disk", diskText(c.hda))
-                if c.hdb?.isEmpty == false { InfoRow("internaldrive", "Secondary disk", diskText(c.hdb)) }
-                InfoRow("opticaldisc", "CD-ROM", fileName(session?.cdrom ?? c.cdrom) ?? "Empty")
-                if c.floppyDrive {
-                    InfoRow("square.and.arrow.down.on.square", "Floppy", fileName(session?.floppy ?? c.fda) ?? "Empty")
+                    c.hasRadeon ? "ATI Radeon 9700 Pro, \(c.host.renderer == .cpu ? "CPU" : "Metal") 3D" : "Standard VGA")
+                InfoRow("internaldrive", "Primary disk", diskText(c.image("primary-master")))
+                if let second = c.image("primary-slave") { InfoRow("internaldrive", "Secondary disk", diskText(second)) }
+                if h.drives["secondary-master"] != nil {
+                    InfoRow("opticaldisc", "CD-ROM", fileName(session?.cdrom ?? c.image("secondary-master")) ?? "Empty")
                 }
-                if c.floppyDriveB {
-                    InfoRow("square.and.arrow.down.on.square", "Floppy B:", fileName(c.fdb) ?? "Empty")
+                if h.drives["floppy-a"] != nil {
+                    InfoRow("square.and.arrow.down.on.square", "Floppy", fileName(session?.floppy ?? c.image("floppy-a")) ?? "Empty")
+                }
+                if h.drives["floppy-b"] != nil {
+                    InfoRow("square.and.arrow.down.on.square", "Floppy B:", fileName(c.image("floppy-b")) ?? "Empty")
                 }
                 InfoRow("network", "Network", c.networkSummary)
                 if let serial = c.serialSummary {
@@ -170,7 +176,7 @@ struct MachineDetail: View {
                 if let mac = c.macHardwareSummary {
                     InfoRow("apple.logo", "Mac hardware", mac)
                 }
-                InfoRow("speaker.wave.2", "Sound", !c.audio ? "Off" : c.sound == .ac97 ? "AC'97 (\(c.ac97.name))" : c.sound.name, last: true)
+                InfoRow("speaker.wave.2", "Sound", c.soundSummary(board, catalog), last: true)
             }
         }
     }
@@ -193,7 +199,7 @@ struct MachineDetail: View {
     }
 
     private func start() {
-        sessions.start(machine, settings: launchSettings(), folder: store.folder(of: machine.id))
+        sessions.start(machine, settings: launchSettings(), store: store)
     }
 }
 

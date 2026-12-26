@@ -26,55 +26,31 @@ use x86::cpu::Cpu;
 use x86::interp::{Exit, step};
 
 struct Args {
+    machine: machine::Machine,
     bios: Option<String>,
+    seabios: Option<String>,
     roms: Vec<PathBuf>,
     nvram: Option<PathBuf>,
-    cpu: x86::cpuid::Model,
-    ide: pc::IdeModel,
-    ac97: Option<pc::Ac97Model>,
     vgabios: Option<String>,
-    board: BoardModel,
-    radeon: bool,
     vga_rom: Option<String>,
     gpu_trace: Option<String>,
     gpu_3d_metal: bool,
     gpu_thread: bool,
-    cdrom: Option<String>,
-    hda: Option<String>,
-    hdb: Option<String>,
-    /// Floppy drives A: and B:, with the image in each (an empty string for no disk).
-    floppies: [Option<String>; 2],
-    serial: Vec<serial::SerialSpec>,
     /// Filled in by `main` once the event channel exists.
     serial_outs: Vec<Box<dyn std::io::Write + Send>>,
-    ram_mb: u32,
     max_instructions: Option<u64>,
     headless: bool,
-    jit: bool,
     screenshots: Vec<(f64, PathBuf)>,
     exit_on_text: Option<String>,
     script: Option<PathBuf>,
     control: Option<PathBuf>,
     vnc: Option<String>,
-    audio: bool,
-    sound: Sound,
-    /// The user asked for sound explicitly, so failing to start it is an error.
-    audio_asked: bool,
     audio_wav: Option<PathBuf>,
-    audio_silent: bool,
     audio_latency: u32,
-    nics: Vec<nics::NicSpec>,
-    /// The cards came from --nic, so failing to start one is an error.
+    /// The user described the network cards, so failing to start one is an error.
     nics_asked: bool,
-    battery: BatterySource,
     load: Option<savestate::Snapshot>,
-    capture_mode: capture::CaptureMode,
-    boot: Vec<pc::BootDevice>,
-    boot_menu: bool,
-    hpet: bool,
     smc_osk: Option<[u8; pc::smc::OSK_LEN]>,
-    usb_keyboard: bool,
-    rtc_base: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +63,7 @@ enum BatterySource {
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SLOP_COMMIT"), ")");
 const BOOT_MENU_MS: u16 = 3000;
 const NVRAM_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+const SMC_OSK_VAR: &str = "PCSLOP_SMC_OSK";
 const BATTERY_USAGE: &str = "host | off | PERCENT[:ac]";
 
 /// `host` mirrors the Mac, `off` has no battery on AC power, and `PERCENT`
@@ -135,14 +112,18 @@ fn describe_power(p: &Power) -> String {
 #[derive(clap::Parser)]
 #[command(name = "pcslop", version = VERSION)]
 struct Cli {
-    /// The board's BIOS: SeaBIOS for fx and bx. A real board finds its own in the ROM folders.
+    /// The board's BIOS, instead of --seabios or the one that a real board finds in the ROM folders.
     #[arg(long, value_name = "FILE")]
     bios: Option<String>,
+    /// SeaBIOS image, which the virtual boards run and real ones ignore.
+    #[arg(long, value_name = "FILE")]
+    seabios: Option<String>,
     /// Folder with ROM images, recognized by their contents; may repeat. PCSLOP_ROMS and
     /// ~/Library/Application Support/pcslop/roms are searched too.
     #[arg(long, value_name = "DIR")]
     roms: Vec<PathBuf>,
-    /// Keep the CMOS and flash chip of a real board in DIR, so that its BIOS settings last.
+    /// Keep the CMOS and flash chip of a real board in DIR, so that its BIOS settings last
+    /// [default: nvram next to the --machine file]
     #[arg(long, value_name = "DIR")]
     nvram: Option<PathBuf>,
     /// VGA BIOS for the stdvga display.
@@ -151,23 +132,23 @@ struct Cli {
     /// CPU the guest sees: p4 (a Pentium 4) or core2 (a Core 2 Duo E6700 with one core,
     /// SSE3, SSSE3 and PAE, but no long mode), or p4-400 (a Pentium 4 on a 400 MT/s bus)
     /// [default: the one that fits the board, p4 on fx and bx]
-    #[arg(long, value_name = "p4|core2|p4-400", value_parser = parse_cpu)]
+    #[arg(long, value_name = "p4|core2|p4-400", value_parser = machine::parse_cpu)]
     cpu: Option<x86::cpuid::Model>,
     /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP) or p4b (an ASUS P4B,
     /// Intel 845, with ASUS's own BIOS) [default: fx, or bx with --gpu radeon]
-    #[arg(long, value_name = "fx|bx|p4b", value_parser = parse_board)]
+    #[arg(long, value_name = "fx|bx|p4b", value_parser = machine::parse_board)]
     board: Option<BoardModel>,
     /// IDE controller the guest sees: piix3 (the PIIX3's own) or ich (an ICH7 parallel ATA
-    /// controller, which Mac OS X drives with DMA instead of word-by-word PIO)
-    #[arg(long, value_name = "piix3|ich", default_value = "piix3", value_parser = parse_ide)]
-    ide: pc::IdeModel,
+    /// controller, which Mac OS X drives with DMA instead of word-by-word PIO) [default: piix3]
+    #[arg(long, value_name = "piix3|ich", value_parser = ["piix3", "ich", "ich7"])]
+    ide: Option<String>,
     /// AC'97 controller the guest sees: ich (82801AA) or ich2 (82801BA, which Mac OS X's
-    /// AppleAC97Audio drives) [default: the board's own, ich on fx and bx]
-    #[arg(long, value_name = "ich|ich2", value_parser = parse_ac97)]
-    ac97: Option<pc::Ac97Model>,
-    /// Display card: stdvga or radeon (a Radeon 9700 Pro on the AGP bus).
-    #[arg(long, value_name = "stdvga|radeon", default_value = "stdvga", value_parser = ["stdvga", "radeon"])]
-    gpu: String,
+    /// AppleAC97Audio drives) [default: ich]
+    #[arg(long, value_name = "ich|ich2", value_parser = ["ich", "ich2"], conflicts_with = "sound")]
+    ac97: Option<String>,
+    /// Display card: stdvga or radeon (a Radeon 9700 Pro on the AGP bus) [default: stdvga]
+    #[arg(long, value_name = "stdvga|radeon", value_parser = ["stdvga", "radeon"])]
+    gpu: Option<String>,
     /// A Radeon 9700 Pro's video BIOS, instead of the one in the ROM folders.
     #[arg(long, value_name = "FILE")]
     vga_rom: Option<String>,
@@ -213,8 +194,6 @@ struct Cli {
     /// Interpret every instruction instead of running translated code in the VM.
     #[arg(long)]
     no_jit: bool,
-    #[arg(long, hide = true)]
-    jit: bool,
     /// Save a screenshot at SECONDS after start; may repeat.
     #[arg(long = "screenshot", value_name = "SECONDS:PATH", value_parser = parse_screenshot)]
     screenshots: Vec<(f64, PathBuf)>,
@@ -234,11 +213,9 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["audio_wav", "audio_silent"])]
     no_audio: bool,
     /// Sound card: ac97 (an ICH AC'97 controller) or hda (an ICH7 HD Audio controller with
-    /// the SigmaTel codec of the first Intel Macs, for guests without AC'97 drivers)
-    #[arg(long, value_name = "ac97|hda", default_value = "ac97", value_parser = parse_sound)]
-    sound: Sound,
-    #[arg(long, hide = true, value_parser = ["ac97"])]
-    audio: Option<String>,
+    /// the SigmaTel codec of the first Intel Macs, for guests without AC'97 drivers) [default: ac97]
+    #[arg(long, value_name = "ac97|hda", value_parser = ["ac97", "hda"])]
+    sound: Option<String>,
     /// Also record what the guest plays to a WAV file.
     #[arg(long, value_name = "PATH")]
     audio_wav: Option<PathBuf>,
@@ -254,10 +231,10 @@ struct Cli {
     /// A network card, as with QEMU's -nic: user[,hostfwd=...] or a hub shared
     /// over multicast, socket,mcast=230.0.0.1:1234. May repeat [default: user].
     #[arg(long, alias = "net", value_name = "TYPE[,OPTION...]", value_parser = nics::parse)]
-    nic: Vec<nics::NicArg>,
+    nic: Vec<String>,
     /// Battery the guest sees: host mirrors the Mac, or a fixed PERCENT[:ac].
-    #[arg(long, value_name = BATTERY_USAGE, value_parser = parse_battery, conflicts_with = "no_battery")]
-    battery: Option<BatterySource>,
+    #[arg(long, value_name = BATTERY_USAGE, value_parser = check_battery, conflicts_with = "no_battery")]
+    battery: Option<String>,
     /// No battery: the guest runs on AC power.
     #[arg(long)]
     no_battery: bool,
@@ -265,7 +242,8 @@ struct Cli {
     #[arg(long)]
     hpet: bool,
     /// Add an Apple SMC that gives Mac OS X this 64-character OSK, which
-    /// Dont Steal Mac OS X needs to run Apple's protected programs.
+    /// Dont Steal Mac OS X needs to run Apple's protected programs. PCSLOP_SMC_OSK
+    /// holds the OSK for a --machine file with an SMC.
     #[arg(long, value_name = "KEY", value_parser = parse_osk)]
     smc_osk: Option<[u8; pc::smc::OSK_LEN]>,
     /// Plug in a USB keyboard. Keys go to it while the guest polls it and
@@ -274,87 +252,43 @@ struct Cli {
     usb_keyboard: bool,
     /// Start the guest's clock at this local date and time instead of the Mac's
     /// (also over a --load snapshot's), e.g. for betas that expire.
-    #[arg(long, value_name = "YYYY-MM-DD[THH:MM[:SS]]", value_parser = pc::rtc::parse_date)]
-    rtc_base: Option<i64>,
-    /// Take options from a TOML file whose keys are these options' long names,
-    /// e.g. hda = "xp.img" or nic = ["user"]. The command line overrides it.
+    #[arg(long, value_name = "YYYY-MM-DD[THH:MM[:SS]]", value_parser = check_date)]
+    rtc_base: Option<String>,
+    /// Run the machine in a JSON file (docs/machine-format.md). The other options change it for this run.
     #[arg(long, value_name = "FILE")]
     machine: Option<PathBuf>,
+    /// Change one value of the machine file for this run, e.g. hardware.slots.pci1.card=ne2k-pci
+    /// or hardware.memory=[512]; null removes it. May repeat.
+    #[arg(long, value_name = "KEY=VALUE", value_parser = machine::parse_set)]
+    set: Vec<(String, serde_json::Value)>,
+    /// Print the machine that the other options describe as a machine file, and exit.
+    #[arg(long)]
+    print_machine: bool,
+    /// Print the boards and what fits on them as JSON, and exit.
+    #[arg(long)]
+    list_hardware: bool,
     /// Start from the snapshot in DIR (made with the control socket's save) instead of booting.
     #[arg(long, value_name = "DIR", conflicts_with = "hda")]
     load: Option<PathBuf>,
     /// What captures the mouse besides Ctrl+Option+G: key (nothing else), click
-    /// (a click in the window) or auto (a click while the guest has no tablet driver).
-    #[arg(long, value_name = "key|click|auto", default_value = "key", value_parser = capture::parse_mode)]
-    capture_mouse: capture::CaptureMode,
+    /// (a click in the window) or auto (a click while the guest has no tablet driver) [default: key]
+    #[arg(long, value_name = "key|click|auto", value_parser = ["key", "click", "auto"])]
+    capture_mouse: Option<String>,
     /// Drives to boot from, in order: a and b are the floppy drives, c and e
     /// the primary master and slave disks, d the CD-ROM [default: the BIOS's own order].
-    #[arg(long, value_name = "ORDER")]
+    #[arg(long, value_name = "ORDER", value_parser = machine::parse_boot)]
     boot: Option<String>,
     /// Offer SeaBIOS's boot menu (Esc or F12) for a few seconds at startup.
     #[arg(long)]
     boot_menu: bool,
 }
 
-fn parse_boot(v: &str) -> Result<Vec<pc::BootDevice>, String> {
-    v.chars()
-        .map(|c| match c {
-            'a' => Ok(pc::BootDevice::Floppy(0)),
-            'b' => Ok(pc::BootDevice::Floppy(1)),
-            'c' => Ok(pc::BootDevice::Disk(0)),
-            'e' => Ok(pc::BootDevice::Disk(1)),
-            'd' => Ok(pc::BootDevice::Cdrom),
-            _ => Err(format!("unknown boot drive {c:?}; expected letters from a, b, c, d, e")),
-        })
-        .collect()
+fn check_battery(v: &str) -> Result<String, String> {
+    parse_battery(v).map(|_| v.into())
 }
 
-const CPUS: [(&str, x86::cpuid::Model); 3] =
-    [("p4", x86::cpuid::Model::Pentium4), ("core2", x86::cpuid::Model::Core2), ("p4-400", x86::cpuid::Model::Pentium4Fsb400)];
-
-fn parse_cpu(v: &str) -> Result<x86::cpuid::Model, String> {
-    CPUS.into_iter().find(|(name, _)| *name == v).map(|(_, m)| m).ok_or_else(|| "expected p4, core2 or p4-400".into())
-}
-
-fn cpu_name(m: x86::cpuid::Model) -> &'static str {
-    CPUS.into_iter().find(|(_, model)| *model == m).map_or("?", |(name, _)| name)
-}
-
-fn parse_ide(v: &str) -> Result<pc::IdeModel, String> {
-    match v {
-        "piix3" => Ok(pc::IdeModel::Piix3),
-        "ich" => Ok(pc::IdeModel::Ich7),
-        _ => Err("expected piix3 or ich".into()),
-    }
-}
-
-fn parse_ac97(v: &str) -> Result<pc::Ac97Model, String> {
-    match v {
-        "ich" => Ok(pc::Ac97Model::Ich),
-        "ich2" => Ok(pc::Ac97Model::Ich2),
-        _ => Err("expected ich or ich2".into()),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Sound {
-    Ac97,
-    Hda,
-}
-
-fn parse_sound(v: &str) -> Result<Sound, String> {
-    match v {
-        "ac97" => Ok(Sound::Ac97),
-        "hda" => Ok(Sound::Hda),
-        _ => Err("expected ac97 or hda".into()),
-    }
-}
-
-fn parse_board(v: &str) -> Result<BoardModel, String> {
-    BoardModel::by_id(v).ok_or_else(|| {
-        let ids: Vec<_> = BoardModel::ALL.iter().map(|b| b.spec().id).collect();
-        format!("expected {}", ids.join(", "))
-    })
+fn check_date(v: &str) -> Result<String, String> {
+    pc::rtc::parse_date(v).map(|_| v.into())
 }
 
 fn parse_screenshot(v: &str) -> Result<(f64, PathBuf), String> {
@@ -362,101 +296,70 @@ fn parse_screenshot(v: &str) -> Result<(f64, PathBuf), String> {
     Ok((secs.parse().map_err(|_| "expected SECONDS:PATH")?, PathBuf::from(path)))
 }
 
-fn parse_args() -> Result<Args, String> {
-    let cmd = <Cli as clap::CommandFactory>::command();
-    let argv = machine::expand(std::env::args_os().collect(), &cmd)?;
-    let cli = <Cli as clap::Parser>::parse_from(argv);
-    let radeon = cli.gpu == "radeon";
-    if !radeon && (cli.vga_rom.is_some() || cli.gpu_trace.is_some()) {
-        return Err("--vga-rom and --gpu-trace go with --gpu radeon".into());
-    }
-    let board = cli.board.unwrap_or(if radeon { BoardModel::VirtualI440bx } else { BoardModel::VirtualI440fx });
-    let spec = board.spec();
-    let cpu = cli.cpu.unwrap_or(spec.cpus[0]);
-    if !spec.cpus.contains(&cpu) {
-        let fits: Vec<_> = spec.cpus.iter().map(|&m| cpu_name(m)).collect();
-        return Err(format!("the {} takes the CPUs {}, not {}", spec.name, fits.join(", "), cpu_name(cpu)));
-    }
-    if board.vendor_bios() {
-        if cli.boot.is_some() || cli.boot_menu {
-            return Err(format!("the boot order of the {} is in its BIOS setup, so --boot and --boot-menu do not work with it", spec.name));
-        }
-        if matches!(cli.battery, Some(BatterySource::Fixed(Power { battery: Some(_), .. }))) {
-            return Err(format!("the {} has no battery", spec.name));
-        }
-    } else if cli.nvram.is_some() {
-        return Err(format!("--nvram goes with a real board; the {} keeps nothing", spec.name));
-    }
-    let mut roms = cli.roms;
+/// What the command line asks for, or None if it only wanted something printed.
+fn parse_args() -> Result<Option<Args>, String> {
+    let (argv, source) = machine::expand(std::env::args_os().collect())?;
+    let matches = <Cli as clap::CommandFactory>::command().args_override_self(true).get_matches_from(argv);
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut roms = cli.roms.clone();
     roms.extend(std::env::var_os("PCSLOP_ROMS").iter().flat_map(std::env::split_paths));
     roms.extend(std::env::home_dir().map(|h| h.join("Library/Application Support/pcslop/roms")));
-    let nics_asked = !cli.nic.is_empty();
-    let mut nic_specs = Vec::new();
-    for n in &cli.nic {
-        match n {
-            nics::NicArg::Card(c) => nic_specs.push(c.clone()),
-            nics::NicArg::None if cli.nic.len() > 1 => return Err("--nic none goes alone".into()),
-            nics::NicArg::None => {}
-        }
-    }
-    if !nics_asked && !cli.no_net {
-        nic_specs.push(nics::NicSpec { model: Default::default(), mac: None, network: nics::Network::User(Default::default()) });
-    }
-    if cli.serial.len() > pc::uart::PORTS.len() {
-        return Err(format!("at most {} serial ports fit", pc::uart::PORTS.len()));
-    }
-    if nic_specs.len() > spec.nic_slots {
-        return Err(format!("at most {} network cards fit", spec.nic_slots));
+    if cli.list_hardware {
+        println!("{:#}", machine::hardware(&roms));
+        return Ok(None);
     }
     let load = cli.load.as_deref().map(savestate::read).transpose()?;
-    let ram_mb = cli.ram_mb.or(load.as_ref().map(|s| s.machine.ram_bytes >> 20)).unwrap_or(256);
-    Ok(Args {
+    let described = machine::describe(source.as_ref(), &cli, load.as_ref().map(|s| s.machine.ram_bytes >> 20))?;
+    let mut machine = machine::build(&described)?;
+    if cli.print_machine {
+        println!("{described:#}");
+        return Ok(None);
+    }
+    if load.is_some() {
+        machine.disks = [None, None];
+        machine.cdrom = cli.cdrom;
+    }
+    if !machine.radeon && (cli.vga_rom.is_some() || cli.gpu_trace.is_some()) {
+        return Err("--vga-rom and --gpu-trace go with a Radeon".into());
+    }
+    if cli.nvram.is_some() && !machine.board.vendor_bios() {
+        return Err(format!("--nvram goes with a real board; the {} keeps nothing", machine.board.spec().name));
+    }
+    let own_nvram = source.as_ref().filter(|_| machine.board.vendor_bios()).map(|s| s.folder.join("nvram"));
+    let smc_osk = match cli.smc_osk {
+        _ if !machine.smc => None,
+        Some(key) => Some(key),
+        None => {
+            let key = std::env::var(SMC_OSK_VAR).map_err(|_| format!("the machine has an Apple SMC, so {SMC_OSK_VAR} must hold its OSK"))?;
+            Some(parse_osk(&key).map_err(|e| format!("{SMC_OSK_VAR}: {e}"))?)
+        }
+    };
+    let renderer = machine.renderer.clone().or_else(|| std::env::var("PCSLOP_R3D").ok());
+    Ok(Some(Args {
         bios: cli.bios,
+        seabios: cli.seabios,
         roms,
-        nvram: cli.nvram,
-        cpu,
-        ide: cli.ide,
-        ac97: cli.ac97,
+        nvram: cli.nvram.or(own_nvram),
         vgabios: cli.vgabios,
-        board,
-        radeon,
         vga_rom: cli.vga_rom,
         gpu_trace: cli.gpu_trace,
-        gpu_3d_metal: cli.gpu_3d.or_else(|| std::env::var("PCSLOP_R3D").ok()).as_deref() != Some("cpu"),
+        gpu_3d_metal: renderer.as_deref() != Some("cpu"),
         gpu_thread: !matches!(cli.gpu_thread.or_else(|| std::env::var("PCSLOP_GPU_THREAD").ok()).as_deref(), Some("off" | "0")),
-        cdrom: cli.cdrom,
-        hda: cli.hda,
-        hdb: cli.hdb,
-        floppies: [cli.fda, cli.fdb],
-        serial: cli.serial,
         serial_outs: Vec::new(),
-        ram_mb,
         max_instructions: cli.max_instructions,
         headless: cli.headless,
-        jit: !cli.no_jit,
         screenshots: cli.screenshots,
         exit_on_text: cli.exit_on_text,
         script: cli.script,
         control: cli.control,
         vnc: cli.vnc,
-        audio: !cli.no_audio,
-        sound: cli.sound,
-        audio_asked: cli.audio.is_some() || cli.audio_wav.is_some() || cli.audio_silent,
         audio_wav: cli.audio_wav,
-        audio_silent: cli.audio_silent,
         audio_latency: cli.audio_latency,
-        nics: nic_specs,
-        nics_asked,
-        battery: if cli.no_battery { BatterySource::Fixed(Power::default()) } else { cli.battery.unwrap_or(BatterySource::Host) },
+        nics_asked: source.is_some() || !cli.nic.is_empty(),
         load,
-        capture_mode: cli.capture_mouse,
-        boot: cli.boot.as_deref().map(parse_boot).transpose()?.unwrap_or_default(),
-        boot_menu: cli.boot_menu,
-        hpet: cli.hpet,
-        smc_osk: cli.smc_osk,
-        usb_keyboard: cli.usb_keyboard,
-        rtc_base: cli.rtc_base,
-    })
+        smc_osk,
+        machine,
+    }))
 }
 
 fn parse_osk(s: &str) -> Result<[u8; pc::smc::OSK_LEN], String> {
@@ -734,38 +637,32 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         eprintln!("cannot keep the BIOS settings in {}: {e}", dir.display());
         return ExitCode::FAILURE;
     }
-    if !args.boot.is_empty() {
-        board.set_boot_order(&args.boot);
+    if !args.machine.boot.is_empty() {
+        board.set_boot_order(&args.machine.boot);
     }
-    if args.boot_menu {
+    if args.machine.boot_menu {
         board.enable_boot_menu(BOOT_MENU_MS);
     }
-    if let Some(path) = args.cdrom.as_ref().filter(|_| args.load.is_none())
+    if let Some(path) = args.machine.cdrom.as_ref().filter(|_| args.load.is_none())
         && let Err(e) = board.attach_cdrom(path)
     {
         eprintln!("cannot open {path}: {e}");
         return ExitCode::FAILURE;
     }
-    if args.audio {
-        match audio::HostAudio::new(!args.audio_silent, args.audio_wav.as_deref(), args.audio_latency) {
-            Ok(out) => {
-                let added = match args.sound {
-                    Sound::Ac97 => board.add_ac97(args.ac97, Box::new(out)),
-                    Sound::Hda => board.add_hda(Box::new(out)),
-                };
-                if let Err(e) = added {
-                    eprintln!("{e}");
-                    return ExitCode::FAILURE;
-                }
-            }
-            Err(e) if args.audio_asked => {
-                eprintln!("cannot start audio: {e}");
-                return ExitCode::FAILURE;
-            }
-            Err(e) => eprintln!("no sound card: {e}"),
+    if args.machine.sound.is_some() || args.machine.board.vendor_bios() {
+        let added = audio::HostAudio::new(!args.machine.audio_silent, args.audio_wav.as_deref(), args.audio_latency)
+            .map_err(|e| format!("cannot start audio: {e}"))
+            .and_then(|out| match args.machine.sound {
+                Some(machine::SoundCard::Ac97(model)) => board.add_ac97(Some(model), Box::new(out)),
+                Some(machine::SoundCard::Hda) => board.add_hda(Box::new(out)),
+                None => board.add_ac97(None, Box::new(out)),
+            });
+        if let Err(e) = added {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
         }
     }
-    for (n, floppy) in args.floppies.iter().enumerate() {
+    for (n, floppy) in args.machine.floppies.iter().enumerate() {
         if let Some(path) = floppy
             && let Err(e) = board.add_floppy_drive(n, Some(path.as_str()).filter(|p| !p.is_empty()))
         {
@@ -773,7 +670,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             return ExitCode::FAILURE;
         }
     }
-    for (slot, disk) in [&args.hda, &args.hdb].into_iter().enumerate() {
+    for (slot, disk) in args.machine.disks.iter().enumerate() {
         if let Some(path) = disk
             && let Err(e) = board.attach_disk_at(path, slot)
         {
@@ -789,7 +686,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             return ExitCode::FAILURE;
         }
     }
-    let mut jit = if args.jit {
+    let mut jit = if args.machine.jit {
         let (ptr, len) = board.ram_region();
         match unsafe { jit::Jit::new(ptr, len) } {
             Ok(j) => Some(j),
@@ -814,7 +711,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let start_net = {
         let emu = std::thread::current();
         let kicker = jit.as_ref().map(|j| j.kicker());
-        move |spec: &nics::NicSpec, index: usize| {
+        move |spec: &nics::NicSpec| {
             let emu = emu.clone();
             let wake = Box::new(move || {
                 emu.unpark();
@@ -824,9 +721,8 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             });
             match &spec.network {
                 nics::Network::User(cfg) => net::start_user_network(cfg, wake),
-                nics::Network::Mcast(cfg) => {
-                    net::mcast::Mcast::start(cfg, nics::mac_for(spec, index), wake).map(|m| Box::new(m) as Box<dyn net::Backend>)
-                }
+                nics::Network::Mcast(cfg) => net::mcast::Mcast::start(cfg, spec.mac, wake).map(|m| Box::new(m) as Box<dyn net::Backend>),
+                nics::Network::Unplugged => Ok(Box::new(net::Unplugged) as Box<dyn net::Backend>),
             }
         }
     };
@@ -870,24 +766,26 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             sink.wake();
         }));
     }
-    for (index, spec) in args.nics.iter().enumerate() {
-        let attached = start_net(spec, index).and_then(|backend| board.attach_nic(spec.model, nics::mac_for(spec, index), backend));
-        match attached {
-            Ok(()) => {}
-            Err(e) if args.nics_asked => {
-                eprintln!("cannot start network card {index}: {e}");
-                return ExitCode::FAILURE;
+    for (slot, spec) in &args.machine.nics {
+        let backend = match start_net(spec) {
+            Err(e) if !args.nics_asked => {
+                eprintln!("the network card has no cable: {e}");
+                Ok(Box::new(net::Unplugged) as Box<dyn net::Backend>)
             }
-            Err(e) => eprintln!("no network card: {e}"),
+            started => started,
+        };
+        if let Err(e) = backend.and_then(|b| board.attach_nic(*slot, spec.model, spec.mac, b)) {
+            eprintln!("cannot start the network card in PCI slot {}: {e}", slot + 1);
+            return ExitCode::FAILURE;
         }
     }
     let mut cpu = Cpu::new();
-    cpu.model = args.cpu;
+    cpu.model = args.machine.cpu;
     cpu.reset();
     cpu.start_host_tsc();
-    let mut media = savestate::Media { hda: args.hda.as_ref().map(PathBuf::from) };
+    let mut media = savestate::Media { hda: args.machine.disks[0].as_ref().map(PathBuf::from) };
     if let Some(snap) = args.load.take() {
-        match savestate::restore(&snap, &mut cpu, &mut board, args.cdrom.as_deref().map(Path::new)) {
+        match savestate::restore(&snap, &mut cpu, &mut board, args.machine.cdrom.as_deref().map(Path::new)) {
             Ok((m, msg)) => {
                 eprintln!("{msg}");
                 media = m;
@@ -898,13 +796,13 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             }
         }
     }
-    if let Some(base) = args.rtc_base {
+    if let Some(base) = args.machine.clock {
         board.set_rtc_base(base);
     }
     let started = Instant::now();
     let mut executed: u64 = 0;
     let mut keyq = KeyQueue::default();
-    let mut mirror_host = matches!(args.battery, BatterySource::Host);
+    let mut mirror_host = matches!(args.machine.battery, BatterySource::Host);
     let mut paused = false;
     let pause_on_reset = std::env::var_os("PCSLOP_PAUSE_ON_RESET").is_some();
     let mut paused_for_reset = false;
@@ -1233,9 +1131,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                         j.forget_guest();
                                     }
                                     keyq = KeyQueue::default();
-                                    if !args.nics.is_empty() {
+                                    if !args.machine.nics.is_empty() {
                                         board.replace_nic_backends(|k| {
-                                            start_net(&args.nics[k], k).map_err(|e| eprintln!("cannot restart network card {k}: {e}")).ok()
+                                            start_net(&args.machine.nics[k].1).map_err(|e| eprintln!("cannot restart network card {k}: {e}")).ok()
                                         });
                                         msg += ", network cards on fresh networks";
                                     }
@@ -1702,17 +1600,18 @@ fn find_rom(what: &str, option: &str, dirs: &[PathBuf], wanted: &'static [Rom]) 
 }
 
 fn read_bios(args: &Args) -> Result<Vec<u8>, String> {
-    let spec = args.board.spec();
-    match &args.bios {
+    let board = args.machine.board;
+    let spec = board.spec();
+    match args.bios.as_ref().or(args.seabios.as_ref().filter(|_| !board.vendor_bios())) {
         Some(path) => {
             let bios = read_file(path)?;
-            if args.board.vendor_bios() && !spec.roms.iter().any(|r| r.sha256 == roms::sha256(&bios)) {
+            if board.vendor_bios() && !spec.roms.iter().any(|r| r.sha256 == roms::sha256(&bios)) {
                 eprintln!("warning: {path} is not a BIOS that the {} is known to run", spec.name);
             }
             Ok(bios)
         }
-        None if args.board.vendor_bios() => find_rom(&format!("{} BIOS", spec.name), "--bios", &args.roms, spec.roms),
-        None => Err(format!("the {} needs --bios with a SeaBIOS image", spec.name)),
+        None if board.vendor_bios() => find_rom(&format!("{} BIOS", spec.name), "--bios", &args.roms, spec.roms),
+        None => Err(format!("the {} needs --seabios with a SeaBIOS image", spec.name)),
     }
 }
 
@@ -1727,7 +1626,8 @@ const HOST_POWER_INTERVAL: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let mut args = match parse_args() {
-        Ok(a) => a,
+        Ok(Some(a)) => a,
+        Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -1748,7 +1648,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let gpu = match args.radeon {
+    let gpu = match args.machine.radeon {
         true => {
             let rom = match read_vga_rom(&args) {
                 Ok(r) => r,
@@ -1768,22 +1668,23 @@ fn main() -> ExitCode {
         }
         false => pc::Gpu::StdVga,
     };
-    let power = match args.battery {
+    let power = match args.machine.battery {
         BatterySource::Host => host_power::read(),
         BatterySource::Fixed(p) => p,
     };
     let cfg = Config {
-        ram_bytes: args.ram_mb << 20,
+        memory: args.machine.memory.clone(),
         bios,
         vgabios,
         apic: true,
-        board: args.board,
-        ide: args.ide,
+        board: args.machine.board,
+        ide: args.machine.ide,
         gpu,
         power,
-        hpet: args.hpet,
+        hpet: args.machine.hpet,
         smc_osk: args.smc_osk,
-        usb_keyboard: args.usb_keyboard,
+        usb_keyboard: args.machine.usb_keyboard,
+        cdrom_drive: args.machine.cdrom_drive,
     };
     let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
@@ -1809,8 +1710,8 @@ fn main() -> ExitCode {
         std::thread::spawn(move || vnc::serve(listener, tx, shared, password));
     }
     host_power::poll(HOST_POWER_INTERVAL, tx.clone(), Event::HostPower);
-    let capture_mode = args.capture_mode;
-    for (n, spec) in args.serial.iter().enumerate() {
+    let capture_mode = args.machine.capture_mouse;
+    for (n, spec) in args.machine.serial.iter().enumerate() {
         match serial::open(spec, n, tx.clone()) {
             Ok(out) => args.serial_outs.push(out),
             Err(e) => {

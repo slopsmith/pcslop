@@ -45,4 +45,11 @@ public enum ShellWords {
         if inWord { words.append(word) }
         return .success(words)
     }
+
+    public static func join(_ words: [String]) -> String {
+        words.map { word in
+            let plain = !word.isEmpty && !word.contains { $0.isWhitespace || "'\"\\".contains($0) }
+            return plain ? word : "'" + word.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+        }.joined(separator: " ")
+    }
 }

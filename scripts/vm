@@ -71,12 +71,8 @@ start)
 	extra=()
 	# --audio-silent keeps the sound card but plays nothing on the Mac.
 	[ "${VM_AUDIO:-0}" = 1 ] || [[ " $* " == *" --audio-silent "* ]] || extra+=(--no-audio)
-	# A real board finds its own BIOS in the ROM folders.
-	case " $* " in
-	*" --bios "* | *" --board p4b "*) ;;
-	*) extra+=(--bios "$refs/seabios/share/seabios/bios.bin") ;;
-	esac
 	nohup timeout "${VM_TIMEOUT:-1800}" "$bin" \
+		--seabios "$refs/seabios/share/seabios/bios.bin" \
 		--roms "$refs/bios" --roms "$refs/docs/ati-r300" \
 		--vgabios "$refs/seavgabios/share/seabios/vgabios.bin" \
 		--headless --control "$s" "${extra[@]}" "$@" </dev/null >"$l" 2>&1 &

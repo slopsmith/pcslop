@@ -9,15 +9,15 @@ struct PresetTests {
     @Test(arguments: [Preset.windowsXPRadeon, .ubuntuRadeon])
     func radeonPresetsUseTheRadeonWhenThereIsAVideoBIOS(preset: Preset) {
         let machine = preset.machine(name: "M", disk: "/d.img", cdrom: "/c.iso", radeon: true)
-        #expect(machine.config.gpu == .radeon)
-        #expect(machine.config.problems(radeonROM: "/r.rom", fileExists: allFilesExist).isEmpty)
+        #expect(machine.config.hasRadeon)
+        #expect(machine.config.problems(on: .init(radeonROM: "/r.rom", fileExists: allFilesExist)).isEmpty)
     }
 
     @Test(arguments: [Preset.windowsXPRadeon, .ubuntuRadeon])
     func radeonPresetsFallBackToStandardVGA(preset: Preset) {
         let machine = preset.machine(name: "M", disk: "/d.img", cdrom: nil, radeon: false)
-        #expect(machine.config.gpu == .stdvga)
-        #expect(machine.config.problems(radeonROM: nil, fileExists: allFilesExist).isEmpty)
+        #expect(!machine.config.hasRadeon)
+        #expect(machine.config.problems(on: .init(fileExists: allFilesExist)).isEmpty)
     }
 
     @Test(arguments: [true, false])
@@ -29,8 +29,8 @@ struct PresetTests {
     @Test(arguments: Preset.allCases)
     func everyPresetPutsTheDisksWhereTheyWereGiven(preset: Preset) {
         let machine = preset.machine(name: "M", disk: "/d.img", cdrom: "/c.iso", radeon: true)
-        #expect(machine.config.hda == "/d.img")
-        #expect(machine.config.cdrom == "/c.iso")
+        #expect(machine.config.image("primary-master") == "/d.img")
+        #expect(machine.config.image("secondary-master") == "/c.iso")
         #expect(machine.os == preset.os)
     }
 

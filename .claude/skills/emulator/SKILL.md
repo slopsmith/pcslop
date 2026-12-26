@@ -57,7 +57,7 @@ scripts/vm stop xp
 - `--nic` repeats (QEMU's `-nic` syntax): `--nic user --nic socket,mcast=230.0.0.1:1234,model=ne2k_pci`. Two VMs on one `mcast=` group share a hub. A copy loaded from the same snapshot has the same MAC, so pass it `mac=52:54:00:12:34:57` on the `--nic` and run `ifconfig eth0 hw ether 52:54:00:12:34:57` in the guest; frames with a card's own MAC are dropped.
 - Use a group nobody else uses for tests (e.g. `239.255.86.x`), because the hub reaches the whole LAN segment and the user's own VMs.
 - `--serial` repeats for COM2 to COM4; `tcp:HOST:PORT` dials a server. On macOS `nc -l` closes on stdin EOF, so use a small Python listener.
-- `--machine FILE` takes the options from TOML; the command line overrides it.
+- `--machine FILE` runs a JSON machine file (`docs/machine-format.md`), which is also what the Mac app writes; options change it for the run, and `--set hardware.memory=[512]` changes one value. A file has only what it lists: no default sound or network card. To use one of the user's machines, copy its folder first (`cp -c -R`), because relative disks and `nvram/` sit next to the file.
 
 ## Save states: skip repeated boots
 
@@ -85,7 +85,7 @@ scripts/vm stop xp
   - The 3D engine draws with Metal; `--gpu-3d cpu` (or `PCSLOP_R3D=cpu`) uses the CPU reference path. `status` prints a `radeon:` line with 3D draws, `flips` (CRTC_OFFSET writes, so two samples give a page-flipping app's frame rate), Metal draws, CPU fallbacks and waits.
   - The command processor runs on its own thread (`cp thread` at the end of the `radeon:` line). `--gpu-thread off` (or `PCSLOP_GPU_THREAD=off`) runs it on the emulation thread again, to rule the thread out when chasing a GPU bug.
   - XP's first boot with the card installs the ATI driver and asks to restart: answer with a `tablet` click and let it reboot. Killing the run mid-install left agp440 broken (Code 39) and XP on VgaSave at 1280x1024; the ATI desktop is 1440x900. Save a state at that desktop and load it instead of booting.
-- **ASUS P4B (its own Award BIOS):** `scripts/vm start p4b --board p4b --ram 512 --nvram "$SCRATCH/nv"`. `scripts/vm` finds the BIOS in `references/bios` (the user's copyrighted firmware, same rules as the Radeon ROM). Works with `--gpu radeon`, too.
+- **ASUS P4B (its own Award BIOS):** `scripts/vm start p4b --board p4b --ram 512 --nvram "$SCRATCH/nv"`. The BIOS comes from the ROM folders: `references/bios`, or a clone of github.com/slopsmith/pcslop-roms in `~/Library/Application Support/pcslop/roms`. Same rules as the Radeon ROM. Works with `--gpu radeon`, too.
   - **First start with an empty `--nvram`:** it stops at the JumperFree menu. `wait-text p4b 2300MHz`, press `key down` 16 times about 0.1 s apart, `key enter` (the screen shows `[2400MHz]`), `key f10`, `key enter`. Then copy that directory for later runs: they boot straight through.
   - The BIOS tries the floppy before the CD. Insert a disk that cannot boot (such as an answer file for Windows Setup) with `ctl NAME "fda IMG"` once the CD has started.
   - **Traces for BIOS work:** `PCSLOP_PORT_TRACE` (ports nobody answers), `PCSLOP_SMM_TRACE`, `PCSLOP_SMBUS_TRACE`, `PCSLOP_FLASH_TRACE`, `PCSLOP_CMOS_TRACE`, each `=1`. `status` shows the last POST code and whether the CPU is in SMM.

@@ -3,6 +3,7 @@
 An x86-32 PC emulator for Apple Silicon Macs. The goal is to run Windows XP faster than QEMU's TCG, by running translated code inside a Hypervisor.framework VM where x86 paging maps onto the ARM MMU.
 
 - [Architecture](docs/architecture.md)
+- [Machine files](docs/machine-format.md)
 - [References](docs/references.md)
 
 ## Download
@@ -22,7 +23,7 @@ nix build .#packages.x86_64-linux.seavgabios --out-link references/seavgabios
 ## Running
 
 ```sh
-cargo run --release -p pcslop -- --bios references/seabios/share/seabios/bios.bin
+cargo run --release -p pcslop -- --seabios references/seabios/share/seabios/bios.bin --vgabios references/seavgabios/share/seabios/vgabios.bin
 cargo run --release -p cputest -- references/src/SingleStepTests-80386/v1_ex_real_mode
 ```
 
@@ -38,13 +39,13 @@ The board always has a CD-ROM drive, empty unless `--cdrom ISO` is given. Swap d
 
 By default the guest runs translated code in the VM and gets an AC'97 sound card, an RTL8139 network card and a battery that mirrors the Mac's. Turn them off with `--no-jit`, `--no-audio`, `--no-net` and `--no-battery`. Sound plays on the Mac's default output device; `--audio-wav out.wav` also records it and `--audio-silent` plays nothing.
 
-`--board` picks the board. `fx` and `bx` are virtual 440FX and 440BX boards that run SeaBIOS (`--bios`) and take every option. `p4b` is a real one, an ASUS P4B with an Intel 845 and a 2.4 GHz Pentium 4, running ASUS's own BIOS:
+`--board` picks the board. `fx` and `bx` are virtual 440FX and 440BX boards that run SeaBIOS (`--seabios`) and take every option. `p4b` is a real one, an ASUS P4B with an Intel 845 and a 2.4 GHz Pentium 4, running ASUS's own BIOS:
 
 ```sh
 cargo run --release -p pcslop -- --board p4b --nvram p4b-nvram --vgabios references/seavgabios/share/seabios/vgabios.bin
 ```
 
-A real board finds its BIOS in the ROM folders: each `--roms DIR`, the folders in `PCSLOP_ROMS`, and `~/Library/Application Support/pcslop/roms`. Files are recognized by their contents. [pcslop-roms](https://github.com/slopsmith/pcslop-roms) has the images; clone it into the last of those folders. `--nvram DIR` keeps the CMOS and flash chip, so that BIOS settings last. On its first start the P4B asks for the CPU speed: pick 2400MHz, then F10 to save. Boot order is in the BIOS setup (Del).
+A real board finds its BIOS in the ROM folders: each `--roms DIR`, the folders in `PCSLOP_ROMS`, and `~/Library/Application Support/pcslop/roms`. Files are recognized by their contents. [pcslop-roms](https://github.com/slopsmith/pcslop-roms) has the images; clone it into the last of those folders. `--nvram DIR` keeps the CMOS and flash chip, so that BIOS settings last; with `--machine` they go to `nvram` next to the file. On its first start the P4B asks for the CPU speed: pick 2400MHz, then F10 to save. Boot order is in the BIOS setup (Del).
 
 `--gpu radeon` swaps the stdvga for an ATI Radeon 9700 Pro on the AGP bus of `bx` (the default with it) or `p4b`, running the card's own video BIOS from the ROM folders or `--vga-rom ROM`. It must come from a 9700 Pro (PCI device `4E44`): with a plain Radeon 9700's video BIOS (`4E45`) the machine never shows a picture. `--gpu-trace PATH` logs the card's register accesses, and `--gpu-3d cpu` draws its 3D engine on the CPU instead of with Metal. See [docs/gpu.md](docs/gpu.md).
 
@@ -54,15 +55,11 @@ The network card sits on a user-mode network (no host privileges needed), with Q
 
 `--serial` connects COM1 and, when repeated, COM2 to COM4: a file path, `-` for stderr, `none`, or `tcp:HOST:PORT`, which dials a TCP server and dials again whenever the line drops. `--serial - --serial tcp:127.0.0.1:5300` puts a modem from `softmodem wire --tcp 127.0.0.1:5300` on COM2. TCP carries no modem control lines, so the guest always sees DCD, DSR and CTS asserted.
 
-`--machine vm.toml` reads options from a TOML file whose keys are the long option names, so one file describes one VM. Repeating options take a list. Options given on the command line replace the file's, and relative paths for disks, ISOs, firmware and snapshots start at the file's directory:
+`--machine machine.json` runs the machine that a file describes: board, CPU, memory modules, cards in their slots, drives and ports. The Mac app keeps its machines in the same format, so `pcslop --machine ~/Library/Application\ Support/pcslop/machines/UUID/machine.json` runs one of them. Options on the command line change the file's machine for one run, and `--set hardware.memory=[512]` changes any single value. `--print-machine` prints the machine that the other options describe, and `--list-hardware` prints what each board takes. See [Machine files](docs/machine-format.md).
 
-```toml
-bios = "seabios/bios.bin"
-vgabios = "seabios/vgabios.bin"
-hda = "xp.img"
-ram = 512
-nic = ["user,hostfwd=tcp::3389-:3389", "socket,mcast=230.0.0.1:1234,model=ne2k_pci,mac=52:54:00:00:00:02"]
-serial = ["-", "tcp:127.0.0.1:5300"]
+```sh
+pcslop --print-machine --hda xp.img --ram 512 --nic user,hostfwd=tcp::3389-:3389 > machine.json
+pcslop --machine machine.json --seabios seabios/bios.bin --vgabios seabios/vgabios.bin
 ```
 
 The window resizes itself to each new guest resolution, scaled down to fit the screen, unless it is maximized or in full screen. Its green button puts it in macOS full screen, with the picture centred between black bars. Keys map by position on a US layout; Cmd is the Windows key, and holding a key repeats it in the guest at the Mac's key repeat rate. Cmd+Q and Cmd+H go to the guest too, so close the window to quit.
