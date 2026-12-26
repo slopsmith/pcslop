@@ -1,10 +1,41 @@
-Keeps the VBE mode and mode pointer at 40:AC, which is reserved, instead of
-40:BA: the Award BIOS of the ASUS P4B has the memory size at 40:BC and passes
-it to its ACPI code. The flags stay at 40:B9, where vgaentry.S tests them.
+Keeps the VBE mode at 40:AC, which is reserved, instead of 40:BA: the Award
+BIOS of the ASUS P4B has the memory size at 40:BC and passes it to its ACPI
+code. The flags stay at 40:B9, where vgaentry.S tests them. The mode's table
+entry is looked up instead of kept: the ABIT BP6's BIOS clears 40:AF.
 
+diff -ru a/vgasrc/vgabios.c b/vgasrc/vgabios.c
+--- a/vgasrc/vgabios.c
++++ b/vgasrc/vgabios.c
+@@ -238,8 +238,6 @@
+                    , sizeof(info->bda_0x84));
+         u16 vbe_mode = GET_FARVAR(seg, info->vbe_mode);
+         SET_BDA_EXT(vbe_mode, vbe_mode);
+-        struct vgamode_s *vmode_g = vgahw_find_mode(vbe_mode & ~MF_VBEFLAGS);
+-        SET_BDA_EXT(vgamode_offset, (u32)vmode_g);
+         SET_IVT(0x1f, GET_FARVAR(seg, info->font0));
+         SET_IVT(0x43, GET_FARVAR(seg, info->font1));
+     }
+@@ -254,7 +252,7 @@
+ struct vgamode_s *
+ get_current_mode(void)
+ {
+-    return (void*)(GET_BDA_EXT(vgamode_offset)+0);
++    return vgahw_find_mode(GET_BDA_EXT(vbe_mode) & ~MF_VBEFLAGS);
+ }
+ 
+ // Setup BDA after a mode switch.
+@@ -280,7 +278,6 @@
+     else
+         SET_BDA(video_mode, 0xff);
+     SET_BDA_EXT(vbe_mode, mode | (flags & MF_VBEFLAGS));
+-    SET_BDA_EXT(vgamode_offset, (u32)vmode_g);
+     if (CONFIG_VGA_ALLOCATE_EXTRA_STACK)
+         // Disable extra stack if it appears a modern OS is in use.
+         // This works around bugs in some versions of Windows (Vista
+diff -ru a/vgasrc/vgabios.h b/vgasrc/vgabios.h
 --- a/vgasrc/vgabios.h
 +++ b/vgasrc/vgabios.h
-@@ -44,12 +44,13 @@
+@@ -44,12 +44,12 @@
  
  // Custom internal storage in BDA (don't change here without also
  // updating vgaentry.S)
@@ -14,8 +45,8 @@ it to its ACPI code. The flags stay at 40:B9, where vgaentry.S tests them.
  struct vga_bda_s {
 -    u8 flags;
      u16 vbe_mode;
-     u16 vgamode_offset;
-+    u8 used_by_system_bios[9];
+-    u16 vgamode_offset;
++    u8 used_by_system_bios[11];
 +    u8 flags;
  } PACKED;
  
