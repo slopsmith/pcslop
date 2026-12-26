@@ -2,6 +2,7 @@
 //! host output they play into, how they pace that output against host time,
 //! and the thread that runs their DMA engines.
 
+pub mod speaker;
 mod worker;
 
 pub use worker::{Shared, Worker};

@@ -37,7 +37,7 @@ The board always has a CD-ROM drive, empty unless `--cdrom ISO` is given. Swap d
 
 `save DIR` on the control socket snapshots the running machine into a directory, with an APFS clone of the disk image; `load DIR` goes back to it, and `--load DIR` starts from it instead of booting. Start with the same `--ram`, sound, network and firmware options as when saving. See [Save states](docs/architecture.md#save-states).
 
-By default the guest runs translated code in the VM and gets an AC'97 sound card, an RTL8139 network card and a battery that mirrors the Mac's. Turn them off with `--no-jit`, `--no-audio`, `--no-net` and `--no-battery`. Sound plays on the Mac's default output device; `--audio-wav out.wav` also records it and `--audio-silent` plays nothing.
+By default the guest runs translated code in the VM and gets an AC'97 sound card, an RTL8139 network card and a battery that mirrors the Mac's. Turn them off with `--no-jit`, `--no-audio`, `--no-net` and `--no-battery`. Sound plays on the Mac's default output device; `--audio-wav out.wav` also records it and `--audio-silent` plays nothing. Every machine has a PC speaker, which plays there too, so BIOS beeps and DOS games are heard without a sound card.
 
 `--board` picks the board. `fx` and `bx` are virtual 440FX and 440BX boards that run SeaBIOS (`--seabios`) and take every option. `p4b` is a real one, an ASUS P4B with an Intel 845 and a 2.4 GHz Pentium 4, running ASUS's own BIOS:
 

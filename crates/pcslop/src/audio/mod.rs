@@ -1,7 +1,7 @@
-//! Host sound output for the guest's sound card: a ring of guest-rate frames
+//! Host sound output for the guest's sound card and PC speaker: a ring of guest-rate frames
 //! that a player drains in real time, so the guest's DMA follows the host's
 //! audio clock instead of its own instruction count. A recording taps the
-//! player, so it has a gap wherever the speaker would.
+//! player, so it has a gap wherever the speaker would. The player adds the PC speaker.
 
 mod coreaudio;
 mod wav;
@@ -10,6 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use sound::speaker::{Speaker, SpeakerPlayer, speaker};
 
 /// How much audio to keep queued ahead of the speaker by default. It has
 /// to cover the player's buffer and the sound card thread's wakeups.
@@ -121,6 +123,7 @@ impl Drop for Player {
 pub struct HostAudio {
     ring: Arc<Ring>,
     player: Player,
+    speaker: Option<SpeakerPlayer>,
     play: bool,
     wav: Option<wav::Writer>,
     latency_ms: u32,
@@ -132,7 +135,15 @@ impl HostAudio {
     /// real-time speed. `wav` records what the speaker gets.
     pub fn new(play: bool, wav: Option<&Path>, latency_ms: u32) -> std::io::Result<Self> {
         let wav = wav.map(wav::Writer::create).transpose()?;
-        Ok(HostAudio { ring: Arc::new(Ring::new()), player: Player::Idle, play, wav, latency_ms })
+        Ok(HostAudio { ring: Arc::new(Ring::new()), player: Player::Idle, speaker: None, play, wav, latency_ms })
+    }
+
+    /// Adds a PC speaker and starts playing, so that a beep during the boot is not cut short.
+    pub fn start_with_speaker(&mut self) -> Speaker {
+        let (speaker, player) = speaker(self.latency_ms);
+        self.speaker = Some(player);
+        self.start();
+        speaker
     }
 
     fn start(&mut self) {
@@ -143,8 +154,9 @@ impl HostAudio {
             std::thread::spawn(move || record(&t, w, &done));
             tap
         });
+        let mut speaker = self.speaker.take();
         if self.play {
-            match coreaudio::Output::start(self.ring.clone(), tap.clone()) {
+            match coreaudio::Output::start(self.ring.clone(), tap.clone(), &mut speaker) {
                 Ok(o) => {
                     eprintln!("audio: playing on the default output device at {} Hz", o.device_rate());
                     self.player = Player::CoreAudio { _output: o, _recorder: stop };
@@ -154,7 +166,7 @@ impl HostAudio {
             }
         }
         let (ring, done) = (self.ring.clone(), stop.clone());
-        std::thread::spawn(move || drain_by_clock(&ring, tap.as_deref(), &done));
+        std::thread::spawn(move || drain_by_clock(&ring, speaker, tap.as_deref(), &done));
         self.player = Player::Clock(stop);
     }
 
@@ -171,7 +183,7 @@ impl HostAudio {
     }
 }
 
-fn drain_by_clock(ring: &Ring, tap: Option<&Ring>, stop: &AtomicBool) {
+fn drain_by_clock(ring: &Ring, mut speaker: Option<SpeakerPlayer>, tap: Option<&Ring>, stop: &AtomicBool) {
     let start = Instant::now();
     let mut drained = 0u64;
     let mut rate = ring.rate();
@@ -182,8 +194,15 @@ fn drain_by_clock(ring: &Ring, tap: Option<&Ring>, stop: &AtomicBool) {
             drained = start.elapsed().as_nanos() as u64 * rate as u64 / 1_000_000_000;
         }
         let due = start.elapsed().as_nanos() as u64 * rate as u64 / 1_000_000_000;
+        if let Some(s) = &mut speaker {
+            s.begin(rate as f64);
+        }
         while drained < due {
-            let f = ring.pop();
+            let mut f = ring.pop();
+            if let Some(s) = &mut speaker {
+                let add = (s.sample() * 32767.0) as i16;
+                f = f.map(|v| v.saturating_add(add));
+            }
             if let Some(t) = tap {
                 t.rate.store(rate, Ordering::Relaxed);
                 t.push(&[f]);

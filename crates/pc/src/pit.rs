@@ -1,9 +1,11 @@
 //! 8254 programmable interval timer (Intel 82C54 datasheet). Counters run
 //! from a nanosecond clock supplied by the board.
 
-pub const FREQ_HZ: u64 = 1_193_182;
+use sound::speaker::Line;
 
-fn ticks_at(ns: u64) -> u64 {
+pub const FREQ_HZ: u64 = sound::speaker::TICK_HZ;
+
+pub(crate) fn ticks_at(ns: u64) -> u64 {
     (ns as u128 * FREQ_HZ as u128 / 1_000_000_000) as u64
 }
 
@@ -142,6 +144,16 @@ impl Pit {
         let now = ticks_at(now_ns);
         let edge = self.ch[0].next_edge(now.max(self.irq_seen))?;
         Some(ns_at(edge).saturating_sub(now_ns))
+    }
+
+    /// What drives the PC speaker: channel 2, where port 0x61 lets it through.
+    pub fn speaker(&self) -> Line {
+        let c = &self.ch[2];
+        match c.start {
+            _ if self.port61 & 2 == 0 => Line::Held(false),
+            Some(start) if c.elapsed(start).is_some() => Line::Counter { mode: c.mode, period: c.period(), start },
+            _ => Line::Held(c.mode != 0),
+        }
     }
 
     pub fn read(&mut self, port: u16, now_ns: u64) -> u8 {
@@ -312,6 +324,21 @@ mod tests {
         let lo = p.read(0x40, ns_at(0x800));
         let hi = p.read(0x40, ns_at(0x800));
         assert_eq!(u16::from_le_bytes([lo, hi]), 0x1000 - 0x100);
+    }
+
+    #[test]
+    fn speaker_plays_channel2_while_port_61_lets_it_through() {
+        let mut p = Pit::default();
+        p.write(0x43, 0xb6, 0);
+        p.write(0x42, 0xa9, 0);
+        p.write(0x42, 0x04, ns_at(5));
+        assert_eq!(p.speaker(), Line::Held(false));
+        p.write(0x61, 0x03, ns_at(100));
+        assert_eq!(p.speaker(), Line::Counter { mode: 3, period: 0x4a9, start: 100 });
+        p.write(0x61, 0x02, ns_at(200));
+        assert_eq!(p.speaker(), Line::Held(true), "a stopped square wave stays high");
+        p.write(0x61, 0x00, ns_at(300));
+        assert_eq!(p.speaker(), Line::Held(false));
     }
 
     #[test]

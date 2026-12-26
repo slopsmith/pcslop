@@ -13,6 +13,7 @@ window = ["dep:winit", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 ac97 = { path = "../ac97" }
+sound = { path = "../sound" }
 pc = { path = "../pc" }
 flate2 = "1.1"
 png = "0.18"

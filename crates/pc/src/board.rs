@@ -389,6 +389,10 @@ impl Board {
         self.devices.get_mut(self.parts.rtc).set_base(local_seconds);
     }
 
+    pub fn plug_speaker(&mut self, speaker: sound::speaker::Speaker) {
+        self.devices.get_mut(self.parts.timer).plug_speaker(speaker);
+    }
+
     /// Connects COM1 to `out`.
     pub fn set_serial_output(&mut self, out: Box<dyn Write + Send>) {
         self.devices.get_mut(self.parts.serial).0[0].set_output(out);

@@ -209,7 +209,7 @@ struct Cli {
     /// Serve the screen over VNC.
     #[arg(long, value_name = "[ADDR:]PORT", value_parser = vnc::parse_addr)]
     vnc: Option<String>,
-    /// Leave out the sound card.
+    /// Leave out the sound card and play nothing on the Mac.
     #[arg(long, conflicts_with_all = ["audio_wav", "audio_silent"])]
     no_audio: bool,
     /// Sound card: ac97 (an ICH AC'97 controller) or hda (an ICH7 HD Audio controller with
@@ -219,7 +219,7 @@ struct Cli {
     /// Also record what the guest plays to a WAV file.
     #[arg(long, value_name = "PATH")]
     audio_wav: Option<PathBuf>,
-    /// Keep the sound card in real time but play nothing on the Mac.
+    /// Keep the sound card and the PC speaker in real time but play nothing on the Mac.
     #[arg(long)]
     audio_silent: bool,
     /// How far ahead of the speaker the sound card queues audio.
@@ -649,18 +649,30 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         eprintln!("cannot open {path}: {e}");
         return ExitCode::FAILURE;
     }
-    if args.machine.sound.is_some() || args.machine.board.vendor_bios() {
-        let added = audio::HostAudio::new(!args.machine.audio_silent, args.audio_wav.as_deref(), args.audio_latency)
-            .map_err(|e| format!("cannot start audio: {e}"))
-            .and_then(|out| match args.machine.sound {
-                Some(machine::SoundCard::Ac97(model)) => board.add_ac97(Some(model), Box::new(out)),
-                Some(machine::SoundCard::Hda) => board.add_hda(Box::new(out)),
-                None => board.add_ac97(None, Box::new(out)),
-            });
-        if let Err(e) = added {
-            eprintln!("{e}");
+    let mut audio_out = match audio::HostAudio::new(!args.machine.audio_silent, args.audio_wav.as_deref(), args.audio_latency) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("cannot start audio: {e}");
             return ExitCode::FAILURE;
         }
+    };
+    let speaker = (!args.machine.audio_silent || args.audio_wav.is_some()).then(|| audio_out.start_with_speaker());
+    if let Some(s) = &speaker {
+        board.plug_speaker(s.clone());
+    }
+    let mut _speaker_only = None;
+    let added = match args.machine.sound {
+        Some(machine::SoundCard::Ac97(model)) => board.add_ac97(Some(model), Box::new(audio_out)),
+        Some(machine::SoundCard::Hda) => board.add_hda(Box::new(audio_out)),
+        None if args.machine.board.vendor_bios() => board.add_ac97(None, Box::new(audio_out)),
+        None => {
+            _speaker_only = Some(audio_out);
+            Ok(())
+        }
+    };
+    if let Err(e) = added {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
     }
     for (n, floppy) in args.machine.floppies.iter().enumerate() {
         if let Some(path) = floppy
@@ -1274,6 +1286,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                 }
                 Event::Quit => break 'run ExitCode::SUCCESS,
             }
+        }
+        if let Some(s) = &speaker {
+            s.mute(paused);
         }
         if paused {
             std::thread::sleep(Duration::from_millis(5));

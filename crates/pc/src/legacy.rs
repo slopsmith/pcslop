@@ -3,6 +3,7 @@
 use std::io::Write;
 
 use snapshot::{Reader, Result, Snap, Writer};
+use sound::speaker::{Line, Speaker};
 
 use crate::core::{Core, RamDma};
 use crate::device::{Claims, Device, Io, Mmio};
@@ -21,9 +22,57 @@ pub(crate) struct SystemTimer {
     /// Timer interrupts owed to the guest: Windows counts them to keep time,
     /// so ticks that arrive while one is still pending are delivered later.
     backlog: u32,
+    #[snap(skip)]
+    speaker: Option<Speaker>,
+    /// What the speaker was last told.
+    #[snap(skip)]
+    speaker_line: Option<Line>,
+    #[snap(skip)]
+    delay_port: Option<u16>,
+    /// When the speaker was last on at a write to `delay_port`.
+    #[snap(skip)]
+    sounded_ns: Option<u64>,
 }
 
+/// A write to a port that nothing answers takes about this long on the bus.
+const DELAY_NS: u64 = 1000;
+/// The pauses between an Award BIOS's beeps are shorter than this.
+const BEEP_GAP_NS: u64 = 100_000_000;
+
 impl SystemTimer {
+    /// A timer for a board whose BIOS times its beeps by writing to `port`,
+    /// where nothing answers. Those writes take their real time around a beep
+    /// and none otherwise, so that the rest of the BIOS's waits stay short.
+    pub fn with_delay_port(port: u16) -> SystemTimer {
+        SystemTimer { delay_port: Some(port), ..SystemTimer::default() }
+    }
+
+    fn delay(&mut self, core: &Core) {
+        let now = core.now_ns();
+        if self.pit.speaker() != Line::Held(false) {
+            self.sounded_ns = Some(now);
+        }
+        if self.sounded_ns.is_some_and(|t| now.saturating_sub(t) < BEEP_GAP_NS) {
+            while core.now_ns() < now + DELAY_NS {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    pub fn plug_speaker(&mut self, speaker: Speaker) {
+        self.speaker = Some(speaker);
+    }
+
+    fn drive_speaker(&mut self, now_ns: u64) {
+        let line = self.pit.speaker();
+        if let Some(s) = &self.speaker
+            && self.speaker_line != Some(line)
+        {
+            s.drive(pit::ticks_at(now_ns), now_ns, line);
+            self.speaker_line = Some(line);
+        }
+    }
+
     pub fn backlog(&self) -> u32 {
         self.backlog
     }
@@ -37,14 +86,25 @@ impl Device for SystemTimer {
     fn claims(&self, _pci: &PciBus, c: &mut Claims) {
         c.ports(0, 0x40..0x44);
         c.ports(0, 0x61..0x62);
+        if let Some(p) = self.delay_port {
+            c.ports(0, p..p + 1);
+        }
     }
 
     fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
+        if self.delay_port == Some(at.port) {
+            return 0xff;
+        }
         self.pit.read(at.port, core.now_ns())
     }
 
     fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
-        self.pit.write(at.port, v, core.now_ns())
+        if self.delay_port == Some(at.port) {
+            return self.delay(core);
+        }
+        let now = core.now_ns();
+        self.pit.write(at.port, v, now);
+        self.drive_speaker(now);
     }
 
     fn ticks(&self) -> bool {
@@ -52,6 +112,7 @@ impl Device for SystemTimer {
     }
 
     fn tick(&mut self, now: u64, core: &mut Core) {
+        self.drive_speaker(now);
         let ticks = self.pit.poll_irq0(now);
         self.backlog = if core.irq.timers_replaced { 0 } else { (self.backlog + ticks).min(pit::MAX_BACKLOG) };
         if self.backlog > 0 && !core.irq.irq0_waiting() {
@@ -68,7 +129,7 @@ impl Device for SystemTimer {
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        *self = SystemTimer::default();
+        *self = SystemTimer { speaker: self.speaker.take(), delay_port: self.delay_port, ..SystemTimer::default() };
     }
 
     fn schema(&self) -> u64 {

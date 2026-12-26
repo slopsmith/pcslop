@@ -97,7 +97,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     assert_eq!((HOST, AGP_BRIDGE), (0, agp_bridge));
 
     let pm = d.add(ich2::PowerManagement::new(LPC));
-    let timer = d.add(SystemTimer::default());
+    let timer = d.add(SystemTimer::with_delay_port(0xe1));
     let rtc = d.add(Rtc::ich());
     let floppies = d.add(Floppies::default());
     // The BIOS stops at every start if the floppy drive it expects is missing.

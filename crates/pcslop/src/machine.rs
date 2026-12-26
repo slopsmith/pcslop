@@ -473,7 +473,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
     if cli.no_audio {
         unplug(r, |c| matches!(c, Card::Sound(_)));
     }
-    if cli.audio_silent || cli.no_audio && !board.has(SlotKind::Sound) {
+    if cli.audio_silent || cli.no_audio {
         set(r, "host.audio", "silent".into())?;
     }
     let sound = match (cli.sound.as_deref(), cli.ac97.as_deref()) {
