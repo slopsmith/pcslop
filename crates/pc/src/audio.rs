@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use snapshot::{Reader, Result, Snap, Writer};
 
+use crate::chipset::vt82c686;
 use crate::core::{Core, RamDma};
 use crate::device::{Claims, Device, Io, Mmio};
 use crate::pci::{BarKind, CAP_PM, ConfigSpace};
@@ -78,6 +79,7 @@ type CardThread = (sound::Worker<Card>, Arc<Mutex<Vec<u32>>>);
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Card {
     Ac97(ac97::Ac97),
+    Via(ac97::via::Via686),
     Hda(hda::Hda),
 }
 
@@ -85,6 +87,7 @@ impl sound::Card for Card {
     fn run(&mut self, now_ns: u64, mem: &mut dyn sound::DmaMemory) {
         match self {
             Card::Ac97(a) => a.run(now_ns, mem),
+            Card::Via(a) => a.run(now_ns, mem),
             Card::Hda(h) => h.run(now_ns, mem),
         }
     }
@@ -92,6 +95,7 @@ impl sound::Card for Card {
     fn irq(&self) -> bool {
         match self {
             Card::Ac97(a) => a.irq(),
+            Card::Via(a) => a.irq(),
             Card::Hda(h) => h.irq(),
         }
     }
@@ -101,6 +105,7 @@ impl Card {
     pub(crate) fn reset(&mut self) {
         match self {
             Card::Ac97(a) => a.reset(),
+            Card::Via(a) => a.reset(),
             Card::Hda(h) => h.reset(),
         }
     }
@@ -108,6 +113,7 @@ impl Card {
     pub(crate) fn resync(&mut self) {
         match self {
             Card::Ac97(a) => a.resync(),
+            Card::Via(a) => a.resync(),
             Card::Hda(h) => h.resync(),
         }
     }
@@ -115,15 +121,32 @@ impl Card {
     pub(crate) fn describe(&self) -> String {
         match self {
             Card::Ac97(a) => a.describe(),
+            Card::Via(a) => a.describe(),
             Card::Hda(h) => h.describe(),
         }
     }
 
-    /// The AC'97 controller; the board only calls this for an AC'97 BAR.
+    fn kind(&self) -> Kind {
+        match self {
+            Card::Ac97(_) => Kind::Ac97,
+            Card::Via(_) => Kind::Via,
+            Card::Hda(_) => Kind::Hda,
+        }
+    }
+
+    /// The Intel AC'97 controller; the board only calls this for one of its BARs.
     pub(crate) fn ac97(&mut self) -> &mut ac97::Ac97 {
         match self {
             Card::Ac97(a) => a,
-            Card::Hda(_) => unreachable!("the HD Audio controller has no AC'97 BARs"),
+            _ => unreachable!("only Intel's AC'97 controller has these BARs"),
+        }
+    }
+
+    /// VIA's AC'97 controller; the board only calls this for its BARs and configuration.
+    pub(crate) fn via(&mut self) -> &mut ac97::via::Via686 {
+        match self {
+            Card::Via(a) => a,
+            _ => unreachable!("only VIA's AC'97 controller has these registers"),
         }
     }
 
@@ -131,20 +154,30 @@ impl Card {
     pub(crate) fn hda(&mut self) -> &mut hda::Hda {
         match self {
             Card::Hda(h) => h,
-            Card::Ac97(_) => unreachable!("the AC'97 controller has no memory BAR"),
+            _ => unreachable!("an AC'97 controller has no such memory BAR"),
         }
     }
 }
 
-/// A sound card in a PCI slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ac97,
+    Via,
+    Hda,
+}
+
+/// A sound card in a PCI slot, or built into the south bridge.
 pub(crate) struct Audio {
     shared: Arc<sound::Shared<Card>>,
-    hda: bool,
+    kind: Kind,
     function: usize,
     thread: Option<CardThread>,
 }
 
 const NAM_BAR: u8 = 0;
+const VIA_REGS_BAR: u8 = 0;
+/// Status of the FM ports' trap, which never catches anything.
+const VIA_FM_BAR: u8 = 1;
 /// The memory BARs with what the I/O BARs reach, on hubs from the ICH4 on.
 const NAM_MEM_BAR: u8 = 2;
 const NABM_MEM_BAR: u8 = 3;
@@ -170,8 +203,21 @@ pub(crate) fn add_memory_bars(c: &mut ConfigSpace) {
 
 impl Audio {
     pub fn new(dev: Card, function: usize) -> Audio {
-        let hda = matches!(dev, Card::Hda(_));
-        Audio { shared: sound::Shared::new(dev), hda, function, thread: None }
+        let kind = dev.kind();
+        Audio { shared: sound::Shared::new(dev), kind, function, thread: None }
+    }
+
+    /// Brings VIA's controller and the registers it has in configuration space in line.
+    fn follow_config(&self, core: &mut Core) {
+        if self.kind == Kind::Via {
+            let c = core.pci.cfg_mut(self.function);
+            c.data[vt82c686::LINK_STATUS] = self.shared.with(|a| {
+                a.via().set_link(c.data[vt82c686::LINK_CONTROL]);
+                a.via().codec_ready() as u8
+            });
+            let subsystem = c.data[vt82c686::AUDIO_FUNCTIONS] & vt82c686::SUBSYSTEM_WRITABLE != 0;
+            c.writable[0x2c..0x30].fill(if subsystem { 0xff } else { 0 });
+        }
     }
 
     /// Replaces the card with a fresh one of the same kind and another output, before the guest starts.
@@ -195,22 +241,33 @@ impl Audio {
 
 impl Device for Audio {
     fn name(&self) -> &'static str {
-        if self.hda { "HD Audio" } else { "AC'97" }
+        match self.kind {
+            Kind::Ac97 => "AC'97",
+            Kind::Via => "VT82C686B AC'97",
+            Kind::Hda => "HD Audio",
+        }
     }
 
     fn claims(&self, pci: &PciBus, c: &mut Claims) {
-        if self.hda {
-            c.mem_bar(pci, self.function, 0);
-        } else {
-            c.io_bar(pci, self.function, 0);
-            c.io_bar(pci, self.function, 1);
-            c.mem_bar(pci, self.function, NAM_MEM_BAR as usize);
-            c.mem_bar(pci, self.function, NABM_MEM_BAR as usize);
+        match self.kind {
+            Kind::Hda => c.mem_bar(pci, self.function, 0),
+            Kind::Via => {
+                c.io_bar(pci, self.function, VIA_REGS_BAR as usize);
+                c.io_bar(pci, self.function, VIA_FM_BAR as usize);
+            }
+            Kind::Ac97 => {
+                c.io_bar(pci, self.function, 0);
+                c.io_bar(pci, self.function, 1);
+                c.mem_bar(pci, self.function, NAM_MEM_BAR as usize);
+                c.mem_bar(pci, self.function, NABM_MEM_BAR as usize);
+            }
         }
     }
 
     fn io_read(&mut self, at: Io, _core: &mut Core) -> Option<u32> {
         Some(self.shared.with(|a| match at.region {
+            VIA_REGS_BAR if self.kind == Kind::Via => a.via().read(at.off, at.size),
+            _ if self.kind == Kind::Via => 0,
             NAM_BAR => a.ac97().nam_read(at.off, at.size),
             _ => a.ac97().nabm_read(at.off, at.size),
         }))
@@ -218,6 +275,8 @@ impl Device for Audio {
 
     fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
         self.shared.with(|a| match at.region {
+            VIA_REGS_BAR if self.kind == Kind::Via => a.via().write(at.off, at.size, v, &mut RamDma(&mut core.mem)),
+            _ if self.kind == Kind::Via => {}
             NAM_BAR => a.ac97().nam_write(at.off, at.size, v),
             _ => a.ac97().nabm_write(at.off, at.size, v, &mut RamDma(&mut core.mem)),
         });
@@ -255,7 +314,8 @@ impl Device for Audio {
     }
 
     fn tick(&mut self, now: u64, core: &mut Core) {
-        let master = core.pci.cfg(self.function).bus_master();
+        // VIA's controller has no bus master enable; the bit reads as zero.
+        let master = self.kind == Kind::Via || core.pci.cfg(self.function).bus_master();
         self.shared.set_bus_master(master);
         if let Some((_, written)) = &self.thread {
             for addr in std::mem::take(&mut *written.lock().unwrap()) {
@@ -266,8 +326,17 @@ impl Device for Audio {
         }
     }
 
-    fn reset(&mut self, _core: &mut Core) {
+    fn config_written(&mut self, core: &mut Core) {
+        self.follow_config(core);
+    }
+
+    fn reset(&mut self, core: &mut Core) {
         self.shared.with(|a| a.reset());
+        self.follow_config(core);
+    }
+
+    fn loaded(&mut self, core: &mut Core) {
+        self.follow_config(core);
     }
 
     /// Holds the thread's bus masters still until the next tick.
@@ -277,12 +346,17 @@ impl Device for Audio {
     }
 
     fn schema(&self) -> u64 {
-        if self.hda { hda::Hda::SCHEMA } else { ac97::Ac97::SCHEMA }
+        match self.kind {
+            Kind::Ac97 => ac97::Ac97::SCHEMA,
+            Kind::Via => ac97::via::Via686::SCHEMA,
+            Kind::Hda => hda::Hda::SCHEMA,
+        }
     }
 
     fn save(&mut self, w: &mut Writer) {
         match &*self.shared.lock() {
             Card::Ac97(a) => w.put(a),
+            Card::Via(a) => w.put(a),
             Card::Hda(h) => w.put(h),
         }
     }
@@ -291,6 +365,7 @@ impl Device for Audio {
         self.shared.with(|dev| {
             match dev {
                 Card::Ac97(a) => r.get(a)?,
+                Card::Via(a) => r.get(a)?,
                 Card::Hda(h) => r.get(h)?,
             }
             dev.resync();

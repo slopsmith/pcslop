@@ -74,6 +74,8 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Firmware | ASUS P4P800 BIOS 1019 (`references/bios/asus-p4p800/P4P81019.rom`) | ASUS's and AMI's copyrighted firmware. Never committed here or shipped |
 | Firmware | Sony VAIO PCV-RX360DS BIOS 1004 (`references/bios/asus-cusl2-lv/lv1004.bin`, from Sony's `soa004xdbu.exe`) | Sony's, ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Sound | Cirrus Logic CS4299 (DS319) | The VAIO's AC'97 codec |
+| Sound | VIA [VT1612A](https://bitsavers.mirrorservice.org/components/viaTechnologies/VT1612A_Stereo_AC97_Codec_with_SPDIF_200210.pdf), revision 1.0 | The A7V133's AC'97 codec. The controller is in the VT82C686A datasheet |
+| Sound | Linux 2.6.24 `sound/pci/via82xx.c` | GPL-2.0+. How a driver uses VIA's AC'97 controller |
 | Host | Arm Architecture Reference Manual, A-profile (DDI 0487 M.d) | 129 MB |
 | General | [OSDev wiki](https://wiki.osdev.org/) | Pages on PIC, PIT, CMOS, PS/2, APIC, PCI, ATA, ATAPI, VGA |
 

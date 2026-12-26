@@ -7,8 +7,12 @@
 //! all three at their sample rate in host time: PCM out into the host
 //! output, which it keeps a fixed latency ahead of the speaker, and the two
 //! inputs filled with silence. A [`sound::Worker`] calls it on its own thread.
+//!
+//! [`via`] has VIA's controller, which has other registers.
 
 pub mod codec;
+mod pcm;
+pub mod via;
 
 pub use codec::Codec;
 pub use sound::{AudioOut, DmaMemory, NullOut};
@@ -78,7 +82,6 @@ const GS_WRITABLE: u32 = 1 << 17 | 1 << 16;
 const SR_WCLEAR: u16 = sr::FIFOE | sr::BCIS | sr::LVBCI;
 const CR_KEPT_ON_RESET: u8 = cr::IOCE | cr::FEIE | cr::LVBIE;
 const BDL_ENTRIES: u8 = 32;
-const CHUNK: usize = 4096;
 
 #[derive(Default, snapshot::Snap)]
 struct Channel {
@@ -359,13 +362,8 @@ impl Ac97 {
             }
             self.input_ns[slot] = Some(since + frames * 1_000_000_000 / rate);
             let frame_bytes = if i == 0 { 4 } else { 2 };
-            let zeros = [0u8; CHUNK];
             let budget = (frames * frame_bytes).min(u32::MAX as u64) as u32;
-            self.ch[i].transfer(budget, mem, &mut |mem, addr, len| {
-                for at in (0..len).step_by(CHUNK) {
-                    mem.write_phys(addr + at, &zeros[..(len - at).min(CHUNK as u32) as usize]);
-                }
-            });
+            self.ch[i].transfer(budget, mem, &mut |mem, addr, len| pcm::fill(mem, addr, len, 0));
         }
     }
 
@@ -380,28 +378,9 @@ impl Ac97 {
             return;
         }
         let gain = self.codec.out_gain();
-        let (out, carry) = (&mut self.out, &mut self.carry);
-        let mut buf = [0u8; CHUNK];
-        let mut frames = Vec::with_capacity(CHUNK / 4 + 1);
+        let (out, carry) = (&mut *self.out, &mut self.carry);
         let budget = (due * 4).saturating_sub(carry.len() as u32);
-        self.ch[1].transfer(budget, mem, &mut |mem, addr, len| {
-            for at in (0..len).step_by(CHUNK) {
-                let n = (len - at).min(CHUNK as u32) as usize;
-                mem.read_phys(addr + at, &mut buf[..n]);
-                carry.extend_from_slice(&buf[..n]);
-                let whole = carry.len() & !3;
-                frames.clear();
-                frames.extend(carry[..whole].as_chunks::<4>().0.iter().map(|f| {
-                    let s = |i: usize| {
-                        let v = i16::from_le_bytes([f[2 * i], f[2 * i + 1]]) as f32 * gain[i];
-                        v.clamp(i16::MIN as f32, i16::MAX as f32) as i16
-                    };
-                    [s(0), s(1)]
-                }));
-                carry.drain(..whole);
-                out.push(rate, &frames);
-            }
-        });
+        self.ch[1].transfer(budget, mem, &mut |mem, addr, len| pcm::play(out, carry, pcm::Format::STEREO_16, rate, gain, mem, addr, len));
         if !self.ch[1].running() {
             self.pacer.restart();
         }

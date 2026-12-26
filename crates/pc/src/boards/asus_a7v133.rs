@@ -5,7 +5,7 @@
 
 use x86::cpuid::Model;
 
-use crate::board::{Board, Parts, Slots, Sound};
+use crate::board::{Ac97Model, Board, Parts, Slots, Sound};
 use crate::boards::{self, as99127f, clock_gen, BoardModel, Config, MemorySlots, SlotKind, Spec};
 use crate::chipset::piix4::{ResetConfig, Smbus};
 use crate::chipset::vt82c686::{self, IsaBridge, Monitor, PowerManagement, SuperIo};
@@ -52,10 +52,14 @@ const USB: usize = 3;
 const USB2: usize = 4;
 const PM: usize = 5;
 const AGP_BRIDGE: usize = 6;
+const AUDIO: usize = 8;
 const AGP_BUS: u8 = 1;
 const SOUTH_BRIDGE_DEVICE: u8 = 4;
 
-const SLOTS: Slots = Slots { sound: Sound::None, pci: &[slot(12), slot(11), slot(10), slot(9), slot(13)] };
+const SLOTS: Slots = Slots {
+    sound: Sound::Onboard { at: Bdf::new(0, SOUTH_BRIDGE_DEVICE, vt82c686::AUDIO), pin: 3, model: Ac97Model::Via686 },
+    pci: &[slot(12), slot(11), slot(10), slot(9), slot(13)],
+};
 
 const fn slot(dev: u8) -> Bdf {
     Bdf::new(0, dev, 0)
@@ -77,7 +81,7 @@ fn multiplier_straps(cpu: Model) -> u8 {
     if cpu == Model::Athlon { 0b01110 } else { 0b00001 }
 }
 
-pub(crate) fn build(cfg: Config) -> Board {
+pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     // The BIOS never touches the local APIC, so the Athlon has to start without it.
     let interrupts = Interrupts::without_ioapic(cfg.apic).with_lapic_off();
     let mut core = Core::new(cfg.ram_bytes(), cfg.bios, interrupts, PciBus::new(vt82c686::wiring(ISA, pirq)));
@@ -93,6 +97,7 @@ pub(crate) fn build(cfg: Config) -> Board {
         (USB, vt82c686::usb),
         (USB2, vt82c686::usb),
         (PM, vt82c686::power_management),
+        (AUDIO, vt82c686::audio),
     ];
     d.add_pci(&mut core, south(vt82c686::ISA), vt82c686::isa_bridge(), |f| IsaBridge::new(f, SOUTH_BRIDGE_DEVICE, reset));
     let ide = d.add_pci(&mut core, south(vt82c686::IDE), vt82c686::ide(), Ide::new);
@@ -148,8 +153,10 @@ pub(crate) fn build(cfg: Config) -> Board {
         watchdog: false,
     };
     let mut board = Board::assemble(BoardModel::AsusA7V133, d, core, parts, SLOTS, None);
+    board.add_ac97(None, Box::new(ac97::NullOut))?;
+    assert_eq!(board.core.pci.cfg(AUDIO).read(0, 4), vt82c686::audio().read(0, 4));
     board.reset();
-    board
+    Ok(board)
 }
 
 #[cfg(test)]

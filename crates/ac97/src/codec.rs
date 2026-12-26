@@ -1,7 +1,8 @@
 //! An AC'97 2.1 codec with variable-rate audio: a SigmaTel STAC9700, whose
 //! reset values and write masks follow QEMU's hw/audio/ac97.c (InnoTek
 //! Systemberatung GmbH, from VirtualBox OSE), which XP and Linux drivers are
-//! known to accept, or a Crystal CS4299 as its datasheet (DS319) has it.
+//! known to accept, or a Crystal CS4299 or VIA VT1612A as its datasheet
+//! (DS319, and revision 1.0) has it.
 
 pub mod reg {
     pub const RESET: u8 = 0x00;
@@ -74,11 +75,33 @@ const CS4299_WRITABLE: &[(u8, u16)] = &[
     (0x68, 0xdfff),
 ];
 
+/// The same for the VT1612A. Its S/PDIF pin is not connected, which hides those registers.
+const VT1612A_WRITABLE: &[(u8, u16)] = &[
+    (reg::MASTER_VOLUME, 0x9f1f),
+    (reg::HEADPHONE_VOLUME, 0x9f1f),
+    (reg::MONO_VOLUME, 0x801f),
+    (0x0a, 0x801e),
+    (0x0c, 0x801f),
+    (0x0e, 0x805f),
+    (0x10, 0x9f1f),
+    (0x12, 0x9f1f),
+    (0x14, 0x9f1f),
+    (0x16, 0x9f1f),
+    (reg::PCM_OUT_VOLUME, 0x9f1f),
+    (reg::RECORD_SELECT, 0x0707),
+    (reg::RECORD_GAIN, 0x8f0f),
+    (0x20, 0x2380),
+    (0x22, 0x000f),
+    (0x5a, 0x040c),
+    (0x5c, 0x003d),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Model {
     #[default]
     Stac9700,
     Cs4299,
+    Vt1612a,
 }
 
 impl Model {
@@ -121,6 +144,29 @@ impl Model {
                 (reg::VENDOR_ID1, 0x4352),
                 (reg::VENDOR_ID2, 0x5931),
             ],
+            Model::Vt1612a => &[
+                (reg::RESET, 0x6d50),
+                (reg::MASTER_VOLUME, MUTE),
+                (reg::HEADPHONE_VOLUME, MUTE),
+                (reg::MONO_VOLUME, MUTE),
+                (0x0a, MUTE),
+                (0x0c, 0x8008),
+                (0x0e, 0x8008),
+                (0x10, 0x8808),
+                (0x12, 0x8808),
+                (0x14, 0x8808),
+                (0x16, 0x8808),
+                (reg::PCM_OUT_VOLUME, 0x8808),
+                (reg::RECORD_GAIN, MUTE),
+                (reg::POWERDOWN, 0x000f),
+                (reg::EXT_AUDIO_ID, 0x0201),
+                (reg::FRONT_DAC_RATE, FIXED_RATE),
+                (reg::LR_ADC_RATE, FIXED_RATE),
+                (0x5a, 0x8200),
+                (0x5c, 0x0018),
+                (reg::VENDOR_ID1, 0x5649),
+                (reg::VENDOR_ID2, 0x4161),
+            ],
         }
     }
 }
@@ -138,7 +184,7 @@ fn cs4299_rate(v: u16) -> u16 {
     }
 }
 
-/// The CS4299's lesser outputs turn a sixth volume bit into the most attenuation that five bits hold.
+/// Outputs with five volume bits turn a sixth one into the most attenuation they have.
 fn five_bit_volume(v: u16) -> u16 {
     [0, 8].into_iter().fold(v, |v, shift| if v & 0x20 << shift != 0 { v | 0x1f << shift } else { v })
 }
@@ -175,11 +221,14 @@ impl Codec {
     pub fn write(&mut self, r: u8, v: u16) {
         match self.model {
             Model::Stac9700 => self.write_stac9700(r & !1, v),
-            Model::Cs4299 => self.write_cs4299(r & !1, v),
+            Model::Cs4299 => self.write_masked(r & !1, v, CS4299_WRITABLE, reg::HEADPHONE_VOLUME, cs4299_rate),
+            Model::Vt1612a => self.write_masked(r & !1, v, VT1612A_WRITABLE, reg::MASTER_VOLUME, |v| v.clamp(8000, FIXED_RATE)),
         }
     }
 
-    fn write_cs4299(&mut self, r: u8, v: u16) {
+    /// Writes a register of a codec that keeps the bits in `writable`. The
+    /// output volumes from `five_bit` on have five bits, and `rate` picks a sample rate.
+    fn write_masked(&mut self, r: u8, v: u16, writable: &[(u8, u16)], five_bit: u8, rate: fn(u16) -> u16) {
         match r {
             reg::RESET => self.reset(),
             reg::POWERDOWN => self.store(r, v & 0xff00 | self.read(r) & 0xf),
@@ -190,10 +239,10 @@ impl Codec {
                 }
                 self.store(r, v & VRA);
             }
-            reg::FRONT_DAC_RATE | reg::LR_ADC_RATE if self.read(reg::EXT_AUDIO_CTRL) & VRA != 0 => self.store(r, cs4299_rate(v)),
+            reg::FRONT_DAC_RATE | reg::LR_ADC_RATE if self.read(reg::EXT_AUDIO_CTRL) & VRA != 0 => self.store(r, rate(v)),
             _ => {
-                let Some(&(_, bits)) = CS4299_WRITABLE.iter().find(|w| w.0 == r) else { return };
-                let v = if (reg::HEADPHONE_VOLUME..=reg::MONO_VOLUME).contains(&r) { five_bit_volume(v) } else { v };
+                let Some(&(_, bits)) = writable.iter().find(|w| w.0 == r) else { return };
+                let v = if (five_bit..=reg::MONO_VOLUME).contains(&r) { five_bit_volume(v) } else { v };
                 self.store(r, v & bits);
             }
         }
@@ -239,7 +288,7 @@ impl Codec {
     pub fn mic_rate(&self) -> u32 {
         match self.model {
             Model::Stac9700 => self.read(reg::MIC_ADC_RATE) as u32,
-            Model::Cs4299 => FIXED_RATE as u32,
+            Model::Cs4299 | Model::Vt1612a => FIXED_RATE as u32,
         }
     }
 
@@ -355,6 +404,20 @@ mod tests {
         c.write(reg::EXT_AUDIO_CTRL, 0xffff);
         assert_eq!(c.read(reg::EXT_AUDIO_CTRL), VRA);
         for (asked, given) in [(4000, 8000), (11025, 11025), (22050, 22050), (44100, 44100), (47000, 48000)] {
+            c.write(reg::FRONT_DAC_RATE, asked);
+            assert_eq!(c.dac_rate(), given);
+        }
+    }
+
+    #[test]
+    fn a_vt1612a_identifies_itself_and_has_five_bit_volumes_and_any_rate() {
+        let mut c = Codec::new(Model::Vt1612a);
+        assert_eq!([reg::RESET, reg::VENDOR_ID1, reg::VENDOR_ID2, reg::EXT_AUDIO_ID].map(|r| c.read(r)), [0x6d50, 0x5649, 0x4161, 0x0201]);
+        c.write(reg::MASTER_VOLUME, 0x2003);
+        assert_eq!(c.read(reg::MASTER_VOLUME), 0x1f03);
+        c.write(reg::EXT_AUDIO_CTRL, 0xffff);
+        assert_eq!(c.read(reg::EXT_AUDIO_CTRL), VRA, "it has no S/PDIF output");
+        for (asked, given) in [(4000, 8000), (22050, 22050), (50000, 48000)] {
             c.write(reg::FRONT_DAC_RATE, asked);
             assert_eq!(c.dac_rate(), given);
         }

@@ -7,6 +7,7 @@ use x86::bus::{Bus, LegacyMemory};
 use crate::address_map::AddressMap;
 use crate::audio::{self, Audio};
 use crate::battery::{self, PowerDevice};
+use crate::chipset::vt82c686;
 use crate::core::{Core, LEGACY_END, LEGACY_START};
 use crate::device::{Claim, Devices, Handle, Io, Mmio, bytes_le, floating};
 use crate::display::Display;
@@ -34,6 +35,8 @@ pub enum Ac97Model {
     Ich5,
     /// An ICH2 with a Crystal CS4299, whose subsystem IDs the firmware fills in.
     Ich2Cs4299,
+    /// The VT82C686B's (1106:3058) with a VIA VT1612A.
+    Via686,
 }
 
 /// The parts the host side talks to.
@@ -163,6 +166,11 @@ impl Board {
             Ac97Model::Ich => ac97::PCI_DEVICE,
             Ac97Model::Ich2 | Ac97Model::Ich2Cs4299 => ac97::ICH2_PCI_DEVICE,
             Ac97Model::Ich5 => ac97::ICH5_PCI_DEVICE,
+            Ac97Model::Via686 => {
+                let card = audio::Card::Via(ac97::via::Via686::new(ac97::codec::Model::Vt1612a, out));
+                self.connect_sound(at, vt82c686::audio(), card);
+                return Ok(());
+            }
         };
         let mut c = ConfigSpace::new(ac97::PCI_VENDOR, device, ac97::PCI_CLASS_CODE, 0x01, 0x00);
         let codec = if model == Ac97Model::Ich2Cs4299 {
@@ -180,12 +188,16 @@ impl Board {
         }
         c.writable[0x04] |= 0x04;
         c.data[pci::INTERRUPT_PIN] = pin;
-        let card = audio::Card::Ac97(ac97::Ac97::new(codec, out));
+        self.connect_sound(at, c, audio::Card::Ac97(ac97::Ac97::new(codec, out)));
+        Ok(())
+    }
+
+    /// Adds `card`, or puts it in the place of the one that the board has built in.
+    fn connect_sound(&mut self, at: Bdf, cfg: ConfigSpace, card: audio::Card) {
         match self.parts.sound {
             Some(built_in) => self.devices.get_mut(built_in).plug_speakers(card),
-            None => self.add_sound(at, c, card),
+            None => self.add_sound(at, cfg, card),
         }
-        Ok(())
     }
 
     /// Whether the board has a sound chip of its own.

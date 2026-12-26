@@ -163,12 +163,13 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 
 ### ASUS A7V133
 
-`--board a7v133` is a VIA KT133A (VT8363A, VT82C686B) board for Socket A Athlons, running ASUS's Award BIOS 1009 unmodified. It has no I/O APIC and no sound. The BIOS never touches the local APIC, which an Athlon starts with switched off in `APIC_BASE`, so Windows needs an installation with the PIC HAL. The Promise IDE controller of some A7V133s, the AC'97 codec and the modem function are left out.
+`--board a7v133` is a VIA KT133A (VT8363A, VT82C686B) board for Socket A Athlons, running ASUS's Award BIOS 1009 unmodified. It has no I/O APIC. The BIOS never touches the local APIC, which an Athlon starts with switched off in `APIC_BASE`, so Windows needs an installation with the PIC HAL. The Promise IDE controller of some A7V133s and the south bridge's modem function are left out.
 
 - **Memory below 1 MiB** (`msr.rs`): an Athlon itself decides what reaches RAM between A0000 and FFFFF, with two bits in each byte of its fixed-range MTRRs, and hides SMRAM with `SMM_MASK`. The CPU tells the board through `Bus::set_legacy_memory`, and that goes before the chipset's shadow registers. The BIOS switches single 4 KiB pages. Only 16 KiB that are RAM throughout get mapped into the VM, and the JIT drops its blocks there when the routing changes.
 - **DRAM setup** (`chipset/vt8363.rs`): the BIOS finds each side of a module by moving it to an address of its own. While the bank registers leave gaps, the board decodes RAM rank by rank and everything runs in the interpreter (`Bus::ram_in_place`).
 - **South bridge** (`chipset/vt82c686.rs`): ISA bridge with a Super I/O, IDE, two USB controllers, power management with SMIs, SMBus and a hardware monitor.
 - **SMBus:** SPD EEPROMs, a clock generator and the same AS99127F as on the P3B-F. The BIOS switches the board off when that is missing.
+- **Sound** (`crates/ac97/src/via.rs`): the south bridge's own AC'97 controller (1106:3058, function 5) on PIRQC with a VIA VT1612A codec. Its registers differ from Intel's: the codec sits behind one command register, and playback pauses after a table entry with the FLAG bit until the guest clears the status. Playback makes up for that wait from the host's queue. The BIOS can hide the function (bit 2 of register 0x85 in the ISA bridge). XP brings its own `VIAudio` driver, and Linux uses `snd-via82xx`. The capture stream records silence, the FM stream runs unheard, and the Sound Blaster, FM, MIDI and game ports are left out.
 
 ### ASUS P4B
 

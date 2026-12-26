@@ -1,6 +1,6 @@
 [package]
 name = "ac97"
-description = "Intel 82801AA AC'97 audio controller and its codec"
+description = "Intel and VIA AC'97 audio controllers and their codecs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

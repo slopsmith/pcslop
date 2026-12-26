@@ -2,6 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 
+mod via;
+
 struct Ram(Vec<u8>);
 
 impl DmaMemory for Ram {

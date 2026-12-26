@@ -724,6 +724,80 @@ fn the_a7v133_leaves_the_local_apic_off_across_resets() {
     assert!(!b.apic_present());
 }
 
+/// Reads or writes a register of the A7V133's south bridge.
+fn via_config(b: &mut Board, func: u32, off: u32) -> u16 {
+    b.io_write(0xcf8, 4, 0x8000_0000 | 4 << 11 | func << 8 | off & 0xfc);
+    0xcfc + (off & 3) as u16
+}
+
+fn via_sound(b: &mut Board) {
+    for (off, size, v) in [(0x10, 4, 0xd800), (0x04, 1, 1), (0x41, 1, 0xcc)] {
+        let port = via_config(b, 5, off);
+        b.io_write(port, size, v);
+    }
+}
+
+#[test]
+fn the_a7v133s_sound_can_be_switched_off_in_the_south_bridge() {
+    let mut b = Board::new(a7v133_config()).unwrap();
+    let id = |b: &mut Board| {
+        let port = via_config(b, 5, 0);
+        b.io_read(port, 4)
+    };
+    assert_eq!(id(&mut b), 0x3058_1106);
+    let port = via_config(&mut b, 0, 0x85);
+    b.io_write(port, 1, 0x04);
+    assert_eq!(id(&mut b), u32::MAX);
+    b.reset();
+    assert_eq!(id(&mut b), 0x3058_1106);
+}
+
+#[test]
+fn the_a7v133s_codec_shows_up_once_the_link_runs() {
+    let mut b = Board::new(a7v133_config()).unwrap();
+    let ready = |b: &mut Board| {
+        let port = via_config(b, 5, 0x40);
+        b.io_read(port, 1)
+    };
+    assert_eq!(ready(&mut b), 0);
+    via_sound(&mut b);
+    assert_eq!(ready(&mut b), 1);
+    b.io_write(0xd880, 4, 0x80 << 16 | 0x7c << 16);
+    assert_eq!(b.io_read(0xd880, 2), 0x5649);
+}
+
+#[test]
+fn the_a7v133s_subsystem_ids_open_for_writing_on_request() {
+    let mut b = Board::new(a7v133_config()).unwrap();
+    let mut set = |v: u32| {
+        let port = via_config(&mut b, 5, 0x2c);
+        b.io_write(port, 4, v);
+        let read = b.io_read(port, 4);
+        let port = via_config(&mut b, 5, 0x42);
+        b.io_write(port, 1, 0x20);
+        read
+    };
+    assert_eq!(set(0x1234_1043), 0);
+    assert_eq!(set(0x1234_1043), 0x1234_1043);
+}
+
+#[test]
+fn the_a7v133s_sound_interrupts_on_pirqc_without_a_bus_master_bit() {
+    let mut b = Board::new(a7v133_config()).unwrap();
+    via_sound(&mut b);
+    let port = via_config(&mut b, 0, 0x56);
+    b.io_write(port, 1, 0xb0);
+    b.write32(0x1000, 0x2000);
+    b.write32(0x1004, ac97::via::entry::EOL | 8);
+    b.io_write(0xd804, 4, 0x1000);
+    b.io_write(0xd802, 1, 0x32);
+    b.io_write(0xd801, 1, ac97::via::control::START as u32);
+    b.tick();
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    b.tick();
+    assert_eq!(b.pic().registers()[1].0, 1 << (11 - 8));
+}
+
 #[test]
 fn the_vt8363a_decodes_each_rank_where_its_bank_registers_put_it() {
     let mut b = Board::new(a7v133_config()).unwrap();

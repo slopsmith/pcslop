@@ -244,7 +244,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     match cfg.board {
         BoardModel::VirtualI440fx | BoardModel::VirtualI440bx => Ok(virtual_i440::build(cfg)),
         BoardModel::AsusP3bF => Ok(asus_p3bf::build(cfg)),
-        BoardModel::AsusA7V133 => Ok(asus_a7v133::build(cfg)),
+        BoardModel::AsusA7V133 => asus_a7v133::build(cfg),
         BoardModel::AsusP4b => asus_p4b::build(cfg),
         BoardModel::AsusP4P800 => asus_p4p800::build(cfg),
         BoardModel::SonyPcvRx360ds => sony_pcv_rx360ds::build(cfg),

@@ -4,9 +4,10 @@
 //! VT82C686A datasheet, revision 1.1. The 686B's identities, reset values
 //! and SMI conditions, and the monitor's readings, follow 86Box's
 //! via_pipc.c, acpi.c, sio_vt82c686.c and hwm_vt82c686.c, by Sarah Walker,
-//! Miran Grca, RichardG and the 86Box authors. Its AC'97 audio and modem
-//! are left out, as on boards without a codec.
+//! Miran Grca, RichardG and the 86Box authors. Its modem is left out, as on
+//! boards without a modem codec.
 
+use ac97::via;
 use snapshot::{Reader, Result, Snap, Writer};
 
 use crate::chipset::isa;
@@ -23,6 +24,7 @@ pub(crate) const IDE: u8 = 1;
 pub(crate) const USB: u8 = 2;
 pub(crate) const USB2: u8 = 3;
 pub(crate) const PM: u8 = 4;
+pub(crate) const AUDIO: u8 = 5;
 
 const VENDOR: u16 = 0x1106;
 
@@ -39,6 +41,7 @@ const PCS_CONTROL: usize = 0x8b;
 const PCS0_ON: u8 = 1 << 0;
 const EXTENDED_FUNCTIONS: usize = 0x85;
 const SUPER_IO_CONFIG: u8 = 1 << 1;
+const AUDIO_OFF: u8 = 1 << 2;
 const USB2_OFF: u8 = 1 << 4;
 
 /// How the 686 routes PCI interrupts, with its ISA bridge at index `router`.
@@ -133,6 +136,36 @@ pub(crate) fn power_management() -> ConfigSpace {
     c
 }
 
+/// Registers of the audio function.
+pub(crate) const LINK_STATUS: usize = 0x40;
+pub(crate) const LINK_CONTROL: usize = 0x41;
+pub(crate) const AUDIO_FUNCTIONS: usize = 0x42;
+/// AUDIO_FUNCTIONS: lets the guest set the subsystem IDs.
+pub(crate) const SUBSYSTEM_WRITABLE: u8 = 1 << 5;
+
+/// The AC'97 audio controller, 1106:3058.
+pub(crate) fn audio() -> ConfigSpace {
+    let mut c = ConfigSpace::new(via::PCI_VENDOR, via::PCI_DEVICE, ac97::PCI_CLASS_CODE, via::PCI_REVISION, 0x00);
+    c.lock(0x04, 2);
+    c.writable[0x04] = 0x01;
+    c.set16(0x06, 0x0200);
+    c.lock(0x0d, 1);
+    c.add_bar(0, BarKind::Io, via::REGS_LEN as u32);
+    c.add_bar(1, BarKind::Io, 4);
+    c.add_bar(2, BarKind::Io, 4);
+    c.set16(0x18, 0x0331);
+    c.writable[0x3c] = 0x0f;
+    c.data[INTERRUPT_PIN] = 3;
+    c.lock(0x40, 0xc0);
+    for (reg, v, writable) in [(LINK_CONTROL, 0, 0xff), (AUDIO_FUNCTIONS, 0, 0xff), (0x43, 0x1c, 0xff), (0x48, 0x01, 0x0f), (0x4a, 0x00, 0xff), (0x4b, 0x02, 0xff)] {
+        c.data[reg] = v;
+        c.writable[reg] = writable;
+    }
+    add_power_capability(&mut c, 0xc0);
+    c.writable[0xc4] = 0x03;
+    c
+}
+
 fn add_power_capability(c: &mut ConfigSpace, off: usize) {
     c.add_capability(off, CAP_PM);
     c.data[off + 2] = 0x02;
@@ -156,7 +189,7 @@ impl IsaBridge {
     fn hide_functions(&self, core: &mut Core) {
         let c = core.pci.cfg(self.function);
         let (misc, extended) = (c.data[MISC_CONTROL_3], c.data[EXTENDED_FUNCTIONS]);
-        for (func, off) in [(IDE, misc & IDE_OFF), (USB, misc & USB_OFF), (USB2, extended & USB2_OFF)] {
+        for (func, off) in [(IDE, misc & IDE_OFF), (USB, misc & USB_OFF), (USB2, extended & USB2_OFF), (AUDIO, extended & AUDIO_OFF)] {
             core.pci.set_hidden(Bdf::new(0, self.device, func), off != 0);
         }
     }
