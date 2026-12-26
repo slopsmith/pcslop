@@ -5,7 +5,12 @@
 //! QEMU's `hw/acpi/piix4.c` and `hw/acpi/core.c` (Fabrice Bellard, Gleb Natapov
 //! and the QEMU authors).
 
+use snapshot::{Reader, Result, Snap, Writer};
+
+use crate::core::Core;
+use crate::device::{Claims, Device, Io, bytes_le, floating};
 use crate::pci::ConfigSpace;
+use crate::pci_bus::PciBus;
 
 pub const PCI_DEVICE: u16 = 0x7113;
 pub const SCI_IRQ: u8 = 9;
@@ -211,6 +216,111 @@ impl Pm {
             o if o < SMBUS_LEN => self.smb[o as usize] = v,
             _ => {}
         }
+    }
+}
+
+const PM_REGION: u8 = 0;
+const SMBUS_REGION: u8 = 1;
+const APM_REGION: u8 = 2;
+
+/// The PIIX4's power management function on a board.
+pub(crate) struct PowerManagement {
+    pub pm: Pm,
+    function: usize,
+}
+
+impl PowerManagement {
+    pub fn new(function: usize) -> PowerManagement {
+        PowerManagement { pm: Pm::default(), function }
+    }
+
+    /// The PM timer's port while the guest has it decoded.
+    pub fn timer_port(&self, pci: &PciBus) -> Option<u16> {
+        Some(io_base(pci.cfg(self.function))? + reg::PM_TMR)
+    }
+
+    pub fn raise_gpe(&mut self, bit: u8, core: &mut Core) {
+        self.pm.raise_gpe(bit);
+        self.drive_sci(core);
+    }
+
+    fn drive_sci(&mut self, core: &mut Core) {
+        core.irq.sci = self.pm.sci(core.now_ns());
+        core.irq.pci_changed = true;
+    }
+}
+
+impl Device for PowerManagement {
+    fn name(&self) -> &'static str {
+        "PIIX4 PM"
+    }
+
+    fn claims(&self, pci: &PciBus, c: &mut Claims) {
+        let cfg = pci.cfg(self.function);
+        c.ports(APM_REGION, PORT_APM_CNT..PORT_APM_STS + 1);
+        c.movable_ports(PM_REGION, io_base(cfg), IO_LEN);
+        c.movable_ports(SMBUS_REGION, smbus_base(cfg), SMBUS_LEN);
+    }
+
+    fn io_read(&mut self, at: Io, core: &mut Core) -> Option<u32> {
+        match at.region {
+            // Translated code reads the timer by the same formula, so the count never steps back between the two.
+            PM_REGION if (reg::PM_TMR..reg::PM_TMR + 4).contains(&at.off) => {
+                Some(core.clock.pm_timer() >> (8 * (at.off - reg::PM_TMR)) & floating(at.size))
+            }
+            PM_REGION => Some(self.pm.read(at.off, at.size, core.now_ns())),
+            SMBUS_REGION => Some(bytes_le(at.size, |i| self.pm.smbus_read(at.off + i as u16))),
+            _ => None,
+        }
+    }
+
+    fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
+        match at.region {
+            PM_REGION => {
+                self.pm.write(at.off, at.size, v, core.now_ns());
+                self.drive_sci(core);
+            }
+            SMBUS_REGION => {
+                for i in 0..at.size as u16 {
+                    self.pm.smbus_write(at.off + i, (v >> (8 * i)) as u8);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {
+        self.pm.apm_read(at.port)
+    }
+
+    fn io_write8(&mut self, at: Io, v: u8, _core: &mut Core) {
+        self.pm.apm_write(at.port, v)
+    }
+
+    fn ticks(&self) -> bool {
+        true
+    }
+
+    fn tick(&mut self, now: u64, core: &mut Core) {
+        core.irq.sci = self.pm.sci(now);
+    }
+
+    fn reset(&mut self, core: &mut Core) {
+        self.pm.reset();
+        *core.pci.cfg_mut(self.function) = config_space();
+    }
+
+    fn schema(&self) -> u64 {
+        Pm::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(&self.pm)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(&mut self.pm)
     }
 }
 

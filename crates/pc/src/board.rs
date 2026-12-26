@@ -1,0 +1,826 @@
+//! A board with its parts in place: the CPU's view of it, and the host's.
+
+use std::io::Write;
+
+use x86::bus::Bus;
+
+use crate::address_map::AddressMap;
+use crate::audio::{self, Audio};
+use crate::battery::{self, PowerDevice};
+use crate::core::{Core, LEGACY_END, LEGACY_START};
+use crate::device::{Claim, Devices, Handle, Io, Mmio, bytes_le, floating};
+use crate::display::Display;
+use crate::fdc::Geometry;
+use crate::i8042::I8042;
+use crate::legacy::{Floppies, SerialPorts, SystemTimer};
+use crate::pci::{self, Bdf, ConfigSpace};
+use crate::pm::PowerManagement;
+use crate::rtc::Rtc;
+use crate::seabios::{self, BootDevice, SeaBios};
+use crate::storage::Ide;
+use crate::uart::{self, Uart};
+use crate::usb_host::UsbHost;
+use crate::{Config, apic, nic, pic, pm};
+
+/// The PCI identity of the AC'97 function; drivers pick it by ID.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Ac97Model {
+    /// The ICH's AC'97 function (8086:2415).
+    #[default]
+    Ich,
+    /// The ICH2's (8086:2445), which Mac OS X's AppleAC97AudioIntelICH drives.
+    Ich2,
+}
+
+/// The parts the host side talks to.
+pub(crate) struct Parts {
+    pub timer: Handle<SystemTimer>,
+    pub rtc: Handle<Rtc>,
+    pub floppies: Handle<Floppies>,
+    pub serial: Handle<SerialPorts>,
+    pub keyboard: Handle<I8042>,
+    pub power: Handle<PowerDevice>,
+    pub ide: Handle<Ide>,
+    pub usb: Handle<UsbHost>,
+    pub pm: Handle<PowerManagement>,
+    pub display: Handle<Display>,
+    pub sound: Option<Handle<Audio>>,
+    pub nics: Vec<Handle<nic::Card>>,
+}
+
+/// The PCI slots that cards go in.
+pub(crate) struct Slots {
+    pub sound: u8,
+    pub nics: &'static [u8],
+}
+
+pub struct Board {
+    pub(crate) name: &'static str,
+    // Devices stop their threads when dropped, so they go before the RAM those threads use.
+    pub(crate) devices: Devices,
+    pub(crate) core: Core,
+    map: AddressMap,
+    pub(crate) parts: Parts,
+    slots: Slots,
+    seabios: SeaBios,
+    /// The ISO in the CD-ROM drive.
+    cdrom: Option<String>,
+}
+
+const CONFIG_ADDRESS: u16 = 0xcf8;
+const RESET_CONTROL: u16 = 0xcf9;
+const CONFIG_DATA: u16 = 0xcfc;
+/// Longest time between ticks while the CPU is halted.
+const MAX_WAIT_NS: u64 = 1_000_000;
+
+impl Board {
+    pub fn new(cfg: Config) -> Self {
+        crate::boards::virtual_i440::build(cfg)
+    }
+
+    pub(crate) fn assemble(name: &'static str, devices: Devices, core: Core, parts: Parts, slots: Slots, seabios: SeaBios) -> Board {
+        let mut b = Board { name, devices, core, map: AddressMap::new(), parts, slots, seabios, cdrom: None };
+        b.remap();
+        b
+    }
+
+    /// Follows changes to the ranges devices decode.
+    pub(crate) fn remap(&mut self) {
+        self.map.update(self.devices.claims(&self.core.pci));
+    }
+
+    fn sync_pci_irqs(&mut self) {
+        self.core.irq.pci_changed = false;
+        let devices = &self.devices;
+        let lines = self.core.pci.interrupt_lines(|dev| devices.at(dev).intx());
+        for (addr, data) in lines.msis {
+            self.core.irq.send_msi(addr, data);
+        }
+        self.core.irq.set_pci_lines(lines.pirqs, lines.irqs);
+    }
+
+    fn sync_changed_irqs(&mut self) {
+        if self.core.irq.pci_changed {
+            self.sync_pci_irqs();
+        }
+    }
+
+    /// Adds an AC'97 audio controller that plays into `out`.
+    pub fn add_ac97(&mut self, model: Ac97Model, out: Box<dyn ac97::AudioOut>) {
+        let device = match model {
+            Ac97Model::Ich => ac97::PCI_DEVICE,
+            Ac97Model::Ich2 => ac97::ICH2_PCI_DEVICE,
+        };
+        let mut c = ConfigSpace::new(ac97::PCI_VENDOR, device, ac97::PCI_CLASS_CODE, 0x01, 0x00);
+        c.set16(0x2c, 0x1af4);
+        c.set16(0x2e, 0x1100);
+        c.add_bar(0, pci::BarKind::Io, ac97::NAM_LEN as u32);
+        c.add_bar(1, pci::BarKind::Io, ac97::NABM_LEN as u32);
+        c.writable[0x04] |= 0x04;
+        c.data[pci::INTERRUPT_PIN] = 1;
+        self.add_sound(c, audio::Card::Ac97(ac97::Ac97::new(out)));
+    }
+
+    /// Adds an ICH7 HD Audio controller that plays into `out`.
+    pub fn add_hda(&mut self, out: Box<dyn sound::AudioOut>) {
+        self.seabios.change_layout(&mut self.devices, &self.core, |l| l.hda = true);
+        let mut c = ConfigSpace::new(hda::PCI_VENDOR, hda::PCI_DEVICE, hda::PCI_CLASS_CODE, hda::PCI_REVISION, 0x00);
+        // The Core Duo Mac mini's controller carries its codec's ID as subsystem,
+        // which Linux's quirk tables key on.
+        c.set32(0x2c, hda::codec::VENDOR_ID.rotate_left(16));
+        c.add_bar(0, pci::BarKind::Mem, hda::MMIO_LEN);
+        c.add_msi(0x60);
+        c.writable[0x04] |= 0x04;
+        c.data[pci::INTERRUPT_PIN] = 1;
+        c.data[hda::PCI_HDCTL] = 1;
+        c.writable[hda::PCI_HDCTL] = 1;
+        c.writable[hda::PCI_TCSEL] = 7;
+        self.add_sound(c, audio::Card::Hda(hda::Hda::new(out)));
+    }
+
+    fn add_sound(&mut self, cfg: ConfigSpace, card: audio::Card) {
+        let at = Bdf::new(0, self.slots.sound, 0);
+        self.parts.sound = Some(self.devices.add_pci(&mut self.core, at, cfg, |f| Audio::new(card, f)));
+        self.remap();
+    }
+
+    /// Moves the sound card's bus masters onto a thread of their own, so they
+    /// keep time while this one is busy. `wake` is called when the card
+    /// raises its interrupt and should get the CPU to call [`Board::tick`].
+    pub fn start_audio_thread(&mut self, wake: Box<dyn Fn() + Send>) {
+        if let Some(h) = self.parts.sound {
+            self.devices.get_mut(h).start_thread(wake, &mut self.core);
+        }
+    }
+
+    /// Runs the disks' bus master transfers on a thread of their own from
+    /// now on. `wake` gets this board's thread to call `tick` soon, which
+    /// then completes them.
+    pub fn start_ide_thread(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
+        self.devices.get_mut(self.parts.ide).ide.start_worker(wake);
+    }
+
+    /// Runs the Radeon's command processor on a thread of its own from now
+    /// on. `wake` gets this board's thread to call `tick` soon, which then
+    /// raises the interrupts the card's thread asked for.
+    pub fn start_gpu_thread(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
+        self.devices.get_mut(self.parts.display).start_thread(wake, &mut self.core);
+    }
+
+    /// Sends pictures the Radeon's thread finishes to `f`; see `radeon::Card::set_presenter`.
+    pub fn set_frame_sink(&mut self, f: radeon::Presenter) {
+        self.devices.get_mut(self.parts.display).set_presenter(f);
+    }
+
+    /// The sound card's state, for debugging.
+    pub fn describe_audio(&self) -> Option<String> {
+        self.parts.sound.map(|h| self.devices.get(h).describe())
+    }
+
+    pub fn describe_gpu(&self) -> Option<String> {
+        self.devices.get(self.parts.display).describe()
+    }
+
+    /// Plugs a network card into the board's next free slot, cabled
+    /// to `backend`. Call it before the guest starts, so the firmware sees the card.
+    pub fn attach_nic(&mut self, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
+        let slots = self.slots.nics;
+        let slot = *slots.get(self.parts.nics.len()).ok_or_else(|| format!("at most {} network cards fit", slots.len()))?;
+        let card = nic::Nic::new(model, mac, backend);
+        let h = self.devices.add_pci(&mut self.core, Bdf::new(0, slot, 0), nic::Nic::config_space(model), |f| nic::Card::new(card, f));
+        self.parts.nics.push(h);
+        self.remap();
+        Ok(())
+    }
+
+    /// Register and frame counts of each network card.
+    pub fn nic_stats(&self) -> Vec<net::Stats> {
+        self.parts.nics.iter().map(|&h| self.devices.get(h).nic.stats()).collect()
+    }
+
+    /// Cables each network card to another backend, dropping its old one first.
+    pub fn replace_nic_backends(&mut self, mut start: impl FnMut(usize) -> Option<Box<dyn net::Backend>>) {
+        for (k, &h) in self.parts.nics.iter().enumerate() {
+            let nic = &mut self.devices.get_mut(h).nic;
+            nic.set_backend(Box::new(net::Unplugged));
+            if let Some(b) = start(k) {
+                nic.set_backend(b);
+            }
+        }
+    }
+
+    /// Host address and size of guest RAM, which starts at guest physical 0.
+    pub fn ram_region(&mut self) -> (*mut u8, usize) {
+        (self.core.mem.ram.as_mut_ptr(), self.core.mem.ram.len())
+    }
+
+    pub fn ram(&self) -> &[u8] {
+        &self.core.mem.ram
+    }
+
+    pub fn ram_mut(&mut self) -> &mut [u8] {
+        &mut self.core.mem.ram
+    }
+
+    /// The ACPI PM timer as translated code computes it: its I/O port,
+    /// and `mul` and `add` such that the 24-bit count is
+    /// `umulh(host ticks, mul) + add`.
+    pub fn pm_timer(&self) -> Option<(u16, u64, u64)> {
+        let port = self.devices.get(self.parts.pm).timer_port(&self.core.pci)?;
+        let (mul, add) = self.core.clock.pm_timer_formula();
+        Some((port, mul, add))
+    }
+
+    pub fn now_ns(&self) -> u64 {
+        self.core.now_ns()
+    }
+
+    /// Advances timers and raises their interrupts.
+    pub fn tick(&mut self) {
+        let now = self.now_ns();
+        self.devices.tick(now, &mut self.core);
+        if let Some(l) = self.core.irq.lapic.as_mut() {
+            l.poll(now);
+        }
+        self.sync_pci_irqs();
+    }
+
+    /// Nanoseconds until a timer will next need attention.
+    pub fn next_event_ns(&self) -> u64 {
+        let now = self.now_ns();
+        let lapic = self.core.irq.lapic.as_ref().and_then(|l| l.next_event_ns(now));
+        let devices = self.devices.iter().filter_map(|d| d.next_event_ns(now, &self.core));
+        devices.chain(lapic).fold(MAX_WAIT_NS, u64::min)
+    }
+
+    /// Whether the guest has asked for a reset, which the caller then does.
+    pub fn reset_requested(&self) -> bool {
+        self.core.reset_requested
+    }
+
+    /// Whether the guest has asked to enter the soft-off state.
+    pub fn power_off_requested(&self) -> bool {
+        self.devices.get(self.parts.pm).pm.power_off_requested
+    }
+
+    fn raise_gpe(&mut self, bit: u8) {
+        self.devices.get_mut(self.parts.pm).raise_gpe(bit, &mut self.core);
+        self.sync_changed_irqs();
+    }
+
+    /// Presses the power button. The DSDT turns the GPE into a notification.
+    pub fn power_button(&mut self) {
+        self.raise_gpe(pm::GPE_POWER_BUTTON);
+    }
+
+    /// Updates the battery and AC adapter, raising a GPE if the guest should look again.
+    pub fn set_power(&mut self, power: battery::Power) {
+        if self.devices.get_mut(self.parts.power).set(power) {
+            self.raise_gpe(pm::GPE_BATTERY);
+        }
+    }
+
+    pub fn power(&self) -> battery::Power {
+        self.devices.get(self.parts.power).power()
+    }
+
+    /// Timer interrupts not yet delivered; it grows when the guest falls behind.
+    pub fn timer_backlog(&self) -> u32 {
+        self.devices.get(self.parts.timer).backlog()
+    }
+
+    /// Drives ISA interrupt line `irq`.
+    pub fn set_irq(&mut self, irq: u8, level: bool) {
+        self.core.irq.set_irq(irq, level);
+    }
+
+    pub fn pic(&self) -> &pic::Pic {
+        &self.core.irq.pic
+    }
+
+    pub fn lapic(&self) -> Option<&apic::LocalApic> {
+        self.core.irq.lapic.as_ref()
+    }
+
+    /// Guest accesses to the AGP aperture that the board translated itself.
+    pub fn aperture_accesses(&self) -> u64 {
+        self.core.aperture_accesses
+    }
+
+    /// The disks' data port accesses and DMA bytes.
+    pub fn disk_transfer_counts(&self) -> (u64, u64) {
+        self.devices.get(self.parts.ide).ide.transfer_counts()
+    }
+
+    /// Starts the guest's clock at `local_seconds`, as `rtc::parse_date` counts them.
+    pub fn set_rtc_base(&mut self, local_seconds: i64) {
+        self.devices.get_mut(self.parts.rtc).set_base(local_seconds);
+    }
+
+    /// Connects COM1 to `out`.
+    pub fn set_serial_output(&mut self, out: Box<dyn Write + Send>) {
+        self.devices.get_mut(self.parts.serial).0[0].set_output(out);
+    }
+
+    /// Adds the next of COM2 to COM4. Call it before the guest starts.
+    pub fn add_serial_port(&mut self, out: Box<dyn Write + Send>) -> Result<(), String> {
+        let ports = &mut self.devices.get_mut(self.parts.serial).0;
+        if ports.len() == uart::PORTS.len() {
+            return Err(format!("at most {} serial ports fit", uart::PORTS.len()));
+        }
+        ports.push(Uart::new(out));
+        let count = ports.len() as u8;
+        self.seabios.change_layout(&mut self.devices, &self.core, |l| l.serial_ports = count);
+        self.remap();
+        Ok(())
+    }
+
+    /// Feeds bytes to the guest through COM`port + 1`.
+    pub fn serial_input(&mut self, port: usize, bytes: &[u8]) {
+        self.devices.get_mut(self.parts.serial).input(port, bytes, &mut self.core);
+    }
+
+    /// Presses or releases a key: on the USB keyboard while the guest polls
+    /// it, otherwise on the PS/2 keyboard.
+    pub fn key(&mut self, code: u16, pressed: bool) {
+        if self.devices.get_mut(self.parts.usb).key(code, pressed) {
+            return;
+        }
+        let kbc = self.devices.get_mut(self.parts.keyboard);
+        kbc.key(code, pressed);
+        kbc.drive_lines(&mut self.core);
+    }
+
+    /// PS/2 mouse motion (positive `dy` is up), wheel detents (positive is
+    /// away from the user) and buttons.
+    pub fn mouse_motion(&mut self, dx: i32, dy: i32, wheel: i32, buttons: u8) {
+        let kbc = self.devices.get_mut(self.parts.keyboard);
+        kbc.mouse_motion(dx, dy, wheel, buttons);
+        kbc.drive_lines(&mut self.core);
+    }
+
+    /// Moves the USB tablet to (`x`, `y`), each 0..=`usb::MAX_COORD`.
+    pub fn tablet(&mut self, x: u16, y: u16, buttons: u8, wheel: i32) {
+        self.devices.get_mut(self.parts.usb).tablet(x, y, buttons, wheel);
+    }
+
+    /// Whether the guest has a driver polling the USB tablet.
+    pub fn tablet_in_use(&self) -> bool {
+        self.devices.get(self.parts.usb).tablet_in_use()
+    }
+
+    /// Draws the display into `out` as 0x00RRGGBB pixels.
+    pub fn render(&mut self, out: &mut Vec<u32>) -> Option<(u32, u32)> {
+        self.devices.get_mut(self.parts.display).render(out)
+    }
+
+    /// The picture for the display's regular refresh, if it may have changed
+    /// and the display can provide it without the guest waiting for the GPU.
+    pub fn render_live(&mut self, out: &mut Vec<u32>) -> Option<(u32, u32)> {
+        self.devices.get_mut(self.parts.display).render_live(out)
+    }
+
+    /// The display's linear framebuffer: its guest physical base, host memory
+    /// and size, while the guest has it decoded.
+    pub fn framebuffer(&mut self) -> Option<(u32, *mut u8, usize)> {
+        self.devices.get_mut(self.parts.display).framebuffer(&self.core.pci)
+    }
+
+    /// Notes that the guest wrote the framebuffer through a direct mapping.
+    pub fn framebuffer_written(&mut self) {
+        self.devices.get_mut(self.parts.display).mark_changed();
+    }
+
+    /// The display's VRAM, which a snapshot stores beside the device state.
+    pub fn vram_mut(&mut self) -> Option<&mut [u8]> {
+        Some(self.devices.get_mut(self.parts.display).vram_mut())
+    }
+
+    /// For each 16 KiB chunk of 0xC0000..0x100000: `Some(writable)` when
+    /// reads go to RAM (a shadowed ROM), `None` when they go to ROM.
+    pub fn shadowed_rom(&self) -> [Option<bool>; 16] {
+        self.core.shadow.map(|s| s.read_ram.then_some(s.write_ram))
+    }
+
+    fn finish_ide(&mut self) {
+        self.devices.get_mut(self.parts.ide).finish(&mut self.core);
+    }
+
+    /// Inserts an ISO image into the CD-ROM drive on the secondary master.
+    pub fn attach_cdrom(&mut self, path: &str) -> std::io::Result<()> {
+        self.change_cdrom(Some(path))
+    }
+
+    /// Puts the ISO at `path` in the CD-ROM drive, or empties it with `None`.
+    /// The guest sees a medium change, as if someone swapped the disc, even
+    /// if it had locked the tray.
+    pub fn change_cdrom(&mut self, path: Option<&str>) -> std::io::Result<()> {
+        let medium = match path {
+            Some(p) => Some(Box::new(ide::FileBackend::open(p, true)?) as Box<dyn ide::BlockBackend>),
+            None => None,
+        };
+        self.finish_ide();
+        self.devices.get_mut(self.parts.ide).ide.attach_cdrom(1, 0, medium);
+        self.cdrom = path.map(str::to_string);
+        Ok(())
+    }
+
+    /// The ISO in the CD-ROM drive, if any.
+    pub fn cdrom(&self) -> Option<&str> {
+        self.cdrom.as_deref()
+    }
+
+    /// Connects floppy drive `n` (0 is A:, 1 is B:), of a kind that reads
+    /// `image` or a 1.44 MB drive without one, and inserts `image`.
+    pub fn add_floppy_drive(&mut self, n: usize, image: Option<&str>) -> std::io::Result<()> {
+        self.devices.get_mut(self.parts.floppies).fdc.add_drive(n);
+        self.change_floppy(n, image)?;
+        let size = image.map(|p| std::fs::metadata(p).map(|m| m.len())).transpose()?;
+        seabios::describe_floppy(self.devices.get_mut(self.parts.rtc), n, size.and_then(Geometry::for_size));
+        Ok(())
+    }
+
+    /// Puts the floppy image at `path` in drive `n`, or takes the disk out
+    /// with `None`. An image the user cannot write is write-protected.
+    pub fn change_floppy(&mut self, n: usize, path: Option<&str>) -> std::io::Result<()> {
+        let floppies = self.devices.get_mut(self.parts.floppies);
+        if !floppies.fdc.has_drive(n) {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "this machine has no such floppy drive"));
+        }
+        let image = match path {
+            Some(p) => Some(match ide::FileBackend::open(p, false) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => ide::FileBackend::open(p, true)?,
+                other => other?,
+            }),
+            None => None,
+        };
+        floppies.fdc.insert(n, image.map(|i| Box::new(i) as Box<dyn ide::BlockBackend>))?;
+        floppies.images[n] = path.map(str::to_string);
+        Ok(())
+    }
+
+    /// The image in floppy drive `n`, if any.
+    pub fn floppy(&self, n: usize) -> Option<&str> {
+        self.devices.get(self.parts.floppies).images[n].as_deref()
+    }
+
+    pub fn has_floppy_drive(&self, n: usize) -> bool {
+        self.devices.get(self.parts.floppies).fdc.has_drive(n)
+    }
+
+    /// Makes SeaBIOS try `order` first, in that order, then the drives left out.
+    pub fn set_boot_order(&mut self, order: &[BootDevice]) {
+        self.seabios.set_boot_order(&mut self.devices, order);
+    }
+
+    /// Has SeaBIOS offer its boot menu (Esc or F12) for `wait_ms` before booting.
+    pub fn enable_boot_menu(&mut self, wait_ms: u16) {
+        self.seabios.enable_boot_menu(&mut self.devices, wait_ms);
+    }
+
+    /// Attaches a raw disk image as the primary master.
+    pub fn attach_disk(&mut self, path: &str) -> std::io::Result<()> {
+        self.attach_disk_at(path, 0)
+    }
+
+    /// Attaches a raw disk image as the primary master (`slot` 0) or slave (1).
+    pub fn attach_disk_at(&mut self, path: &str, slot: usize) -> std::io::Result<()> {
+        let mut b = ide::FileBackend::open(path, false)?;
+        let mut mbr = [0u8; 512];
+        let len = ide::BlockBackend::len(&b);
+        if len >= 512 {
+            ide::BlockBackend::read_at(&mut b, 0, &mut mbr)?;
+        }
+        seabios::describe_disk(self.devices.get_mut(self.parts.rtc), slot, &mbr, len);
+        self.finish_ide();
+        self.devices.get_mut(self.parts.ide).ide.attach_disk(0, slot, Box::new(b));
+        Ok(())
+    }
+
+    /// Takes out the hard disk, for a snapshot that had none.
+    pub fn remove_disk(&mut self) {
+        self.devices.get_mut(self.parts.ide).ide.detach(0, 0);
+    }
+
+    /// Writes buffered disk data to the image files.
+    pub fn flush_disks(&mut self) -> std::io::Result<()> {
+        self.finish_ide();
+        self.devices.get_mut(self.parts.ide).ide.flush()?;
+        self.devices.get_mut(self.parts.floppies).fdc.flush()
+    }
+
+    pub fn reset(&mut self) {
+        let core = &mut self.core;
+        core.reset();
+        self.devices.for_each(|d| d.reset(core));
+        self.remap();
+    }
+
+    fn read_slow(&mut self, addr: u32) -> u8 {
+        let core = &mut self.core;
+        let addr = core.a20.mask(addr);
+        if (LEGACY_START..LEGACY_END).contains(&addr) {
+            if addr < 0xc_0000 {
+                return self.devices.get_mut(self.parts.display).with_vga(|v| v.mem_read8(addr));
+            }
+            return if core.shadow_at(addr).read_ram { core.mem.ram[addr as usize] } else { core.legacy_rom_byte(addr) };
+        }
+        if let Some(&b) = core.mem.ram.get(addr as usize) {
+            return b;
+        }
+        if addr >= core.rom_base() {
+            return core.rom[(addr - core.rom_base()) as usize];
+        }
+        self.mmio_read(addr, 1) as u8
+    }
+
+    fn write_slow(&mut self, addr: u32, v: u8) {
+        let core = &mut self.core;
+        let addr = core.a20.mask(addr);
+        core.mem.watch.note_write(addr);
+        if (LEGACY_START..LEGACY_END).contains(&addr) {
+            if addr < 0xc_0000 {
+                self.devices.get_mut(self.parts.display).with_vga(|vga| vga.mem_write8(addr, v));
+            } else if core.shadow_at(addr).write_ram {
+                core.mem.ram[addr as usize] = v;
+            }
+            return;
+        }
+        match core.mem.ram.get_mut(addr as usize) {
+            Some(b) => *b = v,
+            None => self.mmio_write(addr, 1, v as u32),
+        }
+    }
+
+    /// Reads `size` bytes (1, 2 or 4) above RAM.
+    fn mmio_read(&mut self, addr: u32, size: u8) -> u32 {
+        let core = &mut self.core;
+        if let Some(phys) = core.gart(addr) {
+            core.aperture_accesses += 1;
+            return bytes_le(size, |i| core.mem.ram.get(phys as usize + i).copied().unwrap_or(0xff));
+        }
+        let clock = &core.clock;
+        if let Some(v) = core.irq.read(addr & !3, || clock.now_ns()) {
+            return (v >> (8 * (addr & 3))) & floating(size);
+        }
+        match self.map.mem(addr) {
+            Some(c) => self.devices.at_mut(c.dev as usize).mmio_read(Mmio { off: addr - c.base, region: c.region, size }, core),
+            None => floating(size),
+        }
+    }
+
+    fn mmio_write(&mut self, addr: u32, size: u8, v: u32) {
+        let core = &mut self.core;
+        if let Some(phys) = core.gart(addr) {
+            core.aperture_accesses += 1;
+            for i in 0..size as u32 {
+                let a = phys + i;
+                if let Some(b) = core.mem.ram.get_mut(a as usize) {
+                    core.mem.watch.note_write(a);
+                    *b = (v >> (8 * i)) as u8;
+                }
+            }
+            return;
+        }
+        if self.apic_write(addr, v, size) {
+            return;
+        }
+        if let Some(c) = self.map.mem(addr) {
+            self.devices.at_mut(c.dev as usize).mmio_write(Mmio { off: addr - c.base, region: c.region, size }, v, &mut self.core);
+            self.sync_changed_irqs();
+        }
+    }
+
+    fn apic_write(&mut self, addr: u32, v: u32, size: u8) -> bool {
+        let clock = &self.core.clock;
+        self.core.irq.write(addr, v, size, || clock.now_ns())
+    }
+
+    fn config_write(&mut self, port: u16, size: u8, v: u32) {
+        let off = (self.core.pci.addr & 0xfc) as usize + (port - CONFIG_DATA) as usize;
+        if let Some(f) = self.core.pci.selected() {
+            self.core.pci.cfg_mut(f).write(off, size as usize, v);
+            if let Some(dev) = self.core.pci.owner(f) {
+                self.devices.at_mut(dev).config_written(&mut self.core);
+            }
+            self.remap();
+        }
+        self.sync_pci_irqs();
+    }
+
+    fn config_read(&self, port: u16, size: u8) -> u32 {
+        let off = (self.core.pci.addr & 0xfc) as usize + (port - CONFIG_DATA) as usize;
+        match self.core.pci.selected() {
+            Some(f) => self.core.pci.cfg(f).read(off, size as usize),
+            None => floating(size),
+        }
+    }
+
+    fn port_access(c: Claim, port: u16, size: u8) -> Io {
+        Io { port, off: port - c.base as u16, region: c.region, size }
+    }
+}
+
+impl Bus for Board {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        if self.core.plain_ram(addr, 1) {
+            return self.core.mem.ram[addr as usize];
+        }
+        self.read_slow(addr)
+    }
+
+    #[inline]
+    fn write8(&mut self, addr: u32, value: u8) {
+        if self.core.plain_ram(addr, 1) {
+            self.core.mem.watch.note_write(addr);
+            self.core.mem.ram[addr as usize] = value;
+            return;
+        }
+        self.write_slow(addr, value)
+    }
+
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        if self.core.plain_ram(addr, 2) {
+            let a = addr as usize;
+            return u16::from_le_bytes([self.core.mem.ram[a], self.core.mem.ram[a + 1]]);
+        }
+        if self.core.is_mmio(addr) {
+            return self.mmio_read(addr, 2) as u16;
+        }
+        u16::from_le_bytes([self.read_slow(addr), self.read_slow(addr.wrapping_add(1))])
+    }
+
+    #[inline]
+    fn read32(&mut self, addr: u32) -> u32 {
+        if self.core.plain_ram(addr, 4) {
+            let a = addr as usize;
+            return u32::from_le_bytes(self.core.mem.ram[a..a + 4].try_into().unwrap());
+        }
+        let clock = &self.core.clock;
+        if addr & 3 == 0
+            && let Some(v) = self.core.irq.read(addr, || clock.now_ns())
+        {
+            return v;
+        }
+        if self.core.is_mmio(addr) {
+            return self.mmio_read(addr, 4);
+        }
+        let b = [0, 1, 2, 3].map(|i| self.read_slow(addr.wrapping_add(i)));
+        u32::from_le_bytes(b)
+    }
+
+    #[inline]
+    fn write16(&mut self, addr: u32, value: u16) {
+        if self.core.plain_ram(addr, 2) {
+            let mem = &mut self.core.mem;
+            mem.watch.note_write(addr);
+            mem.watch.note_write(addr + 1);
+            let a = addr as usize;
+            mem.ram[a..a + 2].copy_from_slice(&value.to_le_bytes());
+            return;
+        }
+        if self.core.is_mmio(addr) {
+            return self.mmio_write(addr, 2, value as u32);
+        }
+        for (i, b) in value.to_le_bytes().into_iter().enumerate() {
+            self.write_slow(addr.wrapping_add(i as u32), b);
+        }
+    }
+
+    #[inline]
+    fn write32(&mut self, addr: u32, value: u32) {
+        if self.core.plain_ram(addr, 4) {
+            let mem = &mut self.core.mem;
+            mem.watch.note_write(addr);
+            mem.watch.note_write(addr + 3);
+            let a = addr as usize;
+            mem.ram[a..a + 4].copy_from_slice(&value.to_le_bytes());
+            return;
+        }
+        if self.apic_write(addr, value, 4) {
+            return;
+        }
+        if self.core.is_mmio(addr) {
+            return self.mmio_write(addr, 4, value);
+        }
+        for (i, b) in value.to_le_bytes().into_iter().enumerate() {
+            self.write_slow(addr.wrapping_add(i as u32), b);
+        }
+    }
+
+    fn io_read(&mut self, port: u16, size: u8) -> u32 {
+        if let Some(c) = self.map.port(port)
+            && let Some(v) = self.devices.at_mut(c.dev as usize).io_read(Self::port_access(c, port, size), &mut self.core)
+        {
+            return v;
+        }
+        match port {
+            CONFIG_ADDRESS if size == 4 => return self.core.pci.addr,
+            CONFIG_DATA..=0xcff => return self.config_read(port, size),
+            _ => {}
+        }
+        bytes_le(size, |i| {
+            let port = port.wrapping_add(i as u16);
+            match self.map.port(port) {
+                Some(c) => self.devices.at_mut(c.dev as usize).io_read8(Self::port_access(c, port, 1), &mut self.core),
+                None => 0xff,
+            }
+        })
+    }
+
+    fn io_write(&mut self, port: u16, size: u8, value: u32) {
+        if let Some(c) = self.map.port(port)
+            && self.devices.at_mut(c.dev as usize).io_write(Self::port_access(c, port, size), value, &mut self.core)
+        {
+            return self.sync_changed_irqs();
+        }
+        match port {
+            CONFIG_ADDRESS if size == 4 => {
+                self.core.pci.addr = value;
+                return;
+            }
+            CONFIG_DATA..=0xcff => return self.config_write(port, size, value),
+            _ => {}
+        }
+        for i in 0..size as u16 {
+            let (port, v) = (port.wrapping_add(i), (value >> (8 * i)) as u8);
+            if port == RESET_CONTROL && v & 4 != 0 {
+                self.core.reset_requested = true;
+            } else if let Some(c) = self.map.port(port) {
+                self.devices.at_mut(c.dev as usize).io_write8(Self::port_access(c, port, 1), v, &mut self.core);
+            }
+        }
+        self.sync_changed_irqs();
+    }
+
+    fn intr(&mut self) -> bool {
+        self.core.irq.intr()
+    }
+
+    fn inta(&mut self) -> u8 {
+        self.core.irq.inta()
+    }
+
+    fn rdmsr(&mut self, msr: u32) -> Option<u64> {
+        let l = self.core.irq.lapic.as_ref()?;
+        (msr == apic::msr::APIC_BASE).then(|| l.msr())
+    }
+
+    fn wrmsr(&mut self, msr: u32, value: u64) -> bool {
+        match self.core.irq.lapic.as_mut() {
+            Some(l) if msr == apic::msr::APIC_BASE => {
+                l.set_msr(value);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apic_present(&self) -> bool {
+        self.lapic().is_some_and(|l| l.hw_enabled())
+    }
+
+    fn apic_page(&self) -> Option<u32> {
+        self.lapic().filter(|l| l.hw_enabled()).map(|l| l.base())
+    }
+
+    fn apic_tpr(&self) -> u8 {
+        self.lapic().map_or(0, |l| l.tpr())
+    }
+
+    fn set_apic_tpr(&mut self, tpr: u8) {
+        if let Some(l) = self.core.irq.lapic.as_mut() {
+            l.set_tpr(tpr);
+        }
+    }
+
+    fn tpr_threshold(&self) -> u8 {
+        self.lapic().map_or(0, |l| l.tpr_threshold())
+    }
+
+    fn watch_code_page(&mut self, addr: u32) {
+        self.core.mem.watch.watch(addr);
+    }
+
+    fn take_written_code_pages(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.core.mem.watch.written)
+    }
+
+    fn aperture_page(&mut self, addr: u32) -> Option<u32> {
+        if !self.core.gtlb {
+            return None;
+        }
+        let page = self.core.gart(addr & !0xfff)?;
+        self.core.plain_ram(page, 0x1000).then_some(page)
+    }
+
+    fn aperture_epoch(&self) -> u64 {
+        self.core.gtlb_epoch
+    }
+
+    fn a20(&self) -> bool {
+        self.core.a20.enabled()
+    }
+}

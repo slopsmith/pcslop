@@ -735,7 +735,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     }
     for (n, out) in std::mem::take(&mut args.serial_outs).into_iter().enumerate() {
         if n == 0 {
-            board.serial[0].set_output(out);
+            board.set_serial_output(out);
         } else if let Err(e) = board.add_serial_port(out) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -851,7 +851,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         }
     }
     if let Some(base) = args.rtc_base {
-        board.rtc.set_base(base);
+        board.set_rtc_base(base);
     }
     let started = Instant::now();
     let mut executed: u64 = 0;
@@ -949,7 +949,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             std::thread::sleep(*len);
             *next = Instant::now() + *every;
         }
-        if board.reset_requested {
+        if board.reset_requested() {
             eprintln!("guest requested a reset after {executed} instructions");
             dump(&cpu);
             if pause_on_reset && !paused_for_reset {
@@ -1075,7 +1075,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 cpu.halted,
                                 format_regs(&cpu)
                             );
-                            let [m, sl] = board.pic.registers();
+                            let [m, sl] = board.pic().registers();
                             out += &format!(
                                 "\n{host} timer backlog {} pic irr/isr/imr {:02x}/{:02x}/{:02x} {:02x}/{:02x}/{:02x}",
                                 board.timer_backlog(),
@@ -1092,7 +1092,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             if let Some(g) = board.describe_gpu() {
                                 out += &format!("\n{g}");
                             }
-                            if let Some(l) = &board.lapic {
+                            if let Some(l) = board.lapic() {
                                 let (a, b) = (l.stats, last_apic);
                                 let r = |x: u64, y: u64| (x - y) as f64 / span;
                                 out += &format!(
@@ -1137,12 +1137,12 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 last_stats = a;
                                 out += &format!(
                                     "\naperture/s: emulated accesses {:.0} direct fills {:.0} flushes {:.0}",
-                                    (board.aperture_accesses - last_aperture) as f64 / span,
+                                    (board.aperture_accesses() - last_aperture) as f64 / span,
                                     r(a.aperture_fills, b.aperture_fills),
                                     r(a.aperture_flushes, b.aperture_flushes),
                                 );
-                                last_aperture = board.aperture_accesses;
-                                let ide = board.ide.transfer_counts();
+                                last_aperture = board.aperture_accesses();
+                                let ide = board.disk_transfer_counts();
                                 out += &format!(
                                     "\nide/s: data port accesses {:.0} DMA KiB {:.0}",
                                     (ide.0 - last_ide.0) as f64 / span,

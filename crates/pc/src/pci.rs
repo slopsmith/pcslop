@@ -81,6 +81,18 @@ impl ConfigSpace {
         (self.command() & 2 != 0 && v & 1 != 0 && base != 0).then_some(base)
     }
 
+    /// Bytes that BAR `n` decodes.
+    pub fn bar_size(&self, n: usize) -> u32 {
+        let off = 0x10 + 4 * n;
+        let mask = u32::from_le_bytes(self.writable[off..off + 4].try_into().unwrap());
+        mask.wrapping_neg()
+    }
+
+    pub fn rom_size(&self) -> u32 {
+        let mask = u32::from_le_bytes(self.writable[0x30..0x34].try_into().unwrap());
+        (mask & !1).wrapping_neg()
+    }
+
     pub fn set16(&mut self, off: usize, v: u16) {
         self.data[off..off + 2].copy_from_slice(&v.to_le_bytes());
     }
@@ -116,14 +128,20 @@ impl ConfigSpace {
 
     /// The address and data of the function's MSI, if it has one and it is enabled.
     pub fn msi(&self) -> Option<(u32, u16)> {
+        let p = self.capability(CAP_MSI)?;
+        if self.data[p + 2] & MSI_ENABLE == 0 {
+            return None;
+        }
+        let data_off = if self.data[p + 2] & MSI_64BIT != 0 { p + 12 } else { p + 8 };
+        Some((self.read(p + 4, 4), self.read(data_off, 2) as u16))
+    }
+
+    /// Offset of the capability with `id`.
+    pub fn capability(&self, id: u8) -> Option<usize> {
         let mut p = self.data[CAP_PTR] as usize;
         while p != 0 && self.data[STATUS] & STATUS_CAP_LIST != 0 {
-            if self.data[p] == CAP_MSI {
-                if self.data[p + 2] & MSI_ENABLE == 0 {
-                    return None;
-                }
-                let data_off = if self.data[p + 2] & MSI_64BIT != 0 { p + 12 } else { p + 8 };
-                return Some((self.read(p + 4, 4), self.read(data_off, 2) as u16));
+            if self.data[p] == id {
+                return Some(p);
             }
             p = self.data[p + 1] as usize;
         }

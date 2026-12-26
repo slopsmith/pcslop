@@ -106,10 +106,8 @@ impl Dma {
         d
     }
 
-    /// True for the ports this device answers: the controllers' registers and the page registers.
-    pub fn claims(port: u16) -> bool {
-        matches!(port, 0x00..=0x0f | 0x81..=0x8f | 0xc0..=0xdf)
-    }
+    /// The controllers' registers and the page registers.
+    pub const PORTS: [std::ops::Range<u16>; 3] = [0x00..0x10, 0x81..0x90, 0xc0..0xe0];
 
     pub fn read(&mut self, port: u16) -> u8 {
         match port {

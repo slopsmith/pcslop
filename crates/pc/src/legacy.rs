@@ -1,0 +1,402 @@
+//! The PC/AT devices as parts of a board: their ports, interrupts and timers.
+
+use std::io::Write;
+
+use snapshot::{Reader, Result, Snap, Writer};
+
+use crate::core::{Core, RamDma};
+use crate::device::{Claims, Device, Io, Mmio};
+use crate::fdc::{self, Fdc};
+use crate::hpet::{self, Hpet};
+use crate::i8042::I8042;
+use crate::pci_bus::PciBus;
+use crate::pit::{self, Pit};
+use crate::rtc::Rtc;
+use crate::uart::{self, Uart};
+
+/// The PIT and its interrupt.
+#[derive(Default, Snap)]
+pub(crate) struct SystemTimer {
+    pit: Pit,
+    /// Timer interrupts owed to the guest: Windows counts them to keep time,
+    /// so ticks that arrive while one is still pending are delivered later.
+    backlog: u32,
+}
+
+impl SystemTimer {
+    pub fn backlog(&self) -> u32 {
+        self.backlog
+    }
+}
+
+impl Device for SystemTimer {
+    fn name(&self) -> &'static str {
+        "PIT"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.ports(0, 0x40..0x44);
+        c.ports(0, 0x61..0x62);
+    }
+
+    fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
+        self.pit.read(at.port, core.now_ns())
+    }
+
+    fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
+        self.pit.write(at.port, v, core.now_ns())
+    }
+
+    fn ticks(&self) -> bool {
+        true
+    }
+
+    fn tick(&mut self, now: u64, core: &mut Core) {
+        let ticks = self.pit.poll_irq0(now);
+        self.backlog = if core.irq.timers_replaced { 0 } else { (self.backlog + ticks).min(pit::MAX_BACKLOG) };
+        if self.backlog > 0 && !core.irq.irq0_waiting() {
+            self.backlog -= 1;
+            core.irq.pulse_irq(0);
+        }
+    }
+
+    fn next_event_ns(&self, now: u64, core: &Core) -> Option<u64> {
+        if self.backlog > 0 && !core.irq.irq0_waiting() {
+            return Some(0);
+        }
+        self.pit.next_irq0_ns(now)
+    }
+
+    fn reset(&mut self, _core: &mut Core) {
+        *self = SystemTimer::default();
+    }
+
+    fn schema(&self) -> u64 {
+        Self::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(self)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(self)
+    }
+}
+
+impl Device for Rtc {
+    fn name(&self) -> &'static str {
+        "RTC"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.ports(0, 0x70..0x72);
+    }
+
+    fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {
+        self.read(at.port)
+    }
+
+    fn io_write8(&mut self, at: Io, v: u8, _core: &mut Core) {
+        self.write(at.port, v)
+    }
+
+    fn ticks(&self) -> bool {
+        true
+    }
+
+    fn tick(&mut self, now: u64, core: &mut Core) {
+        if self.poll(now) && !core.irq.timers_replaced {
+            core.irq.pulse_irq(8);
+        }
+    }
+
+    fn next_event_ns(&self, now: u64, _core: &Core) -> Option<u64> {
+        Rtc::next_event_ns(self, now)
+    }
+
+    fn schema(&self) -> u64 {
+        Self::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(self)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(self)
+    }
+}
+
+fn drive_hpet(core: &mut Core, route: hpet::Route, level: bool) {
+    match route {
+        hpet::Route::Isa(irq) => core.irq.set_irq(irq, level),
+        hpet::Route::Gsi(pin) => core.irq.set_gsi(pin, level),
+    }
+}
+
+impl Device for Hpet {
+    fn name(&self) -> &'static str {
+        "HPET"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.mem(0, hpet::BASE, hpet::SIZE);
+    }
+
+    fn mmio_read(&mut self, at: Mmio, core: &mut Core) -> u32 {
+        self.read(at.off, at.size, core.now_ns())
+    }
+
+    fn mmio_write(&mut self, at: Mmio, v: u32, core: &mut Core) {
+        let before: [_; 3] = std::array::from_fn(|t| (self.route(t), self.line(t)));
+        self.write(at.off, at.size, v, core.now_ns());
+        core.irq.timers_replaced = self.legacy();
+        for (t, (route, was)) in before.into_iter().enumerate() {
+            if was && (!self.line(t) || self.route(t) != route) {
+                drive_hpet(core, route, false);
+            }
+        }
+    }
+
+    fn ticks(&self) -> bool {
+        true
+    }
+
+    fn tick(&mut self, now: u64, core: &mut Core) {
+        let fired = self.poll(now);
+        for t in (0..3).filter(|t| fired & 1 << t != 0) {
+            let route = self.route(t);
+            drive_hpet(core, route, true);
+            if !self.level_triggered(t) {
+                drive_hpet(core, route, false);
+            }
+        }
+    }
+
+    fn next_event_ns(&self, now: u64, _core: &Core) -> Option<u64> {
+        Hpet::next_event_ns(self, now)
+    }
+
+    fn reset(&mut self, core: &mut Core) {
+        *self = Hpet::default();
+        core.irq.timers_replaced = self.legacy();
+    }
+
+    fn schema(&self) -> u64 {
+        Self::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(self)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(self)
+    }
+
+    fn loaded(&mut self, core: &mut Core) {
+        core.irq.timers_replaced = self.legacy();
+    }
+}
+
+const FLOPPY_IRQ: u8 = 6;
+
+/// The floppy controller and the images in its drives.
+#[derive(Default)]
+pub(crate) struct Floppies {
+    pub fdc: Fdc,
+    pub images: [Option<String>; fdc::DRIVES],
+}
+
+impl Device for Floppies {
+    fn name(&self) -> &'static str {
+        "floppy controller"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.ports(0, 0x3f0..0x3f6);
+        c.ports(0, 0x3f7..0x3f8);
+    }
+
+    fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
+        let v = self.fdc.read(at.port);
+        core.irq.set_irq(FLOPPY_IRQ, self.fdc.irq());
+        v
+    }
+
+    fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
+        self.fdc.write(at.port, v, &mut core.dma, &mut RamDma(&mut core.mem));
+        core.irq.set_irq(FLOPPY_IRQ, self.fdc.irq());
+    }
+
+    fn reset(&mut self, _core: &mut Core) {
+        self.fdc.power_on();
+    }
+
+    fn schema(&self) -> u64 {
+        snapshot::mix(Fdc::SCHEMA, &[fdc::State::SCHEMA])
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(&self.fdc);
+        w.put(self.fdc.state_mut());
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(&mut self.fdc)?;
+        r.get(self.fdc.state_mut())
+    }
+}
+
+impl I8042 {
+    /// Passes the controller's outputs on to the lines they drive.
+    pub(crate) fn drive_lines(&mut self, core: &mut Core) {
+        let (kbd, aux) = self.irqs();
+        core.irq.set_irq(1, kbd);
+        core.irq.set_irq(12, aux);
+        core.a20.set_keyboard(self.a20());
+        core.reset_requested |= std::mem::take(&mut self.reset_requested);
+    }
+}
+
+impl Device for I8042 {
+    fn name(&self) -> &'static str {
+        "keyboard controller"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.ports(0, 0x60..0x61);
+        c.ports(0, 0x64..0x65);
+    }
+
+    fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
+        let v = self.read(at.port);
+        if at.port == 0x60 {
+            // Reading the output buffer drops IRQ 1/12; dropping them here gives the
+            // PIC an edge for the next byte even when it is loaded straight away.
+            core.irq.set_irq(1, false);
+            core.irq.set_irq(12, false);
+        }
+        self.drive_lines(core);
+        v
+    }
+
+    fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
+        self.write(at.port, v);
+        self.drive_lines(core);
+    }
+
+    fn reset(&mut self, core: &mut Core) {
+        *self = I8042::default();
+        core.a20.set_keyboard(self.a20());
+    }
+
+    fn schema(&self) -> u64 {
+        Self::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(self)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(self)
+    }
+
+    fn loaded(&mut self, core: &mut Core) {
+        core.a20.set_keyboard(self.a20());
+    }
+}
+
+/// COM1 and up. COM1 and COM3 share IRQ 4, COM2 and COM4 IRQ 3.
+pub(crate) struct SerialPorts(pub Vec<Uart>);
+
+impl SerialPorts {
+    fn drive_irq(&self, port: usize, core: &mut Core) {
+        let irq = uart::PORTS[port].1;
+        let level = self.0.iter().zip(uart::PORTS).any(|(u, (_, i))| i == irq && u.irq());
+        core.irq.set_irq(irq, level);
+    }
+
+    /// Feeds bytes to the guest.
+    pub fn input(&mut self, port: usize, bytes: &[u8], core: &mut Core) {
+        if let Some(u) = self.0.get_mut(port) {
+            u.send(bytes);
+            self.drive_irq(port, core);
+        }
+    }
+}
+
+impl Device for SerialPorts {
+    fn name(&self) -> &'static str {
+        "serial ports"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        for (n, (base, _)) in uart::PORTS.into_iter().take(self.0.len()).enumerate() {
+            c.ports(n as u8, base..base + 8);
+        }
+    }
+
+    fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
+        let port = at.region as usize;
+        let v = self.0[port].read(at.off);
+        self.drive_irq(port, core);
+        v
+    }
+
+    fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
+        let port = at.region as usize;
+        self.0[port].write(at.off, v);
+        self.drive_irq(port, core);
+    }
+
+    fn reset(&mut self, _core: &mut Core) {
+        for u in &mut self.0 {
+            u.reset();
+        }
+    }
+
+    fn schema(&self) -> u64 {
+        Uart::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.u32(self.0.len() as u32);
+        for u in &self.0 {
+            w.put(u);
+        }
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        if r.u32()? != self.0.len() as u32 {
+            return Err(snapshot::Error::new("the snapshot has a different number of serial ports"));
+        }
+        self.0.iter_mut().try_for_each(|u| r.get(u))
+    }
+}
+
+/// The port SeaBIOS writes its debug messages to.
+pub(crate) struct DebugPort(pub Box<dyn Write + Send>);
+
+impl Device for DebugPort {
+    fn name(&self) -> &'static str {
+        "debug port"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.ports(0, 0x402..0x403);
+    }
+
+    fn io_read8(&mut self, _at: Io, _core: &mut Core) -> u8 {
+        0xe9
+    }
+
+    fn io_write8(&mut self, _at: Io, v: u8, _core: &mut Core) {
+        let _ = self.0.write_all(&[v]);
+        if v == b'\n' {
+            let _ = self.0.flush();
+        }
+    }
+}

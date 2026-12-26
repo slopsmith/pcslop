@@ -4,6 +4,12 @@
 //! should hear about sets a bit in `EVENTS` and raises GPE0 bit
 //! [`crate::pm::GPE_BATTERY`], whose `_E01` handler notifies the devices.
 
+use snapshot::{Reader, Result, Snap, Writer};
+
+use crate::core::Core;
+use crate::device::{Claims, Device, Io};
+use crate::pci_bus::PciBus;
+
 pub const BASE: u16 = 0x640;
 pub const LEN: u16 = 0x30;
 
@@ -200,6 +206,41 @@ impl PowerDevice {
             let mask = if size >= 4 { value } else { value & ((1 << (8 * size)) - 1) };
             self.events &= !(mask << (8 * (offset - reg::EVENTS)));
         }
+    }
+}
+
+impl Device for PowerDevice {
+    fn name(&self) -> &'static str {
+        "battery"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.ports(0, BASE..BASE + LEN);
+    }
+
+    fn io_read(&mut self, at: Io, _core: &mut Core) -> Option<u32> {
+        Some(self.read(at.off, at.size))
+    }
+
+    fn io_write(&mut self, at: Io, v: u32, _core: &mut Core) -> bool {
+        self.write(at.off, at.size, v);
+        true
+    }
+
+    fn reset(&mut self, _core: &mut Core) {
+        PowerDevice::reset(self);
+    }
+
+    fn schema(&self) -> u64 {
+        <Self as Snap>::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(self)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(self)
     }
 }
 

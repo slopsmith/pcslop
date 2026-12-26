@@ -1,0 +1,633 @@
+use x86::bus::Bus;
+
+use crate::interrupts::{IRQ0_PIN, PIRQ_PIN};
+use crate::*;
+
+fn board() -> Board {
+    Board::new(Config {
+        ram_bytes: 1 << 20,
+        bios: vec![0; 0x2_0000],
+        vgabios: None,
+        apic: true,
+        chipset: Chipset::I440fx,
+        ide: IdeModel::Piix3,
+        gpu: Gpu::StdVga,
+        power: battery::Power::default(),
+        hpet: false,
+        smc_osk: None,
+        usb_keyboard: false,
+    })
+}
+
+#[test]
+fn a_disk_attached_as_the_primary_slave_answers_identify() {
+    let path = std::env::temp_dir().join(format!("pcslop-hdb-{}.img", std::process::id()));
+    std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+    let mut b = board();
+    b.attach_disk_at(path.to_str().unwrap(), 1).unwrap();
+    b.io_write(0x1f6, 1, 0xb0);
+    b.io_write(0x1f7, 1, 0xec);
+    let status = b.io_read(0x1f7, 1);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(status & 0x09, 0x08, "the slave must hand over IDENTIFY data, or the guest never sees the second disk: status {status:#x}");
+}
+
+#[test]
+fn the_cmos_tells_seabios_each_disks_translation() {
+    let dir = std::env::temp_dir();
+    let (a, b_) = (dir.join(format!("pcslop-tr0-{}.img", std::process::id())), dir.join(format!("pcslop-tr1-{}.img", std::process::id())));
+    let mut big = vec![0u8; 512];
+    big.resize(1 << 20, 0);
+    std::fs::write(&a, &big).unwrap();
+    std::fs::File::create(&b_).unwrap().set_len(4 << 30).unwrap();
+    let mut b = board();
+    b.attach_disk_at(a.to_str().unwrap(), 0).unwrap();
+    b.attach_disk_at(b_.to_str().unwrap(), 1).unwrap();
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b_).unwrap();
+    assert_eq!(b.devices.get(b.parts.rtc).ram[0x39], seabios::TRANSLATION_LBA << 2);
+}
+
+#[test]
+fn the_pm_timer_reads_the_formula_translated_code_uses_at_3_58_mhz() {
+    let mut b = board();
+    assert_eq!(b.pm_timer(), None);
+    enable_pm_io(&mut b);
+    let (port, mul, add) = b.pm_timer().unwrap();
+    assert_eq!(port, acpi::PM_BASE + pm::reg::PM_TMR);
+    let formula = || (((x86::cpu::host_ticks() as u128 * mul as u128) >> 64) as u64).wrapping_add(add) & 0xff_ffff;
+    let (before, read, after) = (formula(), b.io_read(port, 4) as u64, formula());
+    assert!((read.wrapping_sub(before) & 0xff_ffff) <= (after.wrapping_sub(before) & 0xff_ffff));
+    let t = std::time::Instant::now();
+    let first = b.io_read(port, 4);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let ticks = (b.io_read(port, 4).wrapping_sub(first) & 0xff_ffff) as f64;
+    let hz = ticks / t.elapsed().as_secs_f64();
+    assert!((3.4e6..3.7e6).contains(&hz), "XP takes the PM timer to tick at 3.579545 MHz, not {hz} Hz");
+}
+
+#[test]
+fn a_battery_change_raises_the_sci_through_gpe0_and_shows_in_the_window() {
+    let mut b = board();
+    enable_pm_io(&mut b);
+    let gpe0_en = acpi::PM_BASE + pm::reg::GPE0_EN;
+    b.io_write(gpe0_en, 1, 1 << pm::GPE_BATTERY);
+    b.set_power(battery::Power { ac_online: false, battery: Some(battery::Battery::fake(42, false)) });
+    assert!(b.core.irq.sci);
+    let window = |r| battery::BASE + r;
+    assert_eq!(b.io_read(window(battery::reg::STATUS), 4), battery::status::BATTERY_PRESENT);
+    assert_eq!(b.io_read(window(battery::reg::EVENTS), 4), battery::event::AC | battery::event::BATTERY_STATUS | battery::event::BATTERY_INFO);
+}
+
+#[test]
+fn timer_through_io_apic_is_not_held_back_by_an_unreachable_pic() {
+    let mut b = board();
+    for (port, v) in [(0x20, 0x11), (0x21, 0x08), (0x21, 0x04), (0x21, 0x01), (0x21, 0x00)] {
+        b.io_write(port, 1, v);
+    }
+    b.write32(apic::DEFAULT_BASE + apic::reg::SVR, 0x1ff);
+    b.write32(ioapic::BASE, 0x10 + 2 * IRQ0_PIN as u32);
+    b.write32(ioapic::BASE + 0x10, 0x30);
+    b.core.irq.pulse_irq(0);
+    assert!(b.core.irq.irq0_waiting());
+    assert!(b.intr());
+    assert_eq!(b.inta(), 0x30);
+    assert!(b.pic().requested(0), "the 8259 latched IRQ 0 but LINT0 is masked");
+    assert!(!b.core.irq.irq0_waiting());
+}
+
+#[test]
+fn pic_reaches_the_cpu_through_lint0_as_extint() {
+    let mut b = board();
+    for (port, v) in [(0x20, 0x11), (0x21, 0x08), (0x21, 0x04), (0x21, 0x01), (0x21, 0x00)] {
+        b.io_write(port, 1, v);
+    }
+    b.core.irq.pulse_irq(1);
+    assert!(!b.intr());
+    b.write32(apic::DEFAULT_BASE + apic::reg::SVR, 0x1ff);
+    b.write32(apic::DEFAULT_BASE + apic::reg::LVT_LINT0, 0x8700);
+    assert!(b.intr());
+    assert_eq!(b.inta(), 0x09);
+}
+
+/// Has the PM function decode its I/O space, as SeaBIOS does.
+fn enable_pm_io(b: &mut Board) {
+    const PM: u32 = 1 << 11 | 3 << 8;
+    b.io_write(0xcf8, 4, 0x8000_0000 | PM | pm::PMBA as u32);
+    b.io_write(0xcfc, 4, acpi::PM_BASE as u32 | 1);
+    b.io_write(0xcf8, 4, 0x8000_0000 | PM | pm::PMREGMISC as u32);
+    b.io_write(0xcfc, 1, 1);
+}
+
+fn pci_write(b: &mut Board, dev: u32, off: u32, v: u32) {
+    b.io_write(0xcf8, 4, 0x8000_0000 | dev << 11 | off);
+    b.io_write(0xcfc, 4, v);
+}
+
+#[test]
+fn ich2_ac97_model_reports_the_ich2_id() {
+    let mut b = board();
+    b.add_ac97(Ac97Model::Ich2, Box::new(ac97::NullOut));
+    b.io_write(0xcf8, 4, 0x8000_0000 | 4 << 11);
+    assert_eq!(b.io_read(0xcfc, 4), 0x2445_8086);
+}
+
+/// AC'97 playing a two-frame buffer that interrupts on PIRQD (IRQ 11);
+/// it finishes on the first tick after a millisecond.
+fn ac97_playing_short_buffer() -> Board {
+    let mut b = board();
+    b.add_ac97(Ac97Model::Ich, Box::new(ac97::NullOut));
+    pci_write(&mut b, 4, 0x10, 0xc000);
+    pci_write(&mut b, 4, 0x14, 0xc100);
+    pci_write(&mut b, 4, 0x04, 5);
+    b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | pci::PIRQRC as u32);
+    b.io_write(0xcfc + 3, 1, 11);
+    b.write32(0x1000, 0x2000);
+    b.write32(0x1004, ac97::BD_IOC | 4);
+    b.io_write(0xc000 + ac97::codec::reg::MASTER_VOLUME as u16, 2, 0);
+    b.io_write(0xc100 + ac97::PCM_OUT + ac97::bm::BDBAR, 4, 0x1000);
+    b.io_write(0xc100 + ac97::PCM_OUT + ac97::bm::CR, 1, (ac97::cr::RPBM | ac97::cr::IOCE) as u32);
+    b.tick();
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    b
+}
+
+#[test]
+fn ac97_interrupt_reaches_the_8259_through_its_pirq() {
+    let mut b = ac97_playing_short_buffer();
+    let slave_irr = |b: &Board| b.pic().registers()[1].0;
+    assert_eq!(slave_irr(&b), 0);
+    b.tick();
+    assert_eq!(slave_irr(&b), 1 << (11 - 8));
+}
+
+#[test]
+fn ac97_interrupt_reaches_the_io_apic_on_pirqd() {
+    let mut b = ac97_playing_short_buffer();
+    b.write32(apic::DEFAULT_BASE + apic::reg::SVR, 0x1ff);
+    b.write32(ioapic::BASE, 0x10 + 2 * (PIRQ_PIN as u32 + 3));
+    b.write32(ioapic::BASE + 0x10, 0x8000 | 0x45);
+    b.tick();
+    assert_eq!(b.inta(), 0x45);
+}
+
+#[test]
+fn the_sound_card_thread_raises_the_interrupt_and_wakes_the_cpu_without_ticks() {
+    let mut b = ac97_playing_short_buffer();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    b.start_audio_thread(Box::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    }));
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("no wakeup");
+    let slave_irr = |b: &Board| b.pic().registers()[1].0;
+    assert_eq!(slave_irr(&b), 0, "the PIC hears of it on the next tick");
+    b.tick();
+    assert_eq!(slave_irr(&b), 1 << (11 - 8));
+}
+
+#[test]
+fn a_snapshot_taken_while_the_sound_card_thread_runs_restores() {
+    let mut b = ac97_playing_short_buffer();
+    b.start_audio_thread(Box::new(|| {}));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut w = snapshot::Writer::new();
+    b.save_devices(&mut w);
+    let saved = w.buf;
+    let mut c = ac97_playing_short_buffer();
+    c.start_audio_thread(Box::new(|| {}));
+    c.load_devices(&mut snapshot::Reader::new(&saved)).unwrap();
+    c.tick();
+    assert_eq!(c.pic().registers()[1].0, 1 << (11 - 8), "the finished buffer's interrupt comes back");
+}
+
+#[test]
+fn board_has_no_sound_card_unless_one_is_added() {
+    let mut b = board();
+    b.io_write(0xcf8, 4, 0x8000_0000 | 4 << 11);
+    assert_eq!(b.io_read(0xcfc, 4), u32::MAX);
+    b.add_ac97(Ac97Model::Ich, Box::new(ac97::NullOut));
+    assert_eq!(b.io_read(0xcfc, 4), 0x2415_8086);
+}
+
+const HDA_BAR: u32 = 0xfebf_0000;
+
+/// A board whose HD Audio controller is playing a two-frame buffer
+/// marked for an interrupt, with PIRQD routed to IRQ 11. It finishes on
+/// the first tick after a millisecond.
+fn hda_playing_short_buffer() -> Board {
+    let mut b = board();
+    b.add_hda(Box::new(sound::NullOut));
+    pci_write(&mut b, 4, 0x10, HDA_BAR);
+    pci_write(&mut b, 4, 0x04, 6);
+    b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | pci::PIRQRC as u32);
+    b.io_write(0xcfc + 3, 1, 11);
+    let sd4 = HDA_BAR + hda::reg::SD0 + 4 * hda::reg::SD_LEN;
+    b.write32(HDA_BAR + hda::reg::GCTL, hda::GCTL_CRST);
+    b.write32(HDA_BAR + hda::reg::INTCTL, hda::INT_GIE | 1 << 4);
+    b.write32(HDA_BAR + hda::reg::ICOI, 0x02 << 20 | hda::codec::verb::SET_CONVERTER_STREAM << 8 | 1 << 4);
+    b.write32(HDA_BAR + hda::reg::ICIS, hda::ICIS_ICB as u32);
+    b.write32(0x1000, 0x2000);
+    b.write32(0x1008, 8);
+    b.write32(0x100c, hda::BD_IOC);
+    b.write32(sd4 + hda::sd::BDPL, 0x1000);
+    b.write32(sd4 + hda::sd::CBL, 8);
+    b.write32(sd4 + hda::sd::FIFOS, 0x0011 << 16);
+    b.write32(sd4 + hda::sd::CTL, 1 << hda::ctl::STRM_SHIFT | hda::ctl::IOCE | hda::ctl::RUN);
+    b.tick();
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    b
+}
+
+#[test]
+fn hda_sits_in_the_sound_slot_as_an_audio_device_with_a_memory_bar() {
+    let mut b = board();
+    b.add_hda(Box::new(sound::NullOut));
+    assert_eq!(pci_read(&mut b, 4, 0), 0x27d8_8086);
+    assert_eq!(pci_read(&mut b, 4, 0x08) >> 8, 0x04_03_00);
+    pci_write(&mut b, 4, 0x10, u32::MAX);
+    assert_eq!(pci_read(&mut b, 4, 0x10), !(hda::MMIO_LEN - 1));
+}
+
+#[test]
+fn hda_registers_answer_through_the_memory_bar() {
+    let mut b = hda_playing_short_buffer();
+    assert_eq!(b.read32(HDA_BAR + hda::reg::GCAP) & 0xffff, 0x4401);
+    assert_eq!(b.read32(HDA_BAR + hda::reg::IRII), 0, "the converter verb answered");
+}
+
+#[test]
+fn hda_interrupt_reaches_the_8259_through_its_pirq() {
+    let mut b = hda_playing_short_buffer();
+    let slave_irr = |b: &Board| b.pic().registers()[1].0;
+    assert_eq!(slave_irr(&b), 0);
+    b.tick();
+    assert_eq!(slave_irr(&b), 1 << (11 - 8));
+}
+
+#[test]
+fn an_hda_snapshot_restores_the_finished_buffer() {
+    let mut b = hda_playing_short_buffer();
+    b.tick();
+    let mut w = snapshot::Writer::new();
+    b.save_devices(&mut w);
+    let saved = w.buf;
+    let mut c = hda_playing_short_buffer();
+    c.load_devices(&mut snapshot::Reader::new(&saved)).unwrap();
+    c.tick();
+    assert_eq!(c.pic().registers()[1].0, 1 << (11 - 8));
+}
+
+#[test]
+fn an_ac97_snapshot_does_not_load_into_an_hda_board() {
+    let mut b = ac97_playing_short_buffer();
+    let mut w = snapshot::Writer::new();
+    b.save_devices(&mut w);
+    let saved = w.buf;
+    let mut c = hda_playing_short_buffer();
+    assert!(c.load_devices(&mut snapshot::Reader::new(&saved)).is_err());
+}
+
+struct Silent;
+
+impl net::Backend for Silent {
+    fn send(&mut self, _frame: &[u8]) {}
+    fn recv(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn pci_write_sized(b: &mut Board, dev: u32, reg: u32, size: u8, v: u32) {
+    b.io_write(0xcf8, 4, 0x8000_0000 | dev << 11 | (reg & !3));
+    b.io_write(0xcfc + (reg & 3) as u16, size, v);
+}
+
+fn pci_read(b: &mut Board, dev: u32, reg: u32) -> u32 {
+    b.io_write(0xcf8, 4, 0x8000_0000 | dev << 11 | reg);
+    b.io_read(0xcfc, 4)
+}
+
+/// A board with the card's BARs at I/O 0xc100 and 0xfebf1000, as SeaBIOS
+/// would place them, and PIRQC routed to IRQ 11.
+fn board_with_nic() -> Board {
+    let mut b = board();
+    b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+    pci_write_sized(&mut b, 3, 0x10, 4, 0xc100);
+    pci_write_sized(&mut b, 3, 0x14, 4, 0xfebf_1000);
+    pci_write_sized(&mut b, 3, 0x04, 2, 0x07);
+    pci_write_sized(&mut b, 1, pci::PIRQRC as u32 + 2, 1, 11);
+    b
+}
+
+#[test]
+fn nic_is_absent_unless_attached() {
+    let mut b = board();
+    assert_eq!(pci_read(&mut b, 3, 0), 0xffff_ffff);
+}
+
+#[test]
+fn nic_sits_at_slot_3_with_an_io_and_a_memory_bar() {
+    let mut b = board();
+    b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+    assert_eq!(pci_read(&mut b, 3, 0), 0x8139_10ec);
+    assert_eq!(pci_read(&mut b, 3, 0x08), 0x0200_0020);
+    assert_eq!(pci_read(&mut b, 3, 0x3c) >> 8 & 0xff, 1, "INTA#");
+    pci_write_sized(&mut b, 3, 0x10, 4, 0xffff_ffff);
+    pci_write_sized(&mut b, 3, 0x14, 4, 0xffff_ffff);
+    assert_eq!(pci_read(&mut b, 3, 0x10), 0xffff_ff01);
+    assert_eq!(pci_read(&mut b, 3, 0x14), 0xffff_ff00);
+}
+
+#[test]
+fn added_serial_ports_answer_at_com2_and_com3_only() {
+    let mut b = board();
+    b.add_serial_port(Box::new(std::io::sink())).unwrap();
+    b.add_serial_port(Box::new(std::io::sink())).unwrap();
+    for (base, present) in [(0x3f8, true), (0x2f8, true), (0x3e8, true), (0x2e8, false)] {
+        b.io_write(base + 7, 1, 0x5a);
+        assert_eq!(b.io_read(base + 7, 1) == 0x5a, present, "scratch register at {base:#x}");
+    }
+    b.add_serial_port(Box::new(std::io::sink())).unwrap();
+    assert!(b.add_serial_port(Box::new(std::io::sink())).is_err());
+}
+
+#[test]
+fn com3_input_raises_irq_4() {
+    let mut b = board();
+    b.add_serial_port(Box::new(std::io::sink())).unwrap();
+    b.add_serial_port(Box::new(std::io::sink())).unwrap();
+    b.io_write(0x3e8 + 1, 1, 0x01);
+    b.io_write(0x3e8 + 4, 1, 0x08);
+    b.serial_input(2, b"x");
+    assert!(b.pic().registers()[0].0 & 1 << 4 != 0);
+    assert_eq!(b.io_read(0x3e8, 1), u32::from(b'x'));
+}
+
+#[test]
+fn further_nics_take_the_next_free_slots() {
+    let mut b = board();
+    for _ in 0..3 {
+        b.attach_nic(nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+    }
+    for dev in [3, 5, 6] {
+        assert_eq!(pci_read(&mut b, dev, 0), 0x8139_10ec, "slot {dev} holds no card");
+    }
+    assert_eq!(pci_read(&mut b, 4, 0), 0xffff_ffff);
+}
+
+#[test]
+fn each_nic_answers_at_its_own_bar() {
+    let mut b = board_with_nic();
+    b.attach_nic(nic::Model::Rtl8139, [2, 0, 0, 0, 0, 9], Box::new(Silent)).unwrap();
+    pci_write_sized(&mut b, 5, 0x10, 4, 0xc200);
+    pci_write_sized(&mut b, 5, 0x04, 2, 0x07);
+    assert_eq!(b.io_read(0xc100, 1), 0x52);
+    assert_eq!(b.io_read(0xc200, 1), 0x02);
+}
+
+#[test]
+fn nic_registers_answer_through_both_bars() {
+    let mut b = board_with_nic();
+    assert_eq!(b.io_read(0xc100, 4), u32::from_le_bytes([0x52, 0x54, 0x00, 0x12]));
+    assert_eq!(b.read16(0xfebf_1004), 0x5634);
+    b.write32(0xfebf_1030, 0x0012_3400);
+    assert_eq!(b.io_read(0xc130, 4), 0x0012_3400, "a 32-bit MMIO write reaches RxBuf whole");
+}
+
+#[test]
+fn nic_interrupt_reaches_irq_11_through_pirqc() {
+    let mut b = board_with_nic();
+    for (port, v) in [
+        (0x20, 0x11),
+        (0x21, 0x08),
+        (0x21, 0x04),
+        (0x21, 0x01),
+        (0x21, 0x00),
+        (0xa0, 0x11),
+        (0xa1, 0x70),
+        (0xa1, 0x02),
+        (0xa1, 0x01),
+        (0xa1, 0x00),
+    ] {
+        b.io_write(port, 1, v);
+    }
+    b.io_write(0x4d1, 1, 0x08);
+    b.write32(apic::DEFAULT_BASE + apic::reg::SVR, 0x1ff);
+    b.write32(apic::DEFAULT_BASE + apic::reg::LVT_LINT0, 0x8700);
+    b.io_write(0xc137, 1, 0x0c);
+    b.io_write(0xc13c, 2, 0x0004);
+    b.io_write(0xc120, 4, 0x2000);
+    b.io_write(0xc110, 4, 60);
+    let irr11 = |b: &Board| b.pic().registers()[1].0 & 1 << 3 != 0;
+    assert!(irr11(&b));
+    assert_eq!(b.inta(), 0x73);
+    b.io_write(0xc13e, 2, 0x0004);
+    assert!(!irr11(&b));
+}
+
+#[test]
+fn nic_interrupt_reaches_io_apic_input_18() {
+    let mut b = board_with_nic();
+    b.write32(apic::DEFAULT_BASE + apic::reg::SVR, 0x1ff);
+    b.write32(ioapic::BASE, 0x10 + 2 * (PIRQ_PIN as u32 + 2));
+    b.write32(ioapic::BASE + 0x10, 0x8000 | 0x42);
+    b.io_write(0xc137, 1, 0x0c);
+    b.io_write(0xc13c, 2, 0x0004);
+    b.io_write(0xc120, 4, 0x2000);
+    b.io_write(0xc110, 4, 60);
+    assert!(b.intr());
+    assert_eq!(b.inta(), 0x42);
+    b.io_write(0xc13e, 2, 0x0004);
+    b.write32(apic::DEFAULT_BASE + apic::reg::EOI, 0);
+    assert!(!b.intr());
+}
+
+#[test]
+fn level_triggered_pci_interrupt_repeats_after_eoi_while_asserted() {
+    let mut b = board();
+    b.write32(apic::DEFAULT_BASE + apic::reg::SVR, 0x1ff);
+    b.write32(ioapic::BASE, 0x10 + 2 * 11);
+    b.write32(ioapic::BASE + 0x10, 0x8000 | 0x41);
+    b.set_irq(11, true);
+    assert_eq!(b.inta(), 0x41);
+    assert!(!b.intr());
+    b.write32(apic::DEFAULT_BASE + apic::reg::EOI, 0);
+    assert_eq!(b.inta(), 0x41);
+    b.set_irq(11, false);
+    b.write32(apic::DEFAULT_BASE + apic::reg::EOI, 0);
+    assert!(!b.intr());
+}
+
+#[test]
+fn reset_keeps_apic_access_counters_running() {
+    let mut b = board();
+    b.write32(apic::DEFAULT_BASE + apic::reg::TPR, 0x20);
+    b.reset();
+    b.write32(apic::DEFAULT_BASE + apic::reg::TPR, 0x20);
+    assert_eq!(b.lapic().unwrap().stats.tpr_writes, 2);
+}
+
+fn bx_board() -> Board {
+    Board::new(Config {
+        ram_bytes: 64 << 20,
+        bios: vec![0; 0x2_0000],
+        vgabios: None,
+        apic: true,
+        power: battery::Power::default(),
+        chipset: Chipset::I440bx,
+        ide: IdeModel::Piix3,
+        gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
+        hpet: false,
+        smc_osk: None,
+        usb_keyboard: false,
+    })
+}
+
+#[test]
+fn ich7_ide_model_reports_its_id_with_both_channels_decoding() {
+    let mut b = Board::new(Config {
+        ram_bytes: 1 << 20,
+        bios: vec![0; 0x2_0000],
+        vgabios: None,
+        apic: true,
+        chipset: Chipset::I440fx,
+        ide: IdeModel::Ich7,
+        gpu: Gpu::StdVga,
+        power: battery::Power::default(),
+        hpet: false,
+        smc_osk: None,
+        usb_keyboard: false,
+    });
+    let mut read = |off: u32| {
+        b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | off);
+        b.io_read(0xcfc, 4)
+    };
+    assert_eq!(read(0), 0x27df_8086);
+    assert_eq!(read(0x40), 0x8000_8000, "IDETIM decode enable on both channels");
+    assert_eq!(read(8) >> 8, 0x01_01_80, "IDE class, legacy channels, bus master capable");
+}
+
+fn config_read(b: &mut Board, bus: u32, dev: u32, off: u32) -> u32 {
+    b.io_write(0xcf8, 4, 0x8000_0000 | bus << 16 | dev << 11 | off);
+    b.io_read(0xcfc, 4)
+}
+
+fn config_write(b: &mut Board, bus: u32, dev: u32, off: u32, v: u32) {
+    b.io_write(0xcf8, 4, 0x8000_0000 | bus << 16 | dev << 11 | off);
+    b.io_write(0xcfc, 4, v);
+}
+
+#[test]
+fn the_cdrom_drive_is_there_without_a_disc_and_takes_one_later() {
+    let mut b = board();
+    b.io_write(0x176, 1, 0xa0);
+    assert_eq!((b.io_read(0x174, 1), b.io_read(0x175, 1)), (0x14, 0xeb), "guests only look for a drive at boot");
+    assert_eq!(b.cdrom(), None);
+    let iso = std::env::temp_dir().join(format!("pcslop-cdrom-test-{}.iso", std::process::id()));
+    std::fs::write(&iso, vec![0u8; 2048 * 16]).unwrap();
+    let path = iso.to_str().unwrap();
+    b.change_cdrom(Some(path)).unwrap();
+    assert_eq!(b.cdrom(), Some(path));
+    b.change_cdrom(None).unwrap();
+    assert_eq!(b.cdrom(), None);
+    assert!(b.change_cdrom(Some("/nonexistent/disc.iso")).is_err());
+    std::fs::remove_file(iso).unwrap();
+}
+
+#[test]
+fn agp_bus_answers_at_the_bridge_secondary_number() {
+    let mut b = bx_board();
+    assert_eq!(config_read(&mut b, 0, 0, 0), 0x7190_8086);
+    assert_eq!(config_read(&mut b, 0, 1, 0), 0x7191_8086);
+    assert_eq!(config_read(&mut b, 0, 7, 0), 0x7000_8086);
+    assert_eq!(config_read(&mut b, 1, 0, 0), u32::MAX);
+    config_write(&mut b, 0, 1, 0x18, 0x0002_0200);
+    assert_eq!(config_read(&mut b, 2, 0, 0), 0x4e44_1002);
+    assert_eq!(config_read(&mut b, 1, 0, 0), u32::MAX);
+}
+
+#[test]
+fn firmware_leaves_agp_enabled_on_the_radeon_after_each_reset() {
+    let mut b = bx_board();
+    config_write(&mut b, 0, 1, 0x18, 0x0001_0100);
+    let cmd = pci::RADEON_AGP as u32 + 8;
+    assert_ne!(config_read(&mut b, 1, 0, cmd) & pci::agp::ENABLE, 0, "AGP must be on at power-on");
+    config_write(&mut b, 1, 0, cmd, 0);
+    b.reset();
+    assert_ne!(config_read(&mut b, 1, 0, cmd) & pci::agp::ENABLE, 0, "a reboot must enable AGP again");
+}
+
+#[test]
+fn radeon_mmio_takes_whole_dwords() {
+    let mut b = bx_board();
+    config_write(&mut b, 0, 1, 0x18, 0x0001_0100);
+    config_write(&mut b, 1, 0, 0x10, 0xe000_0000);
+    config_write(&mut b, 1, 0, 0x18, 0xfe00_0000);
+    config_write(&mut b, 1, 0, 0x04, 0x0003);
+    b.write32(0xfe00_0010, 0x1234_5678);
+    assert_eq!(b.read32(0xfe00_0010), 0x1234_5678);
+    assert_eq!(b.read32(0xfe00_0100), 0xe000_0000);
+    assert_eq!(b.read16(0xfe00_0f02), 0x4e44);
+    b.write32(0xe000_1000, 0xcafe_f00d);
+    assert_eq!(b.read8(0xe000_1001), 0xf0);
+}
+
+#[test]
+fn gart_aperture_maps_pages_through_attbase() {
+    let mut b = bx_board();
+    config_write(&mut b, 0, 0, 0x10, 0xe000_0000);
+    config_write(&mut b, 0, 0, pci::bx::ATTBASE as u32, 0x0010_0000);
+    b.write32(0x0010_0004, 0x0020_0001);
+    assert_eq!(b.read32(0xe000_1010), u32::MAX);
+    config_write(&mut b, 0, 0, pci::bx::NBXCFG as u32, pci::bx::APERTURE_ENABLE);
+    b.write32(0x0020_0010, 0xabcd_ef01);
+    assert_eq!(b.read32(0xe000_1010), 0xabcd_ef01);
+    b.write16(0xe000_1012, 0x5555);
+    assert_eq!(b.read32(0x0020_0010), 0x5555_ef01);
+    assert_eq!(b.read32(0xe000_2000), u32::MAX);
+}
+
+#[test]
+fn aperture_pages_are_cacheable_only_while_the_gtlb_is_on() {
+    let mut b = bx_board();
+    config_write(&mut b, 0, 0, 0x10, 0xe000_0000);
+    config_write(&mut b, 0, 0, pci::bx::ATTBASE as u32, 0x0010_0000);
+    config_write(&mut b, 0, 0, pci::bx::NBXCFG as u32, pci::bx::APERTURE_ENABLE);
+    b.write32(0x0010_0004, 0x0020_0001);
+    assert_eq!(b.aperture_page(0xe000_1234), None, "the GTLB is off, so every access reads the GATT");
+    let before = b.aperture_epoch();
+    config_write(&mut b, 0, 0, pci::bx::AGPCTRL as u32, pci::bx::GTLB_ENABLE);
+    assert_ne!(b.aperture_epoch(), before);
+    assert_eq!(b.aperture_page(0xe000_1234), Some(0x0020_0000));
+    assert_eq!(b.aperture_page(0xe000_2000), None, "invalid GATT entry");
+    assert_eq!(b.aperture_page(0xd000_0000), None, "outside the aperture");
+    b.write32(0x0010_0008, 0x000a_0001);
+    assert_eq!(b.aperture_page(0xe000_2000), None, "legacy VGA hole");
+    b.write32(0x0010_0004, 0x0021_0001);
+    let before = b.aperture_epoch();
+    config_write(&mut b, 0, 0, pci::bx::AGPCTRL as u32, 0);
+    config_write(&mut b, 0, 0, pci::bx::AGPCTRL as u32, pci::bx::GTLB_ENABLE);
+    assert_ne!(b.aperture_epoch(), before, "a GTLB flush must invalidate cached translations");
+    assert_eq!(b.aperture_page(0xe000_1000), Some(0x0021_0000));
+}
+
+#[test]
+fn radeon_scratch_writeback_reaches_ram_through_the_aperture() {
+    let mut b = bx_board();
+    config_write(&mut b, 0, 0, 0x10, 0xd000_0000);
+    config_write(&mut b, 0, 0, pci::bx::ATTBASE as u32, 0x0010_0000);
+    config_write(&mut b, 0, 0, pci::bx::NBXCFG as u32, pci::bx::APERTURE_ENABLE);
+    b.write32(0x0010_0000, 0x0030_0001);
+    config_write(&mut b, 0, 1, 0x18, 0x0001_0100);
+    config_write(&mut b, 1, 0, 0x18, 0xfe00_0000);
+    config_write(&mut b, 1, 0, 0x04, 0x0002);
+    b.write32(0xfe00_0000 + radeon::regs::MC_AGP_LOCATION, 0xf87f_f800);
+    b.write32(0xfe00_0000 + radeon::regs::AGP_BASE, 0xd000_0000);
+    b.write32(0xfe00_0000 + radeon::regs::SCRATCH_ADDR, 0xf800_0100);
+    b.write32(0xfe00_0000 + radeon::regs::SCRATCH_UMSK, 1);
+    b.write32(0xfe00_0000 + radeon::regs::SCRATCH_REG0, 0xdead_beef);
+    assert_eq!(b.read32(0x0030_0100), 0, "bus mastering is off");
+    config_write(&mut b, 1, 0, 0x04, 0x0006);
+    b.write32(0xfe00_0000 + radeon::regs::SCRATCH_REG0, 0xdead_beef);
+    assert_eq!(b.read32(0x0030_0100), 0xdead_beef);
+}

@@ -5,6 +5,12 @@
 //! Somlo, the QEMU authors). Like QEMU, it holds no OSK of its own: Dont Steal
 //! Mac OS X decrypts the system with the 64 bytes the user passes in.
 
+use snapshot::{Reader, Result, Snap, Writer};
+
+use crate::core::Core;
+use crate::device::{Claims, Device, Io};
+use crate::pci_bus::PciBus;
+
 pub const BASE: u16 = 0x300;
 pub const PORTS: u16 = 0x20;
 pub const OSK_LEN: usize = 64;
@@ -132,6 +138,40 @@ impl Smc {
             _ => {}
         }
         self.key_pos = self.key_pos.saturating_add(1);
+    }
+}
+
+impl Device for Smc {
+    fn name(&self) -> &'static str {
+        "Apple SMC"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.ports(0, BASE..BASE + PORTS);
+    }
+
+    fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {
+        self.read(at.off)
+    }
+
+    fn io_write8(&mut self, at: Io, v: u8, _core: &mut Core) {
+        self.write(at.off, v)
+    }
+
+    fn reset(&mut self, _core: &mut Core) {
+        Smc::reset(self);
+    }
+
+    fn schema(&self) -> u64 {
+        <Self as Snap>::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(self)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(self)
     }
 }
 

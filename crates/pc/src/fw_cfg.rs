@@ -2,6 +2,11 @@
 //! selector at port 0x510 and a byte-wide data port at 0x511. The layout
 //! follows QEMU's `docs/specs/fw_cfg.rst`; DMA is not offered.
 
+use snapshot::{Reader, Result, Snap, Writer};
+
+use crate::core::Core;
+use crate::device::{Claims, Device, Io};
+use crate::pci_bus::PciBus;
 use std::collections::BTreeMap;
 
 pub const PORT_SELECTOR: u16 = 0x510;
@@ -111,4 +116,38 @@ pub fn smbios_fields(fields: &[(u8, u16, &str)]) -> Vec<u8> {
         out.push(0);
     }
     out
+}
+
+impl Device for FwCfg {
+    fn name(&self) -> &'static str {
+        "fw_cfg"
+    }
+
+    fn claims(&self, _pci: &PciBus, c: &mut Claims) {
+        c.ports(0, PORT_SELECTOR..PORT_DATA + 1);
+    }
+
+    fn io_write(&mut self, at: Io, v: u32, _core: &mut Core) -> bool {
+        let select = at.port == PORT_SELECTOR && at.size == 2;
+        if select {
+            self.write_selector(v as u16);
+        }
+        select
+    }
+
+    fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {
+        if at.port == PORT_DATA { self.read_data() } else { 0 }
+    }
+
+    fn schema(&self) -> u64 {
+        <Self as Snap>::SCHEMA
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        w.put(self)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        r.get(self)
+    }
 }

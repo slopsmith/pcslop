@@ -1,6 +1,11 @@
 //! The network cards a board can carry, behind one interface.
 
+use snapshot::{Reader, Result, Snap, Writer};
+
+use crate::core::{Core, NoDma, RamDma};
+use crate::device::{Claims, Device, Io, Mmio};
 use crate::pci::{self, ConfigSpace};
+use crate::pci_bus::PciBus;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Model {
@@ -18,7 +23,7 @@ impl Model {
         }
     }
 
-    pub fn parse(s: &str) -> Result<Model, String> {
+    pub fn parse(s: &str) -> std::result::Result<Model, String> {
         match s {
             "rtl8139" => Ok(Model::Rtl8139),
             "ne2k_pci" => Ok(Model::Ne2kPci),
@@ -68,29 +73,6 @@ impl Nic {
         match self {
             Nic::Rtl8139(_) => Model::Rtl8139,
             Nic::Ne2000(_) => Model::Ne2kPci,
-        }
-    }
-
-    /// The register window's offset for `port`, if the card's I/O BAR covers it.
-    pub fn port_offset(&self, cfg: &ConfigSpace, port: u16) -> Option<u8> {
-        let off = port.wrapping_sub(cfg.io_bar(0)?);
-        (u32::from(off) < self.regs_size()).then_some(off as u8)
-    }
-
-    /// The register window's offset for `addr`, if the card's memory BAR covers it.
-    pub fn mmio_offset(&self, cfg: &ConfigSpace, addr: u32) -> Option<u8> {
-        let bar = match self {
-            Nic::Rtl8139(_) => cfg.mem_bar(1)?,
-            Nic::Ne2000(_) => return None,
-        };
-        let off = addr.wrapping_sub(bar);
-        (off < self.regs_size()).then_some(off as u8)
-    }
-
-    fn regs_size(&self) -> u32 {
-        match self {
-            Nic::Rtl8139(_) => net::rtl8139::REGS_SIZE,
-            Nic::Ne2000(_) => net::ne2000::REGS_SIZE,
         }
     }
 
@@ -149,16 +131,99 @@ impl Nic {
             Nic::Ne2000(n) => n.stats,
         }
     }
+}
 
-    pub fn save(&self, w: &mut snapshot::Writer) {
-        match self {
+/// A network card in a PCI slot.
+pub(crate) struct Card {
+    pub nic: Nic,
+    function: usize,
+}
+
+impl Card {
+    pub fn new(nic: Nic, function: usize) -> Card {
+        Card { nic, function }
+    }
+
+    fn write(&mut self, off: u8, size: u8, v: u32, core: &mut Core) {
+        let now = core.now_ns();
+        if core.pci.cfg(self.function).bus_master() {
+            self.nic.write(off, size, v, now, &mut RamDma(&mut core.mem));
+        } else {
+            self.nic.write(off, size, v, now, &mut NoDma);
+        }
+        core.irq.pci_changed = true;
+    }
+}
+
+impl Device for Card {
+    fn name(&self) -> &'static str {
+        self.nic.model().name()
+    }
+
+    fn claims(&self, pci: &PciBus, c: &mut Claims) {
+        c.io_bar(pci, self.function, 0);
+        if let Nic::Rtl8139(_) = self.nic {
+            c.mem_bar(pci, self.function, 1);
+        }
+    }
+
+    fn io_read(&mut self, at: Io, core: &mut Core) -> Option<u32> {
+        Some(self.nic.read(at.off as u8, at.size, core.now_ns()))
+    }
+
+    fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
+        self.write(at.off as u8, at.size, v, core);
+        true
+    }
+
+    fn mmio_read(&mut self, at: Mmio, core: &mut Core) -> u32 {
+        self.nic.read(at.off as u8, at.size, core.now_ns())
+    }
+
+    fn mmio_write(&mut self, at: Mmio, v: u32, core: &mut Core) {
+        self.write(at.off as u8, at.size, v, core);
+    }
+
+    fn intx(&self) -> bool {
+        self.nic.irq()
+    }
+
+    fn ticks(&self) -> bool {
+        true
+    }
+
+    fn tick(&mut self, now: u64, core: &mut Core) {
+        if core.pci.cfg(self.function).bus_master() {
+            self.nic.poll(now, &mut RamDma(&mut core.mem));
+        } else {
+            self.nic.poll(now, &mut NoDma);
+        }
+    }
+
+    fn next_event_ns(&self, now: u64, _core: &Core) -> Option<u64> {
+        self.nic.next_event_ns().map(|t| t.saturating_sub(now))
+    }
+
+    fn reset(&mut self, _core: &mut Core) {
+        self.nic.reset();
+    }
+
+    fn schema(&self) -> u64 {
+        match self.nic {
+            Nic::Rtl8139(_) => net::Rtl8139::SCHEMA,
+            Nic::Ne2000(_) => net::Ne2000::SCHEMA,
+        }
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        match &self.nic {
             Nic::Rtl8139(n) => w.put(n.as_ref()),
             Nic::Ne2000(n) => w.put(n),
         }
     }
 
-    pub fn load(&mut self, r: &mut snapshot::Reader<'_>) -> snapshot::Result<()> {
-        match self {
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        match &mut self.nic {
             Nic::Rtl8139(n) => r.get(n.as_mut()),
             Nic::Ne2000(n) => r.get(n),
         }

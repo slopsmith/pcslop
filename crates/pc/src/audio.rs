@@ -5,6 +5,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use snapshot::{Reader, Result, Snap, Writer};
+
+use crate::core::{Core, RamDma};
+use crate::device::{Claims, Device, Io, Mmio};
+use crate::pci_bus::PciBus;
+
 /// The board clock in a form another thread can read.
 pub(crate) struct SharedClock {
     epoch: Instant,
@@ -129,69 +135,125 @@ impl Card {
     }
 }
 
-/// The AC'97 controller saves as it always did; the HD Audio controller
-/// leads with its schema, which the board's device schema does not cover.
-impl snapshot::Snap for Card {
-    const SCHEMA: u64 = ac97::Ac97::SCHEMA;
-
-    fn save(&self, w: &mut snapshot::Writer) {
-        match self {
-            Card::Ac97(a) => a.save(w),
-            Card::Hda(h) => {
-                w.u64(hda::Hda::SCHEMA);
-                h.save(w);
-            }
-        }
-    }
-
-    fn load(&mut self, r: &mut snapshot::Reader<'_>) -> snapshot::Result<()> {
-        match self {
-            Card::Ac97(a) => a.load(r),
-            Card::Hda(h) => {
-                if r.u64()? != hda::Hda::SCHEMA {
-                    return Err(snapshot::Error::new("the snapshot's HD Audio controller is from another build"));
-                }
-                h.load(r)
-            }
-        }
-    }
-}
-
+/// A sound card in a PCI slot.
 pub(crate) struct Audio {
-    pub(crate) shared: Arc<sound::Shared<Card>>,
+    shared: Arc<sound::Shared<Card>>,
     hda: bool,
+    function: usize,
     thread: Option<CardThread>,
 }
 
+const NAM_BAR: u8 = 0;
+
 impl Audio {
-    pub(crate) fn new(dev: Card) -> Audio {
+    pub fn new(dev: Card, function: usize) -> Audio {
         let hda = matches!(dev, Card::Hda(_));
-        Audio { shared: sound::Shared::new(dev), hda, thread: None }
+        Audio { shared: sound::Shared::new(dev), hda, function, thread: None }
     }
 
-    pub(crate) fn is_hda(&self) -> bool {
-        self.hda
+    pub fn describe(&self) -> String {
+        self.shared.lock().describe()
     }
 
-    pub(crate) fn threaded(&self) -> bool {
-        self.thread.is_some()
-    }
-
-    /// Moves the bus masters onto a thread of their own that reaches guest
-    /// RAM at `ram` and reads `clock`. `wake` gets the CPU to look at INTA#.
-    pub(crate) fn start_thread(&mut self, ram: (*mut u8, usize), clock: Arc<SharedClock>, wake: Box<dyn Fn() + Send>) {
+    /// Moves the bus masters onto a thread of their own. `wake` gets the CPU to look at INTA#.
+    pub fn start_thread(&mut self, wake: Box<dyn Fn() + Send>, core: &mut Core) {
         let written = Arc::new(Mutex::new(Vec::new()));
-        let mem = ThreadDma { ram: ram.0, len: ram.1, written: written.clone() };
+        let mem = ThreadDma { ram: core.mem.ram.as_mut_ptr(), len: core.mem.ram.len(), written: written.clone() };
+        let clock = core.clock.shared.clone();
         let worker = sound::Worker::spawn(self.shared.clone(), Box::new(mem), Box::new(move || clock.now_ns()), wake);
         self.thread = Some((worker, written));
     }
+}
 
-    pub(crate) fn stop_thread(&mut self) {
-        self.thread = None;
+impl Device for Audio {
+    fn name(&self) -> &'static str {
+        if self.hda { "HD Audio" } else { "AC'97" }
     }
 
-    /// Guest addresses the thread wrote since the last call.
-    pub(crate) fn take_written(&self) -> Vec<u32> {
-        self.thread.as_ref().map(|(_, w)| std::mem::take(&mut *w.lock().unwrap())).unwrap_or_default()
+    fn claims(&self, pci: &PciBus, c: &mut Claims) {
+        if self.hda {
+            c.mem_bar(pci, self.function, 0);
+        } else {
+            c.io_bar(pci, self.function, 0);
+            c.io_bar(pci, self.function, 1);
+        }
+    }
+
+    fn io_read(&mut self, at: Io, _core: &mut Core) -> Option<u32> {
+        Some(self.shared.with(|a| match at.region {
+            NAM_BAR => a.ac97().nam_read(at.off, at.size),
+            _ => a.ac97().nabm_read(at.off, at.size),
+        }))
+    }
+
+    fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
+        self.shared.with(|a| match at.region {
+            NAM_BAR => a.ac97().nam_write(at.off, at.size, v),
+            _ => a.ac97().nabm_write(at.off, at.size, v, &mut RamDma(&mut core.mem)),
+        });
+        core.irq.pci_changed = true;
+        true
+    }
+
+    fn mmio_read(&mut self, at: Mmio, core: &mut Core) -> u32 {
+        let now = core.now_ns();
+        self.shared.with(|a| a.hda().mmio_read(at.off, at.size, now))
+    }
+
+    fn mmio_write(&mut self, at: Mmio, v: u32, core: &mut Core) {
+        self.shared.with(|a| a.hda().mmio_write(at.off, at.size, v, &mut RamDma(&mut core.mem)));
+        core.irq.pci_changed = true;
+    }
+
+    fn intx(&self) -> bool {
+        self.shared.irq()
+    }
+
+    fn ticks(&self) -> bool {
+        true
+    }
+
+    fn tick(&mut self, now: u64, core: &mut Core) {
+        let master = core.pci.cfg(self.function).bus_master();
+        self.shared.set_bus_master(master);
+        if let Some((_, written)) = &self.thread {
+            for addr in std::mem::take(&mut *written.lock().unwrap()) {
+                core.mem.watch.note_write(addr);
+            }
+        } else if master {
+            self.shared.with(|a| sound::Card::run(a, now, &mut RamDma(&mut core.mem)));
+        }
+    }
+
+    fn reset(&mut self, _core: &mut Core) {
+        self.shared.with(|a| a.reset());
+    }
+
+    /// Holds the thread's bus masters still until the next tick.
+    fn settle(&mut self, _core: &mut Core) {
+        self.shared.set_bus_master(false);
+        drop(self.shared.lock());
+    }
+
+    fn schema(&self) -> u64 {
+        if self.hda { hda::Hda::SCHEMA } else { ac97::Ac97::SCHEMA }
+    }
+
+    fn save(&mut self, w: &mut Writer) {
+        match &*self.shared.lock() {
+            Card::Ac97(a) => w.put(a),
+            Card::Hda(h) => w.put(h),
+        }
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        self.shared.with(|dev| {
+            match dev {
+                Card::Ac97(a) => r.get(a)?,
+                Card::Hda(h) => r.get(h)?,
+            }
+            dev.resync();
+            Ok(())
+        })
     }
 }
