@@ -653,7 +653,7 @@ impl Channel {
             eprintln!("ide: command failed, error {err:#04x}");
         }
         let d = &mut self.dev[self.sel];
-        d.status = ST_DRDY | ST_ERR;
+        d.status = ST_DRDY | ST_ERR | if d.is_cdrom() { 0 } else { ST_DSC };
         d.error = err;
         d.pio = Pio::None;
         self.raise_irq();

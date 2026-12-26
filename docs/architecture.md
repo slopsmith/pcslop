@@ -181,6 +181,16 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **Interrupts:** the BIOS's `$PIR` table says which PIRQ each slot has. In APIC mode the SCI goes to I/O APIC input 22, by ACPI_CNTL.
 - **Clock change:** after JumperFree programs a new speed it halts with interrupts off and waits for a reset. The board resets a CPU that halts like that.
 
+### ASUS P4P800
+
+`--board p4p800` is an Intel 865PE (82865PE MCH, ICH5) board with DDR memory, running ASUS's AMI BIOS 1019 unmodified. ICH5 is close enough to the P4B's ICH2 that `chipset/ich5.rs` only says where they differ. The 3Com network chip is left out and the Serial ATA ports are empty. There is no 800 MT/s CPU yet, because those have Hyper-Threading.
+
+- **CPU-only reset** (`chipset/i865.rs`): the BIOS sets a bit in the MCH's hidden device 6 and halts. The chipset then resets the CPU, and only that, to give it new power-on settings.
+- **Bus speed** (`boards/asus_p4p800.rs`): the BIOS programs the clock generator, then halts until its watchdog resets the board. It compares the speed that the CPU asks for in three places, which have to agree: the MCH, the clock generator and the CPU's `EBC_FREQUENCY_ID` MSR.
+- **SMBus:** SPD EEPROMs that describe DDR333 modules. The BIOS reads the clock generator through ICH5's 32-byte block buffer.
+- **USB** (`ehci.rs`): four UHCI controllers and an EHCI controller whose ports have nothing in them, so devices stay on the UHCI ones.
+- **Refresh signal** (`pit.rs`): the BIOS halts if bit 4 of port 0x61 is not high and low for about the same number of reads. Reads of that port take 1 µs, as on the real bus, and the signal moves on by no more than that between two reads, so a pause of the emulator does not show.
+
 `PCSLOP_PORT_TRACE=1` logs every access to a port that no device answers, which shows what the BIOS of a new board still looks for.
 
 ## Save states

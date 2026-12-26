@@ -11,8 +11,10 @@ mod as99127f;
 mod asus_a7v133;
 mod asus_p3bf;
 mod asus_p4b;
+mod asus_p4p800;
 mod clock_gen;
 mod virtual_i440;
+mod w83627thf;
 
 pub struct Config {
     pub board: BoardModel,
@@ -66,6 +68,8 @@ pub enum BoardModel {
     AsusA7V133,
     /// An ASUS P4B: Intel 845 and ICH2, socket 478, running ASUS's own BIOS.
     AsusP4b,
+    /// An ASUS P4P800: Intel 865PE and ICH5, socket 478, running ASUS's own BIOS.
+    AsusP4P800,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,8 +174,14 @@ impl Spec {
 }
 
 impl BoardModel {
-    pub const ALL: [BoardModel; 5] =
-        [BoardModel::VirtualI440fx, BoardModel::VirtualI440bx, BoardModel::AsusP3bF, BoardModel::AsusA7V133, BoardModel::AsusP4b];
+    pub const ALL: [BoardModel; 6] = [
+        BoardModel::VirtualI440fx,
+        BoardModel::VirtualI440bx,
+        BoardModel::AsusP3bF,
+        BoardModel::AsusA7V133,
+        BoardModel::AsusP4b,
+        BoardModel::AsusP4P800,
+    ];
 
     pub fn spec(self) -> &'static Spec {
         match self {
@@ -180,6 +190,7 @@ impl BoardModel {
             BoardModel::AsusP3bF => &asus_p3bf::SPEC,
             BoardModel::AsusA7V133 => &asus_a7v133::SPEC,
             BoardModel::AsusP4b => &asus_p4b::SPEC,
+            BoardModel::AsusP4P800 => &asus_p4p800::SPEC,
         }
     }
 
@@ -223,5 +234,6 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         BoardModel::AsusP3bF => Ok(asus_p3bf::build(cfg)),
         BoardModel::AsusA7V133 => Ok(asus_a7v133::build(cfg)),
         BoardModel::AsusP4b => asus_p4b::build(cfg),
+        BoardModel::AsusP4P800 => asus_p4p800::build(cfg),
     }
 }

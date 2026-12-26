@@ -219,10 +219,12 @@ impl Model {
     /// MSR_EBC_FREQUENCY_ID (0x2C): the core ratio in bits 31:24 and the bus
     /// in bits 18:16, 0 for 100 MHz and 1 for 133 MHz. XP's intelppm.sys
     /// reads it on every family 15 CPU, board firmware to pick the bus speed.
+    /// Bit 20 says that the ratio is locked, by how ASUS's P4P800 BIOS treats it.
     pub fn ebc_frequency_id(self) -> u64 {
+        const LOCKED: u64 = 1 << 20;
         match self {
-            Model::Pentium4Fsb400 => 24 << 24,
-            _ => 21 << 24 | 1 << 16,
+            Model::Pentium4Fsb400 => 24 << 24 | LOCKED,
+            _ => 21 << 24 | LOCKED | 1 << 16,
         }
     }
 }

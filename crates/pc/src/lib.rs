@@ -14,6 +14,7 @@ mod core;
 mod device;
 mod display;
 pub mod dma;
+mod ehci;
 pub mod fdc;
 mod flash;
 pub mod fw_cfg;

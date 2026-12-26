@@ -50,7 +50,7 @@ Later sources win: the file, then its `host.args`, then the command line's optio
 
 | Key | Value |
 | --- | --- |
-| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `asus-a7v133` or `asus-p4b` |
+| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `asus-a7v133`, `asus-p4b` or `asus-p4p800` |
 | `board.ide` | `piix3` (default) or `ich7` |
 | `board.hpet`, `board.smc` | `true` adds an HPET or an Apple SMC. The SMC's key is not in the file: it comes from `PCSLOP_SMC_OSK` or `--smc-osk` |
 | `board.battery` | `"host"` mirrors the Mac's battery, `"none"` (default), or `{ "percent": 40, "ac": true }` |
@@ -69,7 +69,7 @@ A slot holds `{ "card": ... }`:
 
 | Slot | Cards |
 | --- | --- |
-| `agp` (440BX, P3B-F, A7V133, P4B) | `radeon-9700-pro`, and on the real boards `stdvga` |
+| `agp` (440BX and the real boards) | `radeon-9700-pro`, and on the real boards `stdvga` |
 | `video` (virtual boards) | `stdvga` |
 | `sound` (virtual boards) | `ac97-ich`, `ac97-ich2`, `hda-ich7` |
 | `pci1`, `pci2`, ... | `rtl8139`, `ne2k-pci` |

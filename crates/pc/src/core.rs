@@ -198,6 +198,8 @@ pub(crate) struct Core {
     pub smi: bool,
     /// USB controllers that ask for an SMI, by function index.
     pub usb_smi: u32,
+    /// The USB 2.0 controller asks for one.
+    pub usb2_smi: bool,
     /// As the chipset has it.
     shadow: [Shadow; 16],
     /// As the CPU has it, which goes first.
@@ -213,6 +215,8 @@ pub(crate) struct Core {
     /// Guest accesses to the aperture that the board translated itself.
     pub aperture_accesses: u64,
     pub reset_requested: bool,
+    /// The host bridge resets only the CPU once that halts for good.
+    pub cpu_reset_armed: bool,
     /// The guest asked for soft off.
     pub power_off_requested: bool,
     pub post_code: u8,
@@ -235,6 +239,7 @@ impl Core {
             smm: false,
             smi: false,
             usb_smi: 0,
+            usb2_smi: false,
             shadow: Default::default(),
             legacy: LegacyMemory::default(),
             remapped: false,
@@ -243,6 +248,7 @@ impl Core {
             gtlb_epoch: 0,
             aperture_accesses: 0,
             reset_requested: false,
+            cpu_reset_armed: false,
             power_off_requested: false,
             post_code: 0,
         }
@@ -347,13 +353,21 @@ impl Core {
         addr as usize >= self.mem.ram.len() && self.ranks.is_none() && addr < self.rom_base() && addr >= LEGACY_END
     }
 
+    /// What the CPU's reset pin reaches outside the CPU's registers.
+    pub fn reset_cpu(&mut self) {
+        self.irq.reset_lapic();
+        self.smm = false;
+        self.smi = false;
+        self.cpu_reset_armed = false;
+    }
+
     pub fn reset(&mut self) {
+        self.reset_cpu();
         self.a20 = A20::new();
         self.irq.reset();
         self.dma = Dma::new();
-        self.smm = false;
-        self.smi = false;
         self.usb_smi = 0;
+        self.usb2_smi = false;
         self.set_legacy_memory(LegacyMemory::default());
         if let Some(f) = &mut self.flash {
             f.reset();

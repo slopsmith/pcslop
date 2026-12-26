@@ -1,7 +1,8 @@
 //! The Intel 82801BA I/O controller hub (ICH2): the LPC bridge with its
 //! power management, the hub interface to PCI bridge, IDE, two UHCI
 //! controllers and the SMBus controller. Register offsets follow its
-//! datasheet (290687).
+//! datasheet (290687). Later hubs keep most of it, and `Hub` says where
+//! they differ.
 
 use snapshot::{Reader, Result, Snap, Writer};
 
@@ -57,7 +58,27 @@ pub(crate) const USB1: u8 = 2;
 pub(crate) const SMBUS: u8 = 3;
 pub(crate) const USB2: u8 = 4;
 pub(crate) const AC97: u8 = 5;
-const LAST_FUNCTION: u8 = 6;
+
+/// What tells one generation of the hub from another.
+pub(crate) struct Hub {
+    /// The function that each FUNC_DIS bit hides.
+    pub func_dis: &'static [(u8, Bdf)],
+    /// Offsets and values of the GPIO registers after a reset.
+    pub gpio: &'static [(usize, u32)],
+    /// Power management status bytes that software clears by writing ones.
+    pub write_one_to_clear: fn(u16) -> bool,
+}
+
+pub(crate) const ICH2: Hub = Hub {
+    func_dis: &[(1, on_hub(1)), (2, on_hub(2)), (3, on_hub(3)), (4, on_hub(4)), (5, on_hub(5)), (6, on_hub(6))],
+    gpio: &[(0x00, 0x1a00_3180), (0x04, 0x0000_ffff), (gpio::LEVEL, 0x1f1f_0000), (0x14, 0x0663_0000)],
+    // GPE0_STS, GPE1_STS, SMI_STS, DEVACT_STS, TCO1_STS and TCO2_STS.
+    write_one_to_clear: |off| matches!(off, 0x28..=0x29 | 0x2c..=0x2d | 0x34..=0x37 | 0x44..=0x45 | 0x64..=0x67),
+};
+
+const fn on_hub(func: u8) -> Bdf {
+    Bdf::new(0, DEVICE, func)
+}
 
 /// The LPC bridge, 8086:2440.
 pub(crate) fn lpc() -> ConfigSpace {
@@ -90,7 +111,7 @@ pub(crate) fn hub_bridge() -> ConfigSpace {
     c
 }
 
-fn function(device: u16, class: u32, io_bar_size: u32, pin: u8) -> ConfigSpace {
+pub(super) fn function(device: u16, class: u32, io_bar_size: u32, pin: u8) -> ConfigSpace {
     let mut c = ConfigSpace::new(0x8086, device, class, 0x05, 0x00);
     c.set16(0x06, 0x0280);
     c.add_bar(4, BarKind::Io, io_bar_size);
@@ -103,7 +124,7 @@ pub(crate) fn ide() -> ConfigSpace {
     function(0x244b, 0x01_01_80, 16, 0)
 }
 
-fn uhci(device: u16, pin: u8) -> ConfigSpace {
+pub(super) fn uhci(device: u16, pin: u8) -> ConfigSpace {
     let mut c = function(device, 0x0c_03_00, 32, pin);
     c.data[0x60] = 0x10;
     UsbHost::add_legacy_support(&mut c);
@@ -133,22 +154,23 @@ pub(crate) type ResetConfig = (usize, fn() -> ConfigSpace);
 
 /// The LPC bridge and the PC/AT ports behind it.
 pub(crate) struct Lpc {
+    hub: &'static Hub,
     function: usize,
     /// The hub's functions, which a platform reset takes back to their defaults.
     reset: Vec<ResetConfig>,
 }
 
 impl Lpc {
-    pub fn new(function: usize, reset: Vec<ResetConfig>) -> Lpc {
-        Lpc { function, reset }
+    pub fn new(hub: &'static Hub, function: usize, reset: Vec<ResetConfig>) -> Lpc {
+        Lpc { hub, function, reset }
     }
 
     fn follow_registers(&self, core: &mut Core) {
         let disabled = core.pci.cfg(self.function).read(FUNC_DIS, 2);
         core.irq.sci_irq = sci_irq(core.pci.cfg(self.function).data[ACPI_CNTL]);
         core.irq.pci_changed = true;
-        for func in IDE..=LAST_FUNCTION {
-            core.pci.set_hidden(Bdf::new(0, DEVICE, func), disabled & 1 << func != 0);
+        for &(bit, at) in self.hub.func_dis {
+            core.pci.set_hidden(at, disabled & 1 << bit != 0);
         }
     }
 }
@@ -199,16 +221,12 @@ const GBL_SMI_EN: u32 = 1 << 0;
 const LEGACY_USB: u32 = 1 << 3;
 /// SMI_EN and SMI_STS: entering a sleep state raises an SMI instead.
 const ON_SLEEP: u32 = 1 << 4;
+/// SMI_EN and SMI_STS: the USB 2.0 controller asks for one, on hubs that have it.
+const LEGACY_USB2: u32 = 1 << 17;
 /// SMI_EN and SMI_STS: a write to the APM control port raises an SMI.
 const APM: u32 = 1 << 5;
 /// SLP_TYP value of soft off.
 const SOFT_OFF: u16 = 7;
-
-/// Status registers whose bits software clears by writing ones: GPE0_STS,
-/// GPE1_STS, SMI_STS, DEVACT_STS, TCO1_STS and TCO2_STS.
-fn write_one_to_clear(off: u16) -> bool {
-    matches!(off, 0x28..=0x29 | 0x2c..=0x2d | 0x34..=0x37 | 0x44..=0x45 | 0x64..=0x67)
-}
 
 /// `PCSLOP_SMM_TRACE` logs what raises SMIs.
 fn trace() -> bool {
@@ -216,8 +234,9 @@ fn trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("PCSLOP_SMM_TRACE").is_some_and(|v| !v.is_empty()))
 }
 
-/// The ICH2's power management I/O space, and the APM ports.
+/// The hub's power management I/O space, and the APM ports.
 pub(crate) struct PowerManagement {
+    hub: &'static Hub,
     function: usize,
     pm: Pm,
     regs: [u8; (PM_IO_LEN - EXTRA) as usize],
@@ -225,8 +244,8 @@ pub(crate) struct PowerManagement {
 }
 
 impl PowerManagement {
-    pub fn new(lpc: usize) -> PowerManagement {
-        PowerManagement { function: lpc, pm: Pm::with_soft_off(&[SOFT_OFF]), regs: [0; (PM_IO_LEN - EXTRA) as usize], apm: [0; 2] }
+    pub fn new(hub: &'static Hub, lpc: usize) -> PowerManagement {
+        PowerManagement { hub, function: lpc, pm: Pm::with_soft_off(&[SOFT_OFF]), regs: [0; (PM_IO_LEN - EXTRA) as usize], apm: [0; 2] }
     }
 
     fn base(&self, pci: &PciBus) -> Option<u16> {
@@ -242,7 +261,7 @@ impl PowerManagement {
 
     fn write_extra(&mut self, off: u16, v: u8) {
         if let Some(r) = self.regs.get_mut((off - EXTRA) as usize) {
-            if write_one_to_clear(off) { *r &= !v } else { *r = v }
+            if (self.hub.write_one_to_clear)(off) { *r &= !v } else { *r = v }
         }
     }
 
@@ -251,8 +270,7 @@ impl PowerManagement {
         let enabled = self.reg32(SMI_EN) & (GBL_SMI_EN | cause) == GBL_SMI_EN | cause;
         if enabled {
             let status = self.reg32(SMI_STS) | cause;
-            let at = (SMI_STS - EXTRA) as usize;
-            self.regs[at..at + 4].copy_from_slice(&status.to_le_bytes());
+            self.set_status(status);
             core.smi = true;
             if trace() {
                 eprintln!("smm: SMI, status {status:08x}, apm {:02x}", self.apm[0]);
@@ -261,10 +279,19 @@ impl PowerManagement {
         enabled
     }
 
-    /// LEGACY_USB_STS follows the USB controllers' requests; software cannot clear it.
+    fn set_status(&mut self, status: u32) {
+        let at = (SMI_STS - EXTRA) as usize;
+        self.regs[at..at + 4].copy_from_slice(&status.to_le_bytes());
+    }
+
+    /// LEGACY_USB_STS and LEGACY_USB2_STS follow the USB controllers' requests; software cannot clear them.
     fn follow_usb(&mut self, core: &Core) {
-        let status = &mut self.regs[(SMI_STS - EXTRA) as usize];
-        *status = if core.usb_smi != 0 { *status | LEGACY_USB as u8 } else { *status & !(LEGACY_USB as u8) };
+        let status = self.reg32(SMI_STS) & !(LEGACY_USB | LEGACY_USB2);
+        self.set_status(status | Self::usb_causes(core));
+    }
+
+    fn usb_causes(core: &Core) -> u32 {
+        (if core.usb_smi != 0 { LEGACY_USB } else { 0 }) | (if core.usb2_smi { LEGACY_USB2 } else { 0 })
     }
 
     fn sets_sleep_enable(at: Io, v: u32) -> bool {
@@ -351,8 +378,12 @@ impl Device for PowerManagement {
     fn tick(&mut self, now: u64, core: &mut Core) {
         core.irq.sci = self.sci(now);
         self.follow_usb(core);
-        if core.usb_smi != 0 && !core.smm {
-            self.raise_smi(LEGACY_USB, core);
+        if !core.smm {
+            for cause in [LEGACY_USB, LEGACY_USB2] {
+                if Self::usb_causes(core) & cause != 0 {
+                    self.raise_smi(cause, core);
+                }
+            }
         }
     }
 
@@ -366,7 +397,7 @@ impl Device for PowerManagement {
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        *self = PowerManagement::new(self.function);
+        *self = PowerManagement::new(self.hub, self.function);
     }
 
     fn schema(&self) -> u64 {
@@ -392,25 +423,24 @@ const GPIO_LEN: u16 = 64;
 
 mod gpio {
     pub const LEVEL: usize = 0x0c;
-    /// Offsets and values after a reset.
-    pub const DEFAULTS: [(usize, u32); 4] = [(0x00, 0x1a00_3180), (0x04, 0x0000_ffff), (LEVEL, 0x1f1f_0000), (0x14, 0x0663_0000)];
     /// GPIO 0 to 15 are inputs, pulled up here.
     pub const INPUTS: u8 = 0xff;
 }
 
 /// The general purpose I/O registers, with nothing on the pins.
 pub(crate) struct Gpio {
+    hub: &'static Hub,
     function: usize,
     regs: [u8; GPIO_LEN as usize],
 }
 
 impl Gpio {
-    pub fn new(lpc: usize) -> Gpio {
+    pub fn new(hub: &'static Hub, lpc: usize) -> Gpio {
         let mut regs = [0; GPIO_LEN as usize];
-        for (off, v) in gpio::DEFAULTS {
+        for &(off, v) in hub.gpio {
             regs[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
-        Gpio { function: lpc, regs }
+        Gpio { hub, function: lpc, regs }
     }
 }
 
@@ -427,7 +457,7 @@ impl Device for Gpio {
 
     fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {
         match at.off as usize {
-            0x0c | 0x0d => gpio::INPUTS,
+            gpio::LEVEL | 0x0d => gpio::INPUTS,
             off => self.regs[off],
         }
     }
@@ -437,7 +467,7 @@ impl Device for Gpio {
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        *self = Gpio::new(self.function);
+        *self = Gpio::new(self.hub, self.function);
     }
 
     fn schema(&self) -> u64 {
@@ -456,6 +486,7 @@ impl Device for Gpio {
 const HOSTC: usize = 0x40;
 const HST_EN: u8 = 1 << 0;
 const SMBUS_BAR: usize = 4;
+const SMBUS_REGISTERS: usize = 32;
 
 mod host {
     pub const STS: u16 = 0;
@@ -465,6 +496,9 @@ mod host {
     pub const D0: usize = 5;
     pub const D1: usize = 6;
     pub const BLOCK: usize = 7;
+    pub const AUX_CTL: usize = 0x0d;
+    /// AUX_CTL: block transfers go through the 32-byte buffer at once, on hubs that have it.
+    pub const E32B: u8 = 1 << 1;
     pub const BUSY: u8 = 1 << 0;
     pub const INTR: u8 = 1 << 1;
     pub const DEV_ERR: u8 = 1 << 2;
@@ -487,17 +521,38 @@ struct Block {
 /// by their 7-bit addresses.
 pub(crate) struct Smbus {
     function: usize,
-    regs: [u8; 16],
+    regs: [u8; SMBUS_REGISTERS],
     block: Option<Block>,
+    buffer: [u8; BUFFER_LEN],
+    /// Where the block data register is in the buffer.
+    buffer_at: u8,
     chips: Chips,
 }
 
+const BUFFER_LEN: usize = 32;
+
 impl Smbus {
     pub fn new(function: usize, chips: Vec<(u8, Box<dyn Chip>)>) -> Smbus {
-        Smbus { function, regs: [0; 16], block: None, chips: Chips(chips) }
+        Smbus { function, regs: [0; SMBUS_REGISTERS], block: None, buffer: [0; BUFFER_LEN], buffer_at: 0, chips: Chips(chips) }
+    }
+
+    fn buffered(&self) -> bool {
+        self.regs[host::AUX_CTL] & host::E32B != 0
+    }
+
+    /// The buffer's next byte, which one access to the block data register reaches.
+    fn next_buffered(&mut self) -> &mut u8 {
+        let at = self.buffer_at as usize % BUFFER_LEN;
+        self.buffer_at = self.buffer_at.wrapping_add(1);
+        &mut self.buffer[at]
     }
 
     fn read_register(&mut self, off: u16) -> u8 {
+        match off as usize {
+            2 => self.buffer_at = 0,
+            host::BLOCK if self.buffered() => return *self.next_buffered(),
+            _ => {}
+        }
         let v = self.regs.get(off as usize).copied().unwrap_or(0xff);
         if off == host::STS {
             self.regs[0] |= host::INUSE;
@@ -519,6 +574,7 @@ impl Smbus {
                     self.start((v >> 2) & 7);
                 }
             }
+            o if o as usize == host::BLOCK && self.buffered() => *self.next_buffered() = v,
             o if (o as usize) < self.regs.len() => self.regs[o as usize] = v,
             _ => {}
         }
@@ -581,6 +637,22 @@ impl Smbus {
             return false;
         }
         self.regs[host::D0] = left;
+        if self.buffered() {
+            self.buffer_at = 0;
+            for i in 0..(left as usize).min(BUFFER_LEN) {
+                let reg = t.cmd.wrapping_add(i as u8);
+                if t.read {
+                    self.buffer[i] = self.chips.chip(chip).read(reg);
+                } else {
+                    self.chips.chip(chip).write(reg, self.buffer[i]);
+                }
+            }
+            if smbus::trace() {
+                eprintln!("smbus: buffer {:02x?}", &self.buffer[..(left as usize).min(BUFFER_LEN)]);
+            }
+            self.regs[0] |= host::INTR;
+            return true;
+        }
         self.regs[0] |= host::BUSY;
         self.transfer_block_byte(Block { chip, read: t.read, next: t.cmd, left });
         true
@@ -608,8 +680,10 @@ impl Device for Smbus {
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        self.regs = [0; 16];
+        self.regs = [0; SMBUS_REGISTERS];
         self.block = None;
+        self.buffer = [0; BUFFER_LEN];
+        self.buffer_at = 0;
         self.chips.reset();
     }
 
@@ -628,12 +702,16 @@ impl Device for Smbus {
     fn save(&mut self, w: &mut Writer) {
         w.put(&self.regs);
         w.put(&self.block);
+        w.put(&self.buffer);
+        w.put(&self.buffer_at);
         self.chips.save(w);
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
         r.get(&mut self.regs)?;
         r.get(&mut self.block)?;
+        r.get(&mut self.buffer)?;
+        r.get(&mut self.buffer_at)?;
         self.chips.load(r)
     }
 }
@@ -685,6 +763,20 @@ mod tests {
         start(&mut s, CHIP, true, 7, protocol::WORD_DATA);
         assert_eq!((s.regs[host::D0], s.regs[host::D1]), (7, 8));
         assert_eq!(start(&mut s, 0x51, true, 0, protocol::BYTE_DATA) & (host::INTR | host::DEV_ERR), host::DEV_ERR);
+    }
+
+    #[test]
+    fn the_buffer_takes_a_whole_block_at_once() {
+        let mut s = bus();
+        s.write_register(host::AUX_CTL as u16, host::E32B);
+        s.write_register(host::D0 as u16, 2);
+        s.read_register(host::CNT);
+        s.write_register(host::BLOCK as u16, 0x11);
+        s.write_register(host::BLOCK as u16, 0x22);
+        assert_eq!(start(&mut s, CHIP, false, 4, protocol::BLOCK) & (host::INTR | host::BUSY), host::INTR);
+        start(&mut s, CHIP, true, 4, protocol::BLOCK);
+        s.read_register(host::CNT);
+        assert_eq!([(); 2].map(|_| s.read_register(host::BLOCK as u16)), [0x11, 0x22]);
     }
 
     #[test]

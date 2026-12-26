@@ -90,6 +90,7 @@ scripts/vm stop xp
   - The BIOS tries the floppy before the CD. Insert a disk that cannot boot (such as an answer file for Windows Setup) with `ctl NAME "fda IMG"` once the CD has started.
   - **ASUS P3B-F:** `--board p3bf` (`--cpu p2` for the Pentium II). The first start stops at a CMOS checksum error: `key f1`. Windows needs an installation made on this board (PIC HAL). One installed with the APIC HAL hangs in hal.dll.
   - **ASUS A7V133:** `--board a7v133` (`--cpu athlon` for the Athlon before the XP). `key f1` on the first start, too, and Windows needs a PIC HAL as well.
+  - **ASUS P4P800:** `--board p4p800` (`--cpu p4-400` for the slower bus). The first start stops at "CMOS Settings Wrong": `key f2` loads the defaults. The BIOS draws in graphics mode, so `screen` and `wait-text` do not see it; about 12 s after the start is late enough. Boots XP with the APIC HAL.
   - **Traces for BIOS work:** `PCSLOP_PORT_TRACE` (ports nobody answers), `PCSLOP_SMM_TRACE`, `PCSLOP_SMBUS_TRACE`, `PCSLOP_FLASH_TRACE`, `PCSLOP_CMOS_TRACE`, each `=1`. `status` shows the last POST code and whether the CPU is in SMM.
 - **Firmware:** `references/seabios` and `references/seavgabios` are Nix out-links. After changing the SeaBIOS part of `flake.nix`, run `nix build .#packages.x86_64-linux.seabios --out-link references/seabios` (or `seavgabios`). That needs the flake changes committed in jj (`jj new` first).
 

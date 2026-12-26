@@ -7,11 +7,14 @@ pub struct ConfigSpace {
     /// Bits the guest may change.
     #[snap(skip)]
     pub writable: [u8; 256],
+    /// Bits the guest clears by writing ones.
+    #[snap(skip)]
+    pub clear_on_one: [u8; 256],
 }
 
 impl ConfigSpace {
     pub fn new(vendor: u16, device: u16, class: u32, revision: u8, header_type: u8) -> Self {
-        let mut c = ConfigSpace { data: [0; 256], writable: [0; 256] };
+        let mut c = ConfigSpace { data: [0; 256], writable: [0; 256], clear_on_one: [0; 256] };
         c.set16(0x00, vendor);
         c.set16(0x02, device);
         c.data[0x08] = revision;
@@ -160,7 +163,8 @@ impl ConfigSpace {
         for i in 0..size {
             let o = (off + i) & 0xff;
             let m = self.writable[o];
-            self.data[o] = (self.data[o] & !m) | ((v >> (8 * i)) as u8 & m);
+            let byte = (v >> (8 * i)) as u8;
+            self.data[o] = (self.data[o] & !m & !(byte & self.clear_on_one[o])) | (byte & m);
         }
     }
 }
@@ -171,6 +175,8 @@ const CAP_PTR: usize = 0x34;
 pub const CAP_PM: u8 = 0x01;
 pub const CAP_AGP: u8 = 0x02;
 pub const CAP_MSI: u8 = 0x05;
+pub const CAP_VENDOR: u8 = 0x09;
+pub const CAP_DEBUG_PORT: u8 = 0x0a;
 const MSI_ENABLE: u8 = 0x01;
 const MSI_64BIT: u8 = 0x80;
 

@@ -7,6 +7,7 @@ const MANUFACTURER: u8 = 0xbf;
 
 /// The device ID bytes of the chips on the boards.
 pub(crate) const SST_49LF002A: u8 = 0x57;
+pub(crate) const SST_49LF004A: u8 = 0x60;
 pub(crate) const SST_39SF020: u8 = 0xb6;
 
 #[derive(snapshot::Snap)]

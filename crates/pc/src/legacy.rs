@@ -39,6 +39,12 @@ const DELAY_NS: u64 = 1000;
 /// The pauses between an Award BIOS's beeps are shorter than this.
 const BEEP_GAP_NS: u64 = 100_000_000;
 
+fn wait_until(core: &Core, ns: u64) {
+    while core.now_ns() < ns {
+        std::hint::spin_loop();
+    }
+}
+
 impl SystemTimer {
     /// A timer for a board whose BIOS times its beeps by writing to `port`,
     /// where nothing answers. Those writes take their real time around a beep
@@ -53,9 +59,7 @@ impl SystemTimer {
             self.sounded_ns = Some(now);
         }
         if self.sounded_ns.is_some_and(|t| now.saturating_sub(t) < BEEP_GAP_NS) {
-            while core.now_ns() < now + DELAY_NS {
-                std::hint::spin_loop();
-            }
+            wait_until(core, now + DELAY_NS);
         }
     }
 
@@ -94,6 +98,9 @@ impl Device for SystemTimer {
     fn io_read8(&mut self, at: Io, core: &mut Core) -> u8 {
         if self.delay_port == Some(at.port) {
             return 0xff;
+        }
+        if at.port == 0x61 {
+            wait_until(core, self.pit.port61_ready_ns());
         }
         self.pit.read(at.port, core.now_ns())
     }

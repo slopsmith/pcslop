@@ -188,19 +188,50 @@ fn spd_sdram(rank_bytes: u32, ranks: u8) -> [u8; 128] {
     ];
     s[..head.len()].copy_from_slice(&head);
     s[62] = 0x12;
-    s[63] = s[..63].iter().fold(0u8, |a, &b| a.wrapping_add(b));
     s[126] = 0x64;
     s[127] = 0xc5;
+    with_checksum(s)
+}
+
+/// SPD bytes of an unbuffered, non-ECC PC3200 CL3 DDR SDRAM DIMM with
+/// `ranks` ranks of `rank_bytes` each, built from x8 chips with four banks
+/// and 1024 columns (JEDEC SPD for DDR SDRAM, revision 1.0).
+fn spd_ddr(rank_bytes: u32, ranks: u8) -> [u8; 128] {
+    let row_bits = (rank_bytes / (4 * 8 * 1024)).trailing_zeros() as u8;
+    let density = (rank_bytes / (4 * MIB)).trailing_zeros();
+    let mut s = [0u8; 128];
+    #[rustfmt::skip]
+    let head = [
+        0x80, 0x08, 0x07, row_bits, 10, ranks, 0x40, 0x00, 0x04, 0x50, 0x65, 0x00, 0x82, 0x08, 0x00, 0x01, 0x0e, 0x04, 0x1c, 0x01, 0x02,
+        0x20, 0xc0, 0x60, 0x70, 0x75, 0x75, 0x3c, 0x28, 0x3c, 0x28, 1 << density, 0x60, 0x60, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x37, 0x46, 0x30, 0x28, 0x50,
+    ];
+    s[..head.len()].copy_from_slice(&head);
+    with_checksum(s)
+}
+
+fn with_checksum(mut s: [u8; 128]) -> [u8; 128] {
+    s[63] = s[..63].iter().fold(0u8, |a, &b| a.wrapping_add(b));
     s
 }
 
-/// The SPD EEPROMs of modules of `memory` MiB each, from the first slot on.
+/// The SPD EEPROMs of SDRAM modules of `memory` MiB each, from the first slot on.
 pub(crate) fn dimms(memory: &[u32]) -> Vec<(u8, Box<dyn Chip>)> {
-    let eeprom = |&mib: &u32| {
+    eeproms(memory, spd_sdram, &[0, 1, 2, 3])
+}
+
+/// The SPD EEPROMs of DDR modules of `memory` MiB each. `order` lists the
+/// slots by their place on the SMBus.
+pub(crate) fn ddr_dimms(memory: &[u32], order: &[u8]) -> Vec<(u8, Box<dyn Chip>)> {
+    eeproms(memory, spd_ddr, order)
+}
+
+fn eeproms(memory: &[u32], spd: fn(u32, u8) -> [u8; 128], order: &[u8]) -> Vec<(u8, Box<dyn Chip>)> {
+    let eeprom = |(&mib, &slot): (&u32, &u8)| {
         let (rank, count) = ranks(mib);
-        Box::new(Spd(spd_sdram(rank, count))) as Box<dyn Chip>
+        (FIRST_DIMM + slot, Box::new(Spd(spd(rank, count))) as Box<dyn Chip>)
     };
-    (FIRST_DIMM..).zip(memory.iter().map(eeprom)).collect()
+    memory.iter().zip(order).map(eeprom).collect()
 }
 
 #[cfg(test)]
@@ -212,6 +243,14 @@ mod tests {
         let s = spd_sdram(256 * MIB, 1);
         assert_eq!((s[2], s[3], s[4], s[5], s[31]), (0x04, 13, 10, 1, 0x40));
         assert_eq!(s[63], s[..63].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+    }
+
+    #[test]
+    fn ddr_modules_sit_in_the_slots_the_board_fills_first() {
+        let mut chips = ddr_dimms(&[256, 512], &[0, 2, 1, 3]);
+        assert_eq!(chips.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [0x50, 0x52]);
+        let (_, second) = &mut chips[1];
+        assert_eq!([2, 3, 4, 5, 31].map(|r| second.read(r)), [7, 13, 10, 2, 0x40]);
     }
 
     #[test]

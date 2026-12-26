@@ -136,8 +136,8 @@ struct Cli {
     #[arg(long, value_name = "p2|p3|p4|p4-400|core2|athlon|athlon-xp", value_parser = machine::parse_cpu)]
     cpu: Option<x86::cpuid::Model>,
     /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP), p3bf (an ASUS P3B-F,
-    /// Intel 440BX), a7v133 (an ASUS A7V133, VIA KT133A) or p4b (an ASUS P4B, Intel 845), all with ASUS's own BIOS [default: fx, or bx with --gpu radeon]
-    #[arg(long, value_name = "fx|bx|p3bf|a7v133|p4b", value_parser = machine::parse_board)]
+    /// Intel 440BX), a7v133 (an ASUS A7V133, VIA KT133A), p4b (an ASUS P4B, Intel 845) or p4p800 (an ASUS P4P800, Intel 865PE), all with ASUS's own BIOS [default: fx, or bx with --gpu radeon]
+    #[arg(long, value_name = "fx|bx|p3bf|a7v133|p4b|p4p800", value_parser = machine::parse_board)]
     board: Option<BoardModel>,
     /// IDE controller the guest sees: piix3 (the PIIX3's own) or ich (an ICH7 parallel ATA
     /// controller, which Mac OS X drives with DMA instead of word-by-word PIO) [default: piix3]
@@ -881,8 +881,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         }
         match outcome {
             Some(Exit::Halted) => {
-                if !cpu.flag(x86::cpu::flags::IF) {
-                    board.halted_for_good();
+                if !cpu.flag(x86::cpu::flags::IF) && board.halted_for_good() {
+                    cpu.reset();
+                    continue;
                 }
                 let wait = board.next_event_ns().min(1_000_000);
                 let t = Instant::now();

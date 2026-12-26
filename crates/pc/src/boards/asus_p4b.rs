@@ -82,7 +82,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let hub = |func| Bdf::new(0, ich2::DEVICE, func);
     let reset: Vec<ich2::ResetConfig> =
         vec![(LPC, ich2::lpc), (2, ich2::ide), (3, ich2::usb1), (4, ich2::smbus), (5, ich2::usb2), (6, ich2::hub_bridge)];
-    d.add_pci(&mut core, hub(ich2::LPC), ich2::lpc(), |f| Lpc::new(f, reset));
+    d.add_pci(&mut core, hub(ich2::LPC), ich2::lpc(), |f| Lpc::new(&ich2::ICH2, f, reset));
     let ide = d.add_pci(&mut core, hub(ich2::IDE), ich2::ide(), Ide::new);
     if cfg.cdrom_drive {
         d.get_mut(ide).ide.attach_cdrom(1, 0, None);
@@ -94,7 +94,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let agp_bridge = core.pci.add_bridge(Bdf::new(0, AGP_BRIDGE_DEVICE, 0), i845::agp_bridge(), AGP_BUS);
     assert_eq!((HOST, AGP_BRIDGE), (0, agp_bridge));
 
-    let pm = d.add(ich2::PowerManagement::new(LPC));
+    let pm = d.add(ich2::PowerManagement::new(&ich2::ICH2, LPC));
     let timer = d.add(SystemTimer::with_delay_port(0xe1));
     let rtc = d.add(Rtc::ich());
     let floppies = d.add(Floppies::default());
@@ -103,7 +103,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let serial = d.add(SerialPorts((0..2).map(|_| Uart::new(Box::new(std::io::sink()))).collect()));
     d.add(SuperIo::new(&super_io::ITE));
     d.add(ParallelPort::default());
-    d.add(ich2::Gpio::new(LPC));
+    d.add(ich2::Gpio::new(&ich2::ICH2, LPC));
     let keyboard = d.add(I8042::default());
 
     let agp_slot = Bdf::new(AGP_BUS, 0, 0);

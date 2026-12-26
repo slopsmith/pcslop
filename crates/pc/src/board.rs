@@ -30,6 +30,8 @@ pub enum Ac97Model {
     Ich,
     /// The ICH2's (8086:2445), which Mac OS X's AppleAC97AudioIntelICH drives.
     Ich2,
+    /// The ICH5's (8086:24d5), whose registers are also in memory.
+    Ich5,
 }
 
 /// The parts the host side talks to.
@@ -154,12 +156,16 @@ impl Board {
         let device = match model {
             Ac97Model::Ich => ac97::PCI_DEVICE,
             Ac97Model::Ich2 => ac97::ICH2_PCI_DEVICE,
+            Ac97Model::Ich5 => ac97::ICH5_PCI_DEVICE,
         };
         let mut c = ConfigSpace::new(ac97::PCI_VENDOR, device, ac97::PCI_CLASS_CODE, 0x01, 0x00);
         c.set16(0x2c, 0x1af4);
         c.set16(0x2e, 0x1100);
         c.add_bar(0, pci::BarKind::Io, ac97::NAM_LEN as u32);
         c.add_bar(1, pci::BarKind::Io, ac97::NABM_LEN as u32);
+        if model == Ac97Model::Ich5 {
+            audio::add_memory_bars(&mut c);
+        }
         c.writable[0x04] |= 0x04;
         c.data[pci::INTERRUPT_PIN] = pin;
         let card = audio::Card::Ac97(ac97::Ac97::new(out));
@@ -352,12 +358,18 @@ impl Board {
         self.parts.battery.map(|b| self.devices.get(b.device).power()).unwrap_or_default()
     }
 
-    /// The CPU halted with interrupts off, which only a reset ends.
-    pub fn halted_for_good(&mut self) {
+    /// The CPU halted with interrupts off, which only a reset ends. Returns
+    /// whether the caller has to reset the CPU alone.
+    pub fn halted_for_good(&mut self) -> bool {
+        if self.core.cpu_reset_armed {
+            self.core.reset_cpu();
+            return true;
+        }
         if self.parts.watchdog {
             eprintln!("watchdog: the CPU halted with interrupts off; resetting the board");
             self.core.reset_requested = true;
         }
+        false
     }
 
     pub fn post_code(&self) -> u8 {

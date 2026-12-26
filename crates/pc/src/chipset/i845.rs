@@ -64,20 +64,23 @@ impl Mch {
         Mch { function, agp_bridge }
     }
 
-    fn follow_registers(&self, core: &mut Core) {
-        let host = core.pci.cfg(self.function);
-        let shadow = shadow_from_pam(&host.data[PAM0..PAM0 + PAM_REGISTERS]);
-        let smram = Smram { enabled: host.data[SMRAM] & G_SMRAME != 0, open: host.data[SMRAM] & D_OPEN != 0 };
-        let gtlb = host.read(bx::AGPCTRL, 4) & bx::GTLB_ENABLE != 0;
-        let size = 0x1000_0000u32 >> (host.data[bx::APSIZE] & 0x3f).count_ones();
-        let attbase = host.read(bx::ATTBASE, 4) & !0xfff;
-        let aperture = host.mem_bar(0).filter(|_| host.data[AGPM] & APEN != 0).map(|base| Aperture { base, size, attbase, valid: INTEL_VALID });
-        core.set_shadow(shadow);
-        core.smram = smram;
-        core.aperture = aperture;
-        core.gtlb = gtlb;
-        core.gtlb_epoch += 1;
-    }
+}
+
+/// Applies the registers of the host bridge at index `function`.
+pub(super) fn follow_registers(function: usize, core: &mut Core) {
+    pci::i440bx_update(core.pci.cfg_mut(function));
+    let host = core.pci.cfg(function);
+    let shadow = shadow_from_pam(&host.data[PAM0..PAM0 + PAM_REGISTERS]);
+    let smram = Smram { enabled: host.data[SMRAM] & G_SMRAME != 0, open: host.data[SMRAM] & D_OPEN != 0 };
+    let gtlb = host.read(bx::AGPCTRL, 4) & bx::GTLB_ENABLE != 0;
+    let size = 0x1000_0000u32 >> (host.data[bx::APSIZE] & 0x3f).count_ones();
+    let attbase = host.read(bx::ATTBASE, 4) & !0xfff;
+    let aperture = host.mem_bar(0).filter(|_| host.data[AGPM] & APEN != 0).map(|base| Aperture { base, size, attbase, valid: INTEL_VALID });
+    core.set_shadow(shadow);
+    core.smram = smram;
+    core.aperture = aperture;
+    core.gtlb = gtlb;
+    core.gtlb_epoch += 1;
 }
 
 impl Device for Mch {
@@ -86,18 +89,16 @@ impl Device for Mch {
     }
 
     fn config_written(&mut self, core: &mut Core) {
-        pci::i440bx_update(core.pci.cfg_mut(self.function));
-        self.follow_registers(core);
+        follow_registers(self.function, core);
     }
 
     fn reset(&mut self, core: &mut Core) {
         *core.pci.cfg_mut(self.function) = config_space(core.mem.ram.len() as u32);
         *core.pci.cfg_mut(self.agp_bridge) = agp_bridge();
-        self.follow_registers(core);
+        follow_registers(self.function, core);
     }
 
     fn loaded(&mut self, core: &mut Core) {
-        pci::i440bx_update(core.pci.cfg_mut(self.function));
-        self.follow_registers(core);
+        follow_registers(self.function, core);
     }
 }

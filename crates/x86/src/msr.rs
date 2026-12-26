@@ -7,6 +7,8 @@ use crate::bus::{LegacyMemory, Routing};
 use crate::cpuid::Model;
 
 const EBL_CR_POWERON: u32 = 0x2a;
+/// The core ratio to take up on the next reset, next to EBC_FREQUENCY_ID.
+const EBC_RATIO: u32 = 0x2d;
 const MTRR_CAP: u32 = 0xfe;
 /// Eight variable ranges, fixed ranges and write-combining.
 const MTRR_CAP_VALUE: u64 = 0x508;
@@ -19,7 +21,7 @@ const STRAPS: u64 = 0x0bcc_0000;
 
 /// First and last register of each block, by who has it.
 const EVERY_MODEL: &[(u32, u32)] = &[(0x200, 0x20f), (0x250, 0x250), (0x258, 0x259), (0x268, 0x26f), (0x2ff, 0x2ff)];
-const PENTIUM4: &[(u32, u32)] = &[(EBL_CR_POWERON, EBL_CR_POWERON), (0x19a, 0x19b)];
+const PENTIUM4: &[(u32, u32)] = &[(EBL_CR_POWERON, EBL_CR_POWERON), (EBC_RATIO, EBC_RATIO), (0x19a, 0x19d)];
 const P6: &[(u32, u32)] = &[
     (EBL_CR_POWERON, EBL_CR_POWERON),
     (0x88, 0x8a),

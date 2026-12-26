@@ -666,6 +666,10 @@ fn a7v133_config() -> Config {
     Config { board: BoardModel::AsusA7V133, cpu: x86::cpuid::Model::AthlonXp, memory: vec![64, 128], ..p4b_config() }
 }
 
+fn p4p800_config() -> Config {
+    Config { board: BoardModel::AsusP4P800, cpu: x86::cpuid::Model::Pentium4, memory: vec![128, 128], bios: vec![0xff; 0x8_0000], ..p4b_config() }
+}
+
 fn function_config(b: &mut Board, func: u32, off: u32, v: u32) {
     b.io_write(0xcf8, 4, 0x8000_0000 | 0x1f << 11 | func << 8 | off & 0xfc);
     b.io_write(0xcfc, 4, v);
@@ -753,6 +757,21 @@ fn the_cpu_can_route_low_memory_itself() {
     assert_eq!(b.shadowed_rom()[12..], [None, Some(true), None, None], "only whole 16 KiB can be mapped");
     b.reset();
     assert_eq!(b.read8(0xf_0000), rom);
+}
+
+#[test]
+fn the_p4p800_resets_only_the_cpu_when_the_firmware_arms_it() {
+    let mut b = Board::new(p4p800_config()).unwrap();
+    let config = |b: &mut Board, dev: u32, off: u32| b.io_write(0xcf8, 4, 0x8000_0000 | dev << 11 | off & 0xfc);
+    config(&mut b, 0, 0xf4);
+    b.io_write(0xcfc, 1, 2);
+    config(&mut b, 6, 0x40);
+    assert_eq!(b.io_read(0xcfc, 2), 0, "the register is writable");
+    b.write32(0x2000, 0x1234_5678);
+    b.io_write(0xcfe, 1, 0x80);
+    assert!(b.halted_for_good());
+    assert_eq!(b.read32(0x2000), 0x1234_5678);
+    assert!(!b.halted_for_good(), "without it, the watchdog resets the board");
 }
 
 #[test]

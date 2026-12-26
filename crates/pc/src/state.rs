@@ -79,6 +79,7 @@ fn save_core(core: &Core, w: &mut Writer) {
     w.put(&core.smm);
     w.put(&core.smi);
     w.put(&core.usb_smi);
+    w.put(&core.usb2_smi);
     if let Some(f) = &core.flash {
         w.put(f);
         w.blob(&core.rom);
@@ -112,6 +113,7 @@ fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
     r.get(&mut core.smm)?;
     r.get(&mut core.smi)?;
     r.get(&mut core.usb_smi)?;
+    r.get(&mut core.usb2_smi)?;
     if let Some(f) = &mut core.flash {
         r.get(f)?;
         let rom = r.blob()?;

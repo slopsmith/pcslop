@@ -9,6 +9,7 @@ use snapshot::{Reader, Result, Snap, Writer};
 
 use crate::core::{Core, RamDma};
 use crate::device::{Claims, Device, Io, Mmio};
+use crate::pci::{BarKind, CAP_PM, ConfigSpace};
 use crate::pci_bus::PciBus;
 
 /// The board clock in a form another thread can read.
@@ -144,6 +145,28 @@ pub(crate) struct Audio {
 }
 
 const NAM_BAR: u8 = 0;
+/// The memory BARs with what the I/O BARs reach, on hubs from the ICH4 on.
+const NAM_MEM_BAR: u8 = 2;
+const NABM_MEM_BAR: u8 = 3;
+const NAM_MEM_LEN: u32 = 512;
+const NABM_MEM_LEN: u32 = 256;
+/// The configuration register whose bit 0 lets the I/O BARs decode.
+const CFG: usize = 0x41;
+const IOSE: u8 = 1 << 0;
+
+pub(crate) fn add_memory_bars(c: &mut ConfigSpace) {
+    c.add_bar(NAM_MEM_BAR as usize, BarKind::Mem, NAM_MEM_LEN);
+    c.add_bar(NABM_MEM_BAR as usize, BarKind::Mem, NABM_MEM_LEN);
+    c.writable[0x2c..0x30].fill(0xff);
+    c.lock(0x40, 0xc0);
+    c.data[0x40] = 0x09;
+    c.writable[0x40] = 0x0f;
+    c.writable[CFG] = IOSE;
+    c.add_capability(0x50, CAP_PM);
+    c.set16(0x52, 0xc9c2);
+    c.writable[0x54] = 0x03;
+    c.writable[0x55] = 0x01;
+}
 
 impl Audio {
     pub fn new(dev: Card, function: usize) -> Audio {
@@ -181,6 +204,8 @@ impl Device for Audio {
         } else {
             c.io_bar(pci, self.function, 0);
             c.io_bar(pci, self.function, 1);
+            c.mem_bar(pci, self.function, NAM_MEM_BAR as usize);
+            c.mem_bar(pci, self.function, NABM_MEM_BAR as usize);
         }
     }
 
@@ -202,11 +227,22 @@ impl Device for Audio {
 
     fn mmio_read(&mut self, at: Mmio, core: &mut Core) -> u32 {
         let now = core.now_ns();
-        self.shared.with(|a| a.hda().mmio_read(at.off, at.size, now))
+        self.shared.with(|a| match at.region {
+            NAM_MEM_BAR if at.off < ac97::NAM_LEN as u32 => a.ac97().nam_read(at.off as u16, at.size),
+            NABM_MEM_BAR if at.off < ac97::NABM_LEN as u32 => a.ac97().nabm_read(at.off as u16, at.size),
+            NAM_MEM_BAR | NABM_MEM_BAR => 0,
+            _ => a.hda().mmio_read(at.off, at.size, now),
+        })
     }
 
     fn mmio_write(&mut self, at: Mmio, v: u32, core: &mut Core) {
-        self.shared.with(|a| a.hda().mmio_write(at.off, at.size, v, &mut RamDma(&mut core.mem)));
+        let mem = &mut RamDma(&mut core.mem);
+        self.shared.with(|a| match at.region {
+            NAM_MEM_BAR if at.off < ac97::NAM_LEN as u32 => a.ac97().nam_write(at.off as u16, at.size, v),
+            NABM_MEM_BAR if at.off < ac97::NABM_LEN as u32 => a.ac97().nabm_write(at.off as u16, at.size, v, mem),
+            NAM_MEM_BAR | NABM_MEM_BAR => {}
+            _ => a.hda().mmio_write(at.off, at.size, v, mem),
+        });
         core.irq.pci_changed = true;
     }
 

@@ -170,7 +170,7 @@ fn chs_sector_zero_is_rejected_with_idnf() {
     pc.outb(PRI + 2, 1);
     pc.outb(PRI + 3, 0);
     pc.outb(PRI + 7, 0x20);
-    assert_eq!(pc.status(PRI), 0x41);
+    assert_eq!(pc.status(PRI), 0x51);
     assert_eq!(pc.inb(PRI + 1), 0x10);
 }
 
@@ -195,7 +195,7 @@ fn writes_sectors_with_16_and_32_bit_pio() {
 fn read_past_the_end_fails_with_idnf() {
     let mut pc = pc_with_disk(64);
     pc.lba28(PRI, 0, 63, 2, 0x20);
-    assert_eq!(pc.status(PRI), 0x41);
+    assert_eq!(pc.status(PRI), 0x51);
     assert_eq!(pc.inb(PRI + 1), 0x10);
 }
 
@@ -270,7 +270,7 @@ fn set_multiple_rejects_counts_that_are_not_powers_of_two() {
     pc.outb(PRI + 6, 0xe0);
     pc.outb(PRI + 2, 3);
     pc.outb(PRI + 7, 0xc6);
-    assert_eq!(pc.status(PRI), 0x41);
+    assert_eq!(pc.status(PRI), 0x51);
     assert_eq!(pc.inb(PRI + 1), 0x04);
 }
 
@@ -281,7 +281,7 @@ fn read_multiple_aborts_when_multiple_mode_is_disabled() {
     pc.outb(PRI + 2, 0);
     pc.outb(PRI + 7, 0xc6);
     pc.lba28(PRI, 0, 0, 1, 0xc4);
-    assert_eq!(pc.status(PRI), 0x41);
+    assert_eq!(pc.status(PRI), 0x51);
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn unknown_commands_abort() {
     pc.outb(PRI + 6, 0xa0);
     pc.outb(PRI + 7, 0xa0);
     assert!(pc.ide.irq(0));
-    assert_eq!(pc.status(PRI), 0x41);
+    assert_eq!(pc.status(PRI), 0x51);
     assert_eq!(pc.inb(PRI + 1), 0x04);
 }
 
@@ -330,7 +330,7 @@ fn set_features_selects_a_dma_mode() {
     pc.outb(PRI + 1, 0x03);
     pc.outb(PRI + 2, 0x46);
     pc.outb(PRI + 7, 0xef);
-    assert_eq!(pc.status(PRI), 0x41, "UDMA 6 is not supported");
+    assert_eq!(pc.status(PRI), 0x51, "UDMA 6 is not supported");
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn writes_to_a_read_only_disk_abort() {
     pc.ide.attach_disk(0, 0, Box::new(MemBackend::new(vec![0; 64 * 512], true)));
     pc.lba28(PRI, 0, 0, 1, 0x30);
     pc.write_pio(PRI, &[1; 512], 2);
-    assert_eq!(pc.status(PRI), 0x41);
+    assert_eq!(pc.status(PRI), 0x51);
 }
 
 #[test]

@@ -60,6 +60,17 @@ impl Interrupts {
         self
     }
 
+    pub fn reset_lapic(&mut self) {
+        if let Some(l) = self.lapic.as_mut() {
+            let stats = std::mem::take(&mut l.stats);
+            *l = LocalApic::default();
+            l.stats = stats;
+            if self.lapic_off {
+                l.set_msr(l.msr() & !apic::msr::ENABLE);
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
         let stats = self.lapic.as_ref().map(|l| l.stats);
         let off = self.lapic_off;

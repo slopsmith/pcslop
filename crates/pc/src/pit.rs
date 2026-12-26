@@ -5,6 +5,13 @@ use sound::speaker::Line;
 
 pub const FREQ_HZ: u64 = sound::speaker::TICK_HZ;
 
+/// How long the memory refresh signal in port 0x61 stays at each level.
+const REFRESH_NS: u64 = 15_085;
+/// How long a read of port 0x61 takes, and the most that the refresh signal
+/// moves on between two reads. AMI's BIOS halts if a polling loop does not read
+/// both levels about equally often, however the emulator is scheduled.
+const PORT_READ_NS: u64 = 1_000;
+
 pub(crate) fn ticks_at(ns: u64) -> u64 {
     (ns as u128 * FREQ_HZ as u128 / 1_000_000_000) as u64
 }
@@ -102,6 +109,8 @@ pub struct Pit {
     /// Tick up to which channel 0 edges have been reported.
     irq_seen: u64,
     port61: u8,
+    refresh_ns: u64,
+    refresh_read_ns: u64,
 }
 
 /// Timer ticks remembered for catch-up; beyond this, time is lost.
@@ -112,7 +121,7 @@ impl Default for Pit {
         let mut ch: [Channel; 3] = Default::default();
         ch[0].gate = true;
         ch[1].gate = true;
-        Pit { ch, irq_seen: 0, port61: 0 }
+        Pit { ch, irq_seen: 0, port61: 0, refresh_ns: 0, refresh_read_ns: 0 }
     }
 }
 
@@ -156,10 +165,17 @@ impl Pit {
         }
     }
 
+    /// When the bus is ready for the next read of port 0x61.
+    pub fn port61_ready_ns(&self) -> u64 {
+        self.refresh_read_ns + PORT_READ_NS
+    }
+
     pub fn read(&mut self, port: u16, now_ns: u64) -> u8 {
         let now = ticks_at(now_ns);
         if port == 0x61 {
-            let refresh = ((now_ns / 15_085) & 1) as u8;
+            self.refresh_ns += now_ns.saturating_sub(self.refresh_read_ns).min(PORT_READ_NS);
+            self.refresh_read_ns = now_ns;
+            let refresh = ((self.refresh_ns / REFRESH_NS) & 1) as u8;
             let out2 = self.ch[2].out(now) as u8;
             return (self.port61 & 0x0f) | refresh << 4 | out2 << 5;
         }
@@ -339,6 +355,19 @@ mod tests {
         assert_eq!(p.speaker(), Line::Held(true), "a stopped square wave stays high");
         p.write(0x61, 0x00, ns_at(300));
         assert_eq!(p.speaker(), Line::Held(false));
+    }
+
+    #[test]
+    fn a_pause_between_reads_does_not_shorten_a_refresh_level() {
+        let mut pit = Pit::default();
+        let mut now = 0;
+        let mut levels = Vec::new();
+        for i in 0..200 {
+            now += if i % 40 == 5 { 1_000_000 } else { 500 };
+            levels.push(pit.read(0x61, now) & 0x10);
+        }
+        let runs: Vec<usize> = levels.chunk_by(|a, b| a == b).map(<[u8]>::len).collect();
+        assert!(runs.len() > 4 && runs[..runs.len() - 1].iter().all(|&n| (28..=31).contains(&n)), "{runs:?}");
     }
 
     #[test]
