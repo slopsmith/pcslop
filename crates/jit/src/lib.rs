@@ -1729,20 +1729,24 @@ impl Jit {
     fn reset_code_cache(&mut self) {
         self.bump_vcache();
         self.retry.clear();
-        self.chain_wanted.clear();
-        self.chain_in.clear();
-        self.blocks.clear();
-        self.by_va.clear();
-        self.code_pages.clear();
+        // Freeing what describes a full cache takes about 50 ms.
+        let old = (
+            std::mem::take(&mut self.chain_wanted),
+            std::mem::take(&mut self.chain_in),
+            std::mem::take(&mut self.blocks),
+            std::mem::take(&mut self.by_va),
+            std::mem::take(&mut self.code_pages),
+            std::mem::take(&mut self.dead),
+            std::mem::take(&mut self.dead_order),
+            std::mem::take(&mut self.code_by_lin),
+        );
+        std::thread::spawn(move || drop(old));
         self.shared.release_all(self.cpu);
-        self.dead.clear();
-        self.dead_order.clear();
         self.counters_next = 0;
         self.tier2_samples.clear();
         self.tier2_queue.clear();
         self.tier2_tried.clear();
         self.mem.as_mut_slice()[layout::COUNTERS..layout::COUNTERS_END].fill(0);
-        self.code_by_lin.clear();
         self.mem.as_mut_slice()[layout::CODE_BITMAP..layout::CODE_BITMAP_END].fill(0);
         self.code_next = layout::CODE_CACHE;
         self.mem.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
