@@ -185,6 +185,9 @@ impl<B: Bus> Ctx<'_, B> {
         if insn.lock && !(lockable(insn.op, insn.reg()) && insn.mem.is_some()) {
             return ud();
         }
+        if insn.lock || matches!(insn.op, 0x86 | 0x87) && insn.mem.is_some() {
+            self.bus.lock();
+        }
         if insn.op >= 0x100 && !self.cpu.model.isa().runs(crate::isa::needs(&insn)) {
             return ud();
         }
@@ -1145,6 +1148,7 @@ impl<B: Bus> Ctx<'_, B> {
                 if (leaf == 1 || leaf == 0x8000_0001 && model.k7()) && self.bus.apic_present() {
                     d |= crate::cpuid::edx::APIC;
                 }
+                let b = if leaf == 1 { b | (self.cpu.apic_id as u32) << 24 } else { b };
                 self.cpu.regs[EAX] = a;
                 self.cpu.regs[EBX] = b;
                 self.cpu.regs[ECX] = c;

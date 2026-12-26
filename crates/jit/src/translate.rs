@@ -16,6 +16,7 @@ use crate::state::{self, reason};
 use seg::seg_shared;
 
 mod flags;
+mod locked;
 mod seg;
 mod sse;
 mod system;
@@ -197,6 +198,8 @@ struct Emit {
     counters: Option<u64>,
     /// Targets of the exits counted after the entry counter, in counter order.
     exits: Vec<u32>,
+    /// Other CPUs run at the same time, so LOCK has to be honoured.
+    smp: bool,
     /// Rarely run code to emit after the block's hot path, with the code
     /// position and x87 state when it was deferred (see `defer`).
     cold: Vec<(usize, x87::X87Block, XmmCache, Cold)>,
@@ -1466,6 +1469,9 @@ impl Emit {
         if let Some(step) = self.narrow_insn(insn, eip) {
             return step;
         }
+        if self.smp && (insn.lock || is_mem_xchg(insn)) {
+            return if self.locked(insn) { Step::Next } else { Step::Unsupported };
+        }
         if self.seg.is_some() {
             if let Some(step) = self.seg_insn(insn, eip) {
                 return step;
@@ -1701,6 +1707,9 @@ impl Emit {
                     self.a.tbnz(T_A, x86::cpu::cr4::TSD.trailing_zeros(), slow);
                     self.cold_exit(slow, eip);
                 }
+                if self.smp {
+                    self.a.isb();
+                }
                 self.a.mrs(T_A, a64::sysreg::CNTVCT_EL0);
                 self.a.ldr(Width::X, T_B, STATE, state::TSC_ORIGIN as i32);
                 self.a.sub(Size::X, T_A, T_A, T_B);
@@ -1709,7 +1718,9 @@ impl Emit {
                 // max(now, last + 1) without a compare, since NZCV holds guest flags.
                 let (g0, g2) = (guest_reg(0), guest_reg(2));
                 self.a.ldr(Width::X, T_B, STATE, state::TSC_LAST as i32);
-                self.a.add_imm(Size::X, T_B, T_B, 1);
+                if !self.smp {
+                    self.a.add_imm(Size::X, T_B, T_B, 1);
+                }
                 self.a.sub(Size::X, g2, T_A, T_B);
                 self.a.asr_imm(Size::X, g0, g2, 63);
                 self.a.and(Size::X, g2, g2, g0);
@@ -3091,6 +3102,11 @@ fn simd_three(op: u16) -> Option<(bool, u32, u32)> {
     })
 }
 
+/// XCHG with memory, which locks the bus even without a LOCK prefix.
+pub fn is_mem_xchg(insn: &Insn) -> bool {
+    matches!(insn.op, 0x86 | 0x87) && insn.mem.is_some()
+}
+
 /// Instructions whose translations are new enough to verify on their own.
 fn is_recent(insn: &Insn) -> bool {
     let (op, reg, op32) = (insn.op, insn.reg(), insn.op32);
@@ -3142,6 +3158,7 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool 
         exits: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
+        smp: false,
         seg,
         mseg: None,
     };
@@ -3337,6 +3354,7 @@ fn compile_pass(
         exits: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
+        smp: rt.smp,
         seg,
         mseg: None,
     };

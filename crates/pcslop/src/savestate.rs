@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pc::{Board, Machine};
+use std::ops::DerefMut;
 use snapshot::{Reader, Snap, Writer};
 use x86::bus::Bus;
 use x86::cpu::Cpu;
+
+use crate::cpus::Another;
 
 pub const STATE_FILE: &str = "state.bin";
 const DISK_FILE: &str = "hda.img";
@@ -31,7 +34,7 @@ struct SavedMedia {
     cdrom: Option<String>,
 }
 
-const CPU_SCHEMA: u64 = snapshot::mix(Cpu::SCHEMA, &[snapshot::fnv(b"tsc")]);
+const CPU_SCHEMA: u64 = snapshot::mix(Cpu::SCHEMA, &[snapshot::fnv(b"tsc"), snapshot::fnv(b"others")]);
 
 fn section(out: &mut Vec<u8>, tag: &[u8; 4], schema: u64, body: &[u8]) {
     out.extend_from_slice(tag);
@@ -150,7 +153,7 @@ fn mib(n: usize) -> f64 {
 /// Saves the machine into directory `dir`, creating it if needed, and
 /// describes what it wrote. Call it only while the host owns the CPU
 /// state, between runs of the JIT.
-pub fn save(dir: &Path, cpu: &Cpu, board: &mut Board, media: &Media) -> Result<String, String> {
+pub fn save(dir: &Path, cpu: &Cpu, others: &mut [impl DerefMut<Target = Another>], board: &mut Board, media: &Media) -> Result<String, String> {
     let t0 = Instant::now();
     let mut devices = Writer::new();
     board.save_devices(&mut devices);
@@ -164,6 +167,10 @@ pub fn save(dir: &Path, cpu: &Cpu, board: &mut Board, media: &Media) -> Result<S
     let mut cpu_state = Writer::new();
     cpu_state.put(cpu);
     cpu_state.u64(cpu.peek_tsc());
+    for o in others {
+        cpu_state.put(&o.cpu);
+        cpu_state.put(&o.waiting);
+    }
     let mut mach = Writer::new();
     mach.put(&board.machine());
     let mut disk = Writer::new();
@@ -244,7 +251,13 @@ pub fn read(dir: &Path) -> Result<Snapshot, String> {
 /// so the snapshot itself never changes. The snapshot's ISO goes back in the
 /// CD-ROM drive, unnoticed by the guest; a different `cdrom` goes in after
 /// it as a disc change. The caller must then drop the JIT's translations.
-pub fn restore(snap: &Snapshot, cpu: &mut Cpu, board: &mut Board, cdrom: Option<&Path>) -> Result<(Media, String), String> {
+pub fn restore(
+    snap: &Snapshot,
+    cpu: &mut Cpu,
+    others: &mut [impl DerefMut<Target = Another>],
+    board: &mut Board,
+    cdrom: Option<&Path>,
+) -> Result<(Media, String), String> {
     let t0 = Instant::now();
     let diffs = snap.machine.differences(&board.machine());
     if !diffs.is_empty() {
@@ -281,6 +294,11 @@ pub fn restore(snap: &Snapshot, cpu: &mut Cpu, board: &mut Board, cdrom: Option<
     r.get(cpu).map_err(|e| inconsistent(e.0))?;
     let tsc = r.u64().map_err(|e| inconsistent(e.0))?;
     cpu.write_tsc(tsc);
+    for o in others {
+        r.get(&mut o.cpu).map_err(|e| inconsistent(e.0))?;
+        r.get(&mut o.waiting).map_err(|e| inconsistent(e.0))?;
+        (o.cpu.tsc, o.cpu.tsc_origin) = (cpu.tsc, cpu.tsc_origin);
+    }
     board.set_legacy_memory(cpu.msrs.legacy_memory(cpu.model));
     if want_iso != saved_iso {
         board.change_cdrom(want_iso).map_err(|e| format!("cannot open the CD-ROM image: {e}"))?;

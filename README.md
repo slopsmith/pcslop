@@ -57,6 +57,8 @@ The network card sits on a user-mode network (no host privileges needed), with Q
 
 `--serial` connects COM1 and, when repeated, COM2 to COM4: a file path, `-` for stderr, `none`, or `tcp:HOST:PORT`, which dials a TCP server and dials again whenever the line drops. `--serial - --serial tcp:127.0.0.1:5300` puts a modem from `softmodem wire --tcp 127.0.0.1:5300` on COM2. TCP carries no modem control lines, so the guest always sees DCD, DSR and CTS asserted.
 
+`--cpus N` gives `fx` and `bx` up to eight CPUs, each on a thread of its own on the Mac. Windows chooses between its single- and multiprocessor kernels when it is installed, so install it with the CPUs it is to use.
+
 `--machine machine.json` runs the machine that a file describes: board, CPU, memory modules, cards in their slots, drives and ports. The Mac app keeps its machines in the same format, so `pcslop --machine ~/Library/Application\ Support/pcslop/machines/UUID/machine.json` runs one of them. Options on the command line change the file's machine for one run, and `--set hardware.memory=[512]` changes any single value. `--print-machine` prints the machine that the other options describe, and `--list-hardware` prints what each board takes. See [Machine files](docs/machine-format.md).
 
 ```sh

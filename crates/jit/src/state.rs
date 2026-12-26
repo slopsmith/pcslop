@@ -109,6 +109,8 @@ pub struct State {
     pub info: [u64; 4],
     /// x0..x17 saved across FAULT exits.
     pub scratch: [u64; 18],
+    /// x0..x2 saved by `Entries::flush`.
+    pub flush_saved: [u64; 3],
     /// Virtual address of the root of the shadow tree TTBR0 points at.
     pub shadow_root: u64,
     /// CR3 page-directory address, for the in-VM fill.
@@ -196,7 +198,7 @@ pub struct State {
     pub ttbr0: [u64; 2],
     pub roots: [u64; 2],
     /// The TSC is (CNTVCT_EL0 - tsc_origin) * tsc_mul, but at least
-    /// tsc_last + 1, as in `Cpu::read_tsc`.
+    /// tsc_last + 1, as in `Cpu::read_tsc`, or tsc_last with several CPUs.
     pub tsc_origin: u64,
     pub tsc_mul: u64,
     pub tsc_last: u64,
@@ -282,6 +284,7 @@ pub const ICOUNT: usize = offset_of!(State, icount);
 pub const BUDGET: usize = offset_of!(State, budget);
 pub const INFO: usize = offset_of!(State, info);
 pub const SCRATCH: usize = offset_of!(State, scratch);
+pub const FLUSH_SAVED: usize = offset_of!(State, flush_saved);
 pub const SSE_OK: usize = offset_of!(State, sse_ok);
 pub const MM: usize = offset_of!(State, mm);
 pub const FP64: usize = offset_of!(State, fp64);

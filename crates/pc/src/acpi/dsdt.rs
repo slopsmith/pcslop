@@ -14,9 +14,9 @@ const LINKS: [&str; 4] = ["LNKA", "LNKB", "LNKC", "LNKD"];
 const LINK_IRQS: [u32; 3] = [5, 10, 11];
 const PCI_HOLE_END: u32 = 0xfebf_ffff;
 
-pub fn body(ram_bytes: u32, layout: super::Layout) -> Aml {
+pub fn body(ram_bytes: u32, cpus: usize, layout: super::Layout) -> Aml {
     [
-        aml::scope("\\_PR", [aml::processor("CPU0", super::CPU_ID, 0, 0, [])]),
+        aml::scope("\\_PR", (0..cpus as u8).map(|id| aml::processor(&format!("CPU{id:X}"), id, 0, 0, []))),
         aml::scope(
             "\\_SB",
             [

@@ -19,7 +19,7 @@ Translated ARM64 code does not run in the macOS process. It runs inside a Hyperv
 
 - **x86 paging becomes ARM paging.** TTBR0 covers exactly 4 GiB (`T0SZ = 32`) and holds a *shadow* of the x86 page tables. A guest load or store compiles to a single ARM load or store at the x86 linear address. The hardware TLB does the translation, with no software TLB lookup like TCG's.
 - **x86 page faults are cheap.** A missing shadow entry raises an ARM data abort, which our EL1 handler takes without leaving the VM. It walks the x86 page table, fills the shadow entry, and returns. If the x86 entry is not present, it delivers `#PF` to the guest instead.
-- **Memory ordering is free when we need it.** The `ACTLR_EL1.EnTSO` bit gives x86-TSO in hardware. While the guest has one CPU, it only has to be ordered against our device threads, so we leave TSO off: it doubles the cost of an exception (see below). We turn it on when SMP arrives.
+- **Memory ordering is free when we need it.** The `ACTLR_EL1.EnTSO` bit gives x86-TSO in hardware. A guest with one CPU only has to be ordered against our device threads, so we leave TSO off for it: it doubles the cost of an exception (see below). Guests with several CPUs run with it on.
 
 TTBR1 (the high half) holds what the guest must never reach: the runtime, the code cache, CPU state, and a linear map of x86 physical RAM for the page walker. Translated code always forms addresses as zero-extended 32-bit values, so it can never touch the high half.
 
@@ -252,13 +252,27 @@ These are the starting decisions for phase 3.
 - `PCSLOP_JIT_SEG=off` leaves segmented code to the interpreter, and `PCSLOP_JIT_VERIFY=seg` verifies only segmented blocks.
 - Interrupts: the host sets a pending word in the state block, which translated code checks on backward branches and block exits.
 
+## Several CPUs
+
+`--cpus N` (`hardware.cpu.count`) gives the virtual boards up to eight CPUs. SeaBIOS starts them and describes them in the MP table, and the MADT and DSDT list them. The real boards have one socket each.
+
+- **A thread and a JIT for each.** CPU 0 runs in the emulation loop, which also looks after the devices. Every other CPU has a thread (`crates/pcslop/src/cpus.rs`) with its own `Jit`: vCPU, translated code, shadow page tables and CPU state, at its own place above 4 GiB. All of them are vCPUs of one VM (`jit::SharedVm`), so RAM is mapped once. Nothing is shared between code caches: a kernel function is translated once for each CPU that runs it.
+- **The board belongs to one CPU at a time.** A CPU holds the board from each VM exit to the next entry (`Bus::release` and `Bus::acquire`), in the order in which they asked. Guest memory accesses in translated code do not need it, so CPUs only wait for each other over devices, page faults and translation. `Board::select_cpu` picks whose local APIC answers.
+- **Memory order.** vCPUs run with `EnTSO`. The interpreter runs on a host thread, which has no such mode, so `CpuBus` puts fences around its accesses.
+- **LOCK and XCHG** become LSE atomics (`translate/locked.rs`), with a compare-and-swap loop for ADC, SBB and NEG. ARM faults on an atomic access that crosses 16 bytes; the interpreter then runs it while every other CPU is stopped (`SharedVm::stop_others`). The page walkers set Accessed and Dirty with a compare-and-swap, since another CPU may be changing the entry.
+- **Code that another CPU writes.** `SharedVm` knows which pages hold code and on which CPUs. Before a CPU reads a page to translate it, all others are stopped and write-protect it. A write to it then faults, and every CPU with code from it drops that code at its next block boundary, which is earlier than x86 promises: there the other CPU has to serialise first.
+- **Messages between CPUs.** An interrupt for another CPU sets `State::pending` there, which translated code checks at every backward jump, and wakes the thread if it sleeps in HLT. INIT and STARTUP go through `Board::take_signals`.
+- **Time-stamp counters** share one origin. With one CPU each RDTSC returns at least one more than the last; with several it may repeat a value, since the host clock ticks only every 42 ns and CPUs that ran ahead of it would disagree.
+- **Stopping them.** Save states, resets and `pause` take every CPU's state first (`OtherCpus::with`), so a snapshot has all of them between instructions.
+- **Not there:** NMI messages are ignored, and the 8259 interrupts only CPU 0. `PCSLOP_JIT_VERIFY` works with one CPU only.
+
 ## Phases
 
 1. **Interpreter + minimal PC:** RAM, ROM, PIC, PIT, CMOS, PCI host bridge, `fw_cfg`, serial debug port. Goal: SeaBIOS prints its banner over the debug port.
 2. **VGA + IDE/ATAPI + keyboard:** boot the XP CD into text-mode setup.
 3. **HVF runtime:** EL1 runtime, shadow paging, block translator for 32-bit flat code; the interpreter covers everything else.
 4. Finish the XP install. **Benchmark** boot time against QEMU TCG.
-5. Optimise: traces, flag liveness, in-VM device fast paths, ACPI HAL. Then SMP with TSO.
+5. Optimise: traces, flag liveness, in-VM device fast paths, ACPI HAL. Several CPUs with TSO.
 6. **GPU:** an emulated ATI Radeon 9700 Pro that draws with Metal, running the stock radeon drivers on Linux and Catalyst on XP. See [gpu.md](gpu.md).
 
 ## Open questions

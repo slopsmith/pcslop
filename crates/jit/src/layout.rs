@@ -1,11 +1,12 @@
 //! Addresses of the runtime inside the VM. See docs/architecture.md, "VM runtime layout".
 
-/// Guest physical address of the runtime region, above any x86 physical address.
+/// Guest physical address of CPU 0's runtime region, above any x86 physical address. The other CPUs' follow it.
 pub const RUNTIME_IPA: u64 = 0x8_0000_0000;
 pub const RUNTIME_SIZE: usize = 128 << 20;
 pub const IPA_BITS: u32 = 36;
+pub const MAX_CPUS: usize = 32;
 
-/// Virtual address of the runtime region (TTBR1, first 1 GiB slot).
+/// Virtual address of the CPU's own runtime region (TTBR1, first 1 GiB slot).
 pub const RUNTIME_VA: u64 = 0xffff_ff80_0000_0000;
 /// Virtual address of the linear view of x86 physical memory (TTBR1, slots 256..260).
 pub const PHYS_VA: u64 = 0xffff_ffc0_0000_0000;
@@ -52,6 +53,11 @@ pub const fn va(offset: usize) -> u64 {
     RUNTIME_VA + offset as u64
 }
 
-pub const fn ipa(offset: usize) -> u64 {
-    RUNTIME_IPA + offset as u64
+/// The guest physical address of CPU `cpu`'s runtime region.
+pub const fn ipa(cpu: usize) -> u64 {
+    RUNTIME_IPA + (cpu * RUNTIME_SIZE) as u64
 }
+
+/// The bits of a table descriptor that give the table's offset in the runtime
+/// region, which is aligned to its size.
+pub const TABLE_OFFSET: u64 = (RUNTIME_SIZE - 1) as u64 & !0xfff;

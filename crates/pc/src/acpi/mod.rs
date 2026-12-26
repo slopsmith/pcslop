@@ -28,9 +28,6 @@ const FADT_LEN: usize = 116;
 const FADT_FIRMWARE_CTRL: usize = 36;
 const FADT_DSDT: usize = 40;
 const RTC_CENTURY: u8 = 0x32;
-/// The ACPI processor ID of the CPU, shared by the DSDT and the MADT.
-const CPU_ID: u8 = 0;
-
 /// Where the board's PCI functions sit: the PIIX3's slot, and whether an
 /// AGP bridge occupies slot 1. `hpet` adds the HPET's table and device,
 /// `smc` the Apple SMC's device, `hda` names the HD Audio function HDEF.
@@ -139,8 +136,8 @@ fn facs() -> Vec<u8> {
     t
 }
 
-fn dsdt(ram_bytes: u32, layout: Layout) -> Vec<u8> {
-    let body = dsdt::body(ram_bytes, layout);
+fn dsdt(ram_bytes: u32, cpus: usize, layout: Layout) -> Vec<u8> {
+    let body = dsdt::body(ram_bytes, cpus, layout);
     let mut t = header(b"DSDT", 1, HEADER_LEN + body.len());
     t[HEADER_LEN..].copy_from_slice(&body);
     t
@@ -186,12 +183,15 @@ mod madt_flag {
 
 // Overrides as in QEMU's `build_madt` (hw/i386/acpi-common.c, the QEMU
 // authors): IRQ 0 on I/O APIC input 2, PCI and SCI IRQs level-triggered.
-fn madt() -> Vec<u8> {
+// A CPU's ACPI processor ID, as in the DSDT, equals its APIC ID.
+fn madt(cpus: usize) -> Vec<u8> {
     let mut t = header(b"APIC", 1, HEADER_LEN);
     t.extend(crate::apic::DEFAULT_BASE.to_le_bytes());
     t.extend(madt_flag::PCAT_COMPAT.to_le_bytes());
-    t.extend([0, 8, CPU_ID, 0]);
-    t.extend(madt_flag::ENABLED.to_le_bytes());
+    for id in 0..cpus as u8 {
+        t.extend([0, 8, id, id]);
+        t.extend(madt_flag::ENABLED.to_le_bytes());
+    }
     t.extend([1, 12, 0, 0]);
     t.extend(crate::ioapic::BASE.to_le_bytes());
     t.extend(0u32.to_le_bytes());
@@ -225,15 +225,15 @@ fn hpet_table() -> Vec<u8> {
 }
 
 /// Builds the ACPI fw_cfg files for a board with `ram_bytes` of RAM below
-/// 4 GiB, with a MADT when it has a local APIC and an I/O APIC.
-pub fn build(ram_bytes: u32, apic: bool, layout: Layout) -> Files {
+/// 4 GiB, with a MADT when it has an I/O APIC and `apics` local ones, one for each CPU.
+pub fn build(ram_bytes: u32, apics: usize, layout: Layout) -> Files {
     let mut b = Builder::new();
     let facs = b.push(facs(), 64);
-    let dsdt = b.push(dsdt(ram_bytes, layout), 4);
+    let dsdt = b.push(dsdt(ram_bytes, apics.max(1), layout), 4);
     b.checksum(dsdt);
     b.add_table(fadt(), &[(FADT_FIRMWARE_CTRL, facs), (FADT_DSDT, dsdt)]);
-    if apic {
-        b.add_table(madt(), &[]);
+    if apics > 0 {
+        b.add_table(madt(apics), &[]);
     }
     if layout.hpet {
         b.add_table(hpet_table(), &[]);
@@ -252,11 +252,11 @@ mod tests {
     type Memory = BTreeMap<String, (u32, Vec<u8>)>;
 
     fn load() -> Memory {
-        load_with(false)
+        load_with(0)
     }
 
-    fn load_with(apic: bool) -> Memory {
-        let f = build(512 << 20, apic, Layout::I440FX);
+    fn load_with(apics: usize) -> Memory {
+        let f = build(512 << 20, apics, Layout::I440FX);
         let files = [(TABLES_FILE, f.tables), (RSDP_FILE, f.rsdp)];
         loader::execute(&f.loader, &files, |name, align, zone| {
             let addr = if name == TABLES_FILE { TABLES_AT } else { RSDP_AT };
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn madt_describes_the_apics_for_an_apic_mode_os() {
-        let mem = load_with(true);
+        let mem = load_with(1);
         let tables = rsdt_tables(&mem);
         let madt = *tables.iter().find(|t| &t[..4] == b"APIC").expect("an APIC-mode OS needs a MADT");
         assert_eq!(sum(madt), 0);
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn hpet_table_points_at_the_hpet_registers() {
-        let f = build(512 << 20, true, Layout { hpet: true, ..Layout::I440FX });
+        let f = build(512 << 20, 1, Layout { hpet: true, ..Layout::I440FX });
         let files = [(TABLES_FILE, f.tables), (RSDP_FILE, f.rsdp)];
         let mem = loader::execute(&f.loader, &files, |name, _, _| if name == TABLES_FILE { TABLES_AT } else { RSDP_AT });
         let tables = rsdt_tables(&mem);
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn hpet_device_takes_over_irq_0_and_8_from_the_pit_and_rtc() {
-        let t = dsdt(512 << 20, Layout { hpet: true, ..Layout::I440FX });
+        let t = dsdt(512 << 20, 1, Layout { hpet: true, ..Layout::I440FX });
         let has = |needle: &[u8]| t.windows(needle.len()).any(|w| w == needle);
         assert!(has(&aml::name("_HID", aml::eisaid("PNP0103"))));
         let mem = aml::res::memory32_fixed(0xfed0_0000, 0x400);
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn smc_device_is_where_apple_smc_looks_for_it() {
-        let t = dsdt(512 << 20, Layout { smc: true, ..Layout::I440FX });
+        let t = dsdt(512 << 20, 1, Layout { smc: true, ..Layout::I440FX });
         let has = |needle: &[u8]| t.windows(needle.len()).any(|w| w == needle);
         assert!(has(&aml::name("_HID", aml::eisaid("APP0001"))));
         assert!(has(&aml::res::template([aml::res::io(0x300, 0x20), aml::res::irq_no_flags(3)])));
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn hd_audio_function_is_named_hdef_for_apple_hda() {
-        let t = dsdt(512 << 20, Layout { hda: true, ..Layout::I440FX });
+        let t = dsdt(512 << 20, 1, Layout { hda: true, ..Layout::I440FX });
         let hdef = aml::device("HDEF", [aml::name("_ADR", aml::int(0x0004_0000))]);
         assert!(t.windows(hdef.len()).any(|w| w == hdef));
     }
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn dsdt_declares_the_processor_the_madt_names() {
-        assert!(dsdt_contains(&aml::scope("\\_PR", [aml::processor("CPU0", CPU_ID, 0, 0, [])])));
+        assert!(dsdt_contains(&aml::scope("\\_PR", [aml::processor("CPU0", 0, 0, 0, [])])));
     }
 
     #[test]
@@ -407,7 +407,7 @@ mod tests {
     }
 
     fn dsdt_contains(needle: &[u8]) -> bool {
-        dsdt(512 << 20, Layout::I440FX).windows(needle.len()).any(|w| w == needle)
+        dsdt(512 << 20, 1, Layout::I440FX).windows(needle.len()).any(|w| w == needle)
     }
 
     fn s5() -> Vec<u8> {
@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn on_the_440bx_the_isa_bridge_moves_and_the_agp_slot_gets_routes() {
-        let bx = dsdt(512 << 20, Layout { piix: 7, agp: true, hpet: false, smc: false, hda: false, serial_ports: 1 });
+        let bx = dsdt(512 << 20, 1, Layout { piix: 7, agp: true, hpet: false, smc: false, hda: false, serial_ports: 1 });
         let has = |needle: &[u8]| bx.windows(needle.len()).any(|w| w == needle);
         assert!(has(&aml::name("_ADR", aml::int(0x0007_0000))), "the link registers live in the PIIX3's config space");
         let card_inta = aml::package([aml::int(0xffff), aml::int(0), aml::path("LNKA"), aml::int(0)]);
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn dsdt_top_level_package_lengths_cover_the_whole_body() {
-        let t = dsdt(512 << 20, Layout::I440FX);
+        let t = dsdt(512 << 20, 1, Layout::I440FX);
         let body = &t[HEADER_LEN..];
         let mut i = 0;
         while body[i] == 0x10 {

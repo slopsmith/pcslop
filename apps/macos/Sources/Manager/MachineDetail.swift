@@ -150,7 +150,7 @@ struct MachineDetail: View {
         return DetailSection("Hardware") {
             VStack(spacing: 0) {
                 InfoRow("cpu", "Board", board?.name.firstUppercased ?? h.board.model)
-                InfoRow("cpu", "Processor", catalog.cpuName(h.cpu?.model ?? board?.cpus.first ?? ""))
+                InfoRow("cpu", "Processor", (c.cpuCount > 1 ? "\(c.cpuCount) × " : "") + catalog.cpuName(h.cpu?.model ?? board?.cpus.first ?? ""))
                 if board?.options.contains("ide") ?? true {
                     InfoRow("internaldrive", "IDE controller", IDEController.name(h.board.ide))
                 }

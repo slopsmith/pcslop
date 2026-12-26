@@ -55,7 +55,7 @@ Later sources win: the file, then its `host.args`, then the command line's optio
 | `board.hpet`, `board.smc` | `true` adds an HPET or an Apple SMC. The SMC's key is not in the file: it comes from `PCSLOP_SMC_OSK` or `--smc-osk` |
 | `board.battery` | `"host"` mirrors the Mac's battery, `"none"` (default), or `{ "percent": 40, "ac": true }` |
 | `board.boot` | `order`, a list of drives such as `["secondary-master", "primary-master"]`, and `menu`, which offers SeaBIOS's boot menu |
-| `cpu` | `model`: `pentium2`, `pentium3`, `pentium3-133`, `pentium4`, `pentium4-400`, `core2`, `athlon` or `athlon-xp`, and `count`, which can only be 1 so far. Without it, the board's usual CPU |
+| `cpu` | `model`: `pentium2`, `pentium3`, `pentium3-133`, `pentium4`, `pentium4-400`, `core2`, `athlon` or `athlon-xp`, and `count`, 1 to 8 on the virtual boards and 1 on the others. Without it, the board's usual CPU |
 | `memory` | The size of each memory module in MiB. Virtual boards take one of any size |
 | `slots` | A card for each slot, below |
 | `drives` | `floppy-a`, `floppy-b` (`"type": "floppy"`), `primary-master`, `primary-slave` (`"disk"`), `secondary-master` (`"cdrom"`), each with an `image`. Floppy and CD-ROM drives may be empty |

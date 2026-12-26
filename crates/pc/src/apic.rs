@@ -1,4 +1,4 @@
-//! The local APIC of a single Pentium 4 in xAPIC mode (Intel SDM vol. 3A,
+//! The local APIC of a Pentium 4 in xAPIC mode (Intel SDM vol. 3A,
 //! chapter "Advanced Programmable Interrupt Controller (APIC)").
 
 pub const DEFAULT_BASE: u32 = 0xfee0_0000;
@@ -64,6 +64,7 @@ pub mod mode {
 }
 
 const SVR_ENABLE: u32 = 1 << 8;
+const ICR_ASSERT: u32 = 1 << 14;
 const ESR_SEND_ILLEGAL: u32 = 1 << 5;
 const ESR_RECEIVE_ILLEGAL: u32 = 1 << 6;
 
@@ -75,6 +76,23 @@ pub struct Message {
     pub dest: u8,
     pub logical: bool,
     pub level: bool,
+}
+
+/// Whom an IPI goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    /// Whoever the message's destination matches.
+    Destination,
+    All,
+    Others,
+}
+
+/// What a register write does beyond this APIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// The level-triggered interrupt with this vector ended.
+    Eoi(u8),
+    Ipi(Message, Audience),
 }
 
 /// MMIO accesses since the APIC was created.
@@ -139,11 +157,12 @@ pub struct LocalApic {
     pub stats: Stats,
 }
 
-impl Default for LocalApic {
-    fn default() -> Self {
+impl LocalApic {
+    /// The APIC of CPU `id`. CPU 0 is the bootstrap processor.
+    pub fn new(id: u8) -> Self {
         let mut a = LocalApic {
-            base_msr: DEFAULT_BASE as u64 | msr::ENABLE | msr::BSP,
-            id: 0,
+            base_msr: DEFAULT_BASE as u64 | msr::ENABLE | if id == 0 { msr::BSP } else { 0 },
+            id,
             tpr: 0,
             ldr: 0,
             dfr: 0,
@@ -163,11 +182,9 @@ impl Default for LocalApic {
         a.reset_registers();
         a
     }
-}
 
-impl LocalApic {
     /// The register state after power-up, an INIT or a global disable (SDM 13.4.7.1).
-    fn reset_registers(&mut self) {
+    pub fn reset_registers(&mut self) {
         self.tpr = 0;
         self.ldr = 0;
         self.dfr = u32::MAX;
@@ -190,7 +207,7 @@ impl LocalApic {
 
     pub fn set_msr(&mut self, v: u64) {
         let was_enabled = self.hw_enabled();
-        self.base_msr = (v & (msr::BASE_MASK | msr::ENABLE)) | msr::BSP;
+        self.base_msr = (v & (msr::BASE_MASK | msr::ENABLE)) | self.base_msr & msr::BSP;
         if was_enabled && !self.hw_enabled() {
             self.reset_registers();
         }
@@ -325,25 +342,29 @@ impl LocalApic {
         }
     }
 
-    fn send_ipi(&mut self) {
+    fn send_ipi(&mut self) -> Option<Effect> {
         let lo = self.icr as u32;
-        let dest = (self.icr >> 56) as u8;
-        let logical = lo & 1 << 11 != 0;
-        let to_self = match (lo >> 18) & 3 {
-            0 => self.matches(dest, logical),
-            1 | 2 => true,
-            _ => false,
-        };
-        let m = ((lo >> 8) & 7) as u8;
-        if !matches!(m, mode::FIXED | mode::LOWEST) {
-            return;
-        }
-        if (lo as u8) < 16 {
+        let m = Message { vector: lo as u8, mode: ((lo >> 8) & 7) as u8, dest: (self.icr >> 56) as u8, logical: lo & 1 << 11 != 0, level: false };
+        let interrupt = matches!(m.mode, mode::FIXED | mode::LOWEST);
+        if interrupt && m.vector < 16 {
             self.error(ESR_SEND_ILLEGAL);
         }
-        if to_self {
-            self.set_irr(lo as u8, false);
+        // An INIT that takes the level away only sets arbitration IDs, which nothing here uses.
+        if m.mode == mode::INIT && lo & ICR_ASSERT == 0 {
+            return None;
         }
+        let audience = match (lo >> 18) & 3 {
+            0 => Audience::Destination,
+            1 => {
+                if interrupt {
+                    self.set_irr(m.vector, false);
+                }
+                return None;
+            }
+            2 => Audience::All,
+            _ => Audience::Others,
+        };
+        Some(Effect::Ipi(m, audience))
     }
 
     fn divisor(&self) -> u64 {
@@ -368,12 +389,13 @@ impl LocalApic {
 
     /// Advances the timer to `now`, raising its interrupt if a count ran out.
     /// Periods missed in between merge into one interrupt, as they would in IRR.
-    pub fn poll(&mut self, now: u64) {
-        let Some(start) = self.timer_start else { return };
+    /// Returns whether one ran out.
+    pub fn poll(&mut self, now: u64) -> bool {
+        let Some(start) = self.timer_start else { return false };
         let period = self.period_ns();
         let elapsed = now.saturating_sub(start);
         if elapsed < period {
-            return;
+            return false;
         }
         if self.lvt[TIMER] & lvt::PERIODIC != 0 {
             self.timer_start = Some(start + elapsed / period * period);
@@ -381,6 +403,7 @@ impl LocalApic {
             self.timer_start = None;
         }
         self.raise_lvt(TIMER);
+        true
     }
 
     /// Nanoseconds from `now` until the timer next runs out.
@@ -416,9 +439,8 @@ impl LocalApic {
         }
     }
 
-    /// Writes a register. Returns the vector of a level-triggered interrupt
-    /// that an EOI just ended, for the I/O APIC.
-    pub fn write(&mut self, offset: u32, v: u32, now: u64) -> Option<u8> {
+    /// Writes a register.
+    pub fn write(&mut self, offset: u32, v: u32, now: u64) -> Option<Effect> {
         self.stats.writes += 1;
         match offset & 0xff0 {
             reg::ID => self.id = (v >> 24) as u8,
@@ -426,7 +448,7 @@ impl LocalApic {
                 self.stats.tpr_writes += 1;
                 self.tpr = v as u8;
             }
-            reg::EOI => return self.eoi(),
+            reg::EOI => return self.eoi().map(Effect::Eoi),
             reg::LDR => self.ldr = v & 0xff00_0000,
             reg::DFR => self.dfr = v | 0x0fff_ffff,
             reg::SVR => {
@@ -440,7 +462,7 @@ impl LocalApic {
             reg::ESR => self.esr = std::mem::take(&mut self.errors),
             reg::ICR_LO => {
                 self.icr = (self.icr & !0xffff_ffff) | (v & !(1 << 12)) as u64;
-                self.send_ipi();
+                return self.send_ipi();
             }
             reg::ICR_HI => self.icr = (self.icr & 0xffff_ffff) | ((v & 0xff00_0000) as u64) << 32,
             0x320..=0x370 => {
@@ -476,7 +498,7 @@ mod tests {
     use super::*;
 
     fn enabled() -> LocalApic {
-        let mut a = LocalApic::default();
+        let mut a = LocalApic::new(0);
         a.write(reg::SVR, 0x1ff, 0);
         a
     }
@@ -543,7 +565,7 @@ mod tests {
 
     #[test]
     fn software_disabled_apic_delivers_nothing_and_masks_lvts() {
-        let mut a = LocalApic::default();
+        let mut a = LocalApic::new(0);
         a.accept(fixed(0x40, false));
         assert_eq!(a.pending(), None);
         a.write(reg::LVT_LINT0, 0x700, 0);
@@ -564,7 +586,7 @@ mod tests {
         assert_eq!(a.ack(), 0x40);
         assert_eq!(a.write(reg::EOI, 0, 0), None);
         assert_eq!(a.ack(), 0x31);
-        assert_eq!(a.write(reg::EOI, 0, 0), Some(0x31));
+        assert_eq!(a.write(reg::EOI, 0, 0), Some(Effect::Eoi(0x31)));
     }
 
     #[test]
@@ -625,9 +647,9 @@ mod tests {
         assert_eq!(a.ack(), 0x45);
         a.write(reg::EOI, 0, 0);
         assert_eq!(a.ack(), 0x33);
-        a.write(reg::ICR_LO, 3 << 18 | 0x46, 0);
         a.write(reg::EOI, 0, 0);
-        assert_eq!(a.pending(), None, "all-excluding-self skips the only CPU");
+        assert!(matches!(a.write(reg::ICR_LO, 3 << 18 | 0x46, 0), Some(Effect::Ipi(Message { vector: 0x46, .. }, Audience::Others))));
+        assert_eq!(a.pending(), None);
     }
 
     #[test]

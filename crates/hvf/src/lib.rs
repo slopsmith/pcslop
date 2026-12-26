@@ -5,7 +5,6 @@
 
 use std::ffi::c_void;
 use std::fmt;
-use std::marker::PhantomData;
 
 mod ffi {
     use std::ffi::c_void;
@@ -108,9 +107,7 @@ pub fn max_ipa_bits() -> Result<u32> {
 }
 
 /// The process's single virtual machine. Dropping it destroys the VM.
-pub struct Vm {
-    _not_send: PhantomData<*const ()>,
-}
+pub struct Vm(());
 
 impl Vm {
     /// Creates the VM with an `ipa_bits`-wide guest physical address space
@@ -124,7 +121,7 @@ impl Vm {
             ffi::os_release(config);
             result?;
         }
-        Ok(Vm { _not_send: PhantomData })
+        Ok(Vm(()))
     }
 
     /// Maps host memory into the guest physical address space.

@@ -31,6 +31,7 @@ pub(crate) const FX: Spec = Spec {
     name: "virtual 440FX",
     roms: &[],
     cpus: CPUS,
+    sockets: 8,
     memory: MemorySlots::Any,
     slots: PCI_SLOTS,
     serial_ports: PORTS.len(),
@@ -69,7 +70,8 @@ pub(crate) fn build(cfg: Config) -> Board {
     let ram_bytes = cfg.ram_bytes();
     let agp = cfg.board == BoardModel::VirtualI440bx;
     let piix = if agp { 7 } else { 1 };
-    let mut core = Core::new(ram_bytes, cfg.bios, Interrupts::new(cfg.apic), PciBus::new(piix::wiring(ISA)));
+    let interrupts = Interrupts::new(cfg.local_apics());
+    let mut core = Core::new(ram_bytes, cfg.bios, interrupts, PciBus::new(piix::wiring(ISA)));
     let mut d = Devices::default();
 
     let (host_cfg, host) = if agp {

@@ -92,10 +92,10 @@ struct Boot {
 struct CpuSockets {
     model: String,
     #[serde(default = "one")]
-    count: u32,
+    count: usize,
 }
 
-fn one() -> u32 {
+fn one() -> usize {
     1
 }
 
@@ -288,6 +288,7 @@ pub fn parse_set(v: &str) -> Result<(String, Value), String> {
 pub struct Machine {
     pub board: BoardModel,
     pub cpu: Cpu,
+    pub cpus: usize,
     pub memory: Vec<u32>,
     pub ide: IdeModel,
     pub hpet: bool,
@@ -456,6 +457,12 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
     if let Some(c) = cli.cpu {
         set(r, "hardware.cpu.model", cpu_id(c).into())?;
     }
+    if let Some(n) = cli.cpus {
+        if r.pointer("/hardware/cpu/model").is_none() {
+            set(r, "hardware.cpu.model", cpu_id(board.cpus[0]).into())?;
+        }
+        set(r, "hardware.cpu.count", n.into())?;
+    }
     if let Some(mib) = cli.ram_mb {
         set(r, "hardware.memory", json!(board.memory.split(mib)))?;
     }
@@ -608,8 +615,8 @@ pub fn build(value: &Value) -> Result<Machine, String> {
             let found = CPUS.iter().find(|k| k.0 == c.model).map(|k| k.3).filter(|m| spec.cpus.contains(m));
             let fits = || list(spec.cpus.iter().map(|&m| cpu_id(m)));
             let cpu = found.ok_or_else(|| format!("hardware.cpu.model: the {} takes {}, not {}", spec.name, fits(), c.model))?;
-            if c.count != 1 {
-                return Err(format!("hardware.cpu.count: the {} takes one CPU, not {}", spec.name, c.count));
+            if !(1..=spec.sockets).contains(&c.count) {
+                return Err(format!("hardware.cpu.count: the {} takes {}, not {}", spec.name, spec.cpu_count(), c.count));
             }
             cpu
         }
@@ -720,6 +727,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
     Ok(Machine {
         board,
         cpu,
+        cpus: hw.cpu.as_ref().map_or(1, |c| c.count),
         memory: hw.memory,
         ide,
         hpet: hw.board.hpet,
@@ -791,6 +799,7 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
         json!({
             "id": spec.id,
             "name": spec.name,
+            "sockets": spec.sockets,
             "cpus": spec.cpus.iter().map(|&m| cpu_id(m)).collect::<Vec<_>>(),
             "memory": memory,
             "slots": slots,
@@ -921,7 +930,7 @@ mod tests {
             ("hardware.drives.primary-slave.type=cdrom", "hardware.drives.primary-slave.type"),
             ("hardware.drives.primary-master.image=null", "hardware.drives.primary-master.image"),
             ("hardware.cpu.model=k7", "hardware.cpu.model"),
-            ("hardware.cpu.count=2", "hardware.cpu.count"),
+            ("hardware.cpu.count=9", "hardware.cpu.count"),
             ("hardware.memory=[256,256]", "hardware.memory"),
             ("hardware.board.model=p5q", "hardware.board.model"),
             ("hardware.board.battery=big", "hardware.board.battery"),

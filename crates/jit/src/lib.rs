@@ -4,13 +4,15 @@
 pub mod layout;
 mod runtime;
 pub mod shadow;
+mod shared;
 pub mod state;
 mod translate;
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
-use hvf::{Exit, GuestMemory, Vcpu, VcpuKicker, Vm, mem, reg, sysreg};
+use hvf::{Exit, GuestMemory, Vcpu, VcpuKicker, mem, reg, sysreg};
 use x86::bus::Bus;
 use x86::cpu::{CS, Cpu, DS, ES, FS, GS, SS};
 use x86::interp;
@@ -49,11 +51,16 @@ impl Hasher for FxHasher {
 type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>;
 type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 use shadow::Shadow;
+pub use shared::SharedVm;
+use shared::Request;
 use state::{State, ctl, reason, resume};
 
 /// VGA window plus the PAM-controlled ROM/shadow area: left unmapped so every
 /// access goes through the board, which knows the current PAM settings.
 const LEGACY_HOLE: std::ops::Range<u32> = 0xa_0000..0x10_0000;
+
+/// The fault status of a data abort for an unaligned atomic access.
+const ALIGNMENT_FAULT: u64 = 0x21;
 
 struct BlockInfo {
     va: u64,
@@ -162,6 +169,8 @@ pub struct Stats {
     pub page_faults: u64,
     pub mmio_exits: u64,
     pub smc_invalidations: u64,
+    /// Locked accesses that ARM's atomics cannot do, across a 16-byte boundary.
+    pub split_locks: u64,
     /// Folded addresses that passed 4 GiB and ran in the interpreter.
     pub wrapped_accesses: u64,
     pub stale_blocks: u64,
@@ -323,12 +332,13 @@ pub struct Jit {
     seg_gen: u32,
     /// The segmented context whose epoch the state holds, or None for flat code.
     epoch_ctx: Option<u64>,
-    /// Declared last so it is dropped after the vCPU.
-    vm: Vm,
-    fb: Option<Framebuffer>,
-    ram: usize,
-    shadowed_rom: [Option<bool>; 16],
     pm_timer: Option<(u16, u64, u64)>,
+    /// This CPU's number in `shared`.
+    cpu: usize,
+    /// `Request`s that wait until no translated code is running.
+    deferred: Vec<Request>,
+    /// Declared last so it is dropped after the vCPU.
+    shared: Arc<SharedVm>,
 }
 
 /// Offset of the two-entry lookup bucket for `key`; the runtime's dispatcher
@@ -338,20 +348,6 @@ fn bucket(key: u64) -> usize {
     layout::LOOKUP + ((key.wrapping_mul(runtime::HASH_MUL) >> shift) as usize) * 32
 }
 
-struct Framebuffer {
-    ipa: u64,
-    host: usize,
-    len: usize,
-    /// Mapped writable after a write fault, until the renderer takes it.
-    written: bool,
-}
-
-impl Framebuffer {
-    fn contains(&self, ipa: u64) -> bool {
-        (self.ipa..self.ipa + self.len as u64).contains(&ipa)
-    }
-}
-
 /// Blocks are looked up by physical address, EIP page (their code embeds
 /// EIPs) and whether they run at CPL 3; segmented blocks OR in `seg_key`.
 fn block_key(phys: u32, eip: u32, user: bool) -> u64 {
@@ -359,7 +355,8 @@ fn block_key(phys: u32, eip: u32, user: bool) -> u64 {
 }
 
 /// How `interp_run` treats the instruction at an address; REP string ops Stop,
-/// since the interpreter would run them to the end.
+/// since the interpreter would run them to the end, and so do LOCKed ones when
+/// other CPUs would have to wait for them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ahead {
     Exits,
@@ -524,28 +521,28 @@ const SEG_STRIDE: u32 = 1 << 13;
 pub type BlockCount = (u32, u64, Vec<(u32, u64)>);
 
 impl Jit {
-    /// Creates the VM with `ram` (the board's RAM, at guest physical 0) mapped in.
+    /// Creates a VM with one CPU and `ram` (the board's RAM, at guest physical 0) mapped in.
     ///
     /// # Safety
     /// `ram` must stay valid for `ram_len` bytes for the lifetime of the `Jit`.
     pub unsafe fn new(ram: *mut u8, ram_len: usize) -> hvf::Result<Jit> {
-        let vm = Vm::new(layout::IPA_BITS)?;
-        let low = LEGACY_HOLE.start as usize;
-        let high = LEGACY_HOLE.end as usize;
-        unsafe {
-            vm.map(ram, 0, low, mem::READ | mem::WRITE)?;
-            vm.map(ram.add(high), high as u64, ram_len - high, mem::READ | mem::WRITE)?;
-        }
+        Jit::for_cpu(Arc::new(unsafe { SharedVm::new(ram, ram_len, 1)? }), 0)
+    }
+
+    /// The JIT of CPU `cpu`, for the thread that runs it.
+    pub fn for_cpu(shared: Arc<SharedVm>, cpu: usize) -> hvf::Result<Jit> {
+        let (vm, smp, ram_len) = (shared.vm(), shared.smp(), shared.ram().1);
+        let ipa = layout::ipa(cpu);
         let mut rt = GuestMemory::new(layout::RUNTIME_SIZE).expect("runtime memory");
-        let (code, entries) = runtime::build();
+        let (code, entries) = runtime::build(smp);
         rt.write_words(layout::VECTORS, &code);
-        shadow::build_ttbr1(rt.as_mut_slice());
+        shadow::build_ttbr1(rt.as_mut_slice(), ipa, smp);
         rt.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         rt.as_mut_slice()[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
         rt.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
-        unsafe { vm.map(rt.as_ptr(), layout::RUNTIME_IPA, layout::RUNTIME_SIZE, mem::RWX)? };
+        unsafe { vm.map(rt.as_ptr(), ipa, layout::RUNTIME_SIZE, mem::RWX)? };
 
-        let vcpu = Vcpu::new(&vm)?;
+        let vcpu = Vcpu::new(vm)?;
         let tcr: u64 = 32 | 1 << 8 | 1 << 10 | 3 << 12 | 25 << 16 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 1 << 32;
         let mut jit = Jit {
             vcpu,
@@ -553,7 +550,7 @@ impl Jit {
             entries,
             shadow: {
                 let mid = (layout::SHADOW_POOL + layout::SHADOW_POOL_END) / 2;
-                [Shadow::new(layout::SHADOW_POOL, mid), Shadow::new(mid, layout::SHADOW_POOL_END)]
+                [Shadow::new(ipa, layout::SHADOW_POOL, mid), Shadow::new(ipa, mid, layout::SHADOW_POOL_END)]
             },
             root: 0,
             shadow_key: None,
@@ -591,7 +588,7 @@ impl Jit {
             pc_samples: HashMap::default(),
             block_samples: HashMap::default(),
             host_samples: HashMap::default(),
-            verify: std::env::var_os("PCSLOP_JIT_VERIFY").is_some(),
+            verify: !smp && std::env::var_os("PCSLOP_JIT_VERIFY").is_some(),
             seg: None,
             key_ctx: 0,
             flat_epochs: (0, 0),
@@ -608,11 +605,10 @@ impl Jit {
             audit_every: std::env::var("PCSLOP_JIT_AUDIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1),
             audit_tick: 0,
             audit_seen: HashSet::default(),
-            vm,
-            fb: None,
-            ram: ram as usize,
-            shadowed_rom: [None; 16],
             pm_timer: None,
+            cpu,
+            deferred: Vec::new(),
+            shared,
         };
         for t in &mut jit.shadow {
             t.flush(jit.mem.as_mut_slice());
@@ -620,11 +616,17 @@ impl Jit {
         let root = jit.shadow[0].root_va();
         jit.state().shadow_root = root;
         jit.state().ram_size = ram_len as u32;
+        let ttbr0 = jit.ttbr0(0);
+        let pending = &mut jit.state().pending as *mut u32;
+        jit.shared.plug_in(cpu, jit.vcpu.kicker(), pending);
         let v = &jit.vcpu;
+        if smp {
+            v.set_tso(true)?;
+        }
         v.set_sys_reg(sysreg::MAIR_EL1, 0xff)?;
         v.set_sys_reg(sysreg::TCR_EL1, tcr)?;
-        v.set_sys_reg(sysreg::TTBR0_EL1, jit.shadow[0].root_ipa() | 1 << 48)?;
-        v.set_sys_reg(sysreg::TTBR1_EL1, layout::ipa(layout::TTBR1_L1))?;
+        v.set_sys_reg(sysreg::TTBR0_EL1, ttbr0)?;
+        v.set_sys_reg(sysreg::TTBR1_EL1, ipa + layout::TTBR1_L1 as u64)?;
         v.set_sys_reg(sysreg::VBAR_EL1, layout::va(layout::VECTORS))?;
         v.set_sys_reg(sysreg::SP_EL1, layout::va(layout::STACK_TOP))?;
         v.set_sys_reg(sysreg::CPACR_EL1, 3 << 20)?;
@@ -644,6 +646,15 @@ impl Jit {
         jit.state().lookup = layout::va(layout::LOOKUP);
         jit.state().vlookup = layout::va(layout::VLOOKUP);
         Ok(jit)
+    }
+
+    pub fn shared(&self) -> &Arc<SharedVm> {
+        &self.shared
+    }
+
+    /// TTBR0 for shadow tree `r`. Each tree of each CPU has its own ASID.
+    fn ttbr0(&self, r: usize) -> u64 {
+        self.shadow[r].root_ipa() | ((2 * self.cpu + r + 1) as u64) << 48
     }
 
     /// Compares every shadow mapping with the x86 page tables and reports
@@ -950,61 +961,10 @@ impl Jit {
         Ok(())
     }
 
-    /// Maps a display's framebuffer (guest physical base, host memory, size)
-    /// so translated code accesses it without exits, or unmaps it with `None`.
-    /// The first write after each `take_framebuffer_written` faults once to
-    /// record it.
-    ///
-    /// # Safety
-    /// The host memory must stay valid and 16 KiB aligned while mapped.
-    pub unsafe fn set_framebuffer(&mut self, fb: Option<(u32, *mut u8, usize)>) -> hvf::Result<()> {
-        let want = fb.map(|(ipa, host, len)| (ipa as u64, host as usize, len));
-        if self.fb.as_ref().map(|f| (f.ipa, f.host, f.len)) == want {
-            return Ok(());
-        }
-        if let Some(f) = self.fb.take() {
-            self.vm.unmap(f.ipa, f.len)?;
-        }
-        if let Some((ipa, host, len)) = want {
-            unsafe { self.vm.map(host as *mut u8, ipa, len, mem::READ)? };
-            self.fb = Some(Framebuffer { ipa, host, len, written: false });
-        }
-        Ok(())
-    }
-
-    /// Maps the 16 KiB chunks of 0xC0000..0x100000 that read from RAM, as
-    /// `Board::shadowed_rom` reports them, so translated code reads shadowed
-    /// ROMs without exits; writes exit unless the chunk is writable.
     /// The ACPI PM timer's port and formula from `Board::pm_timer`, so
     /// translated kernel code reads it without an exit.
     pub fn set_pm_timer(&mut self, timer: Option<(u16, u64, u64)>) {
         self.pm_timer = timer;
-    }
-
-    pub fn set_shadowed_rom(&mut self, chunks: [Option<bool>; 16]) -> hvf::Result<()> {
-        for (i, &want) in chunks.iter().enumerate() {
-            if want == self.shadowed_rom[i] {
-                continue;
-            }
-            let ipa = 0xc_0000 + i * 0x4000;
-            if self.shadowed_rom[i].is_some() {
-                self.vm.unmap(ipa as u64, 0x4000)?;
-            }
-            if let Some(writable) = want {
-                let flags = if writable { mem::READ | mem::WRITE } else { mem::READ };
-                unsafe { self.vm.map((self.ram + ipa) as *mut u8, ipa as u64, 0x4000, flags)? };
-            }
-            self.shadowed_rom[i] = want;
-        }
-        Ok(())
-    }
-
-    /// True if translated code wrote the framebuffer since the last call.
-    pub fn take_framebuffer_written(&mut self) -> hvf::Result<bool> {
-        let Some(f) = self.fb.as_mut().filter(|f| f.written) else { return Ok(false) };
-        self.vm.protect(f.ipa, f.len, mem::READ)?;
-        f.written = false;
-        Ok(true)
     }
 
     /// Drops every translation and shadow mapping, for when guest memory
@@ -1045,7 +1005,7 @@ impl Jit {
         let pm_timer = self.pm_timer.filter(|_| !self.verify);
         let vm_fill = self.vm_fill;
         let afp = self.afp;
-        let ttbr0 = [0, 1].map(|r| self.shadow[r].root_ipa() | (r as u64 + 1) << 48);
+        let ttbr0 = [0, 1].map(|r| self.ttbr0(r));
         let roots = [0, 1].map(|r| self.shadow[r].root_va());
         let s = self.state();
         let x87_fpcr = std::mem::take(&mut s.fpcr_x87) != 0;
@@ -1414,7 +1374,7 @@ impl Jit {
         let r = (cpu.cpl() == 3) as usize;
         if r != self.root {
             self.root = r;
-            let ttbr = self.shadow[r].root_ipa() | (r as u64 + 1) << 48;
+            let ttbr = self.ttbr0(r);
             self.vcpu.set_sys_reg(sysreg::TTBR0_EL1, ttbr).expect("TTBR0 write");
             let root = self.shadow[r].root_va();
             self.state().shadow_root = root;
@@ -1672,6 +1632,11 @@ impl Jit {
 
     /// Drops the blocks of memory below 1 MiB that can be RAM or ROM.
     fn drop_legacy_code(&mut self) {
+        self.shared.drop_legacy_code(self.cpu);
+        self.drop_own_legacy_code();
+    }
+
+    fn drop_own_legacy_code(&mut self) {
         for page in LEGACY_HOLE.step_by(0x1000) {
             self.drop_code_page(page);
         }
@@ -1694,7 +1659,9 @@ impl Jit {
     /// False when the page had none.
     fn drop_code_page(&mut self, page: u32) -> bool {
         let Some(keys) = self.code_pages.remove(&page) else { return false };
-        self.set_code_bit(page, false);
+        if self.shared.release(self.cpu, page) {
+            self.set_code_bit(page, false);
+        }
         let mut dead: HashMap<(u32, bool), Vec<(u32, BlockInfo)>> = HashMap::default();
         for key in keys {
             let start = key_eip(key);
@@ -1767,6 +1734,7 @@ impl Jit {
         self.blocks.clear();
         self.by_va.clear();
         self.code_pages.clear();
+        self.shared.release_all(self.cpu);
         self.dead.clear();
         self.dead_order.clear();
         self.counters_next = 0;
@@ -1800,6 +1768,9 @@ impl Jit {
         let block_va = layout::va(self.code_next);
         let rt_va = layout::RUNTIME_VA;
         let entries = self.entries;
+        if !self.self_check.contains(&page) {
+            self.claim(page);
+        }
         let next_lin = lin_page.wrapping_add(0x1000);
         let mut next_phys: Option<Option<u32>> = None;
         let self_check = self.self_check.contains(&page);
@@ -1935,19 +1906,98 @@ impl Jit {
         let pages = self.code_pages.entry(page).or_default();
         let new_page = pages.is_empty();
         pages.push(key);
-        if new_page {
-            self.set_code_bit(page, true);
-        }
         bus.watch_code_page(phys);
         if new_page {
-            for r in 0..2 {
-                for lin in self.writable[r].remove(&page).unwrap_or_default() {
-                    if self.shadow[r].write_protect(self.mem.as_mut_slice(), lin, page) {
-                        self.tlbi_page(lin);
-                    }
+            self.claim(page);
+            self.protect_code_page(page);
+        }
+    }
+
+    /// Keeps the other CPUs from writing to `page` unnoticed, before this one
+    /// reads the code there.
+    fn claim(&mut self, page: u32) {
+        if self.shared.smp() && page < self.shared.ram().1 as u32 {
+            self.shared.claim(self.cpu, page);
+            self.protect_code_page(page);
+        }
+    }
+
+    /// Makes writes to `page` fault on this CPU.
+    fn protect_code_page(&mut self, page: u32) {
+        self.set_code_bit(page, true);
+        for r in 0..2 {
+            for lin in self.writable[r].remove(&page).unwrap_or_default() {
+                if self.shadow[r].write_protect(self.mem.as_mut_slice(), lin, page) {
+                    self.tlbi_page(lin);
                 }
             }
         }
+    }
+
+    /// Takes in what other CPUs, and this one through the bus, asked for.
+    /// What drops translations waits in `deferred` until `at_boundary`.
+    fn take_requests(&mut self, at_boundary: bool) {
+        for r in self.shared.take_requests(self.cpu) {
+            match r {
+                Request::Protect(page) => self.protect_code_page(page),
+                _ => self.deferred.push(r),
+            }
+        }
+        if self.deferred.is_empty() {
+            return;
+        }
+        if !at_boundary {
+            self.state().pending = 1;
+            return;
+        }
+        for r in std::mem::take(&mut self.deferred) {
+            match r {
+                Request::Drop(page) => self.invalidate_code_page(page),
+                Request::DropLegacy => self.drop_own_legacy_code(),
+                Request::Protect(_) => unreachable!("protecting a page does not wait"),
+            }
+        }
+    }
+
+    /// Drops the translations of pages written since the last call.
+    fn take_written_code<B: Bus>(&mut self, bus: &mut B) {
+        if self.shared.smp() {
+            return self.take_requests(true);
+        }
+        for page in bus.take_written_code_pages() {
+            self.invalidate_code_page(page << 12);
+        }
+    }
+
+    /// Whether writes to `page` must drop translations, on this CPU or another.
+    fn is_code_page(&mut self, page: u32) -> bool {
+        if !self.shared.smp() {
+            return self.code_pages.contains_key(&page);
+        }
+        let code = self.shared.is_code(page);
+        if !code {
+            self.set_code_bit(page, false);
+        }
+        code
+    }
+
+    /// Carries out the TLB maintenance `State::ctl` asks for in the middle of
+    /// a block, which the runtime would only do at the next dispatch.
+    fn flush_tlb_now(&mut self) -> hvf::Result<()> {
+        let pc = self.vcpu.reg(reg::PC)?;
+        self.vcpu.set_reg(reg::PC, layout::va(self.entries.flush))?;
+        loop {
+            match self.vcpu.run()? {
+                Exit::Canceled => {}
+                e if e.ec() == Some(0x16) => break,
+                e => panic!("unexpected VM exit {e:?} while flushing the TLB"),
+            }
+        }
+        let saved = self.state().flush_saved;
+        for (i, v) in saved.into_iter().enumerate() {
+            self.vcpu.set_reg(reg::X0 + i as u32, v)?;
+        }
+        self.vcpu.set_reg(reg::PC, pc)
     }
 
     /// Points the block's chain sites at the blocks they jump to, or queues
@@ -1990,11 +2040,12 @@ impl Jit {
     /// `page` onto it, if one of them starts at `eip`. True when it did.
     fn revive(&mut self, bus: &mut impl Bus, eip: u32, page: u32, user: bool) -> bool {
         let slot = (eip & !0xfff, user);
-        if page as u64 + 0x1000 > self.state().ram_size as u64 {
+        let (ram, ram_len) = self.shared.ram();
+        if page as usize + 0x1000 > ram_len {
             return false;
         }
         // SAFETY: the page lies inside guest RAM, which outlives the Jit.
-        let ram = unsafe { &*((self.ram + page as usize) as *const [u8; 0x1000]) };
+        let ram = unsafe { &*((ram + page as usize) as *const [u8; 0x1000]) };
         let matches = |b: &BlockInfo| b.source.as_ref().is_some_and(|src| src.iter().all(|&(o, v)| ram[o as usize] == v));
         let find =
             |dead: &HashMap<(u32, bool), Vec<DeadPage>>| dead.get(&slot)?.iter().rposition(|d| d.blocks.iter().any(|(e, b)| *e == eip && matches(b)));
@@ -2098,9 +2149,7 @@ impl Jit {
                 return Ok(RunExit::Interp(e));
             }
         }
-        for page in bus.take_written_code_pages() {
-            self.invalidate_code_page(page << 12);
-        }
+        self.take_written_code(bus);
         self.check_shadow(cpu, bus);
         if self.audit {
             self.audit(cpu, bus);
@@ -2108,9 +2157,17 @@ impl Jit {
         self.load_state(cpu);
         self.set_root(cpu);
         self.state().irq = bus.intr() as u32;
+        let smp = self.shared.smp();
         let mut at_dispatch = true;
+        let mut mid_block = false;
         let mut canceled = 0u32;
         loop {
+            if smp {
+                self.take_requests(false);
+                if mid_block && self.state().ctl != 0 {
+                    self.flush_tlb_now()?;
+                }
+            }
             let expected = if self.verify && at_dispatch { self.expect_block(cpu, bus) } else { None };
             if self.verify && expected.is_none() {
                 self.state().budget = 0;
@@ -2125,7 +2182,17 @@ impl Jit {
                 s.tpr_threshold = threshold.into();
             }
             let t0 = self.timing.then(std::time::Instant::now);
-            let exit = self.vcpu.run()?;
+            if smp {
+                self.shared.enter(self.cpu);
+                bus.release();
+            }
+            let exit = self.vcpu.run();
+            if smp {
+                self.shared.leave(self.cpu);
+                bus.acquire();
+            }
+            let exit = exit?;
+            mid_block = exit.ec() != Some(0x16);
             if !matches!(exit, Exit::Canceled) {
                 canceled = 0;
             }
@@ -2133,6 +2200,10 @@ impl Jit {
             self.stats.tpr_fast = self.state().tpr_fast;
             self.stats.syscalls = self.state().syscalls;
             self.take_fill_log();
+            if smp {
+                let dispatching = !mid_block && self.state().reason != reason::FAULT;
+                self.take_requests(dispatching);
+            }
             self.sync_mode(cpu, bus);
             let t1 = self.timing.then(std::time::Instant::now);
             if let (Some(a), Some(b)) = (t0, t1) {
@@ -2178,10 +2249,7 @@ impl Jit {
                     self.state().pending = 1;
                     at_dispatch = false;
                 }
-                Exit::Exception { ipa, .. } if exit.ec() == Some(0x24) && self.fb.as_ref().is_some_and(|f| f.contains(ipa)) => {
-                    let f = self.fb.as_mut().unwrap();
-                    self.vm.protect(f.ipa, f.len, mem::READ | mem::WRITE)?;
-                    f.written = true;
+                Exit::Exception { ipa, .. } if exit.ec() == Some(0x24) && self.shared.framebuffer_fault(ipa)? => {
                     at_dispatch = false;
                 }
                 Exit::Exception { syndrome, ipa, .. } if exit.ec() == Some(0x24) => {
@@ -2432,7 +2500,8 @@ impl Jit {
             None => {
                 let code32 = seg.is_none_or(|g| !g.code16);
                 let Ok(insn) = x86::decode::decode::<()>(code32, |i| Ok(bus.read8(phys.wrapping_add(i)))) else { return Ahead::Stop };
-                let a = if insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf) {
+                let locked = self.shared.smp() && (insn.lock || translate::is_mem_xchg(&insn));
+                let a = if locked || insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf) {
                     Ahead::Stop
                 } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && translate::translatable(&insn, cpu.eip, user, seg) {
                     Ahead::Runs
@@ -2461,9 +2530,7 @@ impl Jit {
         if cpu.segs[CS].base != cs {
             self.register_ctx(cpu);
         }
-        for page in bus.take_written_code_pages() {
-            self.invalidate_code_page(page << 12);
-        }
+        self.take_written_code(bus);
         e
     }
 
@@ -2519,6 +2586,12 @@ impl Jit {
             self.deopt_at_fault(elr);
             return self.interpret_at_fault(cpu, bus, eip);
         }
+        if esr & 0x3f == ALIGNMENT_FAULT {
+            let eip = self.eip_at(elr).expect("fault outside any translated block");
+            self.stats.split_locks += 1;
+            self.deopt_at_fault(elr);
+            return self.interpret_at_fault(cpu, bus, eip);
+        }
         let write = esr & (1 << 6) != 0;
         let mut lin = far as u32;
         if self.shadow[self.root].maps(self.mem.as_slice(), lin, write) {
@@ -2540,12 +2613,17 @@ impl Jit {
                     }
                     self.disarm_apic();
                 }
-                if write && self.code_pages.contains_key(&page) {
+                if write && self.is_code_page(page) {
                     // The store may rewrite the running block, so finish it in the
                     // interpreter and continue from fresh translations.
                     let eip = self.eip_at(elr).expect("fault outside any translated block");
                     self.deopt_at_fault(elr);
-                    self.invalidate_code_page(page);
+                    if self.shared.smp() {
+                        self.shared.code_written(page >> 12);
+                        self.take_requests(true);
+                    } else {
+                        self.invalidate_code_page(page);
+                    }
                     let leaf = self.map_shadow(lin, phys, write, global);
                     self.note_aperture_leaf(leaf, above_ram, gart.is_some());
                     self.tlbi_page(lin);
@@ -2727,6 +2805,12 @@ impl Jit {
         }
         let pc = self.vcpu.reg(reg::PC)?;
         self.vcpu.set_reg(reg::PC, pc + 4)
+    }
+}
+
+impl Drop for Jit {
+    fn drop(&mut self) {
+        self.shared.unplug(self.cpu);
     }
 }
 

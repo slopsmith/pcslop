@@ -21,6 +21,7 @@ use crate::seabios::{self, BootDevice, SeaBios};
 use crate::storage::Ide;
 use crate::uart::{self, Uart};
 use crate::usb_host::UsbHost;
+use crate::interrupts::Signals;
 use crate::{BoardModel, Config, acpi, apic, boards, nic, nonvolatile, pic, pm, roms};
 
 /// The PCI identity of the AC'97 function; drivers pick it by ID.
@@ -351,16 +352,30 @@ impl Board {
     pub fn tick(&mut self) {
         let now = self.now_ns();
         self.devices.tick(now, &mut self.core);
-        if let Some(l) = self.core.irq.lapic.as_mut() {
-            l.poll(now);
-        }
+        self.core.irq.poll_timers(now);
         self.sync_pci_irqs();
     }
 
-    /// Nanoseconds until a timer will next need attention.
+    /// Advances the timers in the CPUs' local APICs. The first CPU does this in `tick`.
+    pub fn tick_cpu(&mut self) {
+        let now = self.now_ns();
+        self.core.irq.poll_timers(now);
+    }
+
+    /// Has `f` called with the number of each `watch_code_page` page before it
+    /// is written, instead of keeping it for `take_written_code_pages`.
+    pub fn on_code_written(&mut self, f: Box<dyn Fn(u32) + Send>) {
+        self.core.mem.watch.on_written = Some(f);
+    }
+
+    /// Nanoseconds until a timer will next need the attention of the CPU
+    /// being served. The first one also looks after the devices.
     pub fn next_event_ns(&self) -> u64 {
         let now = self.now_ns();
-        let lapic = self.core.irq.lapic.as_ref().and_then(|l| l.next_event_ns(now));
+        let lapic = self.core.irq.lapic().and_then(|l| l.next_event_ns(now));
+        if self.core.irq.cpu != 0 {
+            return lapic.unwrap_or(u64::MAX);
+        }
         let devices = self.devices.iter().filter_map(|d| d.next_event_ns(now, &self.core));
         devices.chain(lapic).fold(MAX_WAIT_NS, u64::min)
     }
@@ -425,12 +440,37 @@ impl Board {
         self.core.irq.set_irq(irq, level);
     }
 
+    /// Serves CPU `n` from now on: its local APIC, its interrupts and its SMRAM.
+    pub fn select_cpu(&mut self, n: usize) {
+        self.core.irq.cpu = n;
+    }
+
+    /// The CPUs besides the one being served that have to look at the board
+    /// again, a bit for each, since the last call.
+    pub fn take_wakes(&mut self) -> u32 {
+        let irq = &mut self.core.irq;
+        let smi = self.core.smi as u32;
+        (std::mem::take(&mut irq.wake) | smi) & !(1 << irq.cpu)
+    }
+
+    /// Takes what others asked of the CPU being served.
+    pub fn take_signals(&mut self) -> Signals {
+        let n = self.core.irq.cpu;
+        self.core.irq.signals.get_mut(n).map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Resets the machine, for a CPU that cannot do it itself.
+    pub fn request_reset(&mut self) {
+        self.core.reset_requested = true;
+        self.core.irq.wake |= 1;
+    }
+
     pub fn pic(&self) -> &pic::Pic {
         &self.core.irq.pic
     }
 
     pub fn lapic(&self) -> Option<&apic::LocalApic> {
-        self.core.irq.lapic.as_ref()
+        self.core.irq.lapic()
     }
 
     /// Guest accesses to the AGP aperture that the board translated itself.
@@ -928,11 +968,11 @@ impl Bus for Board {
     }
 
     fn rdmsr(&mut self, msr: u32) -> Option<u64> {
-        self.core.irq.lapic.as_ref().filter(|_| msr == apic::msr::APIC_BASE).map(|l| l.msr())
+        self.core.irq.lapic().filter(|_| msr == apic::msr::APIC_BASE).map(|l| l.msr())
     }
 
     fn wrmsr(&mut self, msr: u32, value: u64) -> bool {
-        match self.core.irq.lapic.as_mut() {
+        match self.core.irq.lapic_mut() {
             Some(l) if msr == apic::msr::APIC_BASE => {
                 l.set_msr(value);
                 true
@@ -942,11 +982,11 @@ impl Bus for Board {
     }
 
     fn take_smi(&mut self) -> bool {
-        std::mem::take(&mut self.core.smi)
+        self.core.irq.cpu == 0 && std::mem::take(&mut self.core.smi)
     }
 
     fn set_smm(&mut self, smm: bool) {
-        self.core.smm = smm;
+        self.core.set_smm(smm);
     }
 
     fn apic_present(&self) -> bool {
@@ -962,7 +1002,7 @@ impl Bus for Board {
     }
 
     fn set_apic_tpr(&mut self, tpr: u8) {
-        if let Some(l) = self.core.irq.lapic.as_mut() {
+        if let Some(l) = self.core.irq.lapic_mut() {
             l.set_tpr(tpr);
         }
     }
@@ -1005,5 +1045,14 @@ impl Bus for Board {
 
     fn a20(&self) -> bool {
         self.core.a20.enabled()
+    }
+
+    fn replace32(&mut self, addr: u32, old: u32, new: u32) -> bool {
+        if addr & 3 == 0 && self.core.plain_ram(addr, 4) {
+            self.core.mem.watch.note_write(addr);
+            return self.core.mem.ram.replace32(addr as usize, old, new);
+        }
+        self.write32(addr, new);
+        true
     }
 }

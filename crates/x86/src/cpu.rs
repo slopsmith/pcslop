@@ -279,6 +279,13 @@ pub struct Cpu {
     /// saved: it is part of the machine's configuration.
     #[snap(skip)]
     pub model: crate::cpuid::Model,
+    /// The number CPUID gives this CPU.
+    #[snap(skip)]
+    pub apic_id: u8,
+    /// Whether the TSC may repeat a value: CPUs that ran ahead of the host
+    /// clock to avoid it would disagree with each other.
+    #[snap(skip)]
+    pub tsc_repeats: bool,
     /// In system management mode.
     pub smm: bool,
     /// SMRAM base; a hardware reset sets it, firmware may relocate it.
@@ -325,6 +332,8 @@ impl Cpu {
             ferr_pending: false,
             tlb: Tlb::default(),
             model: crate::cpuid::Model::default(),
+            apic_id: 0,
+            tsc_repeats: false,
             smm: false,
             smbase: crate::smm::SMBASE_RESET,
         };
@@ -367,6 +376,30 @@ impl Cpu {
         self.smbase = crate::smm::SMBASE_RESET;
     }
 
+    /// Does what an INIT message does: a reset that leaves the FPU, the
+    /// time-stamp counter and the model-specific registers alone.
+    pub fn init(&mut self) {
+        let old = self.clone();
+        self.reset();
+        self.cr0 |= old.cr0 & (cr0::CD | cr0::NW);
+        self.cr0 &= old.cr0 | !(cr0::CD | cr0::NW);
+        self.pat = old.pat;
+        self.msrs = old.msrs;
+        self.microcode = old.microcode;
+        (self.tsc, self.tsc_origin) = (old.tsc, old.tsc_origin);
+        self.fpu = old.fpu;
+        self.xmm = old.xmm;
+        self.mxcsr = old.mxcsr;
+        self.smbase = old.smbase;
+    }
+
+    /// Starts at the first byte of the page `base`, as a STARTUP message says.
+    pub fn start_at(&mut self, base: u32) {
+        self.segs[CS].selector = (base >> 4) as u16;
+        self.segs[CS].base = base;
+        self.eip = 0;
+    }
+
     /// Runs the TSC from the host clock at about the model's clock rate.
     pub fn start_host_tsc(&mut self) {
         let ticks_per_sec = 1e9 * TIMEBASE.denom as f64 / TIMEBASE.numer as f64;
@@ -376,7 +409,7 @@ impl Cpu {
 
     pub fn read_tsc(&mut self) -> u64 {
         if self.tsc_mul != 0 {
-            self.tsc = self.peek_tsc().max(self.tsc + 1);
+            self.tsc = self.peek_tsc().max(self.tsc + !self.tsc_repeats as u64);
         }
         self.tsc
     }

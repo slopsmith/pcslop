@@ -1,4 +1,7 @@
+
 use super::*;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use x86::cpu::{Segment, attr, cr0};
 
 const RAM: usize = 4 << 20;
@@ -217,7 +220,8 @@ fn run_jit(cpu: &mut Cpu, bus: &mut FlatBus) -> Stats {
 
 fn run_jit_with(cpu: &mut Cpu, bus: &mut FlatBus, before: impl FnOnce(&mut Jit), after: impl FnOnce(&mut Jit)) -> Stats {
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut jit = unsafe { Jit::new(bus.ram.as_ptr(), RAM).unwrap() };
+    let vm = unsafe { SharedVm::new(bus.ram.as_ptr(), RAM, if SMP.with(|s| s.get()) { 2 } else { 1 }).unwrap() };
+    let mut jit = Jit::for_cpu(vm.into(), 0).unwrap();
     jit.vm_fill = true;
     jit.tier2_eager |= TIER2.with(|t| t.get());
     before(&mut jit);
@@ -262,6 +266,17 @@ fn scopeguard(f: impl FnOnce()) -> impl Drop {
         }
     }
     Guard(Some(f))
+}
+
+thread_local! {
+    /// Translate for a guest with several CPUs.
+    static SMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn compare_smp(code: &[u8], setup: impl Fn(&mut Cpu)) -> Stats {
+    SMP.with(|s| s.set(true));
+    let _reset = scopeguard(|| SMP.with(|s| s.set(false)));
+    compare(code, setup)
 }
 
 const ARITH_MASK: u32 = x86::cpu::flags::ARITH | x86::cpu::flags::IF;
@@ -843,7 +858,7 @@ fn a_run_of_sse_instructions_checks_once_and_keeps_xmm_in_registers() {
         }
     }
     code.push(0xf4);
-    let (_, entries) = runtime::build();
+    let (_, entries) = runtime::build(false);
     let c = translate::compile(
         0x1000,
         x86::cpuid::Model::Core2.isa(),
@@ -883,7 +898,7 @@ fn sse_code_between_x87_instructions_keeps_the_x87_state_in_registers() {
         0xd9, 0x1d, 0x08, 0x30, 0, 0,    // fstp dword [0x3008]
         0xf4, // hlt
     ];
-    let (_, entries) = runtime::build();
+    let (_, entries) = runtime::build(false);
     let c = translate::compile(
         0x1000,
         x86::cpuid::Model::Core2.isa(),
@@ -3226,10 +3241,10 @@ fn framebuffer_writes_skip_the_host_and_are_reported_once() {
     let stats = run_jit_with(
         &mut cpu,
         &mut bus,
-        |j| unsafe { j.set_framebuffer(Some((0xe000_0000, fb, len))).unwrap() },
+        |j| unsafe { j.shared.set_framebuffer(Some((0xe000_0000, fb, len))).unwrap() },
         |j| {
-            reports.push(j.take_framebuffer_written().unwrap());
-            reports.push(j.take_framebuffer_written().unwrap());
+            reports.push(j.shared.take_framebuffer_written().unwrap());
+            reports.push(j.shared.take_framebuffer_written().unwrap());
         },
     );
     let pixels = unsafe { std::slice::from_raw_parts(fb, len) };
@@ -3271,7 +3286,7 @@ fn shadowed_rom_chunks_are_read_without_exits() {
     let mut chunks = [None; 16];
     chunks[0] = Some(false);
     chunks[2] = Some(true);
-    let stats = run_jit_with(&mut cpu, &mut bus, |j| j.set_shadowed_rom(chunks).unwrap(), |_| {});
+    let stats = run_jit_with(&mut cpu, &mut bus, |j| j.shared.set_shadowed_rom(chunks).unwrap(), |_| {});
     assert_eq!((cpu.regs[0], cpu.regs[3]), (0x1122_3344, 0x5566_7788));
     assert_eq!(&bus.ram.as_slice()[0xc8000..0xc8004], &0x5555_aaaau32.to_le_bytes());
     assert_eq!(stats.mmio_exits, 2, "only the unmapped chunk and the write-protected one may reach the bus: {stats:?}");
@@ -3693,7 +3708,7 @@ fn code_rewritten_through_the_aperture_is_translated_again() {
 #[test]
 #[ignore]
 fn dump_runtime_code() {
-    let (code, e) = crate::runtime::build();
+    let (code, e) = crate::runtime::build(false);
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(std::env::var("RT_OUT").unwrap(), bytes).unwrap();
     eprintln!("resume {:#x} dispatch {:#x} exit {:#x}", e.resume, e.dispatch, e.exit);
@@ -4723,4 +4738,396 @@ fn instructions_a_cpu_lacks_go_to_the_interpreter() {
     let (movdqa, addps) = ([0x66, 0x0f, 0x6f, 0xc1], [0x0f, 0x58, 0xc1]);
     assert_eq!([PentiumII, PentiumIII, Pentium4].map(|i| translated(i, &addps)), [false, true, true]);
     assert_eq!([PentiumII, PentiumIII, Pentium4].map(|i| translated(i, &movdqa)), [false, false, true]);
+}
+
+/// Locked forms with [EBX] as their memory operand, and what to ignore of the flags.
+fn locked_forms() -> Vec<(Vec<u8>, u32)> {
+    use x86::cpu::flags::{AF, OF, PF, SF, ZF};
+    let mut forms = Vec::new();
+    let mut add = |code: &[u8], undefined| forms.push((code.to_vec(), undefined));
+    for (prefix, wide) in [(&[][..], 0), (&[][..], 1), (&[0x66][..], 1)] {
+        let with = |tail: &[u8]| [&[0xf0][..], prefix, tail].concat();
+        for op in 0..7u8 {
+            let undefined = if matches!(op, 1 | 4 | 6) { AF } else { 0 };
+            add(&with(&[op << 3 | wide, 0x0b]), undefined);
+            add(&with(&[if wide == 1 { 0x83 } else { 0x80 }, op << 3 | 3, 0x9c]), undefined);
+        }
+        for (op, reg) in [(0xf6, 2), (0xf6, 3), (0xfe, 0), (0xfe, 1)] {
+            add(&with(&[op | wide, reg << 3 | 3]), 0);
+        }
+        add(&with(&[0x0f, 0xc0 | wide, 0x0b]), 0);
+        add(&with(&[0x0f, 0xb0 | wide, 0x0b]), 0);
+        add(&[prefix, &[0x86 | wide, 0x0b]].concat(), 0);
+        if wide == 1 {
+            for op in [0xab, 0xb3, 0xbb] {
+                add(&with(&[0x0f, op, 0x0b]), AF | OF | PF | SF | ZF);
+                add(&with(&[0x0f, 0xba, (op - 0x83) & 0x38 | 3, 21]), AF | OF | PF | SF | ZF);
+            }
+        }
+    }
+    add(&[0xf0, 0x0f, 0xc7, 0x0b], 0);
+    forms
+}
+
+#[test]
+fn locked_instructions_match_the_interpreter_on_a_guest_with_several_cpus() {
+    let values = [(0u32, 0u32), (0x7fff_ffff, 1), (0x8000_80ff, 0x8000_8001), (0x1234_5678, 0x1234_5678), (0xffff_ffff, 45)];
+    let mut code = vec![];
+    for (form, undefined) in locked_forms() {
+        for (i, (mem, reg)) in values.into_iter().enumerate() {
+            code.extend([0xc7, 0x03]); // mov dword [ebx], mem
+            code.extend(mem.to_le_bytes());
+            code.extend([0xc7, 0x43, 4]); // mov dword [ebx+4], ~mem
+            code.extend((!mem).to_le_bytes());
+            code.push(0xb9); // mov ecx, reg
+            code.extend(reg.to_le_bytes());
+            code.push(0xb8); // mov eax, mem or something else
+            code.extend((if i % 2 == 0 { mem } else { reg }).to_le_bytes());
+            code.push(0xba); // mov edx, ~mem
+            code.extend((!mem).to_le_bytes());
+            code.push(if i % 2 == 0 { 0xf9 } else { 0xf8 }); // stc or clc
+            code.extend(&form);
+            code.push(0x9c); // pushfd
+            code.extend([0x81, 0x24, 0x24]); // and dword [esp], the defined flags
+            code.extend((x86::cpu::flags::ARITH & !undefined).to_le_bytes());
+            code.extend([0x51, 0x50, 0x52, 0xff, 0x33, 0xff, 0x73, 4]); // push ecx, eax, edx, [ebx], [ebx+4]
+        }
+    }
+    code.extend([0x31, 0xc0, 0xf4]); // xor eax, eax; hlt
+    for (at, crosses) in [(0x1_0000, false), (0x1_000e, true)] {
+        let stats = compare_smp(&code, |c| {
+            c.regs[3] = at;
+            c.regs[4] = 0x8_0000;
+        });
+        assert_eq!(stats.split_locks > 0, crosses, "only an access across 16 bytes needs the interpreter: {stats:?}");
+        assert!(stats.interp_exits < 40 || crosses, "locked instructions left translated code: {stats:?}");
+    }
+}
+
+/// RAM that several CPUs share, which each has to itself outside the VM.
+struct TurnBus {
+    turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    vm: std::sync::Arc<SharedVm>,
+    ram: *mut u8,
+    cpu: usize,
+}
+
+unsafe impl Send for TurnBus {}
+
+impl TurnBus {
+    fn byte(&self, addr: u32) -> Option<*mut u8> {
+        ((addr as usize) < RAM).then(|| unsafe { self.ram.add(addr as usize) })
+    }
+
+    fn word<'a>(&self, addr: u32) -> Option<&'a AtomicU32> {
+        let aligned = addr.is_multiple_of(4) && addr as usize + 4 <= RAM;
+        aligned.then(|| unsafe { AtomicU32::from_ptr(self.ram.add(addr as usize) as *mut u32) })
+    }
+}
+
+impl Bus for TurnBus {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.byte(addr).map_or(0xff, |p| unsafe { p.read_volatile() })
+    }
+
+    fn write8(&mut self, addr: u32, value: u8) {
+        if let Some(p) = self.byte(addr) {
+            self.vm.code_written(addr >> 12);
+            unsafe { p.write_volatile(value) };
+        }
+    }
+
+    fn read32(&mut self, addr: u32) -> u32 {
+        match self.word(addr) {
+            Some(w) => u32::from_le(w.load(Ordering::SeqCst)),
+            None => (0..4).map(|i| (self.read8(addr.wrapping_add(i)) as u32) << (8 * i)).sum(),
+        }
+    }
+
+    fn write32(&mut self, addr: u32, value: u32) {
+        match self.word(addr) {
+            Some(w) => {
+                self.vm.code_written(addr >> 12);
+                w.store(value.to_le(), Ordering::SeqCst);
+            }
+            None => (0..4).for_each(|i| self.write8(addr.wrapping_add(i), (value >> (8 * i)) as u8)),
+        }
+    }
+
+    fn replace32(&mut self, addr: u32, old: u32, new: u32) -> bool {
+        let w = self.word(addr).expect("page tables are aligned RAM");
+        w.compare_exchange(old.to_le(), new.to_le(), Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    fn io_read(&mut self, _port: u16, _size: u8) -> u32 {
+        0xffff_ffff
+    }
+
+    fn io_write(&mut self, _port: u16, _size: u8, _value: u32) {}
+
+    fn release(&mut self) {
+        self.turn.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn acquire(&mut self) {
+        while self.turn.swap(true, std::sync::atomic::Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn lock(&mut self) {
+        self.vm.stop_others(self.cpu);
+    }
+}
+
+/// Runs a CPU for each of `cpus` at once until all halt, and returns the RAM.
+fn run_together(programs: &[(u32, &[u8])], cpus: Vec<Cpu>) -> GuestMemory {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ram = GuestMemory::new(RAM).unwrap();
+    for (at, code) in programs {
+        ram.as_mut_slice()[*at as usize..*at as usize + code.len()].copy_from_slice(code);
+    }
+    let vm = std::sync::Arc::new(unsafe { SharedVm::new(ram.as_ptr(), RAM, cpus.len()).unwrap() });
+    let turn = std::sync::Arc::new(AtomicBool::new(false));
+    let running = std::sync::atomic::AtomicUsize::new(cpus.len());
+    std::thread::scope(|s| {
+        for (n, mut cpu) in cpus.into_iter().enumerate() {
+            let mut bus = TurnBus { turn: turn.clone(), vm: vm.clone(), ram: ram.as_ptr(), cpu: n };
+            let running = &running;
+            s.spawn(move || {
+                let _done = scopeguard(|| {
+                    running.fetch_sub(1, Ordering::Relaxed);
+                });
+                let mut jit = Jit::for_cpu(bus.vm.clone(), n).unwrap();
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !cpu.halted {
+                    bus.acquire();
+                    jit.run(&mut cpu, &mut bus).unwrap();
+                    bus.release();
+                    assert!(std::time::Instant::now() < end, "CPU {n} is stuck at {:#x}", cpu.eip);
+                }
+            });
+        }
+        while running.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(500));
+            vm.kick_all();
+        }
+    });
+    ram
+}
+
+fn word(ram: &GuestMemory, at: usize) -> u32 {
+    u32::from_le_bytes(ram.as_slice()[at..at + 4].try_into().unwrap())
+}
+
+#[test]
+fn a_locked_instruction_keeps_later_loads_after_earlier_stores() {
+    const ROUNDS: u32 = 200_000;
+    let program = |locked: &[u8]| {
+        let mut code = vec![0x89, 0x17]; // round: mov [edi], edx
+        code.extend_from_slice(locked);
+        code.extend_from_slice(&[
+            0x8b, 0x06, // mov eax, [esi]
+            0x89, 0x47, 0x40, // mov [edi+0x40], eax
+            0x89, 0x57, 0x44, // mov [edi+0x44], edx
+            0x39, 0x56, 0x44, // cmp [esi+0x44], edx
+            0x72, 0xfb, // jb -5
+            0x39, 0xd0, // cmp eax, edx
+            0x73, 0x08, // jae +8
+            0x39, 0x56, 0x40, // cmp [esi+0x40], edx
+            0x73, 0x03, // jae +3
+            0xff, 0x47, 0x48, // inc dword [edi+0x48]
+            0x89, 0x57, 0x4c, // mov [edi+0x4c], edx
+            0x39, 0x56, 0x4c, // cmp [esi+0x4c], edx
+            0x72, 0xfb, // jb -5
+            0x42, // inc edx
+            0x49, // dec ecx
+            0x75,
+        ]);
+        code.push((-(code.len() as i32 + 1)) as u8); // jnz round
+        code.push(0xf4); // hlt
+        code
+    };
+    let ways: [(&str, &[u8]); 6] = [
+        ("LOCK OR", &[0xf0, 0x83, 0x0b, 0]),
+        ("LOCK INC", &[0xf0, 0xff, 0x03]),
+        ("LOCK ADC", &[0xf0, 0x83, 0x13, 0]),
+        ("XCHG", &[0x87, 0x2b]),
+        ("LOCK XADD", &[0xf0, 0x0f, 0xc1, 0x2b]),
+        ("LOCK CMPXCHG", &[0xf0, 0x0f, 0xb1, 0x2b]),
+    ];
+    for (name, locked) in ways {
+        let code = program(locked);
+        let cpu = |n: u32| {
+            let mut c = flat_cpu(0x1000, 0x8000 + n * 0x1000);
+            c.regs[1] = ROUNDS;
+            c.regs[2] = 1;
+            c.regs[3] = 0x1_0000 + n * 0x100;
+            c.regs[7] = 0x1_1000 + n * 0x100;
+            c.regs[6] = 0x1_1000 + (1 - n) * 0x100;
+            c
+        };
+        let ram = run_together(&[(0x1000, &code)], vec![cpu(0), cpu(1)]);
+        for n in 0..2 {
+            assert_eq!(word(&ram, 0x1_1048 + n * 0x100), 0, "{name}: both CPUs missed the other's store");
+        }
+    }
+}
+
+/// CPU 0 moves the page at 0x8_0000 between two physical pages and waits for
+/// CPU 1, which keeps writing through it, to flush its TLB with `flush`.
+fn a_page_moves_away_from_a_cpu_that_writes_it(pte_flags: u8, cr4: u32, flush: &[u8]) {
+    const ROUNDS: u32 = 20_000;
+    let mut mover = vec![
+        0x8b, 0xf3, // round: mov esi, ebx
+        0x81, 0xf3, 0, 0x10, 0, 0, // xor ebx, 0x1000
+        0x8d, 0x83, pte_flags, 1, 0, 0, // lea eax, [ebx+0x100+flags]
+        0x87, 0x05, 0, 0x12, 0x02, 0, // xchg [0x2_1200], eax
+        0x89, 0x55, 0x00, // mov [ebp], edx
+        0x39, 0x55, 0x40, // cmp [ebp+0x40], edx
+        0x75, 0xfb, // jne -5
+        0x8b, 0x3e, // mov edi, [esi]
+        0xa8, 0x40, // test al, 0x40
+        0x75, 0x08, // jnz +8
+        0x3b, 0x7e, 0x04, // cmp edi, [esi+4]
+        0x74, 0x03, // je +3
+        0xff, 0x45, 0x48, // inc dword [ebp+0x48]
+        0x89, 0x7e, 0x04, // mov [esi+4], edi
+        0xb8, 200, 0, 0, 0, // mov eax, 200
+        0x48, // dec eax
+        0x75, 0xfd, // jnz -3
+        0x3b, 0x3e, // cmp edi, [esi]
+        0x74, 0x03, // je +3
+        0xff, 0x45, 0x4c, // inc dword [ebp+0x4c]
+        0x42, // inc edx
+        0x49, // dec ecx
+        0x75,
+    ];
+    mover.push((-(mover.len() as i32 + 1)) as u8); // jnz round
+    mover.extend([0xc7, 0x45, 0x7c, 1, 0, 0, 0, 0xf4]); // mov dword [ebp+0x7c], 1; hlt
+    let mut writer = vec![
+        0x46, // loop: inc esi
+        0x89, 0x37, // mov [edi], esi
+        0x8b, 0x45, 0x00, // mov eax, [ebp]
+        0x3b, 0x45, 0x40, // cmp eax, [ebp+0x40]
+        0x74, flush.len() as u8 + 3, // je past the flush
+    ];
+    writer.extend_from_slice(flush);
+    writer.extend([0x89, 0x45, 0x40]); // mov [ebp+0x40], eax
+    writer.extend([0x83, 0x7d, 0x7c, 0, 0x74]); // cmp dword [ebp+0x7c], 0; je loop
+    writer.push((-(writer.len() as i32 + 1)) as u8);
+    writer.extend([0x89, 0x75, 0x78, 0xf4]); // mov [ebp+0x78], esi; hlt
+    let tables: Vec<u8> = (0..1024u32).map(|i| i << 12 | 7).map(|e| if e >> 12 == 0x80 { 0x4_0107 } else { e }).flat_map(u32::to_le_bytes).collect();
+    let cpu = |n: u32| {
+        let mut c = flat_cpu(0x1000 + n * 0x1000, 0x8000 + n * 0x1000);
+        c.cr3 = 0x2_0000;
+        c.cr4 |= cr4;
+        c.cr0 |= cr0::PG | cr0::WP;
+        c.regs[1] = ROUNDS;
+        c.regs[2] = 1;
+        c.regs[3] = 0x4_0000;
+        c.regs[5] = 0x1_0000;
+        c.regs[7] = 0x8_0000;
+        c
+    };
+    let programs: [(u32, &[u8]); 4] = [(0x1000, &mover), (0x2000, &writer), (0x2_0000, &0x2_1007u32.to_le_bytes()), (0x2_1000, &tables)];
+    let ram = run_together(&programs, vec![cpu(0), cpu(1)]);
+    assert_eq!(word(&ram, 0x1_0040), ROUNDS);
+    assert_eq!(word(&ram, 0x1_0048), 0, "a page was written without its Dirty bit");
+    assert_eq!(word(&ram, 0x1_004c), 0, "a page was written after its TLB entry was flushed");
+    assert_eq!(word(&ram, 0x4_0000).max(word(&ram, 0x4_1000)), word(&ram, 0x1_0078), "a write got lost");
+}
+
+#[test]
+fn a_page_moves_away_from_a_cpu_that_flushes_it_with_invlpg() {
+    a_page_moves_away_from_a_cpu_that_writes_it(7, 0, &[0x0f, 0x01, 0x3f]);
+    a_page_moves_away_from_a_cpu_that_writes_it(7, x86::cpu::cr4::PGE, &[0x0f, 0x01, 0x3f]);
+}
+
+#[test]
+fn a_page_moves_away_from_a_cpu_that_loads_cr3() {
+    a_page_moves_away_from_a_cpu_that_writes_it(7, 0, &[0x0f, 0x20, 0xdb, 0x0f, 0x22, 0xdb]);
+}
+
+#[test]
+fn cpus_that_run_at_once_see_each_others_memory_as_x86_promises() {
+    const ROUNDS: u32 = 200_000;
+    let code = [
+        0xf0, 0xff, 0x03, // lock inc dword [ebx]
+        0xb8, 1, 0, 0, 0, // spin: mov eax, 1
+        0x87, 0x43, 0x10, // xchg [ebx+0x10], eax
+        0x85, 0xc0, // test eax, eax
+        0x75, 0xf4, // jnz spin
+        0xff, 0x43, 0x14, // inc dword [ebx+0x14]
+        0xc7, 0x43, 0x10, 0, 0, 0, 0, // mov dword [ebx+0x10], 0
+        0xba, 1, 0, 0, 0, // mov edx, 1
+        0xf0, 0x0f, 0xc1, 0x53, 0x1e, // lock xadd [ebx+0x1e], edx: across 16 bytes
+        0xff, 0x07, // inc dword [edi]
+        0xff, 0x47, 0x40, // inc dword [edi+0x40]
+        0x8b, 0x46, 0x40, // mov eax, [esi+0x40]
+        0x8b, 0x16, // mov edx, [esi]
+        0x39, 0xc2, // cmp edx, eax
+        0x73, 0x03, // jae +3
+        0xff, 0x47, 0x44, // inc dword [edi+0x44]
+        0x49, // dec ecx
+        0x75, 0xc9, // jnz back to the start
+        0xf4, // hlt
+    ];
+    let cpu = |n: u32| {
+        let mut c = flat_cpu(0x1000, 0x8000 + n * 0x1000);
+        c.regs[1] = ROUNDS;
+        c.regs[3] = 0x1_0000;
+        c.regs[7] = 0x1_1000 + n * 0x100;
+        c.regs[6] = 0x1_1000 + (1 - n) * 0x100;
+        c
+    };
+    let ram = run_together(&[(0x1000, &code)], vec![cpu(0), cpu(1)]);
+    assert_eq!(word(&ram, 0x1_0000), 2 * ROUNDS, "LOCK INC lost updates");
+    assert_eq!(word(&ram, 0x1_0014), 2 * ROUNDS, "XCHG let two CPUs into a critical section");
+    assert_eq!(word(&ram, 0x1_001e), 2 * ROUNDS, "LOCK XADD across 16 bytes lost updates");
+    for n in 0..2 {
+        assert_eq!(word(&ram, 0x1_1044 + n * 0x100), 0, "CPU {n} saw the other's stores out of order");
+    }
+}
+
+#[test]
+fn a_cpu_runs_the_code_another_one_wrote() {
+    const ROUNDS: u32 = 3000;
+    // [ebx] is the round the code at 0x20000 is for, [ebx+4] the last one that ran.
+    let writer = [
+        0x40, // inc eax
+        0xa3, 0x01, 0x00, 0x02, 0x00, // mov [0x20001], eax
+        0x89, 0x03, // mov [ebx], eax
+        0x39, 0x43, 0x04, // wait: cmp [ebx+4], eax
+        0x75, 0xfb, // jne wait
+        0x49, // dec ecx
+        0x75, 0xf0, // jnz back to the start
+        0xf4, // hlt
+    ];
+    let reader = [
+        0x8b, 0x2e, // mov ebp, [esi]
+        0x3b, 0x6e, 0x04, // cmp ebp, [esi+4]
+        0x74, 0xf9, // je back to the start
+        0x31, 0xc0, 0x0f, 0xa2, // xor eax, eax; cpuid
+        0xff, 0xd7, // call edi
+        0x39, 0xe8, // cmp eax, ebp
+        0x74, 0x03, // je +3
+        0xff, 0x46, 0x08, // inc dword [esi+8]
+        0x89, 0x6e, 0x04, // mov [esi+4], ebp
+        0x81, 0xfd, 0xb8, 0x0b, 0, 0, // cmp ebp, ROUNDS
+        0x75, 0xe1, // jne back to the start
+        0xf4, // hlt
+    ];
+    assert_eq!(ROUNDS, 0xbb8);
+    let function = [0xb8, 0, 0, 0, 0, 0xc3]; // mov eax, 0; ret
+    let mut a = flat_cpu(0x1000, 0x8000);
+    a.regs[1] = ROUNDS;
+    a.regs[3] = 0x1_0000;
+    let mut b = flat_cpu(0x4000, 0x9000);
+    b.regs[6] = 0x1_0000;
+    b.regs[7] = 0x2_0000;
+    let ram = run_together(&[(0x1000, &writer), (0x4000, &reader), (0x2_0000, &function)], vec![a, b]);
+    assert_eq!(word(&ram, 0x1_0004), ROUNDS);
+    assert_eq!(word(&ram, 0x1_0008), 0, "a CPU ran a stale translation of code another one replaced");
 }

@@ -33,6 +33,7 @@ pub(crate) const SPEC: Spec = Spec {
     name: "ASUS A7V133",
     roms: &[Rom { name: "1009", len: 0x4_0000, sha256: "8848137ecfb02ac8ce40952ed7baf573b05715523ea639bf7c7a9c42f73da8f2" }],
     cpus: &[Model::AthlonXp, Model::Athlon],
+    sockets: 1,
     memory: MemorySlots::Dimms { count: 3, smallest: 32, largest: 512 },
     slots: &[
         boards::slot("agp", "AGP", SlotKind::Agp),
@@ -83,7 +84,7 @@ fn multiplier_straps(cpu: Model) -> u8 {
 
 pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     // The BIOS never touches the local APIC, so the Athlon has to start without it.
-    let interrupts = Interrupts::without_ioapic(cfg.apic).with_lapic_off();
+    let interrupts = Interrupts::without_ioapic(cfg.local_apics()).with_lapic_off();
     let mut core = Core::new(cfg.ram_bytes(), cfg.bios, interrupts, PciBus::new(vt82c686::wiring(ISA, pirq)));
     core.flash = Some(Flash::new(flash::SST_39SF020));
     let mut d = Devices::default();

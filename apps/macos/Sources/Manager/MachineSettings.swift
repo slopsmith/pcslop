@@ -218,6 +218,15 @@ struct MachineSettings: View {
             set: { id in if let next = catalog.board(id) { machine.config.move(to: next) } })
     }
 
+    private func cpuCount(on board: HardwareCatalog.Board) -> Binding<Int> {
+        Binding(
+            get: { machine.config.cpuCount },
+            set: { n in
+                guard let model = machine.config.hardware.cpu?.model ?? board.cpus.first else { return }
+                machine.config.hardware.cpu = CPUConfig(model: model, count: n > 1 ? n : nil)
+            })
+    }
+
     private var system: some View {
         Group {
             Section {
@@ -229,9 +238,14 @@ struct MachineSettings: View {
                 }
                 Picker("Processor", selection: Binding(
                     get: { machine.config.hardware.cpu?.model ?? board?.cpus.first ?? "" },
-                    set: { machine.config.hardware.cpu = CPUConfig(model: $0) })
+                    set: { machine.config.hardware.cpu = CPUConfig(model: $0, count: machine.config.hardware.cpu?.count) })
                 ) {
                     ForEach(board?.cpus ?? [], id: \.self) { Text(catalog.cpuName($0)).tag($0) }
+                }
+                if let board, board.sockets > 1 {
+                    Picker("Number of processors", selection: cpuCount(on: board)) {
+                        ForEach([1, 2, 4, 8].filter { $0 <= board.sockets }, id: \.self) { Text("\($0)").tag($0) }
+                    }
                 }
             } footer: {
                 if board?.ownBIOS == true {

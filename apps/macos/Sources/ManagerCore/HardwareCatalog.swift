@@ -23,6 +23,7 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         public var id: String
         public var name: String
         public var cpus: [String]
+        public var sockets: Int
         public var memory: Memory
         public var slots: [Slot]
         public var serial: [String]
@@ -70,6 +71,8 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
 }
 
 extension MachineConfig {
+    public var cpuCount: Int { hardware.cpu?.count ?? 1 }
+
     public var displayCard: String {
         HardwareCatalog.displayCards.first { id in hardware.slots.values.contains { $0.card == id } } ?? CardID.stdvga
     }
@@ -91,7 +94,9 @@ extension MachineConfig {
         if board.options.contains("smc") { hardware.board.smc = had.smc }
         if board.options.contains("boot") { hardware.board.boot = had.boot }
         if board.options.contains("battery") { hardware.board.battery = had.battery ?? .host }
+        let cpus = min(cpuCount, board.sockets)
         if let cpu = hardware.cpu?.model, !board.cpus.contains(cpu) { hardware.cpu = board.cpus.first.map { CPUConfig(model: $0) } }
+        hardware.cpu?.count = cpus > 1 ? cpus : nil
         let cards = networkSlots.compactMap { id in hardware.slots[id].map { (id, $0) } }
         hardware.slots = hardware.slots.filter { slot, card in
             board.networkSlots.contains { $0.id == slot && $0.cards.contains(card.card) }

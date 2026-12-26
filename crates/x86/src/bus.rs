@@ -142,4 +142,21 @@ pub trait Bus {
     fn a20(&self) -> bool {
         true
     }
+
+    /// Lets the other CPUs on this bus use it while this one runs translated
+    /// code, until `acquire`.
+    fn release(&mut self) {}
+
+    fn acquire(&mut self) {}
+
+    /// Keeps the other CPUs from memory until this one releases the bus, for a
+    /// LOCKed instruction.
+    fn lock(&mut self) {}
+
+    /// Writes `new` to `addr`, which held `old` when the caller read it. False
+    /// if another CPU changed it since then.
+    fn replace32(&mut self, addr: u32, _old: u32, new: u32) -> bool {
+        self.write32(addr, new);
+        true
+    }
 }

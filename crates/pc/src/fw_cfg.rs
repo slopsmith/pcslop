@@ -41,8 +41,6 @@ impl FwCfg {
         f.set(key::SIGNATURE, b"QEMU".to_vec());
         f.set(key::ID, 1u32.to_le_bytes().to_vec());
         f.set(key::NOGRAPHIC, 0u16.to_le_bytes().to_vec());
-        f.set(key::NB_CPUS, 1u16.to_le_bytes().to_vec());
-        f.set(key::MAX_CPUS, 1u16.to_le_bytes().to_vec());
         f.rebuild_dir();
         f
     }

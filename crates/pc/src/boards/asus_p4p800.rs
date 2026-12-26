@@ -33,6 +33,7 @@ pub(crate) const SPEC: Spec = Spec {
     name: "ASUS P4P800",
     roms: &[Rom { name: "1019", len: 0x8_0000, sha256: "c49dbdefe4eb0756dc8d1d009362659e379af50432cc4a5551fbc0717d8ac552" }],
     cpus: &[Model::Pentium4, Model::Pentium4Fsb400],
+    sockets: 1,
     memory: MemorySlots::Dimms { count: 4, smallest: 128, largest: 512 },
     slots: &[
         boards::slot("agp", "AGP", SlotKind::Agp),
@@ -73,7 +74,8 @@ fn pirq(at: Bdf, pin: u8) -> Option<usize> {
 
 pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let ram_bytes = cfg.ram_bytes();
-    let mut core = Core::new(ram_bytes, cfg.bios, Interrupts::new(cfg.apic), PciBus::new(ich2::wiring(LPC, pirq)));
+    let interrupts = Interrupts::new(cfg.local_apics());
+    let mut core = Core::new(ram_bytes, cfg.bios, interrupts, PciBus::new(ich2::wiring(LPC, pirq)));
     core.flash = Some(Flash::new(flash::SST_49LF004A));
     let mut d = Devices::default();
 

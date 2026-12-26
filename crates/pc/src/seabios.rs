@@ -40,11 +40,15 @@ impl SeaBios {
     pub fn new(fw_cfg: Handle<FwCfg>, rtc: Handle<Rtc>, layout: acpi::Layout, devices: &mut Devices, core: &Core) -> SeaBios {
         let ram = core.mem.ram.len() as u32;
         describe_ram(devices.get_mut(rtc), ram);
+        devices.get_mut(rtc).ram[0x5f] = core.irq.lapics.len().saturating_sub(1) as u8;
         let f = devices.get_mut(fw_cfg);
         f.set(fw_cfg::key::RAM_SIZE, (ram as u64).to_le_bytes().to_vec());
         f.add_file("etc/e820", fw_cfg::e820(&[(0, ram as u64, 1)]));
         f.set(fw_cfg::key::SMBIOS_ENTRIES, fw_cfg::smbios_fields(SMBIOS));
-        if core.irq.lapic.is_some() {
+        let cpus = core.irq.lapics.len().max(1) as u16;
+        f.set(fw_cfg::key::NB_CPUS, cpus.to_le_bytes().to_vec());
+        f.set(fw_cfg::key::MAX_CPUS, cpus.to_le_bytes().to_vec());
+        if !core.irq.lapics.is_empty() {
             f.add_file("etc/irq0-override", 1u32.to_le_bytes().to_vec());
         }
         let mut s = SeaBios { fw_cfg, layout };
@@ -55,7 +59,7 @@ impl SeaBios {
     /// Rebuilds the ACPI tables for a changed board.
     pub fn change_layout(&mut self, devices: &mut Devices, core: &Core, f: impl FnOnce(&mut acpi::Layout)) {
         f(&mut self.layout);
-        let acpi = acpi::build(core.mem.ram.len() as u32, core.irq.lapic.is_some(), self.layout);
+        let acpi = acpi::build(core.mem.ram.len() as u32, core.irq.lapics.len(), self.layout);
         let f = devices.get_mut(self.fw_cfg);
         f.add_file(acpi::TABLES_FILE, acpi.tables);
         f.add_file(acpi::RSDP_FILE, acpi.rsdp);
@@ -98,7 +102,6 @@ fn describe_ram(rtc: &mut Rtc, ram: u32) {
     r[0x35] = (above16 >> 8) as u8;
     r[0x3d] = 0x02 | 0x03 << 4;
     r[0x38] = 0x01;
-    r[0x5f] = 0;
 }
 
 /// Sets the CMOS type of floppy drive `n`, and with it the number of drives.

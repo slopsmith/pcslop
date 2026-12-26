@@ -84,15 +84,15 @@ struct HardwareCatalogTests {
         from: Data(
             """
             {"boards": [
-              {"id": "virtual-i440bx", "name": "virtual 440BX", "cpus": ["pentium4", "core2"], "memory": {"slots": 1},
+              {"id": "virtual-i440bx", "name": "virtual 440BX", "cpus": ["pentium4", "core2"], "sockets": 8, "memory": {"slots": 1},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["radeon-9700-pro"]}, {"id": "video", "name": "Video", "cards": ["stdvga"]},
                          {"id": "sound", "name": "Sound", "cards": ["ac97-ich", "hda-ich7"]},
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}, {"id": "pci8", "name": "PCI 8", "cards": ["rtl8139", "ne2k-pci"]}],
                "serial": ["com1", "com2", "com3", "com4"], "options": ["ide", "hpet", "smc", "battery", "boot"], "ownBIOS": false, "hasBIOS": true},
-              {"id": "asus-p4b", "name": "ASUS P4B", "cpus": ["pentium4-400"], "memory": {"slots": 3, "modules": [64, 128, 256, 512]},
+              {"id": "asus-p4b", "name": "ASUS P4B", "cpus": ["pentium4-400"], "sockets": 1, "memory": {"slots": 3, "modules": [64, 128, 256, 512]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
                "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": false},
-              {"id": "sony-pcv-rx360ds", "name": "Sony VAIO", "cpus": ["pentium3-133"], "memory": {"slots": 2, "modules": [64, 128, 256]},
+              {"id": "sony-pcv-rx360ds", "name": "Sony VAIO", "cpus": ["pentium3-133"], "sockets": 1, "memory": {"slots": 2, "modules": [64, 128, 256]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga"]}, {"id": "lan", "name": "Built-in LAN", "cards": ["rtl8139"]},
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
                "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": true}],

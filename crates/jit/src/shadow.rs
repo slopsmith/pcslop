@@ -30,16 +30,19 @@ fn read_desc(mem: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(mem[off..off + 8].try_into().unwrap())
 }
 
-/// Builds the TTBR1 tables: the runtime region (executable at EL1) and a
-/// linear view of the first 4 GiB of guest physical memory.
-pub fn build_ttbr1(mem: &mut [u8]) {
+/// Builds the TTBR1 tables: the runtime region at `ipa` (executable at EL1)
+/// and a linear view of the first 4 GiB of guest physical memory. `shared`
+/// says other CPUs have their own region at the same virtual address, whose
+/// TLB entries must not be taken for this one's.
+pub fn build_ttbr1(mem: &mut [u8], ipa: u64, shared: bool) {
+    let ng = if shared { NG } else { 0 };
     let l1 = layout::TTBR1_L1;
     let l2 = layout::TTBR1_L2;
     mem[l1..l1 + PAGE_SIZE].fill(0);
     mem[l2..l2 + PAGE_SIZE].fill(0);
-    write_desc(mem, l1, layout::ipa(l2) | TABLE | VALID);
+    write_desc(mem, l1, (ipa + l2 as u64) | TABLE | VALID);
     for i in 0..layout::RUNTIME_SIZE >> 21 {
-        let block = layout::ipa(i << 21) | AF | SH_INNER | UXN | VALID;
+        let block = (ipa + (i << 21) as u64) | ng | AF | SH_INNER | UXN | VALID;
         write_desc(mem, l2 + i * 8, block);
     }
     for gib in 0..4u64 {
@@ -50,6 +53,8 @@ pub fn build_ttbr1(mem: &mut [u8]) {
 
 /// One TTBR0 shadow tree, allocated from its own slice of the runtime region.
 pub struct Shadow {
+    /// Guest physical address of the runtime region.
+    ipa: u64,
     root: usize,
     end: usize,
     next: usize,
@@ -57,8 +62,8 @@ pub struct Shadow {
 
 impl Shadow {
     /// A tree whose root and tables live in `start..end` (runtime-region offsets).
-    pub fn new(start: usize, end: usize) -> Self {
-        Shadow { root: start, end, next: start + PAGE_SIZE }
+    pub fn new(ipa: u64, start: usize, end: usize) -> Self {
+        Shadow { ipa, root: start, end, next: start + PAGE_SIZE }
     }
 
     pub fn root_va(&self) -> u64 {
@@ -66,7 +71,7 @@ impl Shadow {
     }
 
     pub fn root_ipa(&self) -> u64 {
-        layout::ipa(self.root)
+        self.ipa + self.root as u64
     }
 
     /// Drops every mapping. The caller must invalidate the TLB.
@@ -78,7 +83,7 @@ impl Shadow {
     fn table(&mut self, mem: &mut [u8], entry_off: usize) -> Option<usize> {
         let d = read_desc(mem, entry_off);
         if d & VALID != 0 {
-            return Some((d & 0x0000_ffff_ffff_f000) as usize - layout::RUNTIME_IPA as usize);
+            return Some((d & layout::TABLE_OFFSET) as usize);
         }
         if self.next + PAGE_SIZE > self.end {
             return None;
@@ -86,7 +91,7 @@ impl Shadow {
         let t = self.next;
         self.next += PAGE_SIZE;
         mem[t..t + PAGE_SIZE].fill(0);
-        write_desc(mem, entry_off, layout::ipa(t) | TABLE | VALID);
+        write_desc(mem, entry_off, (self.ipa + t as u64) | TABLE | VALID);
         Some(t)
     }
 
@@ -97,7 +102,7 @@ impl Shadow {
             if d & VALID == 0 {
                 return None;
             }
-            table = (d & 0x0000_ffff_ffff_f000) as usize - layout::RUNTIME_IPA as usize;
+            table = (d & layout::TABLE_OFFSET) as usize;
         }
         Some(table + (((lin >> 12) & 511) as usize) * 8)
     }
@@ -138,7 +143,7 @@ impl Shadow {
     /// Every valid leaf as (linear page, physical page, writable, leaf offset).
     pub fn leaves(&self, mem: &[u8]) -> Vec<(u32, u32, bool, usize)> {
         let mut out = Vec::new();
-        let table_of = |d: u64| (d & 0x0000_ffff_ffff_f000) as usize - layout::RUNTIME_IPA as usize;
+        let table_of = |d: u64| (d & layout::TABLE_OFFSET) as usize;
         for i1 in 0..4usize {
             let d1 = read_desc(mem, self.root + i1 * 8);
             if d1 & VALID == 0 {
@@ -166,7 +171,7 @@ impl Shadow {
 
     /// Calls `f(linear page, descriptor, leaf offset)` for every valid leaf.
     pub fn for_each_leaf(&self, mem: &[u8], mut f: impl FnMut(u32, u64, usize)) {
-        let table_of = |d: u64| (d & 0x0000_ffff_ffff_f000) as usize - layout::RUNTIME_IPA as usize;
+        let table_of = |d: u64| (d & layout::TABLE_OFFSET) as usize;
         for i1 in 0..4usize {
             let d1 = read_desc(mem, self.root + i1 * 8);
             if d1 & VALID == 0 {

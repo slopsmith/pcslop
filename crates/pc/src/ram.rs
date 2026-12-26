@@ -3,6 +3,7 @@
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Alignment that satisfies both 4 KiB and 16 KiB host page sizes.
 const ALIGN: usize = 16 << 10;
@@ -21,6 +22,15 @@ impl Ram {
         let ptr = unsafe { alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "out of memory allocating guest RAM");
         Ram { ptr, len }
+    }
+
+    /// Writes `new` at the aligned offset `at` where that still holds `old`,
+    /// as one access that other CPUs cannot get between.
+    pub fn replace32(&mut self, at: usize, old: u32, new: u32) -> bool {
+        assert!(at.is_multiple_of(4) && at + 4 <= self.len);
+        // SAFETY: the offset is inside the allocation and aligned.
+        let word = unsafe { AtomicU32::from_ptr(self.ptr.add(at) as *mut u32) };
+        word.compare_exchange(old.to_le(), new.to_le(), Ordering::SeqCst, Ordering::Relaxed).is_ok()
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {

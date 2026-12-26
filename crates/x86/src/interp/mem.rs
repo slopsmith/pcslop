@@ -179,6 +179,15 @@ impl<B: Bus> Ctx<'_, B> {
     /// Walks the page tables for `lin`, returning the physical address and
     /// the TLB permissions the walk established.
     fn walk(&mut self, lin: u32, acc: Access, user: bool) -> Res<(u32, u8)> {
+        loop {
+            if let Some(found) = self.try_walk(lin, acc, user)? {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// None if another CPU changed an entry meanwhile.
+    fn try_walk(&mut self, lin: u32, acc: Access, user: bool) -> Res<Option<(u32, u8)>> {
         let write = acc == Access::Write;
         let err = (write as u32) << 1 | (user as u32) << 2;
         let pf = |cpu: &mut crate::cpu::Cpu, present: bool| {
@@ -207,13 +216,16 @@ impl<B: Bus> Ctx<'_, B> {
 
         if let Some((dir_addr, dir)) = dir
             && dir & 0x20 == 0
+            && !self.bus.replace32(dir_addr, dir, dir | 0x20)
         {
-            self.bus.write32(dir_addr, dir | 0x20);
+            return Ok(None);
         }
         let wanted = entry | 0x20 | if write { 0x40 } else { 0 };
         if wanted != entry {
+            if !self.bus.replace32(entry_addr, entry, wanted) {
+                return Ok(None);
+            }
             entry = wanted;
-            self.bus.write32(entry_addr, entry);
         }
         let mut perms = 0;
         if user_ok {
@@ -230,7 +242,7 @@ impl<B: Bus> Ctx<'_, B> {
                 perms |= tlb_perm::SUPER_WRITE;
             }
         }
-        Ok((phys, perms))
+        Ok(Some((phys, perms)))
     }
 
     /// None means a not-present entry.

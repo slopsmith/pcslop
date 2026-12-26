@@ -25,6 +25,8 @@ const ROM_START: u32 = 0xc_0000;
 pub(crate) struct CodeWatch {
     bits: Vec<u64>,
     pub written: Vec<u32>,
+    /// Gets the page numbers instead of `written`, before each write.
+    pub on_written: Option<Box<dyn Fn(u32) + Send>>,
 }
 
 impl CodeWatch {
@@ -35,7 +37,10 @@ impl CodeWatch {
             let bit = 1u64 << (page & 63);
             if *word & bit != 0 {
                 *word &= !bit;
-                self.written.push(page as u32);
+                match &self.on_written {
+                    Some(f) => f(page as u32),
+                    None => self.written.push(page as u32),
+                }
             }
         }
     }
@@ -61,7 +66,7 @@ pub(crate) struct Memory {
 
 impl Memory {
     pub fn new(bytes: u32) -> Memory {
-        let watch = CodeWatch { bits: vec![0; (bytes as usize >> 12).div_ceil(64)], written: Vec::new() };
+        let watch = CodeWatch { bits: vec![0; (bytes as usize >> 12).div_ceil(64)], ..CodeWatch::default() };
         Memory { ram: Ram::new(bytes as usize), watch }
     }
 }
@@ -192,9 +197,9 @@ pub(crate) struct Core {
     pub smram: Smram,
     /// The ranks while firmware that sizes memory keeps them apart. Otherwise RAM is in one piece from 0 on.
     pub ranks: Option<Vec<Rank>>,
-    /// The CPU is in system management mode.
-    pub smm: bool,
-    /// The chipset wants the CPU to enter SMM.
+    /// The CPUs in system management mode, a bit for each.
+    pub smm: u32,
+    /// The chipset wants CPU 0 to enter SMM.
     pub smi: bool,
     /// USB controllers that ask for an SMI, by function index.
     pub usb_smi: u32,
@@ -236,7 +241,7 @@ impl Core {
             flash: None,
             smram: Smram::default(),
             ranks: None,
-            smm: false,
+            smm: 0,
             smi: false,
             usb_smi: 0,
             usb2_smi: false,
@@ -317,9 +322,9 @@ impl Core {
     pub fn smram_at(&self, addr: u32) -> Shadow {
         let all = |ram| Shadow { read_ram: ram, write_ram: ram };
         match self.legacy {
-            LegacyMemory { smram: true, .. } => all(self.smm),
+            LegacyMemory { smram: true, .. } => all(self.in_smm()),
             LegacyMemory { routing: Some(r), .. } => Self::routed(r, addr),
-            _ => all(self.smram.open || (self.smram.enabled && self.smm)),
+            _ => all(self.smram.open || (self.smram.enabled && self.in_smm())),
         }
     }
 
@@ -353,16 +358,26 @@ impl Core {
         addr as usize >= self.mem.ram.len() && self.ranks.is_none() && addr < self.rom_base() && addr >= LEGACY_END
     }
 
+    /// Whether the CPU the board is serving is in system management mode.
+    pub fn in_smm(&self) -> bool {
+        self.smm >> self.irq.cpu & 1 != 0
+    }
+
+    pub fn set_smm(&mut self, smm: bool) {
+        self.smm = self.smm & !(1 << self.irq.cpu) | (smm as u32) << self.irq.cpu;
+    }
+
     /// What the CPU's reset pin reaches outside the CPU's registers.
     pub fn reset_cpu(&mut self) {
         self.irq.reset_lapic();
-        self.smm = false;
+        self.set_smm(false);
         self.smi = false;
         self.cpu_reset_armed = false;
     }
 
     pub fn reset(&mut self) {
         self.reset_cpu();
+        self.smm = 0;
         self.a20 = A20::new();
         self.irq.reset();
         self.dma = Dma::new();

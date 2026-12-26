@@ -1,5 +1,6 @@
 mod audio;
 mod capture;
+mod cpus;
 mod host_power;
 mod keys;
 mod machine;
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use pc::battery::{Battery, Power};
 use pc::roms::{self, Rom};
 use pc::{Board, BoardModel, Config};
+use cpus::OtherCpus;
 use x86::cpu::Cpu;
 use x86::interp::{Exit, step};
 
@@ -137,6 +139,9 @@ struct Cli {
     /// athlon-xp (an Athlon XP 1800+) [default: the one that fits the board, p4 on fx and bx]
     #[arg(long, value_name = "p2|p3|p3-133|p4|p4-400|core2|athlon|athlon-xp", value_parser = machine::parse_cpu)]
     cpu: Option<x86::cpuid::Model>,
+    /// How many CPUs the machine has.
+    #[arg(long, value_name = "N")]
+    cpus: Option<usize>,
     /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP), p3bf (an ASUS P3B-F,
     /// Intel 440BX), a7v133 (an ASUS A7V133, VIA KT133A), p4b (an ASUS P4B, Intel 845),
     /// p4p800 (an ASUS P4P800, Intel 865PE) or rx360ds (a Sony VAIO PCV-RX360DS, Intel 815E),
@@ -705,7 +710,8 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     }
     let mut jit = if args.machine.jit {
         let (ptr, len) = board.ram_region();
-        match unsafe { jit::Jit::new(ptr, len) } {
+        let vm = unsafe { jit::SharedVm::new(ptr, len, args.machine.cpus) }.map(Arc::new);
+        match vm.and_then(|vm| jit::Jit::for_cpu(vm, 0)) {
             Ok(j) => Some(j),
             Err(e) => {
                 eprintln!("cannot start the VM: {e}");
@@ -716,12 +722,12 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         None
     };
     if let Some(j) = &jit {
-        let kicker = j.kicker();
+        let vm = j.shared().clone();
         let shared = shared.clone();
         std::thread::spawn(move || {
             while !shared.done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_micros(500));
-                kicker.kick();
+                vm.kick_all();
             }
         });
     }
@@ -799,11 +805,15 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     }
     let mut cpu = Cpu::new();
     cpu.model = args.machine.cpu;
+    cpu.tsc_repeats = args.machine.cpus > 1;
     cpu.reset();
     cpu.start_host_tsc();
+    let (mut others, mut board) = OtherCpus::new(board, jit.as_ref().map(|j| j.shared().clone()), args.machine.cpus);
+    others.start(&cpu);
     let mut media = savestate::Media { hda: args.machine.disks[0].as_ref().map(PathBuf::from) };
     if let Some(snap) = args.load.take() {
-        match savestate::restore(&snap, &mut cpu, &mut board, args.machine.cdrom.as_deref().map(Path::new)) {
+        let iso = args.machine.cdrom.as_deref().map(Path::new);
+        match others.with(&mut board, |board, others| savestate::restore(&snap, &mut cpu, others, board, iso)) {
             Ok((m, msg)) => {
                 eprintln!("{msg}");
                 media = m;
@@ -846,6 +856,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let mut stall: Option<(Duration, Duration, Instant)> = None;
 
     let code = 'run: loop {
+        board.give_way();
         let mut outcome = None;
         let irq_due = cpu.flag(x86::cpu::flags::IF) && x86::bus::Bus::intr(&mut board);
         if let Some(j) = jit.as_mut()
@@ -856,7 +867,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             let t = Instant::now();
             let fb = board.framebuffer();
             j.set_pm_timer(board.pm_timer());
-            let r = unsafe { j.set_framebuffer(fb) }.and_then(|_| j.set_shadowed_rom(board.shadowed_rom())).and_then(|_| j.run(&mut cpu, &mut board));
+            let r = unsafe { j.shared().set_framebuffer(fb) }.and_then(|_| j.shared().set_shadowed_rom(board.shadowed_rom())).and_then(|_| j.run(&mut cpu, &mut board));
             time.jit += t.elapsed();
             match r {
                 Ok(jit::RunExit::Kicked) => {}
@@ -866,6 +877,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                     dump(&cpu);
                     break 'run ExitCode::FAILURE;
                 }
+            }
+            if others.failed() {
+                break 'run ExitCode::FAILURE;
             }
         } else {
             let t = Instant::now();
@@ -892,13 +906,14 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                 }
                 let wait = board.next_event_ns().min(1_000_000);
                 let t = Instant::now();
-                std::thread::park_timeout(Duration::from_nanos(wait));
+                board.sleep(Duration::from_nanos(wait));
                 time.halted += t.elapsed();
             }
             Some(Exit::Shutdown) => {
                 eprintln!("triple fault after {executed} instructions; resetting");
                 dump(&cpu);
                 cpu.reset();
+                others.reset(&mut board, &cpu);
                 board.reset();
             }
             Some(Exit::Unimplemented { eip, what }) => {
@@ -909,7 +924,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             _ => {}
         }
         let jit_insns = jit.as_mut().map_or(0, |j| j.instructions());
-        shared.instructions.store(executed + jit_insns, Ordering::Relaxed);
+        shared.instructions.store(executed + jit_insns + others.instructions(), Ordering::Relaxed);
         board.set_irq(13, cpu.ferr_pending);
         board.tick();
         if let Some((len, every, next)) = stall.as_mut()
@@ -929,6 +944,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             paused_for_reset = false;
             save_nonvolatile(&mut board);
             cpu.reset();
+            others.reset(&mut board, &cpu);
             board.reset();
         }
         if board.power_off_requested() {
@@ -1010,14 +1026,14 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             },
                             other => format!("no drive called {other}"),
                         },
-                        "regs" => format_regs(&cpu),
+                        "regs" => format_regs(&cpu) + &others.describe(),
                         "battery" => {
                             let source = if mirror_host { "mirroring the host" } else { "fixed" };
                             format!("{} ({source})", describe_power(&board.power()))
                         }
                         "status" => {
                             let jit_insns = jit.as_mut().map_or(0, |j| j.instructions());
-                            let total = executed + jit_insns;
+                            let total = executed + jit_insns + others.instructions();
                             let now = Instant::now();
                             let (t, n) = last_status;
                             let span = now.duration_since(t).as_secs_f64();
@@ -1045,7 +1061,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 cpu.halted,
                                 cpu.smm,
                                 board.post_code(),
-                                format_regs(&cpu)
+                                format_regs(&cpu) + &others.describe()
                             );
                             let [m, sl] = board.pic().registers();
                             out += &format!(
@@ -1140,9 +1156,18 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             }
                             (Some(j), _) => j.profile_report(),
                         },
-                        "save" if !rest.is_empty() => savestate::save(Path::new(rest), &cpu, &mut board, &media).unwrap_or_else(|e| e),
+                        "save" if !rest.is_empty() => {
+                            let saved = others.with(&mut board, |board, others| savestate::save(Path::new(rest), &cpu, others, board, &media));
+                            saved.unwrap_or_else(|e| e)
+                        }
                         "load" if !rest.is_empty() => {
-                            match savestate::read(Path::new(rest)).and_then(|s| savestate::restore(&s, &mut cpu, &mut board, None)) {
+                            let restored = savestate::read(Path::new(rest)).and_then(|s| {
+                                others.with(&mut board, |board, held| {
+                                    others.forget_guest();
+                                    savestate::restore(&s, &mut cpu, held, board, None)
+                                })
+                            });
+                            match restored {
                                 Ok((m, mut msg)) => {
                                     media = m;
                                     board.forget_nonvolatile();
@@ -1297,6 +1322,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         if let Some(s) = &speaker {
             s.mute(paused);
         }
+        others.hold(&mut board, paused);
         if paused {
             std::thread::sleep(Duration::from_millis(5));
             continue;
@@ -1324,7 +1350,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         }
         if Instant::now() >= next_frame {
             next_frame = Instant::now() + Duration::from_millis(16);
-            if jit.as_mut().is_some_and(|j| j.take_framebuffer_written().unwrap_or(true)) {
+            if jit.as_mut().is_some_and(|j| j.shared().take_framebuffer_written().unwrap_or(true)) {
                 board.framebuffer_written();
             }
             if let Some((w, h)) = board.render_live(&mut scratch) {
@@ -1341,6 +1367,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             break ExitCode::SUCCESS;
         }
     };
+    others.stop(&mut board);
     save_nonvolatile(&mut board);
     let secs = started.elapsed().as_secs_f64();
     let jit_insns = jit.as_mut().map_or(0, |j| j.instructions());
@@ -1712,6 +1739,7 @@ fn main() -> ExitCode {
         memory: args.machine.memory.clone(),
         bios,
         vgabios,
+        cpus: args.machine.cpus,
         apic: true,
         board: args.machine.board,
         cpu: args.machine.cpu,

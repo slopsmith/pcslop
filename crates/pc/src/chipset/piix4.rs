@@ -310,7 +310,7 @@ impl Device for PowerManagement {
     fn tick(&mut self, now: u64, core: &mut Core) {
         core.irq.sci = self.sci(now);
         self.follow_usb(core);
-        if core.usb_smi != 0 && !core.smm {
+        if core.usb_smi != 0 && !core.in_smm() {
             self.drive_smi(core);
         }
     }
@@ -544,7 +544,7 @@ mod tests {
     }
 
     fn pm_with_core() -> (PowerManagement, Core) {
-        let mut core = Core::new(1 << 20, vec![0; 0x2_0000], Interrupts::new(false), PciBus::new(wiring(0, |_, _| None)));
+        let mut core = Core::new(1 << 20, vec![0; 0x2_0000], Interrupts::new(0), PciBus::new(wiring(0, |_, _| None)));
         let f = core.pci.add(Bdf::new(0, 4, PM), power_management(), None);
         core.pci.cfg_mut(f).set32(pm::DEVACTB, APMC_EN);
         (PowerManagement::new(f), core)

@@ -670,7 +670,7 @@ mod tests {
     use crate::interrupts::Interrupts;
 
     fn pm_with_core() -> (PowerManagement, Core) {
-        let mut core = Core::new(1 << 20, vec![0; 0x2_0000], Interrupts::new(false), PciBus::new(wiring(0, |_, _| None)));
+        let mut core = Core::new(1 << 20, vec![0; 0x2_0000], Interrupts::new(0), PciBus::new(wiring(0, |_, _| None)));
         let isa = core.pci.add(Bdf::new(0, 4, ISA), isa_bridge(), None);
         let f = core.pci.add(Bdf::new(0, 4, PM), power_management(), None);
         core.pci.cfg_mut(f).write(pm_config::INTERRUPT, 1, 9);

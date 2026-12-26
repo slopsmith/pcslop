@@ -33,6 +33,7 @@ pub(crate) const SPEC: Spec = Spec {
     name: "ASUS P3B-F",
     roms: &[Rom { name: "1008.004", len: 0x4_0000, sha256: "423abf7157c8a04f0922c0a1b44fee87575e21bfa201111aeb5ace94db1e923c" }],
     cpus: &[Model::PentiumIII, Model::PentiumII],
+    sockets: 1,
     memory: MemorySlots::Dimms { count: 4, smallest: 32, largest: 256 },
     slots: &[
         boards::slot("agp", "AGP", SlotKind::Agp),
@@ -73,7 +74,8 @@ fn pirq(at: Bdf, pin: u8) -> Option<usize> {
 }
 
 pub(crate) fn build(cfg: Config) -> Board {
-    let mut core = Core::new(cfg.ram_bytes(), cfg.bios, Interrupts::without_ioapic(cfg.apic), PciBus::new(piix4::wiring(ISA, pirq)));
+    let interrupts = Interrupts::without_ioapic(cfg.local_apics());
+    let mut core = Core::new(cfg.ram_bytes(), cfg.bios, interrupts, PciBus::new(piix4::wiring(ISA, pirq)));
     core.flash = Some(Flash::new(flash::SST_39SF020));
     let mut d = Devices::default();
 

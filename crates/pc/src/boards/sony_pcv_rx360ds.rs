@@ -32,6 +32,7 @@ pub(crate) const SPEC: Spec = Spec {
     name: "Sony VAIO PCV-RX360DS",
     roms: &[Rom { name: "1004", len: 0x4_0000, sha256: "11d251282194fab15fb133e4c538bc620a6090137c95cbf2201a553d72c7b0c3" }],
     cpus: &[Model::PentiumIIIFsb133],
+    sockets: 1,
     memory: MemorySlots::Dimms { count: 2, smallest: 64, largest: 256 },
     slots: &[
         boards::slot("agp", "AGP", SlotKind::Agp),
@@ -73,7 +74,8 @@ fn pirq(at: Bdf, pin: u8) -> Option<usize> {
 }
 
 pub(crate) fn build(cfg: Config) -> Result<Board, String> {
-    let mut core = Core::new(cfg.ram_bytes(), cfg.bios, Interrupts::new(cfg.apic), PciBus::new(ich2::wiring(LPC, pirq)));
+    let interrupts = Interrupts::new(cfg.local_apics());
+    let mut core = Core::new(cfg.ram_bytes(), cfg.bios, interrupts, PciBus::new(ich2::wiring(LPC, pirq)));
     core.flash = Some(Flash::new(flash::SST_49LF002A));
     let mut d = Devices::default();
 

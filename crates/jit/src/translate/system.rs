@@ -336,7 +336,7 @@ impl Emit {
         self.a.eor(Size::X, T_C, T_C, T_B);
         self.a.cbz(Size::X, T_C, slow);
         self.a.bind(apic_ok);
-        self.a.mov_imm(Size::X, T_E, layout::RUNTIME_VA.wrapping_sub(layout::RUNTIME_IPA));
+        self.a.mov_imm(Size::X, T_E, layout::RUNTIME_VA);
         for r in 0..2 {
             let absent = self.a.label();
             self.a.ldr(Width::X, T_B, STATE, (state::ROOTS + 8 * r) as i32);
@@ -345,7 +345,7 @@ impl Emit {
                 self.a.add_shift(Size::X, T_B, T_B, T_C, Shift::Lsl, 3);
                 self.a.ldr(Width::X, T_C, T_B, 0);
                 self.a.tbz(T_C, 0, absent);
-                let ok = self.a.logic_imm(Logic::And, Size::X, T_C, T_C, 0x0000_ffff_ffff_f000);
+                let ok = self.a.logic_imm(Logic::And, Size::X, T_C, T_C, layout::TABLE_OFFSET);
                 assert!(ok);
                 self.a.add(Size::X, T_B, T_C, T_E);
             }

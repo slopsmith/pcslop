@@ -20,6 +20,8 @@ mod w83627thf;
 pub struct Config {
     pub board: BoardModel,
     pub cpu: x86::cpuid::Model,
+    /// How many of them. More than one needs `apic`.
+    pub cpus: usize,
     /// The size of each memory module in MiB.
     pub memory: Vec<u32>,
     pub bios: Vec<u8>,
@@ -40,6 +42,10 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn local_apics(&self) -> usize {
+        if self.apic { self.cpus } else { 0 }
+    }
+
     pub(crate) fn ram_bytes(&self) -> u32 {
         self.memory.iter().sum::<u32>() << 20
     }
@@ -162,12 +168,19 @@ pub struct Spec {
     pub roms: &'static [Rom],
     /// The CPUs it takes, the default one first.
     pub cpus: &'static [x86::cpuid::Model],
+    /// How many CPUs fit.
+    pub sockets: usize,
     pub memory: MemorySlots,
     pub slots: &'static [Slot],
     pub serial_ports: usize,
 }
 
 impl Spec {
+    /// How many CPUs fit, in words.
+    pub fn cpu_count(&self) -> String {
+        if self.sockets == 1 { "one CPU".into() } else { format!("1 to {} CPUs", self.sockets) }
+    }
+
     pub fn has(&self, kind: SlotKind) -> bool {
         self.slots.iter().any(|s| s.kind == kind)
     }
@@ -224,6 +237,12 @@ fn check(cfg: &Config) -> Result<(), String> {
         return Err(format!("the Radeon is an AGP card, and the {name} has no AGP slot"));
     }
     spec.memory.check(&cfg.memory).map_err(|e| format!("the {name} {e}"))?;
+    if !(1..=spec.sockets).contains(&cfg.cpus) {
+        return Err(format!("the {name} takes {}", spec.cpu_count()));
+    }
+    if cfg.cpus > 1 && !cfg.apic {
+        return Err("more than one CPU needs APICs".into());
+    }
     if !cfg.board.vendor_bios() {
         return Ok(());
     }

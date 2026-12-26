@@ -61,6 +61,7 @@ pub fn compile_region(
         exits: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
+        smp: rt.smp,
         seg: None,
         mseg: None,
     };

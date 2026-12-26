@@ -13,7 +13,7 @@ pub struct Machine {
     pub ram_bytes: u32,
     pub board: String,
     pub display: String,
-    pub apic: bool,
+    pub local_apics: u32,
     /// Bus, device and function of each PCI function, with its vendor and device IDs.
     pub pci: Vec<(u32, u32)>,
     pub bios_hash: u64,
@@ -34,7 +34,7 @@ impl Machine {
         check("RAM", format!("{} MiB", self.ram_bytes >> 20), format!("{} MiB", other.ram_bytes >> 20));
         check("board", self.board.clone(), other.board.clone());
         check("display", self.display.clone(), other.display.clone());
-        check("APICs", self.apic.to_string(), other.apic.to_string());
+        check("local APICs", self.local_apics.to_string(), other.local_apics.to_string());
         check("BIOS", format!("{:016x}", self.bios_hash), format!("{:016x}", other.bios_hash));
         check("VGA BIOS", format!("{:016x}", self.vgabios_hash), format!("{:016x}", other.vgabios_hash));
         check("sound card", self.sound.to_string(), other.sound.to_string());
@@ -48,11 +48,12 @@ impl Machine {
 
 /// Identifies the layout of what the board's shared resources save. Each device adds its own schema.
 const CORE_SCHEMA: u64 = snapshot::mix(
-    snapshot::fnv(b"board core v2"),
+    snapshot::fnv(b"board core v3"),
     &[
         crate::pci::ConfigSpace::SCHEMA,
         crate::pic::Pic::SCHEMA,
         crate::apic::LocalApic::SCHEMA,
+        crate::interrupts::Signals::SCHEMA,
         crate::ioapic::IoApic::SCHEMA,
         crate::dma::Dma::SCHEMA,
         crate::flash::Flash::SCHEMA,
@@ -69,8 +70,8 @@ fn save_core(core: &Core, w: &mut Writer) {
     w.put(&core.irq.pci_irqs);
     w.put(&core.irq.sci);
     w.put(&core.irq.pic);
-    w.put(&core.irq.lapic.is_some());
-    if let Some(l) = &core.irq.lapic {
+    w.put(&core.irq.signals);
+    for l in &core.irq.lapics {
         w.put(l);
     }
     w.put(&core.irq.ioapic);
@@ -100,12 +101,12 @@ fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
     r.get(&mut core.irq.pci_irqs)?;
     r.get(&mut core.irq.sci)?;
     r.get(&mut core.irq.pic)?;
-    let mut apic = false;
-    r.get(&mut apic)?;
-    match core.irq.lapic.as_mut() {
-        Some(l) if apic => r.get(l)?,
-        None if !apic => {}
-        _ => return Err(Error::new("the snapshot and this machine do not both have APICs")),
+    r.get(&mut core.irq.signals)?;
+    if core.irq.signals.len() != core.irq.lapics.len() {
+        return Err(Error::new("the snapshot has a different number of CPUs"));
+    }
+    for l in &mut core.irq.lapics {
+        r.get(l)?;
     }
     r.get(&mut core.irq.ioapic)?;
     r.get(&mut core.dma)?;
@@ -132,7 +133,7 @@ impl Board {
             ram_bytes: self.core.mem.ram.len() as u32,
             board: self.model.spec().name.into(),
             display: display.name().into(),
-            apic: self.core.irq.lapic.is_some(),
+            local_apics: self.core.irq.lapics.len() as u32,
             pci: self
                 .core
                 .pci
@@ -206,6 +207,7 @@ mod tests {
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
+            cpus: 1,
             cpu: x86::cpuid::Model::Pentium4,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
@@ -294,6 +296,7 @@ mod tests {
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
+            cpus: 1,
             cpu: x86::cpuid::Model::Pentium4,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
@@ -317,6 +320,7 @@ mod tests {
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
+            cpus: 1,
             cpu: x86::cpuid::Model::Pentium4,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
@@ -342,7 +346,8 @@ mod tests {
                 apic: true,
                 power: battery::Power::default(),
                 board: BoardModel::VirtualI440bx,
-                cpu: x86::cpuid::Model::Pentium4,
+                cpus: 1,
+            cpu: x86::cpuid::Model::Pentium4,
                 ide: IdeModel::Piix3,
                 gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
                 hpet: false,

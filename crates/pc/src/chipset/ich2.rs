@@ -351,7 +351,7 @@ impl Device for PowerManagement {
             return true;
         }
         if trace() && (pm::reg::PM1_CNT..pm::reg::PM1_CNT + 2).contains(&(at.off + at.size as u16 - 1)) {
-            eprintln!("smm: PM1_CNT <- {v:x} at {:02x}, SMI_EN {:08x}, in SMM: {}", at.off, self.reg32(SMI_EN), core.smm);
+            eprintln!("smm: PM1_CNT <- {v:x} at {:02x}, SMI_EN {:08x}, in SMM: {}", at.off, self.reg32(SMI_EN), core.in_smm());
         }
         let v = if Self::sets_sleep_enable(at, v) && self.raise_smi(ON_SLEEP, core) {
             let slp_en = (pm::pm1::SLP_EN as u64) << (8 * pm::reg::PM1_CNT) >> (8 * at.off);
@@ -383,7 +383,7 @@ impl Device for PowerManagement {
     fn tick(&mut self, now: u64, core: &mut Core) {
         core.irq.sci = self.sci(now);
         self.follow_usb(core);
-        if !core.smm {
+        if !core.in_smm() {
             for cause in [LEGACY_USB, LEGACY_USB2] {
                 if Self::usb_causes(core) & cause != 0 {
                     self.raise_smi(cause, core);
