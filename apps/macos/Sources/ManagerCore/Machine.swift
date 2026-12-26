@@ -343,7 +343,7 @@ public struct MachineConfig: Sendable, Hashable {
     public var hasRadeon: Bool { hardware.slots["agp"]?.card == CardID.radeon }
     public var ramMiB: Int { hardware.memory.reduce(0, +) }
     public var networkSlots: [String] {
-        hardware.slots.keys.filter { $0.hasPrefix("pci") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        hardware.slots.keys.filter(HardwareCatalog.isNetworkSlot).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     public func image(_ bay: String) -> String? {

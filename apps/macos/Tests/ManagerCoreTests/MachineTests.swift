@@ -91,7 +91,11 @@ struct HardwareCatalogTests {
                "serial": ["com1", "com2", "com3", "com4"], "options": ["ide", "hpet", "smc", "battery", "boot"], "ownBIOS": false, "hasBIOS": true},
               {"id": "asus-p4b", "name": "ASUS P4B", "cpus": ["pentium4-400"], "memory": {"slots": 3, "modules": [64, 128, 256, 512]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
-               "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": false}],
+               "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": false},
+              {"id": "sony-pcv-rx360ds", "name": "Sony VAIO", "cpus": ["pentium3-133"], "memory": {"slots": 2, "modules": [64, 128, 256]},
+               "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga"]}, {"id": "lan", "name": "Built-in LAN", "cards": ["rtl8139"]},
+                         {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
+               "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": true}],
              "cpus": [], "cards": [], "drives": [], "hasRadeonBIOS": false}
             """.utf8))
 
@@ -123,6 +127,18 @@ struct HardwareCatalogTests {
         #expect(config.hasRadeon && config.hardware.slots["video"] == nil)
         #expect(config.hardware.slots["sound"]?.card == "ac97-ich")
         #expect(config.hardware.board.battery == .host)
+    }
+
+    @Test func networkCardsMoveToASlotThatTheNextBoardHas() throws {
+        let vaio = try #require(Self.catalog.board("sony-pcv-rx360ds"))
+        var config = MachineConfig()
+        config.hardware.slots = ["pci1": SlotCard(card: CardID.ne2k), "pci8": SlotCard(card: CardID.rtl8139)]
+        config.move(to: vaio)
+        #expect(config.networkSlots == ["lan", "pci1"])
+        #expect(config.hardware.slots["lan"]?.card == CardID.rtl8139 && config.hardware.slots["pci1"]?.card == CardID.ne2k)
+        config.hardware.slots["pci1"] = nil
+        config.move(to: try #require(Self.catalog.board("asus-p4b")))
+        #expect(config.networkSlots == ["pci1"] && config.hardware.slots["pci1"]?.card == CardID.rtl8139)
     }
 
     @Test func oddMemorySizesRoundDownToModules() {

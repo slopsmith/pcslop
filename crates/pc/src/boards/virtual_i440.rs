@@ -37,7 +37,7 @@ pub(crate) const FX: Spec = Spec {
 };
 pub(crate) const BX: Spec = Spec { id: "virtual-i440bx", short: "bx", name: "virtual 440BX", slots: AGP_AND_PCI_SLOTS, ..FX };
 
-const CPUS: &[Model] = &[Model::Pentium4, Model::Pentium4Fsb400, Model::Core2, Model::PentiumII, Model::PentiumIII, Model::Athlon, Model::AthlonXp];
+const CPUS: &[Model] = &[Model::Pentium4, Model::Pentium4Fsb400, Model::Core2, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Athlon, Model::AthlonXp];
 const HOST: usize = 0;
 const ISA: usize = 1;
 const AGP_BUS: u8 = 1;

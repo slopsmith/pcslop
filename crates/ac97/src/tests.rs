@@ -72,7 +72,7 @@ impl Rig {
     fn new(buffers: &[(u32, u32)]) -> Rig {
         let sink = Sink::default();
         sink.0.lock().unwrap().queued = LATENCY;
-        let mut a = Ac97::new(Box::new(sink.clone()));
+        let mut a = Ac97::new(codec::Model::Stac9700, Box::new(sink.clone()));
         let mut ram = Ram(vec![0; 0x20_0000]);
         for (n, &(frames, ctl)) in buffers.iter().enumerate() {
             let addr = 0x2_0000 + n as u32 * 0x8000;

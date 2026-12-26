@@ -1,7 +1,7 @@
-//! An AC'97 2.1 codec with variable-rate audio, reporting itself as a SigmaTel
-//! STAC9700. The reset values and write masks follow QEMU's hw/audio/ac97.c
-//! (InnoTek Systemberatung GmbH, from VirtualBox OSE), which XP and Linux
-//! drivers are known to accept.
+//! An AC'97 2.1 codec with variable-rate audio: a SigmaTel STAC9700, whose
+//! reset values and write masks follow QEMU's hw/audio/ac97.c (InnoTek
+//! Systemberatung GmbH, from VirtualBox OSE), which XP and Linux drivers are
+//! known to accept, or a Crystal CS4299 as its datasheet (DS319) has it.
 
 pub mod reg {
     pub const RESET: u8 = 0x00;
@@ -52,37 +52,114 @@ const READ_ONLY: &[u8] = &[
     reg::VENDOR_ID2,
 ];
 
-#[derive(snapshot::Snap)]
-pub struct Codec {
-    regs: [u16; 64],
+/// The registers of the CS4299 that take writes, with the bits they keep.
+const CS4299_WRITABLE: &[(u8, u16)] = &[
+    (reg::MASTER_VOLUME, 0xbf3f),
+    (reg::HEADPHONE_VOLUME, 0x9f1f),
+    (reg::MONO_VOLUME, 0x801f),
+    (0x0a, 0x801e),
+    (0x0c, 0x801f),
+    (0x0e, 0x805f),
+    (0x10, 0x9f1f),
+    (0x12, 0x9f1f),
+    (0x14, 0x9f1f),
+    (0x16, 0x9f1f),
+    (reg::PCM_OUT_VOLUME, 0x9f1f),
+    (reg::RECORD_SELECT, 0x0707),
+    (reg::RECORD_GAIN, 0x8f0f),
+    (0x20, 0x2380),
+    (0x22, 0x000f),
+    (0x5e, 0x01b0),
+    (0x60, 0x0fff),
+    (0x68, 0xdfff),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Model {
+    #[default]
+    Stac9700,
+    Cs4299,
 }
 
-impl Default for Codec {
-    fn default() -> Self {
-        let mut c = Codec { regs: [0; 64] };
-        c.reset();
-        c
+impl Model {
+    fn reset_values(self) -> &'static [(u8, u16)] {
+        match self {
+            Model::Stac9700 => &[
+                (reg::MASTER_VOLUME, MUTE),
+                (reg::PCM_OUT_VOLUME, 0x8808),
+                (reg::RECORD_GAIN, 0x8808),
+                (reg::POWERDOWN, 0x000f),
+                (reg::VENDOR_ID1, 0x8384),
+                (reg::VENDOR_ID2, 0x7600),
+                (reg::EXT_AUDIO_ID, 0x0809),
+                (reg::EXT_AUDIO_CTRL, 0x0009),
+                (reg::FRONT_DAC_RATE, FIXED_RATE),
+                (reg::SURROUND_DAC_RATE, FIXED_RATE),
+                (reg::LFE_DAC_RATE, FIXED_RATE),
+                (reg::LR_ADC_RATE, FIXED_RATE),
+                (reg::MIC_ADC_RATE, FIXED_RATE),
+            ],
+            Model::Cs4299 => &[
+                (reg::RESET, 0x1990),
+                (reg::MASTER_VOLUME, MUTE),
+                (reg::HEADPHONE_VOLUME, MUTE),
+                (reg::MONO_VOLUME, MUTE),
+                (0x0c, 0x8008),
+                (0x0e, 0x8008),
+                (0x10, 0x8808),
+                (0x12, 0x8808),
+                (0x14, 0x8808),
+                (0x16, 0x8808),
+                (reg::PCM_OUT_VOLUME, 0x8808),
+                (reg::RECORD_GAIN, MUTE),
+                (reg::POWERDOWN, 0x000f),
+                (reg::EXT_AUDIO_ID, 0x0201),
+                (reg::FRONT_DAC_RATE, FIXED_RATE),
+                (reg::LR_ADC_RATE, FIXED_RATE),
+                (0x5e, 0x0080),
+                (0x60, 0x0023),
+                (reg::VENDOR_ID1, 0x4352),
+                (reg::VENDOR_ID2, 0x5931),
+            ],
+        }
     }
 }
 
+/// The sample rate that the CS4299 picks for the one asked for.
+fn cs4299_rate(v: u16) -> u16 {
+    match v >> 12 {
+        0 | 1 => 8000,
+        2 => 11025,
+        3 => 16000,
+        4 | 5 => 22050,
+        6 | 7 => 32000,
+        8..=10 => 44100,
+        _ => 48000,
+    }
+}
+
+/// The CS4299's lesser outputs turn a sixth volume bit into the most attenuation that five bits hold.
+fn five_bit_volume(v: u16) -> u16 {
+    [0, 8].into_iter().fold(v, |v, shift| if v & 0x20 << shift != 0 { v | 0x1f << shift } else { v })
+}
+
+#[derive(snapshot::Snap)]
+pub struct Codec {
+    #[snap(skip)]
+    model: Model,
+    regs: [u16; 64],
+}
+
 impl Codec {
+    pub fn new(model: Model) -> Codec {
+        let mut c = Codec { model, regs: [0; 64] };
+        c.reset();
+        c
+    }
+
     pub fn reset(&mut self) {
         self.regs = [0; 64];
-        for (r, v) in [
-            (reg::MASTER_VOLUME, MUTE),
-            (reg::PCM_OUT_VOLUME, 0x8808),
-            (reg::RECORD_GAIN, 0x8808),
-            (reg::POWERDOWN, 0x000f),
-            (reg::VENDOR_ID1, 0x8384),
-            (reg::VENDOR_ID2, 0x7600),
-            (reg::EXT_AUDIO_ID, 0x0809),
-            (reg::EXT_AUDIO_CTRL, 0x0009),
-            (reg::FRONT_DAC_RATE, FIXED_RATE),
-            (reg::SURROUND_DAC_RATE, FIXED_RATE),
-            (reg::LFE_DAC_RATE, FIXED_RATE),
-            (reg::LR_ADC_RATE, FIXED_RATE),
-            (reg::MIC_ADC_RATE, FIXED_RATE),
-        ] {
+        for &(r, v) in self.model.reset_values() {
             self.store(r, v);
         }
     }
@@ -96,7 +173,33 @@ impl Codec {
     }
 
     pub fn write(&mut self, r: u8, v: u16) {
-        let r = r & !1;
+        match self.model {
+            Model::Stac9700 => self.write_stac9700(r & !1, v),
+            Model::Cs4299 => self.write_cs4299(r & !1, v),
+        }
+    }
+
+    fn write_cs4299(&mut self, r: u8, v: u16) {
+        match r {
+            reg::RESET => self.reset(),
+            reg::POWERDOWN => self.store(r, v & 0xff00 | self.read(r) & 0xf),
+            reg::EXT_AUDIO_CTRL => {
+                if v & VRA == 0 {
+                    self.store(reg::FRONT_DAC_RATE, FIXED_RATE);
+                    self.store(reg::LR_ADC_RATE, FIXED_RATE);
+                }
+                self.store(r, v & VRA);
+            }
+            reg::FRONT_DAC_RATE | reg::LR_ADC_RATE if self.read(reg::EXT_AUDIO_CTRL) & VRA != 0 => self.store(r, cs4299_rate(v)),
+            _ => {
+                let Some(&(_, bits)) = CS4299_WRITABLE.iter().find(|w| w.0 == r) else { return };
+                let v = if (reg::HEADPHONE_VOLUME..=reg::MONO_VOLUME).contains(&r) { five_bit_volume(v) } else { v };
+                self.store(r, v & bits);
+            }
+        }
+    }
+
+    fn write_stac9700(&mut self, r: u8, v: u16) {
         let vra = self.read(reg::EXT_AUDIO_CTRL) & VRA != 0;
         let vrm = self.read(reg::EXT_AUDIO_CTRL) & VRM != 0;
         match r {
@@ -134,7 +237,10 @@ impl Codec {
     }
 
     pub fn mic_rate(&self) -> u32 {
-        self.read(reg::MIC_ADC_RATE) as u32
+        match self.model {
+            Model::Stac9700 => self.read(reg::MIC_ADC_RATE) as u32,
+            Model::Cs4299 => FIXED_RATE as u32,
+        }
     }
 
     /// Linear gain for the left and right PCM out channels, from the master
@@ -159,7 +265,7 @@ mod tests {
 
     #[test]
     fn reset_values_identify_a_stac9700_with_variable_rate() {
-        let c = Codec::default();
+        let c = Codec::new(Model::Stac9700);
         assert_eq!((c.read(reg::VENDOR_ID1), c.read(reg::VENDOR_ID2)), (0x8384, 0x7600));
         assert_eq!(c.read(reg::EXT_AUDIO_ID) & (VRA | VRM), VRA | VRM);
         assert_eq!(c.read(reg::POWERDOWN) & 0xf, 0xf, "ADC, DAC, analog and reference ready");
@@ -170,7 +276,7 @@ mod tests {
 
     #[test]
     fn writing_the_reset_register_restores_defaults() {
-        let mut c = Codec::default();
+        let mut c = Codec::new(Model::Stac9700);
         c.write(reg::MASTER_VOLUME, 0x0505);
         c.write(reg::FRONT_DAC_RATE, 22050);
         c.write(reg::RESET, 0);
@@ -180,7 +286,7 @@ mod tests {
 
     #[test]
     fn dac_rate_follows_the_guest_only_while_vra_is_on() {
-        let mut c = Codec::default();
+        let mut c = Codec::new(Model::Stac9700);
         c.write(reg::FRONT_DAC_RATE, 44100);
         assert_eq!(c.dac_rate(), 44100);
         c.write(reg::EXT_AUDIO_CTRL, 0);
@@ -194,7 +300,7 @@ mod tests {
 
     #[test]
     fn identification_registers_ignore_writes() {
-        let mut c = Codec::default();
+        let mut c = Codec::new(Model::Stac9700);
         c.write(reg::VENDOR_ID1, 0);
         c.write(reg::EXT_AUDIO_ID, 0);
         assert_eq!(c.read(reg::VENDOR_ID1), 0x8384);
@@ -203,7 +309,7 @@ mod tests {
 
     #[test]
     fn master_volume_keeps_six_bits_so_drivers_detect_its_range() {
-        let mut c = Codec::default();
+        let mut c = Codec::new(Model::Stac9700);
         c.write(reg::MASTER_VOLUME, 0xffff);
         assert_eq!(c.read(reg::MASTER_VOLUME), 0xbf3f);
         c.write(reg::PCM_OUT_VOLUME, 0xffff);
@@ -212,7 +318,7 @@ mod tests {
 
     #[test]
     fn output_is_silent_until_unmuted() {
-        let mut c = Codec::default();
+        let mut c = Codec::new(Model::Stac9700);
         assert_eq!(c.out_gain(), [0.0, 0.0]);
         c.write(reg::MASTER_VOLUME, 0);
         assert_eq!(c.out_gain(), [0.0, 0.0], "PCM out is still muted");
@@ -222,11 +328,42 @@ mod tests {
 
     #[test]
     fn volume_steps_are_one_and_a_half_decibels_per_channel() {
-        let mut c = Codec::default();
+        let mut c = Codec::new(Model::Stac9700);
         c.write(reg::PCM_OUT_VOLUME, 0x0808);
         c.write(reg::MASTER_VOLUME, 0x0400);
         let [l, r] = c.out_gain();
         assert!((20.0 * l.log10() + 6.0).abs() < 1e-3, "left {l}");
         assert_eq!(r, 1.0);
+    }
+
+    #[test]
+    fn a_cs4299_identifies_itself_and_ignores_registers_it_lacks() {
+        let mut c = Codec::new(Model::Cs4299);
+        assert_eq!([reg::RESET, reg::VENDOR_ID1, reg::VENDOR_ID2, reg::EXT_AUDIO_ID].map(|r| c.read(r)), [0x1990, 0x4352, 0x5931, 0x0201]);
+        for r in [reg::VENDOR_ID1, reg::MIC_ADC_RATE, 0x24, 0x5a] {
+            let before = c.read(r);
+            c.write(r, 0x1234);
+            assert_eq!(c.read(r), before, "{r:x}");
+        }
+    }
+
+    #[test]
+    fn a_cs4299_picks_the_nearest_rate_it_has_once_vra_is_on() {
+        let mut c = Codec::new(Model::Cs4299);
+        c.write(reg::FRONT_DAC_RATE, 22050);
+        assert_eq!(c.dac_rate(), 48000);
+        c.write(reg::EXT_AUDIO_CTRL, 0xffff);
+        assert_eq!(c.read(reg::EXT_AUDIO_CTRL), VRA);
+        for (asked, given) in [(4000, 8000), (11025, 11025), (22050, 22050), (44100, 44100), (47000, 48000)] {
+            c.write(reg::FRONT_DAC_RATE, asked);
+            assert_eq!(c.dac_rate(), given);
+        }
+    }
+
+    #[test]
+    fn a_cs4299s_headphone_volume_ends_at_five_bits() {
+        let mut c = Codec::new(Model::Cs4299);
+        c.write(reg::HEADPHONE_VOLUME, 0x2003);
+        assert_eq!(c.read(reg::HEADPHONE_VOLUME), 0x1f03);
     }
 }

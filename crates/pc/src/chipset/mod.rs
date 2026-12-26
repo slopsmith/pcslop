@@ -1,6 +1,7 @@
 //! Host bridges and south bridges.
 
 pub(crate) mod i440;
+pub(crate) mod i815;
 pub(crate) mod i845;
 pub(crate) mod i865;
 pub(crate) mod ich2;

@@ -205,7 +205,7 @@ impl Card {
             Card::StdVga => slot == if board.has(SlotKind::Video) { SlotKind::Video } else { SlotKind::Agp },
             Card::Radeon => slot == SlotKind::Agp,
             Card::Sound(_) => slot == SlotKind::Sound,
-            Card::Nic(_) => slot == SlotKind::Pci,
+            Card::Nic(model) => slot == SlotKind::Pci || slot == SlotKind::Lan && model == pc::nic::Model::Rtl8139,
         }
     }
 }
@@ -219,9 +219,10 @@ fn card_by_id(id: &str) -> Option<Card> {
 }
 
 /// Each CPU with its names in machine files and on the command line.
-const CPUS: [(&str, &str, &str, Cpu); 7] = [
+const CPUS: [(&str, &str, &str, Cpu); 8] = [
     ("pentium2", "p2", "Intel Pentium II 450 MHz", Cpu::PentiumII),
     ("pentium3", "p3", "Intel Pentium III 1 GHz", Cpu::PentiumIII),
+    ("pentium3-133", "p3-133", "Intel Pentium III 1 GHz, 133 MHz bus", Cpu::PentiumIIIFsb133),
     ("pentium4", "p4", "Intel Pentium 4, 533 MT/s bus", Cpu::Pentium4),
     ("pentium4-400", "p4-400", "Intel Pentium 4, 400 MT/s bus", Cpu::Pentium4Fsb400),
     ("core2", "core2", "Intel Core 2 Duo E6700, one core", Cpu::Core2),
@@ -296,7 +297,7 @@ pub struct Machine {
     pub boot_menu: bool,
     pub radeon: bool,
     pub sound: Option<SoundCard>,
-    /// Each network card with its PCI slot.
+    /// Each network card with its place in [`Spec::nic_slots`].
     pub nics: Vec<(usize, NicSpec)>,
     pub disks: [Option<String>; 2],
     pub cdrom_drive: bool,
@@ -404,12 +405,13 @@ fn set(root: &mut Value, key: &str, value: Value) -> Result<(), String> {
 /// The machine that no options at all describe, on `board`.
 fn defaults(board: &Spec, memory_mib: u32) -> Value {
     let display = if board.has(SlotKind::Video) { "video" } else { "agp" };
+    let network = board.nic_slots().next().map_or("pci1", |s| s.id);
     let mut hardware = json!({
         "board": { "model": board.id },
         "memory": board.memory.split(memory_mib),
         "slots": {
             display: { "card": card_id(Card::StdVga) },
-            "pci1": { "card": "rtl8139", "network": { "type": "user" } },
+            network: { "card": "rtl8139", "network": { "type": "user" } },
         },
         "drives": { "secondary-master": { "type": "cdrom" } },
     });
@@ -495,7 +497,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         if cards.len() < cli.nic.len() && cli.nic.len() > 1 {
             return Err("--nic none goes alone".into());
         }
-        let slots: Vec<_> = board.slots.iter().filter(|s| s.kind == SlotKind::Pci).collect();
+        let slots: Vec<_> = board.nic_slots().collect();
         if cards.len() > slots.len() {
             return Err(format!("at most {} network cards fit", slots.len()));
         }
@@ -664,7 +666,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
             }
             Card::Sound(s) => sound = Some(s),
             Card::Nic(model) => {
-                let at = spec.pci_slot(id).unwrap_or_default();
+                let at = spec.nic_slot(id).unwrap_or_default();
                 nics.push((at, nic(model, at, c).map_err(|e| format!("{key}: {e}"))?));
             }
         }
@@ -959,6 +961,10 @@ mod tests {
         assert_eq!(with(None, &["--board", "a7v133"]).unwrap().cpu, Cpu::AthlonXp);
         assert!(with(None, &["--board", "a7v133", "--cpu", "athlon"]).is_ok());
         assert!(with(None, &["--board", "a7v133", "--cpu", "p3"]).is_err());
+        let vaio = with(None, &["--board", "rx360ds", "--ram", "512", "--nic", "user", "--nic", "user,model=ne2k_pci"]);
+        assert_eq!(vaio.unwrap().nics.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [0, 1]);
+        assert!(with(None, &["--board", "rx360ds", "--nic", "user,model=ne2k_pci"]).is_err(), "its own network chip is an RTL8139");
+        assert!(with(None, &["--board", "rx360ds", "--ram", "768"]).is_err());
     }
 
     #[test]

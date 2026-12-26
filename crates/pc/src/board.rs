@@ -32,6 +32,8 @@ pub enum Ac97Model {
     Ich2,
     /// The ICH5's (8086:24d5), whose registers are also in memory.
     Ich5,
+    /// An ICH2 with a Crystal CS4299, whose subsystem IDs the firmware fills in.
+    Ich2Cs4299,
 }
 
 /// The parts the host side talks to.
@@ -94,8 +96,12 @@ pub struct Board {
     serial_used: usize,
     /// The ISO in the CD-ROM drive.
     cdrom: Option<String>,
+    /// The network chip soldered to the board, in the first place for cards.
+    lan: Option<Handle<nic::Card>>,
 }
 
+/// Realtek's prefix, for a built-in network chip that no machine file sets up.
+const ONBOARD_MAC: [u8; 6] = [0x00, 0xe0, 0x4c, 0x36, 0x00, 0x01];
 const CONFIG_ADDRESS: u16 = 0xcf8;
 const RESET_CONTROL: u16 = 0xcf9;
 const CONFIG_DATA: u16 = 0xcfc;
@@ -118,7 +124,7 @@ impl Board {
 
     pub(crate) fn assemble(model: BoardModel, devices: Devices, core: Core, parts: Parts, slots: Slots, seabios: Option<SeaBios>) -> Board {
         let rom_sha256 = roms::sha256(&core.rom);
-        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None };
+        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None, lan: None };
         b.remap();
         b
     }
@@ -155,12 +161,18 @@ impl Board {
         };
         let device = match model {
             Ac97Model::Ich => ac97::PCI_DEVICE,
-            Ac97Model::Ich2 => ac97::ICH2_PCI_DEVICE,
+            Ac97Model::Ich2 | Ac97Model::Ich2Cs4299 => ac97::ICH2_PCI_DEVICE,
             Ac97Model::Ich5 => ac97::ICH5_PCI_DEVICE,
         };
         let mut c = ConfigSpace::new(ac97::PCI_VENDOR, device, ac97::PCI_CLASS_CODE, 0x01, 0x00);
-        c.set16(0x2c, 0x1af4);
-        c.set16(0x2e, 0x1100);
+        let codec = if model == Ac97Model::Ich2Cs4299 {
+            c.writable[0x2c..0x30].fill(0xff);
+            ac97::codec::Model::Cs4299
+        } else {
+            c.set16(0x2c, 0x1af4);
+            c.set16(0x2e, 0x1100);
+            ac97::codec::Model::Stac9700
+        };
         c.add_bar(0, pci::BarKind::Io, ac97::NAM_LEN as u32);
         c.add_bar(1, pci::BarKind::Io, ac97::NABM_LEN as u32);
         if model == Ac97Model::Ich5 {
@@ -168,7 +180,7 @@ impl Board {
         }
         c.writable[0x04] |= 0x04;
         c.data[pci::INTERRUPT_PIN] = pin;
-        let card = audio::Card::Ac97(ac97::Ac97::new(out));
+        let card = audio::Card::Ac97(ac97::Ac97::new(codec, out));
         match self.parts.sound {
             Some(built_in) => self.devices.get_mut(built_in).plug_speakers(card),
             None => self.add_sound(at, c, card),
@@ -256,6 +268,14 @@ impl Board {
     pub fn attach_nic(&mut self, slot: usize, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
         let slots = self.slots.pci;
         let at = *slots.get(slot).ok_or_else(|| format!("the {} has {} PCI slots", self.model.spec().name, slots.len()))?;
+        if let Some(h) = self.lan.filter(|_| slot == 0) {
+            if model != nic::Model::Rtl8139 {
+                return Err(format!("the {}'s own network chip is an RTL8139", self.model.spec().name));
+            }
+            self.devices.get_mut(h).nic = nic::Nic::new(model, mac, backend);
+            self.parts.nics.push(h);
+            return Ok(());
+        }
         if self.core.pci.functions().iter().any(|f| f.at == at) {
             return Err(format!("PCI slot {} is taken", slot + 1));
         }
@@ -263,6 +283,13 @@ impl Board {
         let h = self.devices.add_pci(&mut self.core, at, nic::Nic::config_space(model), |f| nic::Card::new(card, f));
         self.parts.nics.push(h);
         self.remap();
+        Ok(())
+    }
+
+    /// Solders an RTL8139 to the first place for cards, with no cable in it.
+    pub(crate) fn add_onboard_lan(&mut self) -> Result<(), String> {
+        self.attach_nic(0, nic::Model::Rtl8139, ONBOARD_MAC, Box::new(net::Unplugged))?;
+        self.lan = self.parts.nics.pop();
         Ok(())
     }
 

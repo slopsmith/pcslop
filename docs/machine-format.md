@@ -50,12 +50,12 @@ Later sources win: the file, then its `host.args`, then the command line's optio
 
 | Key | Value |
 | --- | --- |
-| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `asus-a7v133`, `asus-p4b` or `asus-p4p800` |
+| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `asus-a7v133`, `asus-p4b`, `asus-p4p800` or `sony-pcv-rx360ds` |
 | `board.ide` | `piix3` (default) or `ich7` |
 | `board.hpet`, `board.smc` | `true` adds an HPET or an Apple SMC. The SMC's key is not in the file: it comes from `PCSLOP_SMC_OSK` or `--smc-osk` |
 | `board.battery` | `"host"` mirrors the Mac's battery, `"none"` (default), or `{ "percent": 40, "ac": true }` |
 | `board.boot` | `order`, a list of drives such as `["secondary-master", "primary-master"]`, and `menu`, which offers SeaBIOS's boot menu |
-| `cpu` | `model`: `pentium2`, `pentium3`, `pentium4`, `pentium4-400`, `core2`, `athlon` or `athlon-xp`, and `count`, which can only be 1 so far. Without it, the board's usual CPU |
+| `cpu` | `model`: `pentium2`, `pentium3`, `pentium3-133`, `pentium4`, `pentium4-400`, `core2`, `athlon` or `athlon-xp`, and `count`, which can only be 1 so far. Without it, the board's usual CPU |
 | `memory` | The size of each memory module in MiB. Virtual boards take one of any size |
 | `slots` | A card for each slot, below |
 | `drives` | `floppy-a`, `floppy-b` (`"type": "floppy"`), `primary-master`, `primary-slave` (`"disk"`), `secondary-master` (`"cdrom"`), each with an `image`. Floppy and CD-ROM drives may be empty |
@@ -72,6 +72,7 @@ A slot holds `{ "card": ... }`:
 | `agp` (440BX and the real boards) | `radeon-9700-pro`, and on the real boards `stdvga` |
 | `video` (virtual boards) | `stdvga` |
 | `sound` (virtual boards) | `ac97-ich`, `ac97-ich2`, `hda-ich7` |
+| `lan` (the network chip of the `sony-pcv-rx360ds`) | `rtl8139` |
 | `pci1`, `pci2`, ... | `rtl8139`, `ne2k-pci` |
 
 Network cards also take a `mac` and a `network`: `{ "type": "user", "forward": ["tcp::2222-:22"] }` for a private network behind the Mac, or `{ "type": "hub", "group": "230.0.0.1:1234", "localAddress": "192.168.1.5" }` for an Ethernet hub shared by every machine on that multicast group. Without `network` the card has no cable. Without `mac` the address is 52:54:00:12:34:56 in `pci1` and one more in each slot after it.

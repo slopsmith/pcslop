@@ -202,9 +202,9 @@ pub struct Ac97 {
 }
 
 impl Ac97 {
-    pub fn new(out: Box<dyn AudioOut>) -> Self {
+    pub fn new(codec: codec::Model, out: Box<dyn AudioOut>) -> Self {
         Ac97 {
-            codec: Codec::default(),
+            codec: Codec::new(codec),
             ch: [Channel::new(), Channel::new(), Channel::new()],
             glob_cnt: 0,
             glob_sta: 0,

@@ -51,6 +51,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Chipset | Intel 82845MP/MZ MCH (250687) | The 845 host bridge the ASUS P4B has: SDRAM setup, SMRAM, AGP |
 | Chipset | Intel 82801BA ICH2 (290687) | The P4B's south bridge: LPC, power management and SMIs, SMBus, USB, IDE, AC'97 |
 | Chipset | Intel 865PE/865P MCH (252523), 82801EB ICH5 (252516) | The ASUS P4P800's memory controller hub and south bridge |
+| Chipset | Intel 82815 GMCH (290688) | The Sony VAIO PCV-RX360DS's host bridge |
 | Chipset | VIA VT8363 (KT133), VT8363A (KT133A) and VT82C686A datasheets | The A7V133's bridges. The 686B is close to the 686A |
 | Chipset | Intel 82093AA I/O APIC (290566), MultiProcessor Spec 1.4 (242016) | |
 | Chipset | PCI Local Bus Spec 2.2 | PCI-SIG copyright; bitsavers copy, strictly local |
@@ -71,6 +72,8 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Firmware | ASUS A7V133 BIOS 1009 (`references/bios/asus-a7v133/1009.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ASUS P4B BIOS 1012 (`references/bios/asus-p4b/1012.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ASUS P4P800 BIOS 1019 (`references/bios/asus-p4p800/P4P81019.rom`) | ASUS's and AMI's copyrighted firmware. Never committed here or shipped |
+| Firmware | Sony VAIO PCV-RX360DS BIOS 1004 (`references/bios/asus-cusl2-lv/lv1004.bin`, from Sony's `soa004xdbu.exe`) | Sony's, ASUS's and Award's copyrighted firmware. Never committed here or shipped |
+| Sound | Cirrus Logic CS4299 (DS319) | The VAIO's AC'97 codec |
 | Host | Arm Architecture Reference Manual, A-profile (DDI 0487 M.d) | 129 MB |
 | General | [OSDev wiki](https://wiki.osdev.org/) | Pages on PIC, PIT, CMOS, PS/2, APIC, PCI, ATA, ATAPI, VGA |
 

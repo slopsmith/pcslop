@@ -22,6 +22,8 @@ pub enum Model {
     Athlon,
     /// Athlon XP 1800+ "Palomino" 1.53 GHz on a 266 MT/s bus (family 6, model 6, stepping 2).
     AthlonXp,
+    /// Pentium III "Coppermine" 1 GHz on a 133 MHz bus (family 6, model 8, stepping 6), for Socket 370.
+    PentiumIIIFsb133,
 }
 
 impl Model {
@@ -30,7 +32,7 @@ impl Model {
             Model::Pentium4 | Model::Pentium4Fsb400 => 0x0000_0f27,
             Model::Core2 => 0x0000_06f6,
             Model::PentiumII => 0x0000_0652,
-            Model::PentiumIII => 0x0000_0686,
+            Model::PentiumIII | Model::PentiumIIIFsb133 => 0x0000_0686,
             Model::Athlon => 0x0000_0644,
             Model::AthlonXp => 0x0000_0662,
         }
@@ -42,7 +44,7 @@ impl Model {
             Model::Pentium4Fsb400 => 2.4e9,
             Model::Core2 => CORE2_BUS_HZ * CORE2_RATIO as f64,
             Model::PentiumII => 450e6,
-            Model::PentiumIII => 1e9,
+            Model::PentiumIII | Model::PentiumIIIFsb133 => 1e9,
             Model::Athlon => 4.0e9 / 3.0,
             Model::AthlonXp => 4.6e9 / 3.0,
         }
@@ -60,7 +62,7 @@ impl Model {
 
     /// Whether it is an Intel family 6 part from before the Pentium 4.
     pub fn p6(self) -> bool {
-        matches!(self, Model::PentiumII | Model::PentiumIII)
+        matches!(self, Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133)
     }
 
     /// The instruction set extensions it has.
@@ -70,7 +72,7 @@ impl Model {
         const K7: Isa = Isa::Mmx.or(Isa::MmxExt).or(Isa::ThreeDNow).or(Isa::ThreeDNowExt).or(Isa::Syscall);
         match self {
             Model::PentiumII => Isa::Mmx,
-            Model::PentiumIII => P3,
+            Model::PentiumIII | Model::PentiumIIIFsb133 => P3,
             Model::Pentium4 | Model::Pentium4Fsb400 => P4,
             Model::Core2 => P4.or(Isa::Sse3).or(Isa::Ssse3),
             Model::Athlon => K7,
@@ -79,14 +81,16 @@ impl Model {
     }
 
     /// The multiplier and bus frequency in MSR_EBL_CR_POWERON on a P6: bits 27
-    /// and 25:22 encode the ratio, bits 19:18 hold 2 for a 100 MHz bus (the
+    /// and 25:22 encode the ratio, bits 19:18 hold 2 for a 100 MHz bus and 1 for 133 MHz (the
     /// ratio codes are the ones in Linux's speedstep-lib.c, by Dominik
     /// Brodowski).
     pub fn bus_straps(self) -> u64 {
         const BUS_100: u64 = 2 << 18;
+        const BUS_133: u64 = 1 << 18;
         match self {
             Model::PentiumII => 0x06 << 22 | BUS_100,
             Model::PentiumIII => 0x2b << 22 | BUS_100,
+            Model::PentiumIIIFsb133 => 0x0d << 22 | BUS_133,
             _ => 0,
         }
     }
@@ -94,7 +98,7 @@ impl Model {
     /// IA32_MCG_CAP: the P6 has five machine check banks and MCG_CTL, the K7 four.
     pub fn mcg_cap(self) -> u64 {
         match self {
-            Model::PentiumII | Model::PentiumIII => 0x105,
+            Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => 0x105,
             Model::Athlon | Model::AthlonXp => 0x104,
             _ => 0,
         }
@@ -106,7 +110,7 @@ impl Model {
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => base,
-            Model::Core2 | Model::PentiumIII | Model::AthlonXp => base | cr4::MCE | cr4::PAE,
+            Model::Core2 | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp => base | cr4::MCE | cr4::PAE,
             Model::PentiumII | Model::Athlon => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
         }
     }
@@ -117,7 +121,7 @@ impl Model {
             Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
             Model::PentiumII | Model::Athlon => P6_FEATURES_EDX,
             Model::AthlonXp => P6_FEATURES_EDX | edx::SSE,
-            Model::PentiumIII => P6_FEATURES_EDX | edx::PSN | edx::SSE,
+            Model::PentiumIII | Model::PentiumIIIFsb133 => P6_FEATURES_EDX | edx::PSN | edx::SSE,
         }
     }
 
@@ -212,6 +216,7 @@ impl Model {
     pub fn platform_id(self) -> u64 {
         match self {
             Model::Pentium4Fsb400 => 2 << 50,
+            Model::PentiumIIIFsb133 => 4 << 50,
             _ => 0,
         }
     }
@@ -291,7 +296,7 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             1 => [model.signature(), 0, 0, model.features_edx()],
             _ => [0x0302_0101, 0, 0, 0x0c04_0843],
         },
-        Model::PentiumIII => match leaf {
+        Model::PentiumIII | Model::PentiumIIIFsb133 => match leaf {
             0 => [3, vendor[0], vendor[1], vendor[2]],
             1 => [model.signature(), 2, 0, model.features_edx()],
             2 => [0x0302_0101, 0, 0, 0x0c04_0882],

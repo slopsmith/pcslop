@@ -1,5 +1,6 @@
 //! The hardware monitor in the Winbond W83627THF Super I/O chip, behind an
-//! index and a data port (datasheet revision 1.0, chapter 7).
+//! index and a data port (datasheet revision 1.0, chapter 7), and the
+//! similar one in the W83627HF.
 
 use snapshot::{Reader, Result, Snap, Writer};
 
@@ -25,34 +26,46 @@ const FAN_RPM: u32 = 3000;
 
 #[derive(Snap)]
 pub(super) struct HardwareMonitor {
+    #[snap(skip)]
+    after_reset: [u8; 256],
     index: u8,
     regs: [u8; 256],
 }
 
 impl HardwareMonitor {
-    /// The monitor on a healthy board. One voltage step is 16 mV after the board's dividers.
-    pub fn new() -> HardwareMonitor {
+    pub fn w83627thf() -> HardwareMonitor {
+        HardwareMonitor::new(0x90, [0x5f, 0xba, 0xba])
+    }
+
+    /// With a Pentium III at 1.70 V. Its inputs 5 and 6 are -12 V and -5 V.
+    pub fn w83627hf() -> HardwareMonitor {
+        HardwareMonitor::new(0x21, [0x6a, 0x23, 0x36])
+    }
+
+    /// The monitor on a healthy board, which measures `volts` at its inputs
+    /// 0, 5 and 6. One step is 16 mV after the board's dividers.
+    fn new(chip_id: u8, volts: [u8; 3]) -> HardwareMonitor {
         let mut regs = [0; 256];
         for (reg, v) in [
-            (0x20, 0x5f),
+            (0x20, volts[0]),
             (0x21, 0xc3),
             (0x22, 0xce),
             (0x23, 0xba),
             (0x24, 0xc3),
-            (0x25, 0xba),
-            (0x26, 0xba),
+            (0x25, volts[1]),
+            (0x26, volts[2]),
             (0x27, TEMPERATURE),
             (0x40, 0x01),
             (FAN_DIVISOR as usize, 0x50),
             (0x48, 0x2d),
             (FAN3_DIVISOR as usize, 0x44),
             (BANK as usize, VENDOR_HIGH),
-            (CHIP_ID as usize, 0x90),
+            (CHIP_ID as usize, chip_id),
             (0x5d, 0x05),
         ] {
             regs[reg] = v;
         }
-        HardwareMonitor { index: 0, regs }
+        HardwareMonitor { after_reset: regs, index: 0, regs }
     }
 
     fn fan_count(&self, fan: u8) -> u8 {
@@ -108,7 +121,7 @@ impl Device for HardwareMonitor {
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        *self = HardwareMonitor::new();
+        (self.index, self.regs) = (0, self.after_reset);
     }
 
     fn schema(&self) -> u64 {
@@ -130,7 +143,7 @@ mod tests {
 
     #[test]
     fn identifies_itself_and_reads_fans_by_their_divisor() {
-        let mut m = HardwareMonitor::new();
+        let mut m = HardwareMonitor::w83627thf();
         let read = |m: &mut HardwareMonitor, reg| {
             m.index = reg;
             m.read()

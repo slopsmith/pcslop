@@ -34,7 +34,7 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
             slots.first { $0.cards.contains(card) }?.id
         }
 
-        public var networkSlots: [Slot] { slots.filter { $0.id.hasPrefix("pci") } }
+        public var networkSlots: [Slot] { slots.filter { HardwareCatalog.isNetworkSlot($0.id) } }
         public var soundCards: [String] { slots.first { $0.id == "sound" }?.cards ?? [] }
     }
 
@@ -46,6 +46,9 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
 
     public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [], hasRadeonBIOS: false)
     static let displayCards = [CardID.stdvga, CardID.radeon]
+
+    // "lan" is the network chip on the board.
+    static func isNetworkSlot(_ id: String) -> Bool { id == "lan" || id.hasPrefix("pci") }
 
     public func board(_ id: String) -> Board? { boards.first { $0.id == id } }
     public func cpuName(_ id: String) -> String { cpus.first { $0.id == id }?.name ?? id }
@@ -89,8 +92,13 @@ extension MachineConfig {
         if board.options.contains("boot") { hardware.board.boot = had.boot }
         if board.options.contains("battery") { hardware.board.battery = had.battery ?? .host }
         if let cpu = hardware.cpu?.model, !board.cpus.contains(cpu) { hardware.cpu = board.cpus.first.map { CPUConfig(model: $0) } }
+        let cards = networkSlots.compactMap { id in hardware.slots[id].map { (id, $0) } }
         hardware.slots = hardware.slots.filter { slot, card in
             board.networkSlots.contains { $0.id == slot && $0.cards.contains(card.card) }
+        }
+        for (slot, card) in cards where hardware.slots[slot] == nil {
+            let free = board.networkSlots.first { hardware.slots[$0.id] == nil && $0.cards.contains(card.card) }
+            if let free { hardware.slots[free.id] = card }
         }
         setDisplay(board.slot(for: display) == nil ? CardID.stdvga : display, on: board)
         if let card = sound?.card ?? board.soundCards.first, board.soundCards.contains(card) {

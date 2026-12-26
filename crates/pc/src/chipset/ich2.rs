@@ -35,6 +35,9 @@ fn sci_irq(acpi_cntl: u8) -> u8 {
 const GPIOBASE: usize = 0x58;
 const PIRQA_ROUT: usize = 0x60;
 const PIRQE_ROUT: usize = 0x68;
+/// The upper byte of GEN_STS, with FREQ_STRAP, which the battery keeps over resets.
+const CPU_STRAPS: usize = 0xd5;
+const FREQ_STRAP: u8 = 0x0f;
 const FUNC_DIS: usize = 0xf2;
 
 /// How the ICH2 routes PCI interrupts, with its LPC bridge at index `router`.
@@ -197,9 +200,11 @@ impl Device for Lpc {
     }
 
     fn reset(&mut self, core: &mut Core) {
+        let strap = core.pci.cfg(self.function).data[CPU_STRAPS] & FREQ_STRAP;
         for &(f, config) in &self.reset {
             *core.pci.cfg_mut(f) = config();
         }
+        core.pci.cfg_mut(self.function).data[CPU_STRAPS] = strap;
         self.follow_registers(core);
     }
 

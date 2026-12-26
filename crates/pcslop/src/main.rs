@@ -129,15 +129,18 @@ struct Cli {
     /// VGA BIOS for the stdvga display.
     #[arg(long, value_name = "FILE")]
     vgabios: Option<String>,
-    /// CPU the guest sees: p2 (a 450 MHz Pentium II), p3 (a 1 GHz Pentium III), p4 (a Pentium 4),
+    /// CPU the guest sees: p2 (a 450 MHz Pentium II), p3 (a 1 GHz Pentium III),
+    /// p3-133 (the same on a 133 MHz bus), p4 (a Pentium 4),
     /// p4-400 (a Pentium 4 on a 400 MT/s bus), core2 (a Core 2 Duo E6700 with one core,
     /// SSE3, SSSE3 and PAE, but no long mode), athlon (a 1.33 GHz Athlon) or
     /// athlon-xp (an Athlon XP 1800+) [default: the one that fits the board, p4 on fx and bx]
-    #[arg(long, value_name = "p2|p3|p4|p4-400|core2|athlon|athlon-xp", value_parser = machine::parse_cpu)]
+    #[arg(long, value_name = "p2|p3|p3-133|p4|p4-400|core2|athlon|athlon-xp", value_parser = machine::parse_cpu)]
     cpu: Option<x86::cpuid::Model>,
     /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP), p3bf (an ASUS P3B-F,
-    /// Intel 440BX), a7v133 (an ASUS A7V133, VIA KT133A), p4b (an ASUS P4B, Intel 845) or p4p800 (an ASUS P4P800, Intel 865PE), all with ASUS's own BIOS [default: fx, or bx with --gpu radeon]
-    #[arg(long, value_name = "fx|bx|p3bf|a7v133|p4b|p4p800", value_parser = machine::parse_board)]
+    /// Intel 440BX), a7v133 (an ASUS A7V133, VIA KT133A), p4b (an ASUS P4B, Intel 845),
+    /// p4p800 (an ASUS P4P800, Intel 865PE) or rx360ds (a Sony VAIO PCV-RX360DS, Intel 815E),
+    /// all but the first two with their maker's own BIOS [default: fx, or bx with --gpu radeon]
+    #[arg(long, value_name = "fx|bx|p3bf|a7v133|p4b|p4p800|rx360ds", value_parser = machine::parse_board)]
     board: Option<BoardModel>,
     /// IDE controller the guest sees: piix3 (the PIIX3's own) or ich (an ICH7 parallel ATA
     /// controller, which Mac OS X drives with DMA instead of word-by-word PIO) [default: piix3]
@@ -788,7 +791,8 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             started => started,
         };
         if let Err(e) = backend.and_then(|b| board.attach_nic(*slot, spec.model, spec.mac, b)) {
-            eprintln!("cannot start the network card in PCI slot {}: {e}", slot + 1);
+            let place = args.machine.board.spec().nic_slots().nth(*slot).map_or("?", |s| s.name);
+            eprintln!("cannot start the network card in {place}: {e}");
             return ExitCode::FAILURE;
         }
     }

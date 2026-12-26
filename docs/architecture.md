@@ -191,6 +191,15 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **USB** (`ehci.rs`): four UHCI controllers and an EHCI controller whose ports have nothing in them, so devices stay on the UHCI ones.
 - **Refresh signal** (`pit.rs`): the BIOS halts if bit 4 of port 0x61 is not high and low for about the same number of reads. Reads of that port take 1 µs, as on the real bus, and the signal moves on by no more than that between two reads, so a pause of the emulator does not show.
 
+### Sony VAIO PCV-RX360DS
+
+`--board rx360ds` is ASUS's CUSL-LV, an Intel 815E (82815 GMCH, ICH2) board that ASUS built for Sony, running Sony's Award BIOS 1004 unmodified. The built-in graphics (`chipset/i815.rs` has the GMCH in its AGP mode) and the FireWire controller are left out. The BIOS never uses the I/O APIC, so Windows needs an installation with the PIC HAL.
+
+- **Clock ratio** (`chipset/ich2.rs`): the BIOS writes the CPU's clock ratio to FREQ_STRAP in the LPC bridge and resets the board until it reads the value back. The battery keeps that register over resets.
+- **Super I/O** (`super_io.rs`, `boards/w83627thf.rs`): a W83627HF, whose hardware monitor scales the negative voltages differently from the P4P800's W83627THF. The BIOS reports an error if one is out of range.
+- **Network** (`Board::add_onboard_lan`): an RTL8139 that is always on the PCI bus. Without a card in the machine's `lan` slot it has no cable in it.
+- **Sound** (`crates/ac97/src/codec.rs`): the ICH2's AC'97 controller with a Crystal CS4299, whose subsystem IDs the BIOS fills in.
+
 `PCSLOP_PORT_TRACE=1` logs every access to a port that no device answers, which shows what the BIOS of a new board still looks for.
 
 ## Save states

@@ -371,7 +371,11 @@ struct MachineSettings: View {
 
     private func move(_ slot: String, to next: String) {
         guard next != slot else { return }
-        machine.config.hardware.slots[next] = machine.config.hardware.slots.removeValue(forKey: slot)
+        var card = machine.config.hardware.slots.removeValue(forKey: slot)
+        if let cards = board?.slots.first(where: { $0.id == next })?.cards, let current = card?.card, !cards.contains(current) {
+            card?.card = cards.first ?? current
+        }
+        machine.config.hardware.slots[next] = card
         forwards[next] = forwards.removeValue(forKey: slot)
     }
 

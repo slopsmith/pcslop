@@ -114,7 +114,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     d.get_mut(floppies).fdc.add_drive(0);
     let serial = d.add(SerialPorts((0..2).map(|_| Uart::new(Box::new(std::io::sink()))).collect()));
     d.add(SuperIo::new(&super_io::W83627THF));
-    d.add(HardwareMonitor::new());
+    d.add(HardwareMonitor::w83627thf());
     d.add(ParallelPort::default());
     d.add(ich2::Gpio::new(&ICH5, LPC));
     let keyboard = d.add(I8042::amikey2());

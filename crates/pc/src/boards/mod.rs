@@ -13,6 +13,7 @@ mod asus_p3bf;
 mod asus_p4b;
 mod asus_p4p800;
 mod clock_gen;
+mod sony_pcv_rx360ds;
 mod virtual_i440;
 mod w83627thf;
 
@@ -70,12 +71,16 @@ pub enum BoardModel {
     AsusP4b,
     /// An ASUS P4P800: Intel 865PE and ICH5, socket 478, running ASUS's own BIOS.
     AsusP4P800,
+    /// A Sony VAIO PCV-RX360DS: ASUS's CUSL-LV with an Intel 815E and ICH2, Socket 370, running Sony's BIOS.
+    SonyPcvRx360ds,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotKind {
     Agp,
     Pci,
+    /// A network chip built into the board, whose cable is all there is to choose.
+    Lan,
     /// The virtual boards' own places for a VGA and a sound card.
     Video,
     Sound,
@@ -167,20 +172,26 @@ impl Spec {
         self.slots.iter().any(|s| s.kind == kind)
     }
 
-    /// Where the PCI slot `id` comes in the order that [`Board::attach_nic`] counts.
-    pub fn pci_slot(&self, id: &str) -> Option<usize> {
-        self.slots.iter().filter(|s| s.kind == SlotKind::Pci).position(|s| s.id == id)
+    /// The places for network cards, in the order that [`Board::attach_nic`] counts.
+    pub fn nic_slots(&self) -> impl Iterator<Item = &Slot> {
+        self.slots.iter().filter(|s| matches!(s.kind, SlotKind::Pci | SlotKind::Lan))
+    }
+
+    /// Where the slot `id` comes in [`Spec::nic_slots`].
+    pub fn nic_slot(&self, id: &str) -> Option<usize> {
+        self.nic_slots().position(|s| s.id == id)
     }
 }
 
 impl BoardModel {
-    pub const ALL: [BoardModel; 6] = [
+    pub const ALL: [BoardModel; 7] = [
         BoardModel::VirtualI440fx,
         BoardModel::VirtualI440bx,
         BoardModel::AsusP3bF,
         BoardModel::AsusA7V133,
         BoardModel::AsusP4b,
         BoardModel::AsusP4P800,
+        BoardModel::SonyPcvRx360ds,
     ];
 
     pub fn spec(self) -> &'static Spec {
@@ -191,6 +202,7 @@ impl BoardModel {
             BoardModel::AsusA7V133 => &asus_a7v133::SPEC,
             BoardModel::AsusP4b => &asus_p4b::SPEC,
             BoardModel::AsusP4P800 => &asus_p4p800::SPEC,
+            BoardModel::SonyPcvRx360ds => &sony_pcv_rx360ds::SPEC,
         }
     }
 
@@ -235,5 +247,6 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         BoardModel::AsusA7V133 => Ok(asus_a7v133::build(cfg)),
         BoardModel::AsusP4b => asus_p4b::build(cfg),
         BoardModel::AsusP4P800 => asus_p4p800::build(cfg),
+        BoardModel::SonyPcvRx360ds => sony_pcv_rx360ds::build(cfg),
     }
 }

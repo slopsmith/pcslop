@@ -670,6 +670,10 @@ fn p4p800_config() -> Config {
     Config { board: BoardModel::AsusP4P800, cpu: x86::cpuid::Model::Pentium4, memory: vec![128, 128], bios: vec![0xff; 0x8_0000], ..p4b_config() }
 }
 
+fn rx360ds_config() -> Config {
+    Config { board: BoardModel::SonyPcvRx360ds, cpu: x86::cpuid::Model::PentiumIIIFsb133, memory: vec![128, 256], ..p4b_config() }
+}
+
 fn function_config(b: &mut Board, func: u32, off: u32, v: u32) {
     b.io_write(0xcf8, 4, 0x8000_0000 | 0x1f << 11 | func << 8 | off & 0xfc);
     b.io_write(0xcfc, 4, v);
@@ -772,6 +776,33 @@ fn the_p4p800_resets_only_the_cpu_when_the_firmware_arms_it() {
     assert!(b.halted_for_good());
     assert_eq!(b.read32(0x2000), 0x1234_5678);
     assert!(!b.halted_for_good(), "without it, the watchdog resets the board");
+}
+
+#[test]
+fn the_vaio_has_a_network_chip_with_or_without_a_cable() {
+    let mut b = Board::new(rx360ds_config()).unwrap();
+    let config = |b: &mut Board, bus: u32, dev: u32, off: u32| b.io_write(0xcf8, 4, 0x8000_0000 | bus << 16 | dev << 11 | off);
+    config(&mut b, 0, 0x1e, 0x18);
+    b.io_write(0xcfc, 4, 0x0002_0200);
+    config(&mut b, 2, 14, 0);
+    assert_eq!(b.io_read(0xcfc, 4), 0x8139_10ec);
+    assert!(b.nic_stats().is_empty());
+
+    let unplugged = || Box::new(net::Unplugged);
+    assert!(b.attach_nic(0, nic::Model::Ne2kPci, [2; 6], unplugged()).is_err());
+    b.attach_nic(0, nic::Model::Rtl8139, [2; 6], unplugged()).unwrap();
+    b.attach_nic(3, nic::Model::Ne2kPci, [4; 6], unplugged()).unwrap();
+    assert!(b.attach_nic(4, nic::Model::Ne2kPci, [6; 6], unplugged()).is_err());
+    assert_eq!(b.nic_stats().len(), 2);
+}
+
+#[test]
+fn an_ich2_keeps_the_cpu_clock_straps_over_a_reset() {
+    let mut b = Board::new(rx360ds_config()).unwrap();
+    function_config(&mut b, 0, 0xd4, 0x0000_0700);
+    b.reset();
+    b.io_write(0xcf8, 4, 0x8000_f8d4);
+    assert_eq!(b.io_read(0xcfd, 1), 0x07);
 }
 
 #[test]
