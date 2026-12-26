@@ -29,8 +29,9 @@
           '';
         });
 
-        seavgabios = (x86pkgs.seabios.override { ___build-type = "qemu"; }).overrideAttrs {
+        seavgabios = (x86pkgs.seabios.override { ___build-type = "qemu"; }).overrideAttrs (old: {
           pname = "seavgabios-stdvga";
+          patches = (old.patches or [ ]) ++ [ ./nix/seavgabios-bda.patch ];
           postConfigure = ''
             cat > .config <<CONFIG
             CONFIG_QEMU=y
@@ -47,7 +48,7 @@
             install -Dm644 out/vgabios.bin -t $out/share/seabios/
             runHook postInstall
           '';
-        };
+        });
       };
 
       devShells.${system} = {

@@ -1,0 +1,22 @@
+Keeps the VBE mode and mode pointer at 40:AC, which is reserved, instead of
+40:BA: the Award BIOS of the ASUS P4B has the memory size at 40:BC and passes
+it to its ACPI code. The flags stay at 40:B9, where vgaentry.S tests them.
+
+--- a/vgasrc/vgabios.h
++++ b/vgasrc/vgabios.h
+@@ -44,12 +44,13 @@
+ 
+ // Custom internal storage in BDA (don't change here without also
+ // updating vgaentry.S)
+-#define VGA_CUSTOM_BDA 0xb9
++#define VGA_CUSTOM_BDA 0xac
+ 
+ struct vga_bda_s {
+-    u8 flags;
+     u16 vbe_mode;
+     u16 vgamode_offset;
++    u8 used_by_system_bios[9];
++    u8 flags;
+ } PACKED;
+ 
+ #define BF_PM_MASK      0x0f
