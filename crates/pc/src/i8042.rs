@@ -182,6 +182,16 @@ impl I8042 {
         self.command_byte = saved;
     }
 
+    /// Puts a byte in the output buffer as if the mouse had sent it, which
+    /// works with the mouse's port off, too.
+    fn loop_back_aux(&mut self, b: u8) {
+        self.aux_queue.push_front(b);
+        let saved = self.command_byte;
+        self.command_byte = saved & !CB_AUX_OFF | CB_KBD_OFF;
+        self.refill();
+        self.command_byte = saved;
+    }
+
     pub fn tick(&mut self, now_ns: u64) {
         self.now_ns = now_ns;
         self.refill();
@@ -301,7 +311,7 @@ impl I8042 {
                 }
             }
             Pending::KbdOutput => self.kbd_reply(&[v]),
-            Pending::AuxOutput => self.aux_reply(&[v]),
+            Pending::AuxOutput => self.loop_back_aux(v),
             Pending::AuxWrite => {
                 self.command_byte &= !CB_AUX_OFF;
                 match self.mouse.expect_arg.take() {
@@ -457,6 +467,18 @@ mod tests {
         k.write(0x60, 0x65);
         k.write(0x64, 0x20);
         assert_eq!(k.read(0x60), 0x65);
+    }
+
+    #[test]
+    fn the_mouse_port_loops_a_byte_back_even_while_it_is_off() {
+        let mut k = I8042::default();
+        k.write(0x64, 0xa7);
+        k.write(0x64, 0xd3);
+        k.write(0x60, 0x5a);
+        assert_eq!(k.read(0x64) & (STATUS_OBF | STATUS_AUX), STATUS_OBF | STATUS_AUX);
+        assert_eq!(k.read(0x60), 0x5a);
+        k.write(0x64, 0x20);
+        assert_eq!(k.read(0x60) & CB_AUX_OFF, CB_AUX_OFF);
     }
 
     #[test]
