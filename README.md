@@ -23,9 +23,11 @@ nix build .#packages.x86_64-linux.seavgabios --out-link references/seavgabios
 ## Running
 
 ```sh
-cargo run --release -p pcslop -- --seabios references/seabios/share/seabios/bios.bin --vgabios references/seavgabios/share/seabios/vgabios.bin
+cargo run --release -p pcslop
 cargo run --release -p cputest -- references/src/SingleStepTests-80386/v1_ex_real_mode
 ```
+
+The two Nix builds above are the firmware of the virtual boards and of the stdvga. A pcslop run from a checkout finds them there; `--seabios` and `--vgabios` name other files.
 
 SeaBIOS's debug output (port 0x402) goes to stdout. `pcslop --help` lists every option.
 
@@ -42,7 +44,7 @@ By default the guest runs translated code in the VM and gets an AC'97 sound card
 `--board` picks the board. `fx` and `bx` are virtual 440FX and 440BX boards that run SeaBIOS (`--seabios`) and take every option. The others are real ones that run their maker's own BIOS: `p3bf` is an ASUS P3B-F with an Intel 440BX and a Pentium III (or a Pentium II with `--cpu p2`), `a7v133` an ASUS A7V133 with a VIA KT133A and an Athlon XP (or an earlier Athlon with `--cpu athlon`), `p4b` an ASUS P4B with an Intel 845 and a 2.4 GHz Pentium 4, `p4p800` an ASUS P4P800 with an Intel 865PE, DDR memory and a 2.8 GHz Pentium 4 (or the 2.4 GHz one with `--cpu p4-400`), and `rx360ds` a Sony VAIO PCV-RX360DS with an Intel 815E, a 1 GHz Pentium III and a built-in network chip:
 
 ```sh
-cargo run --release -p pcslop -- --board p4b --nvram p4b-nvram --vgabios references/seavgabios/share/seabios/vgabios.bin
+cargo run --release -p pcslop -- --board p4b --nvram p4b-nvram
 ```
 
 A real board finds its BIOS in the ROM folders: each `--roms DIR`, the folders in `PCSLOP_ROMS`, and `~/Library/Application Support/pcslop/roms`. Files are recognized by their contents. [pcslop-roms](https://github.com/slopsmith/pcslop-roms) has the images; clone it into the last of those folders. `--nvram DIR` keeps the CMOS and flash chip, so that BIOS settings last; with `--machine` they go to `nvram` next to the file. On its first start the P4B asks for the CPU speed: pick 2400MHz, then F10 to save. The P3B-F, the A7V133 and the VAIO report a CMOS checksum error once: press F1. On the P4P800 press F2, which loads the defaults. Boot order is in the BIOS setup (Del).

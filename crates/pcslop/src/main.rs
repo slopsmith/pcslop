@@ -115,7 +115,8 @@ struct Cli {
     /// The board's BIOS, instead of --seabios or the one that a real board finds in the ROM folders.
     #[arg(long, value_name = "FILE")]
     bios: Option<String>,
-    /// SeaBIOS image, which the virtual boards run and real ones ignore.
+    /// SeaBIOS image, which the virtual boards run and real ones ignore [default:
+    /// references/seabios in a checkout that holds the program or the current folder]
     #[arg(long, value_name = "FILE")]
     seabios: Option<String>,
     /// Folder with ROM images, recognized by their contents; may repeat. PCSLOP_ROMS and
@@ -126,7 +127,7 @@ struct Cli {
     /// [default: nvram next to the --machine file]
     #[arg(long, value_name = "DIR")]
     nvram: Option<PathBuf>,
-    /// VGA BIOS for the stdvga display.
+    /// VGA BIOS for the stdvga display [default: references/seavgabios, found like --seabios]
     #[arg(long, value_name = "FILE")]
     vgabios: Option<String>,
     /// CPU the guest sees: p2 (a 450 MHz Pentium II), p3 (a 1 GHz Pentium III),
@@ -1606,6 +1607,19 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
 }
 
+/// A file under `references` in a checkout of pcslop at or above `starts`.
+fn in_checkout(starts: &[PathBuf], file: &str) -> Option<String> {
+    let found = starts.iter().flat_map(|s| s.ancestors()).map(|d| d.join("references").join(file)).find(|p| p.is_file())?;
+    Some(found.to_string_lossy().into_owned())
+}
+
+/// `asked`, or the file that `nix build` left in the checkout.
+fn firmware(what: &str, option: &str, asked: Option<&String>, file: &str) -> Result<Vec<u8>, String> {
+    let starts: Vec<PathBuf> = std::env::current_dir().into_iter().chain(std::env::current_exe()).collect();
+    let path = asked.cloned().or_else(|| in_checkout(&starts, file));
+    read_file(&path.ok_or_else(|| format!("no {what}: name a file with {option}, or build references/{file} as the README says"))?)
+}
+
 fn find_rom(what: &str, option: &str, dirs: &[PathBuf], wanted: &'static [Rom]) -> Result<Vec<u8>, String> {
     let Some(found) = roms::find(dirs, wanted) else {
         let known: Vec<_> = wanted.iter().map(|r| format!("  {} ({} bytes, SHA-256 {})", r.name, r.len, r.sha256)).collect();
@@ -1623,7 +1637,7 @@ fn find_rom(what: &str, option: &str, dirs: &[PathBuf], wanted: &'static [Rom]) 
 fn read_bios(args: &Args) -> Result<Vec<u8>, String> {
     let board = args.machine.board;
     let spec = board.spec();
-    match args.bios.as_ref().or(args.seabios.as_ref().filter(|_| !board.vendor_bios())) {
+    match &args.bios {
         Some(path) => {
             let bios = read_file(path)?;
             if board.vendor_bios() && !spec.roms.iter().any(|r| r.sha256 == roms::sha256(&bios)) {
@@ -1632,7 +1646,7 @@ fn read_bios(args: &Args) -> Result<Vec<u8>, String> {
             Ok(bios)
         }
         None if board.vendor_bios() => find_rom(&format!("{} BIOS", spec.name), "--bios", &args.roms, spec.roms),
-        None => Err(format!("the {} needs --seabios with a SeaBIOS image", spec.name)),
+        None => firmware(&format!("SeaBIOS for the {}", spec.name), "--seabios", args.seabios.as_ref(), "seabios/share/seabios/bios.bin"),
     }
 }
 
@@ -1662,8 +1676,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let vgabios = match args.vgabios.as_deref().map(read_file).transpose() {
-        Ok(v) => v,
+    let vgabios = match firmware("VGA BIOS for the stdvga", "--vgabios", args.vgabios.as_ref(), "seavgabios/share/seabios/vgabios.bin") {
+        Ok(v) => Some(v),
+        Err(_) if args.machine.radeon && args.vgabios.is_none() => None,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -1770,6 +1785,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_is_found_in_a_checkout_above_the_program() {
+        let top = std::env::temp_dir().join(format!("pcslop-checkout-{}", std::process::id()));
+        let (file, deep) = (top.join("references/vga/x.bin"), top.join("target/debug"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(&file, [1]).unwrap();
+        let found = in_checkout(&["/nowhere".into(), deep.join("pcslop")], "vga/x.bin");
+        let missing = in_checkout(&[deep], "vga/y.bin");
+        std::fs::remove_dir_all(&top).unwrap();
+        assert_eq!((found, missing), (Some(file.to_string_lossy().into_owned()), None));
+    }
 
     #[test]
     fn typing_and_key_commands_become_ordered_presses_and_releases() {
