@@ -9,7 +9,7 @@ use a64::{Fcm, Label, Logic, Reg, Shift, Size, V, Width, ZR, sysreg};
 use x86::decode::Insn;
 use x86::trig::{self, Op as TrigOp};
 
-use super::{Emit, T_A, T_ADDR, T_B, T_C, T_D, T_E, T_RES};
+use super::{Emit, FpMode, T_A, T_ADDR, T_B, T_C, T_D, T_E, T_RES};
 use crate::runtime::{AF_AUX, PF_RESULT, STATE, guest_reg};
 use crate::state;
 
@@ -39,6 +39,13 @@ const PE_SHIFT: u32 = 5;
 const OE_SHIFT: u32 = 3;
 const SINGLE: u32 = 16;
 const SQRT: u32 = 9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FpcrFor {
+    X87,
+    Sse,
+    ThreeDNow,
+}
 
 /// What the translator knows about the x87 state at the current point of a
 /// block. Registers TOP (as it was at the block's first x87 instruction),
@@ -1027,7 +1034,7 @@ impl Emit {
     /// FNINIT (`init`) or EMMS. Both empty every tag; FNINIT also resets FCW,
     /// FSW and the instruction and operand pointers.
     pub(super) fn fpu_reset(&mut self, eip: u32, init: bool) {
-        self.sse_clean = false;
+        self.fp_mode = FpMode::Unknown;
         self.mmx_known = None;
         self.x87_flush();
         self.x87 = X87Block::default();
@@ -1086,7 +1093,7 @@ impl Emit {
     /// Only control words that mask every exception stay here, so X87_OK
     /// holds and the block keeps its registers.
     fn fldcw(&mut self, bail: Label) {
-        self.sse_clean = false;
+        self.fp_mode = FpMode::Unknown;
         self.mmx_known = None;
         self.a.ldr(Width::H, T_A, T_ADDR, 0);
         let ok = self.a.logic_imm(Logic::Orr, Size::W, T_A, T_A, 0x40);
@@ -1126,7 +1133,7 @@ impl Emit {
     }
 
     pub(super) fn x87_enter(&mut self, bail: Label) {
-        self.sse_clean = false;
+        self.fp_mode = FpMode::Unknown;
         self.mmx_known = None;
         if self.x87.entered {
             if self.x87.resave {
@@ -1173,7 +1180,7 @@ impl Emit {
     /// Sets FPSR and FPCR up for SSE code, keeping the x87 state in
     /// registers for x87 code later in the block.
     pub(super) fn enter_sse(&mut self) {
-        if self.sse_clean {
+        if self.fp_mode == FpMode::Sse {
             return;
         }
         if !self.x87.entered {
@@ -1182,13 +1189,13 @@ impl Emit {
         self.restore_sse_fp();
         self.x87.fpcr = false;
         self.x87.resave = true;
-        self.sse_clean = true;
+        self.fp_mode = FpMode::Sse;
     }
 
     /// Sets FPCR for x87 arithmetic once per block, as late as possible:
     /// writing FPCR is slow, and code toggling RC around FISTP never needs it.
     pub(super) fn x87_fpcr(&mut self) {
-        self.sse_clean = false;
+        self.fp_mode = FpMode::Unknown;
         self.mmx_known = None;
         if self.x87.fpcr {
             return;
@@ -1198,7 +1205,7 @@ impl Emit {
         self.a.ldr(Width::W, U, STATE, state::FPCR_X87 as i32);
         self.a.sub_imm(Size::W, U, U, 1);
         self.a.cbz(Size::W, U, done);
-        self.set_fpcr(true);
+        self.set_fpcr(FpcrFor::X87);
         self.a.movz(Size::W, U, 1, 0);
         self.a.str(Width::W, U, STATE, state::FPCR_X87 as i32);
         self.a.bind(done);
@@ -1216,13 +1223,13 @@ impl Emit {
     /// Ends the block's x87 work and puts FPSR and FPCR back as SSE code
     /// needs them, if x87 code changed them.
     pub(super) fn leave_x87_fp(&mut self) {
-        if self.sse_clean {
+        if self.fp_mode == FpMode::Sse {
             return;
         }
         self.x87_state_flush();
         self.x87 = X87Block::default();
         self.restore_sse_fp();
-        self.sse_clean = true;
+        self.fp_mode = FpMode::Sse;
     }
 
     fn restore_sse_fp(&mut self) {
@@ -1235,30 +1242,53 @@ impl Emit {
         self.a.bind(clean);
         self.a.ldr(Width::W, T_E, STATE, state::FPCR_X87 as i32);
         self.a.cbz(Size::W, T_E, sse_fpcr);
-        self.set_fpcr(false);
+        self.set_fpcr(FpcrFor::Sse);
         self.a.str(Width::W, ZR, STATE, state::FPCR_X87 as i32);
         self.a.bind(sse_fpcr);
     }
 
+    /// Sets FPSR and FPCR up for 3DNow! arithmetic, whose exceptions the guest
+    /// never sees.
+    pub(super) fn enter_three_d_now(&mut self) {
+        if self.fp_mode == FpMode::ThreeDNow {
+            return;
+        }
+        self.save_sse_fpsr();
+        let done = self.a.label();
+        self.a.ldr(Width::W, U, STATE, state::FPCR_X87 as i32);
+        self.a.sub_imm(Size::W, U, U, 3);
+        self.a.cbz(Size::W, U, done);
+        self.set_fpcr(FpcrFor::ThreeDNow);
+        self.a.movz(Size::W, U, 3, 0);
+        self.a.str(Width::W, U, STATE, state::FPCR_X87 as i32);
+        self.a.bind(done);
+        self.fp_mode = FpMode::ThreeDNow;
+    }
+
     /// Sets FPCR's rounding mode and flush bits for x87 code (FCW's RC, no
-    /// flushing) or for SSE code (MXCSR's RC, FTZ and DAZ, as `fpcr_for`).
-    fn set_fpcr(&mut self, x87: bool) {
-        self.sse_clean = false;
+    /// flushing), for SSE code (MXCSR's RC, FTZ and DAZ, as `fpcr_for`) or for
+    /// 3DNow! code (to nearest, denormal inputs flushed).
+    fn set_fpcr(&mut self, code: FpcrFor) {
+        self.fp_mode = FpMode::Unknown;
         self.mmx_known = None;
         let same = self.a.label();
-        let (at, rc) = if x87 { (state::FCW, 10) } else { (state::MXCSR, 13) };
-        self.a.ldr(Width::W, T_E, STATE, at as i32);
-        self.a.ubfx(Size::W, S, T_E, rc, 1);
-        self.a.ubfx(Size::W, M, T_E, rc + 1, 1);
-        self.a.logic_shift(Logic::Orr, false, Size::W, M, M, S, Shift::Lsl, 1);
-        self.a.lsl_imm(Size::W, M, M, 22);
-        if !x87 {
-            self.a.ubfx(Size::W, S, T_E, 15, 1);
-            self.a.ubfx(Size::W, U, T_E, 11, 1);
-            self.a.and(Size::W, S, S, U);
-            self.a.logic_shift(Logic::Orr, false, Size::W, M, M, S, Shift::Lsl, 24);
-            self.a.ubfx(Size::W, S, T_E, 6, 1);
-            self.a.orr(Size::W, M, M, S);
+        if code == FpcrFor::ThreeDNow {
+            self.a.movz(Size::W, M, 1, 0);
+        } else {
+            let (at, rc) = if code == FpcrFor::X87 { (state::FCW, 10) } else { (state::MXCSR, 13) };
+            self.a.ldr(Width::W, T_E, STATE, at as i32);
+            self.a.ubfx(Size::W, S, T_E, rc, 1);
+            self.a.ubfx(Size::W, M, T_E, rc + 1, 1);
+            self.a.logic_shift(Logic::Orr, false, Size::W, M, M, S, Shift::Lsl, 1);
+            self.a.lsl_imm(Size::W, M, M, 22);
+            if code == FpcrFor::Sse {
+                self.a.ubfx(Size::W, S, T_E, 15, 1);
+                self.a.ubfx(Size::W, U, T_E, 11, 1);
+                self.a.and(Size::W, S, S, U);
+                self.a.logic_shift(Logic::Orr, false, Size::W, M, M, S, Shift::Lsl, 24);
+                self.a.ubfx(Size::W, S, T_E, 6, 1);
+                self.a.orr(Size::W, M, M, S);
+            }
         }
         self.a.ldr(Width::W, U, STATE, state::FPCR_MODE as i32);
         self.a.eor(Size::W, U, U, M);

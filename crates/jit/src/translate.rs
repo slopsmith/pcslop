@@ -19,6 +19,7 @@ mod flags;
 mod seg;
 mod sse;
 mod system;
+mod three_d_now;
 pub mod tier2;
 mod x87;
 
@@ -168,12 +169,12 @@ struct Emit {
     /// The `flags` bits the current instruction must produce.
     need: u8,
     x87: x87::X87Block,
-    // An earlier `leave_x87_fp` on the straight-line path, no x87 code since.
-    sse_clean: bool,
+    /// What FPSR and FPCR are known to be set up for on the straight-line path.
+    fp_mode: FpMode,
     // SSE_OK (1) and SSE_FP_OK (2) as proven on the straight-line path.
     sse_checked: u8,
     // Since an MMX instruction with no x87 code after it: MM_USED bits set so
-    // far, bit 15 once FP64_VALID is clear.
+    // far, bit 14 once AFP was checked, bit 15 once FP64_VALID is clear.
     mmx_known: Option<u16>,
     xmm: XmmCache,
     /// Whether a conditional branch may leave through a side exit and go on.
@@ -201,6 +202,14 @@ struct Emit {
     cold: Vec<(usize, x87::X87Block, XmmCache, Cold)>,
     /// Each instruction's first code word and how much cold code preceded it.
     starts: Vec<(usize, usize)>,
+}
+
+/// Code that wants FPSR and FPCR its own way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FpMode {
+    Unknown,
+    Sse,
+    ThreeDNow,
 }
 
 type Cold = Box<dyn FnOnce(&mut Emit)>;
@@ -497,13 +506,13 @@ impl Emit {
             let (_, x87, xmm, f) = std::mem::replace(&mut self.cold[i], (0, Default::default(), Default::default(), Box::new(|_| {})));
             let saved = std::mem::replace(&mut self.x87, x87);
             let saved_xmm = std::mem::replace(&mut self.xmm, xmm);
-            let sse = (self.sse_clean, self.sse_checked, self.mmx_known);
-            (self.sse_clean, self.sse_checked, self.mmx_known) = (false, 0, None);
+            let sse = (self.fp_mode, self.sse_checked, self.mmx_known);
+            (self.fp_mode, self.sse_checked, self.mmx_known) = (FpMode::Unknown, 0, None);
             self.fold = None;
             f(self);
             self.x87 = saved;
             self.xmm = saved_xmm;
-            (self.sse_clean, self.sse_checked, self.mmx_known) = sse;
+            (self.fp_mode, self.sse_checked, self.mmx_known) = sse;
             i += 1;
         }
         self.cold.clear();
@@ -2486,6 +2495,12 @@ impl Emit {
             }
             0xdb if insn.modrm == 0xe3 => self.fpu_reset(eip, true),
             0x177 if !insn.opsize_prefix && insn.rep == Rep::None => self.fpu_reset(eip, false),
+            0x10e => self.fpu_reset(eip, false),
+            0x10f => {
+                if !self.mmx(insn, eip) {
+                    return Step::Unsupported;
+                }
+            }
             0xd8..=0xdf => {
                 if !self.x87(insn, eip) {
                     return Step::Unsupported;
@@ -2747,13 +2762,14 @@ impl Emit {
         let three = simd_three;
         let supported = matches!(op, 0x16e | 0x17e | 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x1d4 | 0x1fb)
             || three(op).is_some()
+            || (op == 0x10f && three_d_now::assigned(insn))
             || matches!(op, 0x160..=0x163 | 0x167..=0x16b | 0x1e4 | 0x1e5 | 0x1f5)
             || (matches!(op, 0x171 | 0x172) && matches!(reg, 2 | 4 | 6) && insn.mem.is_none())
             || (op == 0x173 && matches!(reg, 2 | 6) && insn.mem.is_none());
         if !supported {
             return false;
         }
-        let known = self.mmx_known.unwrap_or(0);
+        let mut known = self.mmx_known.unwrap_or(0);
         if self.mmx_known.is_none() {
             let (ok, slow) = (self.a.label(), self.a.label());
             self.a.ldr(Width::W, T_B, STATE, state::MMX_OK as i32);
@@ -2764,6 +2780,16 @@ impl Emit {
             self.a.bl_offset(off);
             self.cold_exit(slow, eip);
             self.a.bind(ok);
+        }
+        if op == 0x10f && three_d_now::uses_fpu(insn) {
+            if known & 1 << 14 == 0 {
+                let slow = self.a.label();
+                self.a.ldr(Width::W, T_B, STATE, state::AFP as i32);
+                self.a.cbz(Size::W, T_B, slow);
+                self.cold_exit(slow, eip);
+                known |= 1 << 14;
+            }
+            self.enter_three_d_now();
         }
         let mut written = None;
         match op {
@@ -2861,6 +2887,15 @@ impl Emit {
                 }
                 self.a.str(Width::X, T_A, STATE, Self::mm_off(rm));
                 written = Some(rm);
+            }
+            0x10f => {
+                self.a.ldr_d(VA, STATE, Self::mm_off(reg));
+                if !self.mm_src_v(insn, VB, false) {
+                    return false;
+                }
+                self.three_d_now(insn.imm as u8, VA, VB);
+                self.a.str_d(VA, STATE, Self::mm_off(reg));
+                written = Some(reg);
             }
             _ => {
                 let low_half = matches!(op, 0x160..=0x162);
@@ -3061,7 +3096,7 @@ fn simd_three(op: u16) -> Option<(bool, u32, u32)> {
 fn is_recent(insn: &Insn) -> bool {
     let (op, reg, op32) = (insn.op, insn.reg(), insn.op32);
     match op {
-        0x1c8..=0x1cf | 0xc0 | 0xd0 | 0xd2 | 0x9c | 0x9d | 0x1ba | 0xf5 | 0xf8 | 0xf9 | 0x10d | 0x118 | 0x11f | 0x12b => true,
+        0x1c8..=0x1cf | 0xc0 | 0xd0 | 0xd2 | 0x9c | 0x9d | 0x1ba | 0xf5 | 0xf8 | 0xf9 | 0x10d..=0x10f | 0x118 | 0x11f | 0x12b => true,
         0x1ae | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x7a | 0x7b | 0x18a | 0x18b | 0x14a | 0x14b | 0x19a | 0x19b | 0xed | 0x9e => true,
         0x70..=0x7f | 0x180..=0x18f | 0xe8 | 0xe9 | 0xeb | 0xff if insn.rep != Rep::None => true,
         0x1c0 | 0x1c1 | 0x1b0 | 0x1b1 | 0x1c7 | 0x1a4 | 0x1a5 | 0x1ac | 0x1ad | 0xfb => true,
@@ -3094,7 +3129,7 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool 
         stored: false,
         need: flags::ALL,
         x87: x87::X87Block::default(),
-        sse_clean: false,
+        fp_mode: FpMode::Unknown,
         sse_checked: 0,
         mmx_known: None,
         xmm: XmmCache::default(),
@@ -3289,7 +3324,7 @@ fn compile_pass(
         stored: false,
         need: flags::ALL,
         x87: x87::X87Block::default(),
-        sse_clean: false,
+        fp_mode: FpMode::Unknown,
         sse_checked: 0,
         mmx_known: None,
         xmm: XmmCache::default(),

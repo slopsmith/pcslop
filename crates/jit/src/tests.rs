@@ -2057,6 +2057,169 @@ fn random_mmx_programs_match_the_interpreter() {
     }
 }
 
+const THREE_D_NOW: [u8; 24] = [
+    0x0c, 0x0d, 0x1c, 0x1d, 0x8a, 0x8e, 0x90, 0x94, 0x96, 0x97, 0x9a, 0x9e, 0xa0, 0xa4, 0xa6, 0xa7, 0xaa, 0xae, 0xb0, 0xb4, 0xb6, 0xb7, 0xbb, 0xbf,
+];
+
+#[test]
+fn every_3dnow_operation_matches_the_interpreter_whatever_the_control_words_say() {
+    const EDGES: [u32; 26] = [
+        0, 1, 0x7f_ffff, 0x80_0000, 0x80_0001, 0x100_0000, 0x3f00_0000, 0x3f7f_ffff, 0x3f80_0000, 0x3f80_0001, 0x4049_0fdb, 0x46ff_fe00, 0x4700_0000,
+        0x4b80_0000, 0x4eff_ffff, 0x4f00_0000, 0x5f00_0000, 0x7f00_0000, 0x7f7f_ffff, 0x7f80_0000, 0x7f80_0001, 0x7fa1_2345, 0x7fc0_0000, 0x7fff_ffff,
+        0x0100_0001, 0x01ff_ffff,
+    ];
+    const TABLE: usize = 0x1_0000;
+    let mut rng = Rng(0x3d_4e0f);
+    let edges: Vec<u32> = EDGES.iter().flat_map(|&e| [e, e | 0x8000_0000]).collect();
+    let mut rows: Vec<[u32; 4]> = edges.iter().flat_map(|&a| edges.iter().map(move |&b| [a, b, b, a])).collect();
+    rows.extend((0..1500).map(|_| std::array::from_fn(|_| sse_value(&mut rng))));
+    rows.extend((0..500).map(|_| std::array::from_fn(|_| rng.next())));
+    for suffix in THREE_D_NOW {
+        for (mxcsr, cw) in [(0x1f80, 0x37f), (0x3f80, 0xc7f), (0x5fbf, 0x07f), (0xffc0, 0xb7f)] {
+            let code = [
+                0x0f, 0x6f, 0x06, // movq mm0, [esi]
+                0x0f, 0x0f, 0x46, 0x08, suffix, // op mm0, [esi+8]
+                0x0f, 0x7f, 0x46, 0x10, // movq [esi+16], mm0
+                0x0f, 0x6f, 0x0e, // movq mm1, [esi]
+                0x0f, 0x6f, 0x56, 0x08, // movq mm2, [esi+8]
+                0x0f, 0x0f, 0xca, suffix, // op mm1, mm2
+                0x0f, 0x7f, 0x4e, 0x18, // movq [esi+24], mm1
+                0x0f, 0x0f, 0xd2, suffix, // op mm2, mm2
+                0x0f, 0x7f, 0x56, 0x08, // movq [esi+8], mm2
+                0x83, 0xc6, 0x20, // add esi, 32
+                0x49, // dec ecx
+                0x75, 0xd3, // jnz
+                0xf4,
+            ];
+            let mut a = flat_cpu(0x1000, 0x8000);
+            a.model = x86::cpuid::Model::Athlon;
+            (a.mxcsr, a.fpu.cw) = (mxcsr, cw);
+            (a.regs[1], a.regs[6]) = (rows.len() as u32, TABLE as u32);
+            let mut b = a.clone();
+            let mut buses = [bus_with(0x1000, &code), bus_with(0x1000, &code)];
+            for bus in &mut buses {
+                for (row, at) in rows.iter().zip(bus.ram.as_mut_slice()[TABLE..].chunks_mut(32)) {
+                    for (v, to) in row.iter().zip(at.chunks_mut(4)) {
+                        to.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            let [bus_a, bus_b] = &mut buses;
+            while !a.halted {
+                assert_eq!(interp::step(&mut a, bus_a), interp::Exit::Continue);
+            }
+            let stats = run_jit(&mut b, bus_b);
+            for (i, row) in rows.iter().enumerate() {
+                let at = TABLE + 32 * i..TABLE + 32 * i + 32;
+                let (want, got) = (&bus_a.ram.as_slice()[at.clone()], &bus_b.ram.as_slice()[at]);
+                assert!(want == got, "suffix {suffix:02x} mxcsr {mxcsr:x} on {row:08x?}: {got:02x?} instead of {want:02x?}");
+            }
+            assert_eq!((a.mxcsr, &a.fpu, a.regs), (b.mxcsr, &b.fpu, b.regs), "suffix {suffix:02x}");
+            assert!(stats.interp_exits <= 1, "suffix {suffix:02x}: {} interpreter exits", stats.interp_exits);
+        }
+    }
+}
+
+#[test]
+fn random_3dnow_among_mmx_sse_and_x87_matches_the_interpreter() {
+    let mut rng = Rng(0x3d_0055);
+    for round in 0..400 {
+        let mut code = Vec::new();
+        for _ in 0..12 {
+            match rng.below(6) {
+                0 => {
+                    code.extend([0x0f, 0x0e]);
+                    for _ in 0..3 {
+                        mem_abs(&mut code, 0xdd, 0, 0x3000 + 8 * rng.below(8));
+                        random_x87(&mut rng, &mut code);
+                    }
+                }
+                1 => {
+                    let (reg, rm) = (rng.below(8) as u8, rng.below(8) as u8);
+                    let op = [0x51, 0x58, 0x59, 0x5c, 0x5d, 0x5e, 0x5f][rng.below(7) as usize];
+                    sse_op(&mut code, [0, 0xf3][rng.below(2) as usize], op, reg, Some(rm), 0);
+                }
+                2 => sse_op(&mut code, 0, 0xae, 2, None, 0x3100 + 4 * rng.below(8)),
+                3 => {
+                    let at = code.len();
+                    random_mmx(&mut rng, &mut code);
+                    // PADDQ and PSUBQ are SSE2.
+                    if matches!(code[at + 1], 0xd4 | 0xfb) {
+                        code.truncate(at);
+                    }
+                }
+                _ => {
+                    for _ in 0..4 {
+                        let rm = if rng.below(3) == 0 { None } else { Some(rng.below(8) as u8) };
+                        sse_op(&mut code, 0, 0x0f, rng.below(8) as u8, rm, 0x3000 + 8 * rng.below(8));
+                        code.push(THREE_D_NOW[rng.below(24) as usize]);
+                    }
+                }
+            }
+        }
+        code.push(0xf4);
+        let mut mem = x87_memory(&mut rng);
+        for (j, csr) in [0x1f80u32, 0x3f80, 0x5f80, 0x7f80, 0x9f80, 0x1fc0, 0x1fbf, 0x1fbe].iter().enumerate() {
+            mem[0x100 + 4 * j..0x104 + 4 * j].copy_from_slice(&csr.to_le_bytes());
+        }
+        let mut a = flat_cpu(0x1000, 0x8000);
+        a.model = x86::cpuid::Model::AthlonXp;
+        a.cr4 |= x86::cpu::cr4::OSFXSR;
+        a.fpu.cw = [0x37f, 0x27f, 0x07f, 0xc7f, 0x77f, 0xb7f][round % 6];
+        a.mxcsr = [0x1f80, 0x3f80, 0x5f80, 0x7f80][round % 4];
+        for i in 0..8 {
+            a.fpu.set_mm(i, (sse_value(&mut rng) as u64) << 32 | sse_value(&mut rng) as u64);
+            a.xmm[i] = (0..4).fold(0u128, |v, k| v | (sse_value(&mut rng) as u128) << (32 * k));
+        }
+        let mut b = a.clone();
+        let mut bus_a = bus_with(0x1000, &code);
+        let mut bus_b = bus_with(0x1000, &code);
+        for bus in [&mut bus_a, &mut bus_b] {
+            bus.ram.as_mut_slice()[0x3000..0x3600].copy_from_slice(&mem);
+        }
+        let hex: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+        run_interp(&mut a, &mut bus_a);
+        run_jit(&mut b, &mut bus_b);
+        let de = x86::fpu::exc::DE as u32;
+        assert_eq!(a.mxcsr | de, b.mxcsr | de, "round {round} mxcsr\ncode: {}", hex.join(" "));
+        assert_eq!(a.fpu, b.fpu, "round {round} x87 state\ncode: {}", hex.join(" "));
+        assert_eq!(a.xmm, b.xmm, "round {round} xmm\ncode: {}", hex.join(" "));
+        assert_eq!(a.regs, b.regs, "round {round} registers\ncode: {}", hex.join(" "));
+        assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "round {round} memory\ncode: {}", hex.join(" "));
+    }
+}
+
+#[test]
+fn unassigned_3dnow_suffixes_fault_with_the_flags_before_them() {
+    for suffix in (0..=255u8).filter(|s| !THREE_D_NOW.contains(s)) {
+        let code = [
+            0x0f, 0x0f, 0xc1, 0x9e, // pfadd mm0, mm1
+            0x83, 0xe8, 0x01, // sub eax, 1
+            0x0f, 0x0f, 0xc1, suffix,
+            0x01, 0xc0, // add eax, eax
+            0xf4,
+        ];
+        let mut a = flat_cpu(0x1000, 0x8000);
+        a.model = x86::cpuid::Model::Athlon;
+        (a.gdtr.base, a.gdtr.limit) = (0x5000, 0x17);
+        (a.idtr.base, a.idtr.limit) = (0x6000, 0x7ff);
+        let mut b = a.clone();
+        let mut buses = [bus_with(0x1000, &code), bus_with(0x1000, &code)];
+        for bus in &mut buses {
+            let ram = bus.ram.as_mut_slice();
+            ram[0x5008..0x5010].copy_from_slice(&0x00cf_9b00_0000_ffffu64.to_le_bytes());
+            ram[0x5010..0x5018].copy_from_slice(&0x00cf_9300_0000_ffffu64.to_le_bytes());
+            ram[0x6030..0x6038].copy_from_slice(&0x0000_8e00_0008_7000u64.to_le_bytes());
+            ram[0x7000] = 0xf4;
+        }
+        let [bus_a, bus_b] = &mut buses;
+        run_interp(&mut a, bus_a);
+        run_jit(&mut b, bus_b);
+        assert_eq!((b.eip, b.regs), (0x7001, a.regs), "suffix {suffix:02x}");
+        assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "suffix {suffix:02x}: the exception frames differ");
+    }
+}
+
 /// A ModRM byte and disp32 for `[disp32]` with the given reg field.
 fn mem_abs(out: &mut Vec<u8>, op: u8, reg: u8, addr: u32) {
     out.extend([op, reg << 3 | 5]);

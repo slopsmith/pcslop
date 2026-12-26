@@ -32,6 +32,14 @@ With FEAT_AFP's AH=1 (Arm ARM A1.5.6 to A1.5.9, pseudocode in J1):
 - **COMISS/UCOMISS.** `fcmpe` (COMISS, Invalid on QNaN) or `fcmp` (UCOMISS), then `cset w27, vc` for PF, then FEAT_FlagM2's `axflag`. AXFLAG (C6.2.33) leaves NZCV = 0 ZF !CF 0, which is already our convention (N=SF, Z=ZF, C=NOT CF, V=OF), so no `cfinv` is needed. PF has to be taken before AXFLAG, because "unordered" has no single condition code afterwards. AF must read as 0. FEX's ComissFlags does the same.
 - **RCPPS/RSQRTPS.** With FEAT_RPRES and AH=1, FRECPE/FRSQRTE give 12-bit estimates, flush denormals, ignore the rounding mode and raise no flags. The corner cases match Intel's description. Bochs's tables (`cpu/sse_rcp.cc`, by Stanislav Shwartsman) are bit-identical to Arm's formula, within Intel's 1.5×2^-12 bound; whether a real Pentium 4 agrees is unknown. The interpreter currently returns exact results, so switch it to the Arm estimate (Arm ARM J1, RecipEstimate and RecipSqrtEstimate, with Bochs as a cross-check) before the JIT uses FRECPE, or the two will disagree under `PCSLOP_JIT_VERIFY`.
 
+## 3DNow!
+
+All of 3DNow! and its Athlon extensions are translated (`crates/jit/src/translate/three_d_now.rs`), PFRCP and PFRSQRT as an exact divide and square root like the interpreter's. The instructions round to nearest, take denormals as zero and raise nothing, whatever MXCSR and FCW say, so they have an FPCR setup of their own: AH=1, FIZ=1, FZ=0, RMode nearest. It is switched lazily with the SSE and x87 ones through `State::fpcr_x87`, and the MXCSR flags in FPSR are saved first.
+
+FZ stays 0 because it judges a result after rounding with an unbounded exponent: 0x00800000 * 0x3F7FFFFF becomes 0, where the interpreter rounds to 2^-126 and keeps it. `fmax v, v, v` under FIZ flushes denormal results instead and changes nothing else, NaNs included.
+
+3DNow! has no infinities: AMD's manual makes a result that overflows, and the reciprocal of 0, the largest normal number. An unsigned and a signed minimum on the bits of the result do that, which also turns NaNs into it. The manual leaves those undefined.
+
 ## Plan
 
 **State.** Keep XMM0-7 in fixed V registers (v0-v7, temps in v24-v31). Spill and fill them in `store_guest`/`load_guest` with `stp q`/`ldp q`. Set FPCR/FPSR from MXCSR in `load_guest` with `msr`, and fold FPSR back into MXCSR on exit, or keep FPSR as the live flags until STMXCSR/FXSAVE. Read FPCR back once inside the VM to confirm AH/NEP/FIZ stick.

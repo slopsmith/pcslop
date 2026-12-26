@@ -133,12 +133,15 @@ pub struct State {
     pub x87_taint: u32,
     pub fpsr_saved: u32,
     /// How FPCR is set up: 0 for SSE code (MXCSR), 1 for x87 code under the
-    /// current FCW, 2 for x87 code under an FCW that FLDCW has since replaced.
+    /// current FCW, 2 for x87 code under an FCW that FLDCW has since replaced,
+    /// 3 for 3DNow! code.
     pub fpcr_x87: u32,
     /// FPCR's RMode, FZ and FIZ bits as last written, so code that wants
     /// them need not read FPCR.
     pub fpcr_mode: u32,
     pub mmx_ok: u32,
+    /// 1 when FPCR.AH took, which gives NaNs and MIN/MAX their x86 meaning.
+    pub afp: u32,
     /// Bit n: MM n was written; bit 8: an MMX instruction ran.
     pub mm_used: u32,
     /// Sign and exponent of each physical x87 register; `mm` holds the significands.
@@ -290,6 +293,7 @@ pub const FPCR_X87: usize = offset_of!(State, fpcr_x87);
 pub const FPCR_MODE: usize = offset_of!(State, fpcr_mode);
 /// The FPCR bits `fpcr_mode` tracks.
 pub const FPCR_MODE_MASK: u64 = 7 << 22 | 1;
+pub const AFP: usize = offset_of!(State, afp);
 pub const MMX_OK: usize = offset_of!(State, mmx_ok);
 pub const MM_USED: usize = offset_of!(State, mm_used);
 pub const SHADOW_ROOT: usize = offset_of!(State, shadow_root);

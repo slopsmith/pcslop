@@ -402,10 +402,15 @@ fn recip<F: Float>(x: F, sqrt: bool) -> F {
     if r.subnormal() { F::signed_zero(r.negative()) } else { r }
 }
 
+/// 3DNow! has no infinities or NaNs: a result that overflows is the largest normal number.
+fn now_result(x: f32) -> f32 {
+    if x.is_finite() { x } else { f32::MAX.copysign(x) }
+}
+
 /// 3DNow! arithmetic: rounds to nearest, takes denormals for zero and raises nothing.
 fn now_arith(op: Op, a: f32, b: f32) -> f32 {
     let mut m = Mx { csr: mxcsr::DAZ | mxcsr::FZ | 0x3f << mxcsr::MASK_SHIFT, flags: 0 };
-    m.arith(op, a, b)
+    now_result(m.arith(op, a, b))
 }
 
 /// 3DNow! comparisons and conversions see a denormal as zero.
@@ -447,12 +452,12 @@ pub fn three_d_now_op(suffix: u8, d: u64, s: u64) -> Option<u64> {
         0x9e => both(&|a, b| now_arith(Op::Add, a, b)),
         0xb4 => both(&|a, b| now_arith(Op::Mul, a, b)),
         0x96 => {
-            let r = recip(f(s, 0), false);
+            let r = now_result(recip(f(s, 0), false));
             pair(r, r)
         }
         0x97 => {
             let x = f(s, 0);
-            let r = recip(x.abs(), true).copysign(x);
+            let r = now_result(recip(x.abs(), true).copysign(x));
             pair(r, r)
         }
         0xa6 | 0xa7 | 0xb6 => s,

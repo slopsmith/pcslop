@@ -1628,6 +1628,22 @@ fn three_d_now_arithmetic_works_on_both_halves() {
 }
 
 #[test]
+fn a_3dnow_result_that_overflows_is_the_largest_number() {
+    for (suffix, d, s, want) in [
+        (0xb4, pair(f32::MAX, f32::MAX), pair(2.0, -2.0), pair(f32::MAX, f32::MIN)),
+        (0x9e, pair(f32::MAX, 1.0), pair(f32::MAX, 1.0), pair(f32::MAX, 2.0)),
+        (0x96, 0, pair(-0.0, 1.0), pair(f32::MIN, f32::MIN)),
+        (0x97, 0, pair(0.0, 1.0), pair(f32::MAX, f32::MAX)),
+    ] {
+        let mut mc = k7();
+        mc.cpu.fpu.set_mm(0, d);
+        mc.cpu.fpu.set_mm(1, s);
+        mc.run(&[0x0f, 0x0f, 0xc1, suffix]).unwrap();
+        assert_eq!(mc.cpu.fpu.mm(0), want, "suffix {suffix:02x}");
+    }
+}
+
+#[test]
 fn a_reciprocal_square_root_survives_its_refinement() {
     let mut mc = k7();
     mc.cpu.fpu.set_mm(0, pair(16.0, 0.0));

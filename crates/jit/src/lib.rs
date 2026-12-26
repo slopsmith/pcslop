@@ -1110,6 +1110,7 @@ impl Jit {
         let ts_em = x86::cpu::cr0::TS | x86::cpu::cr0::EM;
         s.mm = std::array::from_fn(|i| cpu.fpu.mm(i));
         s.mmx_ok = (cpu.cr0 & ts_em == 0 && cpu.fpu.sw & x86::fpu::sw::ES == 0) as u32;
+        s.afp = afp as u32;
         s.mm_used = 0;
         s.fp64_valid = 0;
         s.fp80_stale = 0;

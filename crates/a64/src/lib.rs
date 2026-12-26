@@ -1155,6 +1155,21 @@ impl Asm {
         self.emit(0x4e04_0c00 | (rn.0 as u32) << 5 | rd.0 as u32);
     }
 
+    /// MVNI on two 32-bit lanes: every bit but those of `imm` at byte `byte`.
+    pub fn mvni_2s(&mut self, rd: V, imm: u8, byte: u32) {
+        self.vec_imm_2s(rd, imm, byte << 1);
+    }
+
+    /// BIC on two 32-bit lanes with `imm` at byte `byte`.
+    pub fn bic_imm_2s(&mut self, rd: V, imm: u8, byte: u32) {
+        self.vec_imm_2s(rd, imm, byte << 1 | 1);
+    }
+
+    fn vec_imm_2s(&mut self, rd: V, imm: u8, cmode: u32) {
+        let imm = imm as u32;
+        self.emit(0x2f00_0400 | imm >> 5 << 16 | cmode << 12 | (imm & 31) << 5 | rd.0 as u32);
+    }
+
     /// CMEQ against zero on four 32-bit lanes.
     pub fn cmeq0_4s(&mut self, rd: V, rn: V) {
         self.emit(0x4ea0_9800 | (rn.0 as u32) << 5 | rd.0 as u32);
@@ -1254,6 +1269,12 @@ impl Asm {
     pub fn shrn(&mut self, esize: u32, rd: V, rn: V, shift: u32) {
         assert!(shift >= 1 && shift <= esize);
         self.shift_imm_v(false, false, 0b10000, 2 * esize - shift, rd, rn);
+    }
+
+    /// RSHRN: `shrn` that rounds half up.
+    pub fn rshrn(&mut self, esize: u32, rd: V, rn: V, shift: u32) {
+        assert!(shift >= 1 && shift <= esize);
+        self.shift_imm_v(false, false, 0b10001, 2 * esize - shift, rd, rn);
     }
 
     /// INS Vd.D[1], Vn.D[0].

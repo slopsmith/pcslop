@@ -7,7 +7,7 @@ mod opt;
 
 use a64::Asm;
 
-use super::{Compiled, Emit, X87Loop, flags, x87};
+use super::{Compiled, Emit, FpMode, X87Loop, flags, x87};
 use crate::runtime::Entries;
 
 /// The region starting at `eip` compiled for `block_va`, or None when tier 2
@@ -47,7 +47,7 @@ pub fn compile_region(
         stored: false,
         need: flags::ALL,
         x87: x87::X87Block::default(),
-        sse_clean: false,
+        fp_mode: FpMode::Unknown,
         sse_checked: 0,
         mmx_known: None,
         xmm: Default::default(),

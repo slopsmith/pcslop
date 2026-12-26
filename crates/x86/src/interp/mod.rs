@@ -9,6 +9,8 @@ mod string;
 mod system;
 mod x87;
 
+pub use simd::three_d_now_op;
+
 use crate::bus::Bus;
 use crate::cpu::{Cpu, flags};
 use crate::decode::Insn;
