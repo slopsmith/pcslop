@@ -2,11 +2,11 @@
 # Recreates the save state scripts/bench-cpu loads: the Ubuntu 8.04.4 live CD
 # booted with a root shell on COM1, saved once the desktop is idle.
 # Usage: scripts/make-bench-cpu-state [STATE_DIR]; VM_BIN picks the emulator
-# binary, UBUNTU_ISO the CD (default ~/Documents/ISOs/ubuntu-8.04.4-desktop-i386.iso).
+# binary, UBUNTU_ISO the CD (default /Volumes/SSD/ISOs/ubuntu-8.04.4-desktop-i386.iso).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 state=${1:-$("$root/scripts/main-checkout")/bench/states/ubuntu-shell}
-iso=${UBUNTU_ISO:-$HOME/Documents/ISOs/ubuntu-8.04.4-desktop-i386.iso}
+iso=${UBUNTU_ISO:-/Volumes/SSD/ISOs/ubuntu-8.04.4-desktop-i386.iso}
 tmp=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "${TMPDIR:-/tmp}")
 name=ubs$$
 serial=${tmp%/}/$name.serial

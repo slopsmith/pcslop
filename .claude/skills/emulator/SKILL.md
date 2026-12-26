@@ -76,7 +76,7 @@ scripts/vm stop xp
 - **`~/xp-nomp.img`:** XP SP3 with the "Standard PC" HAL (8259 PIC, no ACPI). Runs at 1440x900.
 - **`~/xp-acpi.img`:** XP SP3 with the "ACPI Uniprocessor PC" HAL (APIC, ACPI). Runs at 800x600. Needed to test ACPI, APIC or battery behaviour in XP.
 - **First boot of a clone with new hardware.** Every fresh clone sees new hardware (network card, sound card, a different board) on its first boot and installs drivers during it. That makes it slower and can show a restart prompt. Pass `--no-net`/`--no-audio` when you need comparable boot times.
-- **Ubuntu 8.04.4 live:** `--cdrom ~/Documents/ISOs/ubuntu-8.04.4-desktop-i386.iso --ram 512`. The default menu entry reaches the GNOME desktop in about 2 minutes under the JIT.
+- **Ubuntu 8.04.4 live:** `--cdrom /Volumes/SSD/ISOs/ubuntu-8.04.4-desktop-i386.iso --ram 512`. The default menu entry reaches the GNOME desktop in about 2 minutes under the JIT.
   - **For a kernel console and a shell on serial:** in the graphical menu press `key esc`, then `key enter` (leave the graphical menu), then type the *whole* line at `boot:`:
     `/casper/vmlinuz file=/cdrom/preseed/ubuntu.seed boot=casper initrd=/casper/initrd.gz console=tty0 console=ttyS0,115200`
     Options typed after `live` land after `--`, so the kernel never sees them.

@@ -5,7 +5,7 @@
 # Prints one line per benchmark in seconds and fails when a result differs
 # from bench/ubuntu/expected. scripts/make-bench-cpu-state makes the state.
 # Usage: scripts/bench-cpu [STATE_DIR]
-# VM_BIN picks the emulator binary; extra flags go in BENCH_FLAGS.
+# VM_BIN picks the emulator binary, UBUNTU_ISO the CD the state was made with; extra flags go in BENCH_FLAGS.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 state=${1:-$("$root/scripts/main-checkout")/bench/states/ubuntu-shell}
@@ -15,7 +15,7 @@ serial=${tmp%/}/bench-$$.serial
 : >"$serial"
 trap '"$root/scripts/vm" stop "$name" >/dev/null 2>&1 || true; rm -f "$serial"' EXIT
 # shellcheck disable=SC2086
-VM_TIMEOUT=900 "$root/scripts/vm" start "$name" --load "$state" --cdrom ~/Documents/ISOs/ubuntu-8.04.4-desktop-i386.iso \
+VM_TIMEOUT=900 "$root/scripts/vm" start "$name" --load "$state" --cdrom "${UBUNTU_ISO:-/Volumes/SSD/ISOs/ubuntu-8.04.4-desktop-i386.iso}" \
 	--ram 512 --no-net --serial "$serial" ${BENCH_FLAGS:-} >/dev/null
 sleep 2
 args=("serial mkdir -p /tmp/bench && cd /tmp/bench && base64 -d <<'EOF' | tar -xzf - && cd /")
