@@ -39,8 +39,7 @@ wait_shot() {
 }
 
 VM_TIMEOUT=900 vm start "$name" --cdrom "$iso" --ram 512 --no-net --serial "$serial" >/dev/null
-wait_shot "boot logo" 15000 16500 60
-wait_shot "language menu" 10000 13000 30
+wait_shot "language menu" 10000 13000 60
 ctl "key enter"
 wait_shot "boot menu" 18000 20000 10
 # Esc asks to leave the graphical menu. The first one is sometimes lost, and

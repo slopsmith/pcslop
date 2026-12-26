@@ -56,11 +56,19 @@ if [ -n "${BENCH_PROFILE:-}" ]; then
 	mkdir -p "$BENCH_PROFILE"
 	vm ctl "$name" "profile on" >/dev/null
 fi
-vm ctl "$name" "key lwin+r" >/dev/null
-sleep 2
-vm ctl "$name" "type $batch" >/dev/null
-sleep 2
-vm ctl "$name" "key enter" >/dev/null
+# A pause during the boot can look like an idle desktop, and keys typed then are lost.
+for _ in $(seq 6); do
+	vm ctl "$name" "key lwin+r" >/dev/null
+	sleep 2
+	vm ctl "$name" "type $batch" >/dev/null
+	sleep 2
+	vm ctl "$name" "key enter" >/dev/null
+	for _ in $(seq 10); do
+		[ -s "$serial" ] && break 2
+		sleep 1
+	done
+	vm ctl "$name" "key esc" >/dev/null
+done
 done=0
 for _ in $(seq "${BENCH_WAIT:-600}"); do
 	grep -aq "BENCH-DONE" "$serial" && done=1 && break
