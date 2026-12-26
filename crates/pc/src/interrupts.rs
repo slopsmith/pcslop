@@ -17,6 +17,8 @@ pub(crate) struct Interrupts {
     pub ioapic: IoApic,
     /// The board has an I/O APIC to go with the CPU's local one.
     ioapic_fitted: bool,
+    /// A reset leaves the local APIC disabled in IA32_APIC_BASE.
+    lapic_off: bool,
     /// Level of the ACPI system control interrupt.
     pub sci: bool,
     /// The interrupt the SCI goes to: an ISA IRQ, or an I/O APIC input above those.
@@ -36,6 +38,7 @@ impl Interrupts {
             lapic: apic.then(LocalApic::default),
             ioapic: IoApic::default(),
             ioapic_fitted: true,
+            lapic_off: false,
             sci: false,
             sci_irq: pm::SCI_IRQ,
             timers_replaced: false,
@@ -49,9 +52,21 @@ impl Interrupts {
         Interrupts { ioapic_fitted: false, ..Interrupts::new(apic) }
     }
 
+    pub fn with_lapic_off(mut self) -> Interrupts {
+        self.lapic_off = true;
+        if let Some(l) = self.lapic.as_mut() {
+            l.set_msr(l.msr() & !apic::msr::ENABLE);
+        }
+        self
+    }
+
     pub fn reset(&mut self) {
         let stats = self.lapic.as_ref().map(|l| l.stats);
+        let off = self.lapic_off;
         *self = Interrupts { ioapic_fitted: self.ioapic_fitted, ..Interrupts::new(self.lapic.is_some()) };
+        if off {
+            *self = std::mem::replace(self, Interrupts::new(false)).with_lapic_off();
+        }
         if let (Some(l), Some(stats)) = (self.lapic.as_mut(), stats) {
             l.stats = stats;
         }

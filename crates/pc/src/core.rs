@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use x86::bus::{LegacyMemory, Routing};
+
 use crate::agp::Aperture;
 use crate::audio::SharedClock;
 use crate::dma::Dma;
@@ -143,7 +145,7 @@ impl A20 {
 
 /// Where reads and writes of 0xC0000..0x100000 go, per 16 KiB, as the host
 /// bridge's shadow RAM registers have it.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Shadow {
     pub read_ram: bool,
     pub write_ram: bool,
@@ -167,6 +169,15 @@ pub(crate) struct Smram {
     pub open: bool,
 }
 
+/// Where the host bridge decodes one rank of memory, and where that rank is in `Memory::ram`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rank {
+    pub start: u32,
+    pub end: u32,
+    pub ram: u32,
+    pub size: u32,
+}
+
 pub(crate) struct Core {
     pub mem: Memory,
     pub clock: Clock,
@@ -179,13 +190,20 @@ pub(crate) struct Core {
     /// The ROM is a flash chip that firmware can write.
     pub flash: Option<Flash>,
     pub smram: Smram,
+    /// The ranks while firmware that sizes memory keeps them apart. Otherwise RAM is in one piece from 0 on.
+    pub ranks: Option<Vec<Rank>>,
     /// The CPU is in system management mode.
     pub smm: bool,
     /// The chipset wants the CPU to enter SMM.
     pub smi: bool,
     /// USB controllers that ask for an SMI, by function index.
     pub usb_smi: u32,
-    pub shadow: [Shadow; 16],
+    /// As the chipset has it.
+    shadow: [Shadow; 16],
+    /// As the CPU has it, which goes first.
+    legacy: LegacyMemory,
+    /// What `shadowed_rom` says changed.
+    remapped: bool,
     /// The AGP aperture while it decodes.
     pub aperture: Option<Aperture>,
     /// Whether the chipset may cache aperture translations.
@@ -213,10 +231,13 @@ impl Core {
             rom,
             flash: None,
             smram: Smram::default(),
+            ranks: None,
             smm: false,
             smi: false,
             usb_smi: 0,
             shadow: Default::default(),
+            legacy: LegacyMemory::default(),
+            remapped: false,
             aperture: None,
             gtlb: false,
             gtlb_epoch: 0,
@@ -231,8 +252,39 @@ impl Core {
         self.clock.now_ns()
     }
 
+    pub fn set_shadow(&mut self, shadow: [Shadow; 16]) {
+        self.remapped |= self.shadow != shadow;
+        self.shadow = shadow;
+    }
+
+    pub fn set_legacy_memory(&mut self, m: LegacyMemory) {
+        self.remapped |= self.legacy.routing != m.routing;
+        self.legacy = m;
+    }
+
+    pub fn take_remapped(&mut self) -> bool {
+        std::mem::take(&mut self.remapped)
+    }
+
     pub fn shadow_at(&self, addr: u32) -> Shadow {
-        self.shadow[((addr - ROM_START) >> 14) as usize]
+        match self.legacy.routing {
+            Some(r) => Self::routed(r, addr),
+            None => self.shadow[((addr - ROM_START) >> 14) as usize],
+        }
+    }
+
+    fn routed(r: Routing, addr: u32) -> Shadow {
+        let page = (addr - LEGACY_START) >> 12;
+        Shadow { read_ram: r.read_ram >> page & 1 != 0, write_ram: r.write_ram >> page & 1 != 0 }
+    }
+
+    /// For each 16 KiB chunk of 0xC0000..0x100000: `Some(writable)` when
+    /// all reads go to RAM (a shadowed ROM), `None` otherwise.
+    pub fn shadowed_rom(&self) -> [Option<bool>; 16] {
+        std::array::from_fn(|chunk| {
+            let pages = [0, 1, 2, 3].map(|page| self.shadow_at(ROM_START + (chunk as u32) * 0x4000 + page * 0x1000));
+            pages.iter().all(|s| s.read_ram).then(|| pages.iter().all(|s| s.write_ram))
+        })
     }
 
     /// The byte that ROM answers with at `addr` in 0xC0000..0x100000.
@@ -255,9 +307,14 @@ impl Core {
         }
     }
 
-    /// Whether 0xA0000..0xC0000 reaches RAM for the CPU.
-    pub fn smram_visible(&self) -> bool {
-        self.smram.open || (self.smram.enabled && self.smm)
+    /// Where the CPU's accesses to `addr` in 0xA0000..0xC0000 go. What does not reach RAM reaches the display.
+    pub fn smram_at(&self, addr: u32) -> Shadow {
+        let all = |ram| Shadow { read_ram: ram, write_ram: ram };
+        match self.legacy {
+            LegacyMemory { smram: true, .. } => all(self.smm),
+            LegacyMemory { routing: Some(r), .. } => Self::routed(r, addr),
+            _ => all(self.smram.open || (self.smram.enabled && self.smm)),
+        }
     }
 
     /// Where the ROM's alias below 4 GiB starts.
@@ -274,12 +331,20 @@ impl Core {
     #[inline]
     pub fn plain_ram(&self, addr: u32, len: u32) -> bool {
         let end = addr as u64 + len as u64;
-        self.a20.enabled() && end <= self.mem.ram.len() as u64 && (end <= LEGACY_START as u64 || addr >= LEGACY_END)
+        self.a20.enabled() && self.ranks.is_none() && end <= self.mem.ram.len() as u64 && (end <= LEGACY_START as u64 || addr >= LEGACY_END)
+    }
+
+    /// The offset in `Memory::ram` that the host bridge decodes `addr` to.
+    pub fn ram_offset(&self, addr: u32) -> Option<usize> {
+        match &self.ranks {
+            None => Some(addr as usize).filter(|&a| a < self.mem.ram.len()),
+            Some(ranks) => ranks.iter().find(|r| (r.start..r.end).contains(&addr)).map(|r| (r.ram + (addr - r.start) % r.size) as usize),
+        }
     }
 
     /// True if `addr` is above RAM and below the ROM, where only devices decode.
     pub fn is_mmio(&self, addr: u32) -> bool {
-        addr as usize >= self.mem.ram.len() && addr < self.rom_base() && addr >= LEGACY_END
+        addr as usize >= self.mem.ram.len() && self.ranks.is_none() && addr < self.rom_base() && addr >= LEGACY_END
     }
 
     pub fn reset(&mut self) {
@@ -289,6 +354,7 @@ impl Core {
         self.smm = false;
         self.smi = false;
         self.usb_smi = 0;
+        self.set_legacy_memory(LegacyMemory::default());
         if let Some(f) = &mut self.flash {
             f.reset();
         }

@@ -1,3 +1,21 @@
+/// Where a CPU that decides this by itself sends accesses to
+/// 0xA0000..0x100000, with a bit for each 4 KiB page from the lowest up.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Routing {
+    /// Reads reach RAM instead of the bus.
+    pub read_ram: u128,
+    pub write_ram: u128,
+}
+
+/// What the CPU itself decides about memory below 1 MiB.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct LegacyMemory {
+    /// None leaves the choice to the chipset.
+    pub routing: Option<Routing>,
+    /// 0xA0000..0xC0000 is RAM in SMM and the bus outside it.
+    pub smram: bool,
+}
+
 /// The CPU's view of the outside world: physical memory, I/O ports and the
 /// interrupt line.
 pub trait Bus {
@@ -103,6 +121,21 @@ pub trait Bus {
     /// Tells the chipset whether the CPU runs in SMM, which decides where
     /// SMRAM accesses go.
     fn set_smm(&mut self, _smm: bool) {}
+
+    /// Tells the bus what the CPU's own registers say about memory below 1 MiB.
+    fn set_legacy_memory(&mut self, _m: LegacyMemory) {}
+
+    /// Whether RAM and ROM traded places since the last call, so that a JIT
+    /// has to map them again.
+    fn take_remapped(&mut self) -> bool {
+        false
+    }
+
+    /// Whether physical addresses reach RAM where a JIT maps it. While they
+    /// do not, all code has to run in the interpreter.
+    fn ram_in_place(&self) -> bool {
+        true
+    }
 
     /// Whether address line 20 is enabled; when it is not, the read and
     /// write methods wrap physical addresses at 1 MiB.

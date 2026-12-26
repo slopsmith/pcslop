@@ -1669,6 +1669,14 @@ impl Jit {
         self.state().ctl |= ctl::IC_IALLU;
     }
 
+    /// Drops the blocks of memory below 1 MiB that can be RAM or ROM.
+    fn drop_legacy_code(&mut self) {
+        for page in LEGACY_HOLE.step_by(0x1000) {
+            self.drop_code_page(page);
+        }
+        self.ahead_cache.clear();
+    }
+
     fn invalidate_code_page(&mut self, page: u32) {
         if !self.drop_code_page(page) {
             return;
@@ -2067,14 +2075,17 @@ impl Jit {
     /// Runs translated code until the CPU needs the interpreter for more than
     /// single instructions, or until the vCPU is kicked.
     pub fn run<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> hvf::Result<RunExit> {
-        if !bus.a20() {
+        if bus.take_remapped() {
+            self.drop_legacy_code();
+        }
+        if !bus.a20() || !bus.ram_in_place() {
             // The shadow tables map physical addresses without the A20 wrap.
             for _ in 0..INTERP_RUN_MAX {
                 let e = self.step_interp(cpu, bus);
                 if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
                     return Ok(RunExit::Interp(e));
                 }
-                if bus.a20() || (cpu.flag(x86::cpu::flags::IF) && bus.intr()) {
+                if (bus.a20() && bus.ram_in_place()) || (cpu.flag(x86::cpu::flags::IF) && bus.intr()) {
                     break;
                 }
             }
@@ -2203,6 +2214,10 @@ impl Jit {
                             }
                             if let Some(e) = self.interp_run(cpu, bus) {
                                 return Ok(RunExit::Interp(e));
+                            }
+                            if bus.take_remapped() || !bus.ram_in_place() {
+                                self.drop_legacy_code();
+                                return Ok(RunExit::Kicked);
                             }
                             self.check_shadow(cpu, bus);
                             self.load_state(cpu);
@@ -2418,7 +2433,7 @@ impl Jit {
                 let Ok(insn) = x86::decode::decode::<()>(code32, |i| Ok(bus.read8(phys.wrapping_add(i)))) else { return Ahead::Stop };
                 let a = if insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf) {
                     Ahead::Stop
-                } else if x86::isa::needs(&insn) <= cpu.model.isa() && translate::translatable(&insn, cpu.eip, user, seg) {
+                } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && translate::translatable(&insn, cpu.eip, user, seg) {
                     Ahead::Runs
                 } else {
                     Ahead::Exits

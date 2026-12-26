@@ -4,6 +4,7 @@ use super::{Ctx, Exception, Res, Source, Trap, alu, gp, ud, vector};
 use crate::bus::Bus;
 use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, SS, cr0, cr4, flags};
 use crate::cpuid::Model;
+use crate::msr;
 use crate::decode::{DecodeError, decode};
 
 /// IA32_DEBUGCTL bits a family 15 CPU has: LBR, BTF, TR, BTS, BTINT, BTS_OFF_OS, BTS_OFF_USR.
@@ -184,7 +185,7 @@ impl<B: Bus> Ctx<'_, B> {
         if insn.lock && !(lockable(insn.op, insn.reg()) && insn.mem.is_some()) {
             return ud();
         }
-        if insn.op >= 0x100 && crate::isa::needs(&insn) > self.cpu.model.isa() {
+        if insn.op >= 0x100 && !self.cpu.model.isa().runs(crate::isa::needs(&insn)) {
             return ud();
         }
         match insn.op >> 8 {
@@ -1098,6 +1099,12 @@ impl<B: Bus> Ctx<'_, B> {
                 self.cpu.regs[EAX] = v as u32;
                 self.cpu.regs[EDX] = (v >> 32) as u32;
             }
+            0x05 => self.syscall()?,
+            0x07 => self.sysret()?,
+            // PREFETCH and PREFETCHW
+            0x0d => drop(self.require_mem()?),
+            0x0e => self.femms()?,
+            0x0f => self.three_d_now()?,
             0x34 => self.sysenter()?,
             0x35 => self.sysexit()?,
             0x40..=0x4f => {
@@ -1130,8 +1137,12 @@ impl<B: Bus> Ctx<'_, B> {
                 let model = self.cpu.model;
                 let without_psn = self.cpu.msrs.serial_number_off(model);
                 let cpuid = if without_psn { crate::cpuid::cpuid_without_serial_number } else { crate::cpuid::cpuid };
-                let [a, b, c, mut d] = cpuid(model, self.cpu.regs[EAX], self.cpu.regs[ECX]);
-                if self.cpu.regs[EAX] == 1 && self.bus.apic_present() {
+                let leaf = self.cpu.regs[EAX];
+                let [a, b, c, mut d] = match leaf {
+                    0x8000_0002..=0x8000_0004 if model.k7() => self.cpu.msrs.brand(model, leaf - 0x8000_0002),
+                    _ => cpuid(model, leaf, self.cpu.regs[ECX]),
+                };
+                if (leaf == 1 || leaf == 0x8000_0001 && model.k7()) && self.bus.apic_present() {
                     d |= crate::cpuid::edx::APIC;
                 }
                 self.cpu.regs[EAX] = a;
@@ -1303,22 +1314,23 @@ impl<B: Bus> Ctx<'_, B> {
     fn rdmsr(&mut self, msr: u32) -> Res<u64> {
         Ok(match msr {
             0x10 => self.cpu.read_tsc(),
-            0x17 => self.cpu.model.platform_id(),
+            0x17 if !self.cpu.model.k7() => self.cpu.model.platform_id(),
             0x8b => (self.cpu.microcode as u64) << 32,
-            0x17a if !self.cpu.model.p6() => 0,
+            0x17a if self.cpu.model.netburst_or_later() => 0,
             0x2a if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_EBL_CR_POWERON,
             0xcd if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_FSB_FREQ,
             0x198 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS,
             0x199 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS & 0xffff,
             0xe2 if self.cpu.model == Model::Core2 => 0,
-            0x2c if !self.cpu.model.p6() => self.cpu.model.ebc_frequency_id(),
-            0x1a0 if !self.cpu.model.p6() => crate::cpuid::MISC_ENABLE,
+            0x2c if self.cpu.model.netburst_or_later() => self.cpu.model.ebc_frequency_id(),
+            0x1a0 if self.cpu.model.netburst_or_later() => crate::cpuid::MISC_ENABLE,
             0x174 => self.cpu.sysenter_cs as u64,
             0x175 => self.cpu.sysenter_esp as u64,
             0x176 => self.cpu.sysenter_eip as u64,
             0x1d7 | 0x1d8 | 0x1da..=0x1de => 0,
             0x1d9 => self.cpu.debugctl as u64,
             0x277 => self.cpu.pat,
+            msr::SMM_BASE if self.cpu.model.k7() => self.cpu.smbase as u64,
             _ => match self.cpu.msrs.read(self.cpu.model, msr) {
                 Some(v) => v,
                 None => return self.bus.rdmsr(msr).map_or_else(|| gp(0), Ok),
@@ -1344,16 +1356,23 @@ impl<B: Bus> Ctx<'_, B> {
     fn wrmsr(&mut self, msr: u32, v: u64) -> Res<()> {
         match msr {
             0x10 => self.cpu.write_tsc(v),
-            0x79 => self.load_microcode(v as u32)?,
+            0x79 if !self.cpu.model.k7() => self.load_microcode(v as u32)?,
             0x8b => {}
-            0x1a0 if !self.cpu.model.p6() => {}
+            0x1a0 if self.cpu.model.netburst_or_later() => {}
+            msr::EFER if self.cpu.model.k7() && v & !msr::SCE != 0 => return gp(0),
+            msr::SMM_BASE if self.cpu.model.k7() => self.cpu.smbase = v as u32 & !0x7fff,
             0xe2 | 0x199 if self.cpu.model == Model::Core2 => {}
             0x174 => self.cpu.sysenter_cs = v as u32,
             0x175 => self.cpu.sysenter_esp = v as u32,
             0x176 => self.cpu.sysenter_eip = v as u32,
             0x1d9 => self.cpu.debugctl = v as u32 & DEBUGCTL_BITS,
             0x277 if v.to_le_bytes().iter().all(|&t| matches!(t, 0 | 1 | 4..=7)) => self.cpu.pat = v,
-            _ if self.cpu.msrs.write(self.cpu.model, msr, v) || self.bus.wrmsr(msr, v) => {}
+            _ if self.cpu.msrs.write(self.cpu.model, msr, v) => {
+                if self.cpu.model.k7() {
+                    self.bus.set_legacy_memory(self.cpu.msrs.legacy_memory(self.cpu.model));
+                }
+            }
+            _ if self.bus.wrmsr(msr, v) => {}
             _ => return gp(0),
         }
         Ok(())

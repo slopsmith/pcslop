@@ -6,3 +6,5 @@ pub(crate) mod ich2;
 mod isa;
 pub(crate) mod piix;
 pub(crate) mod piix4;
+pub(crate) mod vt82c686;
+pub(crate) mod vt8363;

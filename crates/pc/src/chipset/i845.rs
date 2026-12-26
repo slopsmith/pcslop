@@ -2,7 +2,7 @@
 //! offsets follow the 845G GMCH datasheet (290746), whose host bridge
 //! matches the 82845's.
 
-use crate::agp::Aperture;
+use crate::agp::{Aperture, INTEL_VALID};
 use crate::core::{Core, Smram, shadow_from_pam};
 use crate::device::Device;
 use crate::pci::{self, BarKind, CAP_AGP, ConfigSpace, bx};
@@ -71,8 +71,8 @@ impl Mch {
         let gtlb = host.read(bx::AGPCTRL, 4) & bx::GTLB_ENABLE != 0;
         let size = 0x1000_0000u32 >> (host.data[bx::APSIZE] & 0x3f).count_ones();
         let attbase = host.read(bx::ATTBASE, 4) & !0xfff;
-        let aperture = host.mem_bar(0).filter(|_| host.data[AGPM] & APEN != 0).map(|base| Aperture { base, size, attbase });
-        core.shadow = shadow;
+        let aperture = host.mem_bar(0).filter(|_| host.data[AGPM] & APEN != 0).map(|base| Aperture { base, size, attbase, valid: INTEL_VALID });
+        core.set_shadow(shadow);
         core.smram = smram;
         core.aperture = aperture;
         core.gtlb = gtlb;

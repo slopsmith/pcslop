@@ -1589,3 +1589,84 @@ fn a_microcode_update_loads_only_on_the_cpu_it_is_for() {
     mc.ram.write32(0x5018, 0b100);
     assert_eq!(load(&mut mc), 0x24);
 }
+
+fn k7() -> Machine {
+    let mut mc = Machine::new();
+    mc.cpu.model = crate::cpuid::Model::Athlon;
+    mc
+}
+
+fn pair(lo: f32, hi: f32) -> u64 {
+    lo.to_bits() as u64 | (hi.to_bits() as u64) << 32
+}
+
+#[test]
+fn three_d_now_arithmetic_works_on_both_halves() {
+    for (suffix, want) in [
+        (0x9e, pair(4.0, 5.0)),         // pfadd
+        (0x9a, pair(2.0, -9.0)),        // pfsub
+        (0xaa, pair(-2.0, 9.0)),        // pfsubr
+        (0xb4, pair(3.0, -14.0)),       // pfmul
+        (0xae, pair(1.0, 8.0)),         // pfacc
+        (0x8a, pair(5.0, -6.0)),        // pfnacc
+        (0x8e, pair(5.0, 8.0)),         // pfpnacc
+        (0x94, pair(1.0, -2.0)),        // pfmin
+        (0xa4, pair(3.0, 7.0)),         // pfmax
+        (0xa0, 0x0000_0000_ffff_ffff),  // pfcmpgt
+        (0xb0, 0),                      // pfcmpeq
+        (0x1d, 0x0000_0007_0000_0001),  // pf2id
+        (0x96, pair(1.0, 1.0)),         // pfrcp
+        (0x97, pair(1.0, 1.0)),         // pfrsqrt
+        (0xbb, pair(7.0, 1.0)),         // pswapd
+    ] {
+        let mut mc = k7();
+        mc.cpu.fpu.set_mm(0, pair(3.0, -2.0));
+        mc.cpu.fpu.set_mm(1, pair(1.0, 7.0));
+        mc.run(&[0x0f, 0x0f, 0xc1, suffix]).unwrap();
+        assert_eq!(mc.cpu.fpu.mm(0), want, "suffix {suffix:02x}");
+    }
+}
+
+#[test]
+fn a_reciprocal_square_root_survives_its_refinement() {
+    let mut mc = k7();
+    mc.cpu.fpu.set_mm(0, pair(16.0, 0.0));
+    mc.run(&[
+        0x0f, 0x0f, 0xc8, 0x97, // pfrsqrt mm1, mm0
+        0x0f, 0x6f, 0xd1, // movq mm2, mm1
+        0x0f, 0x0f, 0xc9, 0xb4, // pfmul mm1, mm1
+        0x0f, 0x0f, 0xc8, 0xa7, // pfrsqit1 mm1, mm0
+        0x0f, 0x0f, 0xca, 0xb6, // pfrcpit2 mm1, mm2
+        0x0f, 0x0e, // femms
+    ])
+    .unwrap();
+    assert_eq!(mc.cpu.fpu.mm(1), pair(0.25, 0.25));
+    assert_eq!(mc.cpu.fpu.tags, 0);
+}
+
+#[test]
+fn unassigned_3dnow_suffixes_and_other_cpus_raise_ud() {
+    assert_eq!(k7().run(&[0x0f, 0x0f, 0xc1, 0x00]).unwrap_err().vector, vector::UD);
+    assert_eq!(Machine::new().run(&[0x0f, 0x0f, 0xc1, 0x9e]).unwrap_err().vector, vector::UD);
+    k7().run(&[0x0f, 0x0d, 0x08]).unwrap(); // prefetchw [eax]
+    assert_eq!(Machine::new().run(&[0x0f, 0x0d, 0x08]).unwrap_err().vector, vector::UD);
+    assert_eq!(k7().run(&[0x0f, 0x58, 0xc1]).unwrap_err().vector, vector::UD, "addps");
+}
+
+#[test]
+fn syscall_enters_the_kernel_star_names_once_efer_allows_it() {
+    use crate::msr::{EFER, SCE, STAR};
+    let mut mc = k7();
+    assert_eq!(mc.run(&[0x0f, 0x05]).unwrap_err().vector, vector::UD);
+    let model = mc.cpu.model;
+    assert!(mc.cpu.msrs.write(model, EFER, SCE));
+    assert!(mc.cpu.msrs.write(model, STAR, 0x001b_0008_0000_0000 | (CODE as u64 + 0x100)));
+    mc.cpu.eflags |= flags::IF;
+    mc.run(&[0x0f, 0x05]).unwrap();
+    assert_eq!((mc.cpu.eip, mc.cpu.regs[1], mc.cpu.cpl()), (CODE + 0x100, CODE + 2, 0));
+    assert!(!mc.cpu.flag(flags::IF));
+    mc.run(&[0x0f, 0x07]).unwrap();
+    assert_eq!((mc.cpu.eip, mc.cpu.cpl()), (CODE + 2, 3));
+    assert_eq!((mc.cpu.segs[crate::cpu::CS].selector, mc.cpu.segs[crate::cpu::SS].selector), (0x1b, 0x23));
+    assert!(mc.cpu.flag(flags::IF));
+}

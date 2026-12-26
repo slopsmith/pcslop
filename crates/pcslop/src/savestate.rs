@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use pc::{Board, Machine};
 use snapshot::{Reader, Snap, Writer};
+use x86::bus::Bus;
 use x86::cpu::Cpu;
 
 pub const STATE_FILE: &str = "state.bin";
@@ -280,6 +281,7 @@ pub fn restore(snap: &Snapshot, cpu: &mut Cpu, board: &mut Board, cdrom: Option<
     r.get(cpu).map_err(|e| inconsistent(e.0))?;
     let tsc = r.u64().map_err(|e| inconsistent(e.0))?;
     cpu.write_tsc(tsc);
+    board.set_legacy_memory(cpu.msrs.legacy_memory(cpu.model));
     if want_iso != saved_iso {
         board.change_cdrom(want_iso).map_err(|e| format!("cannot open the CD-ROM image: {e}"))?;
     }

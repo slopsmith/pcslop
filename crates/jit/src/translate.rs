@@ -2493,6 +2493,7 @@ impl Emit {
             }
             0x9b => self.fwait(eip),
             0x118 if insn.mem.is_some() && insn.reg() < 4 => {}
+            0x10d if insn.mem.is_some() => {}
             0x11f => {}
             0x160..=0x17f | 0x1d0..=0x1ff if !insn.opsize_prefix && insn.rep == Rep::None => {
                 if !self.mmx(insn, eip) {
@@ -3060,7 +3061,7 @@ fn simd_three(op: u16) -> Option<(bool, u32, u32)> {
 fn is_recent(insn: &Insn) -> bool {
     let (op, reg, op32) = (insn.op, insn.reg(), insn.op32);
     match op {
-        0x1c8..=0x1cf | 0xc0 | 0xd0 | 0xd2 | 0x9c | 0x9d | 0x1ba | 0xf5 | 0xf8 | 0xf9 | 0x118 | 0x11f | 0x12b => true,
+        0x1c8..=0x1cf | 0xc0 | 0xd0 | 0xd2 | 0x9c | 0x9d | 0x1ba | 0xf5 | 0xf8 | 0xf9 | 0x10d | 0x118 | 0x11f | 0x12b => true,
         0x1ae | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x7a | 0x7b | 0x18a | 0x18b | 0x14a | 0x14b | 0x19a | 0x19b | 0xed | 0x9e => true,
         0x70..=0x7f | 0x180..=0x18f | 0xe8 | 0xe9 | 0xeb | 0xff if insn.rep != Rep::None => true,
         0x1c0 | 0x1c1 | 0x1b0 | 0x1b1 | 0x1c7 | 0x1a4 | 0x1a5 | 0x1ac | 0x1ad | 0xfb => true,
@@ -3179,7 +3180,7 @@ fn flag_needs(
 /// Decodes an instruction, unless a CPU with `isa` has no such one: it then
 /// goes to the interpreter, which raises #UD.
 pub(super) fn decode_for(isa: Isa, code32: bool, mut byte: impl FnMut(u32) -> Option<u8>) -> Option<Insn> {
-    decode::<()>(code32, |i| byte(i).ok_or(())).ok().filter(|insn| isa::needs(insn) <= isa)
+    decode::<()>(code32, |i| byte(i).ok_or(())).ok().filter(|insn| isa.runs(isa::needs(insn)))
 }
 
 /// Byte `i` of the instruction at EIP `pc`, read at its linear address; None

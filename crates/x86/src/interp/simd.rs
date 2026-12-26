@@ -1,8 +1,9 @@
-//! MMX, SSE, SSE2, SSE3 and SSSE3 instructions, plus the `0F AE` group (FXSAVE, FXRSTOR,
+//! MMX, 3DNow!, SSE, SSE2, SSE3 and SSSE3 instructions, plus the `0F AE` group (FXSAVE, FXRSTOR,
 //! LDMXCSR, STMXCSR, fences, CLFLUSH).
 //!
 //! Approximations: RCPPS/RSQRTPS return exactly rounded results instead of
-//! the hardware's 12-bit approximations, and when an unmasked SIMD exception
+//! the hardware's 12-bit approximations, 3DNow!'s do too (so the refinement
+//! steps return the estimate unchanged), and when an unmasked SIMD exception
 //! fires, the flags of every lane are reported, not only the
 //! pre-computation ones.
 
@@ -401,7 +402,82 @@ fn recip<F: Float>(x: F, sqrt: bool) -> F {
     if r.subnormal() { F::signed_zero(r.negative()) } else { r }
 }
 
+/// 3DNow! arithmetic: rounds to nearest, takes denormals for zero and raises nothing.
+fn now_arith(op: Op, a: f32, b: f32) -> f32 {
+    let mut m = Mx { csr: mxcsr::DAZ | mxcsr::FZ | 0x3f << mxcsr::MASK_SHIFT, flags: 0 };
+    m.arith(op, a, b)
+}
+
+/// 3DNow! comparisons and conversions see a denormal as zero.
+fn now_input(x: f32) -> f32 {
+    if x.subnormal() { f32::signed_zero(x.negative()) } else { x }
+}
+
+/// A 3DNow! instruction, selected by the byte after its operands. `d` is the
+/// destination's value. None for a byte that is not assigned.
+pub fn three_d_now_op(suffix: u8, d: u64, s: u64) -> Option<u64> {
+    let f = |v: u64, i: u32| now_input(f32::from_bits((v >> (32 * i)) as u32));
+    let pair = |lo: f32, hi: f32| lo.to_bits() as u64 | (hi.to_bits() as u64) << 32;
+    let both = |op: &dyn Fn(f32, f32) -> f32| pair(op(f(d, 0), f(s, 0)), op(f(d, 1), f(s, 1)));
+    let mask = |test: &dyn Fn(f32, f32) -> bool| (0..2).map(|i| if test(f(d, i), f(s, i)) { 0xffff_ffffu64 << (32 * i) } else { 0 }).sum();
+    let words = |op: &dyn Fn(i16, i16) -> i32| (0..4).map(|i| (op((d >> (16 * i)) as i16, (s >> (16 * i)) as i16) as u16 as u64) << (16 * i)).sum();
+    let ints = |lo: i32, hi: i32| lo as u32 as u64 | (hi as u32 as u64) << 32;
+    Some(match suffix {
+        0x0c => pair(s as i16 as f32, (s >> 32) as i16 as f32),
+        0x0d => {
+            // Truncated, unlike everything else that rounds.
+            let toward_zero = |v: i32| {
+                let r = v as f32;
+                if (r as f64).abs() > (v as f64).abs() { f32::from_bits(r.to_bits() - 1) } else { r }
+            };
+            pair(toward_zero(s as i32), toward_zero((s >> 32) as i32))
+        }
+        0x1c => ints(f(s, 0) as i16 as i32, f(s, 1) as i16 as i32),
+        0x1d => ints(f(s, 0) as i32, f(s, 1) as i32),
+        0x8a => pair(now_arith(Op::Sub, f(d, 0), f(d, 1)), now_arith(Op::Sub, f(s, 0), f(s, 1))),
+        0x8e => pair(now_arith(Op::Sub, f(d, 0), f(d, 1)), now_arith(Op::Add, f(s, 0), f(s, 1))),
+        0xae => pair(now_arith(Op::Add, f(d, 0), f(d, 1)), now_arith(Op::Add, f(s, 0), f(s, 1))),
+        0x90 => mask(&|a, b| a >= b),
+        0xa0 => mask(&|a, b| a > b),
+        0xb0 => mask(&|a, b| a == b),
+        0x94 => both(&|a, b| if a < b { a } else { b }),
+        0xa4 => both(&|a, b| if a > b { a } else { b }),
+        0x9a => both(&|a, b| now_arith(Op::Sub, a, b)),
+        0xaa => both(&|a, b| now_arith(Op::Sub, b, a)),
+        0x9e => both(&|a, b| now_arith(Op::Add, a, b)),
+        0xb4 => both(&|a, b| now_arith(Op::Mul, a, b)),
+        0x96 => {
+            let r = recip(f(s, 0), false);
+            pair(r, r)
+        }
+        0x97 => {
+            let x = f(s, 0);
+            let r = recip(x.abs(), true).copysign(x);
+            pair(r, r)
+        }
+        0xa6 | 0xa7 | 0xb6 => s,
+        0xb7 => words(&|a, b| (a as i32 * b as i32 + 0x8000) >> 16),
+        0xbb => s.rotate_left(32),
+        0xbf => (0..8).map(|i| (((d >> (8 * i) & 0xff) + (s >> (8 * i) & 0xff) + 1) >> 1) << (8 * i)).sum(),
+        _ => return None,
+    })
+}
+
 impl<B: Bus> Ctx<'_, B> {
+    pub(super) fn three_d_now(&mut self) -> Res<()> {
+        self.mmx_enter()?;
+        let s = self.mm_rm()?;
+        let reg = self.insn.reg();
+        let Some(r) = three_d_now_op(self.insn.imm as u8, self.cpu.fpu.mm(reg), s) else { return ud() };
+        self.cpu.fpu.set_mm(reg, r);
+        Ok(())
+    }
+
+    /// FEMMS: EMMS that may leave the registers undefined, which it does not here.
+    pub(super) fn femms(&mut self) -> Res<()> {
+        self.simd_int(0x77, NP)
+    }
+
     fn mand_prefix(&self) -> u8 {
         match self.insn.rep {
             Rep::Rep => F3,

@@ -12,10 +12,14 @@ pub(crate) struct Aperture {
     pub base: u32,
     pub size: u32,
     pub attbase: u32,
+    /// Bits a GATT entry needs for its page to be mapped.
+    pub valid: u32,
 }
 
+/// Bit 0, on Intel's chipsets.
+pub(crate) const INTEL_VALID: u32 = 1;
+
 impl Aperture {
-    // GATT entries are a page address with bit 0 as the valid bit, as Linux's intel-agp writes them.
     pub fn translate(&self, ram: &[u8], addr: u32) -> Option<u32> {
         let off = addr.wrapping_sub(self.base);
         if off >= self.size {
@@ -23,7 +27,7 @@ impl Aperture {
         }
         let entry_addr = self.attbase as usize + (off >> 12) as usize * 4;
         let entry = u32::from_le_bytes(ram.get(entry_addr..entry_addr + 4)?.try_into().unwrap());
-        (entry & 1 != 0).then_some((entry & !0xfff) | (off & 0xfff))
+        (entry & self.valid == self.valid).then_some((entry & !0xfff) | (off & 0xfff))
     }
 }
 
@@ -89,7 +93,7 @@ impl radeon::BusMemory for CardBus<'_> {
 /// pages the worker wrote, which the board passes on to the JIT.
 #[derive(Default)]
 pub(crate) struct ThreadBusState {
-    aperture: [AtomicU32; 3],
+    aperture: [AtomicU32; 4],
     has_aperture: AtomicBool,
     master: AtomicBool,
     written: Mutex<Vec<u32>>,
@@ -99,7 +103,7 @@ pub(crate) struct ThreadBusState {
 impl ThreadBusState {
     pub fn set(&self, reach: Reach) {
         if let Some(a) = reach.aperture {
-            for (slot, v) in self.aperture.iter().zip([a.base, a.size, a.attbase]) {
+            for (slot, v) in self.aperture.iter().zip([a.base, a.size, a.attbase, a.valid]) {
                 slot.store(v, Ordering::Relaxed);
             }
         }
@@ -109,8 +113,8 @@ impl ThreadBusState {
 
     fn get(&self) -> Reach {
         let master = self.master.load(Ordering::Acquire);
-        let [base, size, attbase] = self.aperture.each_ref().map(|a| a.load(Ordering::Relaxed));
-        Reach { aperture: self.has_aperture.load(Ordering::Relaxed).then_some(Aperture { base, size, attbase }), master }
+        let [base, size, attbase, valid] = self.aperture.each_ref().map(|a| a.load(Ordering::Relaxed));
+        Reach { aperture: self.has_aperture.load(Ordering::Relaxed).then_some(Aperture { base, size, attbase, valid }), master }
     }
 
     pub fn any_written(&self) -> bool {

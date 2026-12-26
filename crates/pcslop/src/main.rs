@@ -130,13 +130,14 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     vgabios: Option<String>,
     /// CPU the guest sees: p2 (a 450 MHz Pentium II), p3 (a 1 GHz Pentium III), p4 (a Pentium 4),
-    /// p4-400 (a Pentium 4 on a 400 MT/s bus) or core2 (a Core 2 Duo E6700 with one core,
-    /// SSE3, SSSE3 and PAE, but no long mode) [default: the one that fits the board, p4 on fx and bx]
-    #[arg(long, value_name = "p2|p3|p4|p4-400|core2", value_parser = machine::parse_cpu)]
+    /// p4-400 (a Pentium 4 on a 400 MT/s bus), core2 (a Core 2 Duo E6700 with one core,
+    /// SSE3, SSSE3 and PAE, but no long mode), athlon (a 1.33 GHz Athlon) or
+    /// athlon-xp (an Athlon XP 1800+) [default: the one that fits the board, p4 on fx and bx]
+    #[arg(long, value_name = "p2|p3|p4|p4-400|core2|athlon|athlon-xp", value_parser = machine::parse_cpu)]
     cpu: Option<x86::cpuid::Model>,
     /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP), p3bf (an ASUS P3B-F,
-    /// Intel 440BX) or p4b (an ASUS P4B, Intel 845), both with ASUS's own BIOS [default: fx, or bx with --gpu radeon]
-    #[arg(long, value_name = "fx|bx|p3bf|p4b", value_parser = machine::parse_board)]
+    /// Intel 440BX), a7v133 (an ASUS A7V133, VIA KT133A) or p4b (an ASUS P4B, Intel 845), all with ASUS's own BIOS [default: fx, or bx with --gpu radeon]
+    #[arg(long, value_name = "fx|bx|p3bf|a7v133|p4b", value_parser = machine::parse_board)]
     board: Option<BoardModel>,
     /// IDE controller the guest sees: piix3 (the PIIX3's own) or ich (an ICH7 parallel ATA
     /// controller, which Mac OS X drives with DMA instead of word-by-word PIO) [default: piix3]

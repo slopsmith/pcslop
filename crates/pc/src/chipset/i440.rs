@@ -1,7 +1,7 @@
 //! The host bridges of the 440FX and the 440BX. Their PAM registers have
 //! the same layout.
 
-use crate::agp::Aperture;
+use crate::agp::{Aperture, INTEL_VALID};
 use crate::core::{Core, Smram, shadow_from_pam};
 use crate::device::Device;
 use crate::pci::{self, ConfigSpace, PAM0, bx};
@@ -106,11 +106,11 @@ impl HostBridge {
             // the GTLB is off nothing may be cached at all.
             let gtlb = host.read(bx::AGPCTRL, 4) & bx::GTLB_ENABLE != 0;
             let attbase = host.read(bx::ATTBASE, 4) & !0xfff;
-            core.aperture = pci::i440bx_aperture(host).map(|(base, size)| Aperture { base, size, attbase });
+            core.aperture = pci::i440bx_aperture(host).map(|(base, size)| Aperture { base, size, attbase, valid: INTEL_VALID });
             core.gtlb = gtlb;
             core.gtlb_epoch += 1;
         }
-        core.shadow = shadow;
+        core.set_shadow(shadow);
     }
 }
 

@@ -50,6 +50,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Chipset | Intel PIIX3 82371SB (290550), PIIX4 82371AB (290562) | ISA bridge, IDE, USB, PIIX4 power management |
 | Chipset | Intel 82845MP/MZ MCH (250687) | The 845 host bridge the ASUS P4B has: SDRAM setup, SMRAM, AGP |
 | Chipset | Intel 82801BA ICH2 (290687) | The P4B's south bridge: LPC, power management and SMIs, SMBus, USB, IDE, AC'97 |
+| Chipset | VIA VT8363 (KT133), VT8363A (KT133A) and VT82C686A datasheets | The A7V133's bridges. The 686B is close to the 686A |
 | Chipset | Intel 82093AA I/O APIC (290566), MultiProcessor Spec 1.4 (242016) | |
 | Chipset | PCI Local Bus Spec 2.2 | PCI-SIG copyright; bitsavers copy, strictly local |
 | Legacy | 8259A PIC, 82C54 PIT, 8237A DMA, MC146818A RTC, PC16550D UART | MIT 6.828 / Stanford Pintos mirrors |
@@ -66,6 +67,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | GPU | Radeon 9700 Pro video BIOS (`ati-r300/ATI.9700NP.128.Infineon.021216.rom`) | ATI's copyrighted firmware, COMBIOS, PCI ID `1002:4E44`. Never committed or shipped |
 | GPU | OpenGL `ARB_vertex_program`, `ARB_fragment_program` specs ([Khronos registry](https://registry.khronos.org/OpenGL/index_gl.php)) | The semantics R300's shader units were designed around |
 | Firmware | ASUS P3B-F BIOS 1008 beta 004 (`references/bios/1008.004.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
+| Firmware | ASUS A7V133 BIOS 1009 (`references/bios/asus-a7v133/1009.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ASUS P4B BIOS 1012 (`references/bios/asus-p4b/1012.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Host | Arm Architecture Reference Manual, A-profile (DDI 0487 M.d) | 129 MB |
 | General | [OSDev wiki](https://wiki.osdev.org/) | Pages on PIC, PIT, CMOS, PS/2, APIC, PCI, ATA, ATAPI, VGA |

@@ -142,10 +142,15 @@ impl Pm {
         }
     }
 
+    /// PM1 events that are both set and enabled.
+    pub fn enabled_events(&mut self, now_ns: u64) -> u16 {
+        self.update_timer_status(now_ns);
+        self.sts & self.en
+    }
+
     /// Level of the SCI line.
     pub fn sci(&mut self, now_ns: u64) -> bool {
-        self.update_timer_status(now_ns);
-        let pm1 = self.sts & self.en & (pm1::TMR | pm1::GBL | pm1::PWRBTN | pm1::RTC) != 0;
+        let pm1 = self.enabled_events(now_ns) & (pm1::TMR | pm1::GBL | pm1::PWRBTN | pm1::RTC) != 0;
         let gpe = (self.gpe_sts[0] & self.gpe_en[0]) | (self.gpe_sts[1] & self.gpe_en[1]) != 0;
         pm1 || gpe
     }

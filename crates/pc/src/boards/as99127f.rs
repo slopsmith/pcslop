@@ -1,0 +1,187 @@
+//! The AS99127F hardware monitor on ASUS boards of around 2000, through
+//! which their BIOSes also reset the board. What its registers read after a
+//! reset follows 86Box's hwm_lm78.c, by RichardG and the 86Box authors.
+
+use crate::smbus::{Chip, Registers};
+
+/// The monitor and its sensors for a CPU whose VID pins (`vid`, the low four) ask for `vcore_mv`.
+pub(super) fn chips(vcore_mv: u32, vid: u8) -> [(u8, Box<dyn Chip>); 3] {
+    [
+        (MONITOR, Box::new(Monitor(monitor_registers(vcore_mv, vid)))),
+        (SENSOR1, Box::new(Sensor::new())),
+        (SENSOR2, Box::new(Registers([TEMPERATURE; 256]))),
+    ]
+}
+
+/// ASUS's relative of the Winbond W83781D.
+const MONITOR: u8 = 0x2d;
+/// Its two outside temperature sensors, each at an address of its own like an LM75.
+const SENSOR1: u8 = 0x48;
+const SENSOR2: u8 = 0x49;
+const TEMPERATURE: u8 = 30;
+
+const BANK: u8 = 0x4e;
+const VENDOR_ID: u8 = 0x4f;
+/// BANK: VENDOR_ID reads the ID's upper byte.
+const VENDOR_HIGH: u8 = 1 << 7;
+const ASUS_ID: [u8; 2] = 0x12c3u16.to_be_bytes();
+
+const FAN_RPM: u32 = 3000;
+
+struct Monitor([u8; 256]);
+
+impl Monitor {
+    /// Software picks the divisor that keeps a fan's count within a byte.
+    fn fan_count(&self, fan: u8) -> u8 {
+        let divisor = match fan {
+            0 => self.0[0x47] >> 4 & 3,
+            1 => self.0[0x47] >> 6,
+            _ => self.0[0x4b] >> 6,
+        };
+        (1_350_000 / (FAN_RPM << divisor)).min(255) as u8
+    }
+}
+
+/// The registers of a healthy board. One voltage step is 16 mV.
+fn monitor_registers(vcore_mv: u32, vid: u8) -> [u8; 256] {
+    let mut r = [0; 256];
+    r[0xc0..0xe0].fill(0xff);
+    for (reg, v) in [
+        (0x20, (vcore_mv / 16) as u8),
+        (0x22, 0xce),
+        (0x23, 0xb9),
+        (0x24, 0xbd),
+        (0x25, 0xbd),
+        (0x26, 0xcf),
+        (0x27, TEMPERATURE),
+        (0x40, 0x08),
+        (0x46, 0x40),
+        (0x47, 0x50 | vid),
+        (0x48, MONITOR),
+        (0x49, 0x20),
+        (0x4a, 0x01),
+        (0x4b, 0x44),
+        (0x4d, 0x15),
+        (BANK as usize, VENDOR_HIGH),
+        (0x56, 0xff),
+        (0x57, 0xff),
+        (0x58, 0x31),
+        (0x59, 0x8f),
+        (0x5a, 0x8f),
+        (0x5b, 0x2a),
+        (0x5c, 0xe0),
+        (0x5d, 0x48),
+        (0x5e, 0xe2),
+        (0x5f, 0x1f),
+    ] {
+        r[reg] = v;
+    }
+    r
+}
+
+impl Chip for Monitor {
+    fn read(&mut self, reg: u8) -> u8 {
+        let bank = self.0[BANK as usize];
+        match (reg, bank & 7) {
+            (VENDOR_ID, _) => ASUS_ID[(bank & VENDOR_HIGH == 0) as usize],
+            (0x50..=0x57, 1 | 2) => if reg == 0x50 { TEMPERATURE } else { 0 },
+            (0x28..=0x2a, _) => self.fan_count(reg - 0x28),
+            _ => self.0[reg as usize],
+        }
+    }
+
+    fn write(&mut self, reg: u8, v: u8) {
+        // The measurements and the CPU's VID pins are inputs.
+        match reg {
+            0x20..=0x2a | 0x58 => {}
+            0x47 => self.0[0x47] = v & 0xf0 | self.0[0x47] & 0x0f,
+            _ => self.0[reg as usize] = v,
+        }
+    }
+
+    fn state(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+/// Registers of the first sensor's address from here on are ASUS's own.
+const OWN: usize = 0x80;
+const CLOCK_RESET: u8 = 0x81;
+/// CLOCK_RESET: clear, it resets the board.
+const NO_RESET: u8 = 1 << 4;
+const OUTPUTS: u8 = 0x87;
+/// OUTPUTS: wired to the board's reset line.
+const RESET_LINE: u8 = 1 << 0;
+
+struct Sensor {
+    regs: [u8; 256],
+    reset: bool,
+}
+
+impl Sensor {
+    fn new() -> Sensor {
+        let mut regs = [0; 256];
+        regs[..OWN].fill(TEMPERATURE);
+        for (reg, v) in [(0x80, 0x88), (CLOCK_RESET, NO_RESET), (0x83, 0x02), (0x84, 0x01), (0x85, 0x1f), (0x86, 0x2f)] {
+            regs[reg as usize] = v;
+        }
+        Sensor { regs, reset: false }
+    }
+}
+
+impl Chip for Sensor {
+    fn read(&mut self, reg: u8) -> u8 {
+        self.regs[reg as usize]
+    }
+
+    fn write(&mut self, reg: u8, v: u8) {
+        self.regs[reg as usize] = v;
+        self.reset |= (reg == CLOCK_RESET && v & NO_RESET == 0) || (reg == OUTPUTS && v & RESET_LINE != 0);
+    }
+
+    fn resets_board(&mut self) -> bool {
+        std::mem::take(&mut self.reset)
+    }
+
+    fn reset(&mut self) {
+        self.regs[CLOCK_RESET as usize] |= NO_RESET;
+        self.regs[OUTPUTS as usize] &= !RESET_LINE;
+    }
+
+    fn state(&mut self) -> &mut [u8] {
+        &mut self.regs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_monitor_shows_the_cpus_voltage_and_asus_id() {
+        let mut m = Monitor(monitor_registers(2000, 1));
+        assert_eq!((m.read(0x20), m.read(0x47) & 0xf), (125, 1));
+        m.write(0x20, 0);
+        assert_eq!(m.read(0x20), 125);
+        assert_eq!(m.read(VENDOR_ID), 0x12);
+        m.write(BANK, 0);
+        assert_eq!(m.read(VENDOR_ID), 0xc3);
+    }
+
+    #[test]
+    fn a_fans_count_follows_its_divisor() {
+        let mut m = Monitor(monitor_registers(1700, 7));
+        assert_eq!(m.read(0x28), 225);
+        m.write(0x47, 0xa0);
+        assert_eq!((m.read(0x28), m.read(0x29)), (112, 112));
+    }
+
+    #[test]
+    fn the_monitor_can_reset_the_board_once() {
+        let mut s = Sensor::new();
+        s.write(OUTPUTS, 0x02);
+        assert!(!s.resets_board());
+        s.write(OUTPUTS, 0x03);
+        assert!(s.resets_board() && !s.resets_board());
+    }
+}

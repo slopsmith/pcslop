@@ -662,6 +662,10 @@ fn p3bf_config() -> Config {
     Config { board: BoardModel::AsusP3bF, cpu: x86::cpuid::Model::PentiumII, apic: false, ..p4b_config() }
 }
 
+fn a7v133_config() -> Config {
+    Config { board: BoardModel::AsusA7V133, cpu: x86::cpuid::Model::AthlonXp, memory: vec![64, 128], ..p4b_config() }
+}
+
 fn function_config(b: &mut Board, func: u32, off: u32, v: u32) {
     b.io_write(0xcf8, 4, 0x8000_0000 | 0x1f << 11 | func << 8 | off & 0xfc);
     b.io_write(0xcfc, 4, v);
@@ -698,6 +702,57 @@ fn the_p3b_f_has_isa_era_parts_and_no_sound() {
         b.io_write(0x3f0, 1, v);
     }
     assert_eq!(b.io_read(0x3f1, 1), 0x52, "the W83977EF's ID");
+}
+
+#[test]
+fn the_a7v133_leaves_the_local_apic_off_across_resets() {
+    let gpu = Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false };
+    assert!(Board::new(Config { gpu, ..a7v133_config() }).is_ok());
+    let mut b = Board::new(a7v133_config()).unwrap();
+    assert!(!b.apic_present());
+    b.wrmsr(apic::msr::APIC_BASE, 0xfee0_0800);
+    assert!(b.apic_present());
+    b.reset();
+    assert!(!b.apic_present());
+}
+
+#[test]
+fn the_vt8363a_decodes_each_rank_where_its_bank_registers_put_it() {
+    let mut b = Board::new(a7v133_config()).unwrap();
+    let banks = |b: &mut Board, ends: [u8; 6]| {
+        for (i, end) in ends.into_iter().enumerate() {
+            let reg = 0x5a + i as u32;
+            b.io_write(0xcf8, 4, 0x8000_0000 | reg & 0xfc);
+            b.io_write(0xcfc + (reg & 3) as u16, 1, end as u32);
+        }
+    };
+    b.write32(0x10_0000, 0x1111_1111);
+    b.write32(0x400_0000, 0x2222_2222);
+    banks(&mut b, [0x20, 0x40, 0x60, 0x80, 0xa0, 0xc0]);
+    assert!(!b.ram_in_place());
+    assert_eq!(b.read32(0x10_0000), 0x1111_1111);
+    assert_eq!(b.read32(0x4000_0000), 0x2222_2222, "the second module");
+    assert_eq!(b.read32(0x2000_0000), 0xffff_ffff, "the first module has one side");
+    banks(&mut b, [4, 4, 12, 12, 12, 12]);
+    assert!(b.ram_in_place());
+    assert_eq!(b.read32(0x400_0000), 0x2222_2222);
+}
+
+#[test]
+fn the_cpu_can_route_low_memory_itself() {
+    use x86::bus::{LegacyMemory, Routing};
+    let mut b = Board::new(a7v133_config()).unwrap();
+    let rom = b.read8(0xf_0000);
+    let route = |read: u128, write: u128| Some(Routing { read_ram: read << 80, write_ram: write << 80 });
+    b.set_legacy_memory(LegacyMemory { routing: route(0, 0xffff), smram: false });
+    assert!(b.take_remapped() && !b.take_remapped());
+    b.write8(0xf_0000, !rom);
+    assert_eq!(b.read8(0xf_0000), rom);
+    b.set_legacy_memory(LegacyMemory { routing: route(0xf1, 0xff), smram: false });
+    assert_eq!(b.read8(0xf_0000), !rom);
+    assert_eq!(b.shadowed_rom()[12..], [None, Some(true), None, None], "only whole 16 KiB can be mapped");
+    b.reset();
+    assert_eq!(b.read8(0xf_0000), rom);
 }
 
 #[test]

@@ -18,6 +18,10 @@ pub enum Model {
     PentiumII,
     /// Pentium III "Coppermine" 1 GHz on a 100 MHz bus (family 6, model 8, stepping 6), for Slot 1.
     PentiumIII,
+    /// Athlon "Thunderbird" 1.33 GHz on a 266 MT/s bus (family 6, model 4, stepping 4).
+    Athlon,
+    /// Athlon XP 1800+ "Palomino" 1.53 GHz on a 266 MT/s bus (family 6, model 6, stepping 2).
+    AthlonXp,
 }
 
 impl Model {
@@ -27,6 +31,8 @@ impl Model {
             Model::Core2 => 0x0000_06f6,
             Model::PentiumII => 0x0000_0652,
             Model::PentiumIII => 0x0000_0686,
+            Model::Athlon => 0x0000_0644,
+            Model::AthlonXp => 0x0000_0662,
         }
     }
 
@@ -37,21 +43,38 @@ impl Model {
             Model::Core2 => CORE2_BUS_HZ * CORE2_RATIO as f64,
             Model::PentiumII => 450e6,
             Model::PentiumIII => 1e9,
+            Model::Athlon => 4.0e9 / 3.0,
+            Model::AthlonXp => 4.6e9 / 3.0,
         }
     }
 
-    /// Whether it is a family 6 part from before the Pentium 4.
+    /// Whether it is an AMD Athlon.
+    pub fn k7(self) -> bool {
+        matches!(self, Model::Athlon | Model::AthlonXp)
+    }
+
+    /// Whether it is an Intel part from the Pentium 4 on.
+    pub fn netburst_or_later(self) -> bool {
+        matches!(self, Model::Pentium4 | Model::Pentium4Fsb400 | Model::Core2)
+    }
+
+    /// Whether it is an Intel family 6 part from before the Pentium 4.
     pub fn p6(self) -> bool {
         matches!(self, Model::PentiumII | Model::PentiumIII)
     }
 
-    /// The newest SIMD extension it has.
+    /// The instruction set extensions it has.
     pub fn isa(self) -> Isa {
+        const P3: Isa = Isa::Mmx.or(Isa::Sse);
+        const P4: Isa = P3.or(Isa::Sse2);
+        const K7: Isa = Isa::Mmx.or(Isa::MmxExt).or(Isa::ThreeDNow).or(Isa::ThreeDNowExt).or(Isa::Syscall);
         match self {
             Model::PentiumII => Isa::Mmx,
-            Model::PentiumIII => Isa::Sse,
-            Model::Pentium4 | Model::Pentium4Fsb400 => Isa::Sse2,
-            Model::Core2 => Isa::Ssse3,
+            Model::PentiumIII => P3,
+            Model::Pentium4 | Model::Pentium4Fsb400 => P4,
+            Model::Core2 => P4.or(Isa::Sse3).or(Isa::Ssse3),
+            Model::Athlon => K7,
+            Model::AthlonXp => K7.or(Isa::Sse),
         }
     }
 
@@ -68,10 +91,11 @@ impl Model {
         }
     }
 
-    /// IA32_MCG_CAP: the P6 has five machine check banks and MCG_CTL.
+    /// IA32_MCG_CAP: the P6 has five machine check banks and MCG_CTL, the K7 four.
     pub fn mcg_cap(self) -> u64 {
         match self {
             Model::PentiumII | Model::PentiumIII => 0x105,
+            Model::Athlon | Model::AthlonXp => 0x104,
             _ => 0,
         }
     }
@@ -82,8 +106,8 @@ impl Model {
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => base,
-            Model::Core2 | Model::PentiumIII => base | cr4::MCE | cr4::PAE,
-            Model::PentiumII => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
+            Model::Core2 | Model::PentiumIII | Model::AthlonXp => base | cr4::MCE | cr4::PAE,
+            Model::PentiumII | Model::Athlon => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
         }
     }
 
@@ -91,15 +115,16 @@ impl Model {
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => FEATURES_EDX,
             Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
-            Model::PentiumII => P6_FEATURES_EDX,
+            Model::PentiumII | Model::Athlon => P6_FEATURES_EDX,
+            Model::AthlonXp => P6_FEATURES_EDX | edx::SSE,
             Model::PentiumIII => P6_FEATURES_EDX | edx::PSN | edx::SSE,
         }
     }
 
     fn features_ecx(self) -> u32 {
         match self {
-            Model::Pentium4 | Model::Pentium4Fsb400 | Model::PentiumII | Model::PentiumIII => 0,
             Model::Core2 => ecx::SSE3 | ecx::MONITOR | ecx::SSSE3,
+            _ => 0,
         }
     }
 }
@@ -134,6 +159,15 @@ pub mod edx {
     pub const FXSR: u32 = 1 << 24;
     pub const SSE: u32 = 1 << 25;
     pub const SSE2: u32 = 1 << 26;
+}
+
+/// Bits of leaf 0x80000001 EDX that only AMD has.
+mod amd_edx {
+    const SYSCALL: u32 = 1 << 11;
+    const MMXEXT: u32 = 1 << 22;
+    const THREE_D_NOW_EXT: u32 = 1 << 30;
+    const THREE_D_NOW: u32 = 1 << 31;
+    pub const K7: u32 = SYSCALL | MMXEXT | THREE_D_NOW_EXT | THREE_D_NOW;
 }
 
 pub const FEATURES_EDX: u32 = edx::FPU
@@ -220,7 +254,7 @@ fn brand(model: Model) -> &'static [u8; 48] {
         Model::Pentium4 => b"              Intel(R) Pentium(R) 4 CPU 2.80GHz\0",
         Model::Pentium4Fsb400 => b"              Intel(R) Pentium(R) 4 CPU 2.40GHz\0",
         Model::Core2 => b"Intel(R) Core(TM)2 CPU          6700  @ 2.66GHz\0",
-        Model::PentiumII | Model::PentiumIII => unreachable!("a P6 has no brand string"),
+        _ => unreachable!("a P6 has no brand string and a K7 keeps its own in MSRs"),
     }
 }
 
@@ -260,6 +294,26 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             1 => [model.signature(), 2, 0, model.features_edx()],
             2 => [0x0302_0101, 0, 0, 0x0c04_0882],
             _ => [0, 0, SERIAL_NUMBER as u32, (SERIAL_NUMBER >> 32) as u32],
+        },
+        Model::Athlon | Model::AthlonXp => match leaf {
+            0 | 0x8000_0000 => {
+                let last = match (leaf, model) {
+                    (0, _) => 1,
+                    (_, Model::Athlon) => 0x8000_0006,
+                    _ => 0x8000_0008,
+                };
+                [last, u32::from_le_bytes(*b"Auth"), u32::from_le_bytes(*b"cAMD"), u32::from_le_bytes(*b"enti")]
+            }
+            1 => [model.signature(), 0, 0, model.features_edx()],
+            0x8000_0001 => [model.signature() + 0x100, 0, 0, P6_FEATURES_EDX & !edx::SEP | amd_edx::K7],
+            // L1: 64 KiB each, 2-way, 64-byte lines, and its TLBs.
+            0x8000_0005 => [0x0408_ff08, 0xff20_ff10, 0x4002_0140, 0x4002_0140],
+            // L2: 256 KiB, 16-way, and its TLBs.
+            0x8000_0006 => [0, 0x4100_4100, 0x0100_8140, 0],
+            // A thermal diode.
+            0x8000_0007 if model == Model::AthlonXp => [0, 0, 0, 1],
+            0x8000_0008 if model == Model::AthlonXp => [0x2022, 0, 0, 0],
+            _ => [0; 4],
         },
         Model::Core2 => match leaf {
             0 => [0xa, vendor[0], vendor[1], vendor[2]],

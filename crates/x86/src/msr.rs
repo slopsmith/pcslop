@@ -1,7 +1,9 @@
 //! Model-specific registers that keep what is written to them, with nothing
 //! acting on it: the MTRRs, machine check banks, performance counters, the
-//! P6's L2 cache interface and the Pentium 4's thermal monitor.
+//! P6's L2 cache interface, the Pentium 4's thermal monitor and the K7's
+//! configuration registers.
 
+use crate::bus::{LegacyMemory, Routing};
 use crate::cpuid::Model;
 
 const EBL_CR_POWERON: u32 = 0x2a;
@@ -30,13 +32,59 @@ const P6: &[(u32, u32)] = &[
     (0x400, 0x413),
 ];
 
-const STORED: usize = 80;
+pub const EFER: u32 = 0xc000_0080;
+/// EFER: SYSCALL and SYSRET work.
+pub const SCE: u64 = 1;
+pub const STAR: u32 = 0xc000_0081;
+pub const SMM_BASE: u32 = 0xc001_0111;
+const SMM_MASK: u32 = 0xc001_0113;
+/// SMM_MASK: A0000-BFFFF is SMM's own memory.
+const ASEG_VALID: u64 = 1 << 0;
+const SYSCFG: u32 = 0xc001_0010;
+/// SYSCFG: the fixed-range MTRRs' RdMem and WrMem bits have effect.
+const FIXED_DRAM_ENABLE: u64 = 1 << 18;
+/// SYSCFG: software sees and changes those bits.
+const FIXED_DRAM_MODIFY: u64 = 1 << 19;
+const FIXED_MTRRS: std::ops::RangeInclusive<u32> = 0x250..=0x26f;
+/// Those two bits in each of a fixed-range MTRR's bytes.
+const RD_MEM: u64 = 0x1010_1010_1010_1010;
+const WR_MEM: u64 = 0x0808_0808_0808_0808;
+/// The CPU's name in CPUID leaves 0x80000002 to 0x80000004, which the BIOS writes.
+const NAME: u32 = 0xc001_0030;
+/// Up to TOP_MEM2: event counters, SYSCFG, HWCR, the I/O ranges and the top of
+/// memory. The last block holds the cache and bus units' configuration.
+const K7: &[(u32, u32)] = &[
+    (0x17a, 0x17b),
+    (0x400, 0x40f),
+    (EFER, STAR),
+    (0xc001_0000, 0xc001_0007),
+    (0xc001_0010, 0xc001_0010),
+    (0xc001_0015, 0xc001_001d),
+    (NAME, NAME + 5),
+    (0xc001_0112, 0xc001_0113),
+    (0xc001_1020, 0xc001_1023),
+];
+const K7_NAME: &[u8; 48] = b"AMD Athlon(tm) Processor\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+/// What a register holds after a reset.
+fn reset_value(msr: u32) -> u64 {
+    match msr {
+        NAME..=0xc001_0035 => {
+            let at = (msr - NAME) as usize * 8;
+            u64::from_le_bytes(K7_NAME[at..at + 8].try_into().unwrap())
+        }
+        _ => 0,
+    }
+}
+
+const STORED: usize = 96;
 
 fn slot(model: Model, msr: u32) -> Option<usize> {
     let own = match model {
         Model::Pentium4 | Model::Pentium4Fsb400 => PENTIUM4,
         Model::PentiumII | Model::PentiumIII => P6,
         Model::Core2 => &[],
+        Model::Athlon | Model::AthlonXp => K7,
     };
     let mut at = 0;
     for &(first, last) in EVERY_MODEL.iter().chain(own) {
@@ -48,6 +96,19 @@ fn slot(model: Model, msr: u32) -> Option<usize> {
     None
 }
 
+fn routing(value: impl Fn(u32) -> u64) -> Routing {
+    let mut r = Routing::default();
+    // 0x259 has a byte for each 16 KiB from A0000 on, and 0x268 on one for each 4 KiB from C0000 on.
+    let sixteen = value(0x259).to_le_bytes().into_iter().flat_map(|b| [b; 4]);
+    let four = (0x268..=0x26f).flat_map(|msr| value(msr).to_le_bytes());
+    for (page, bits) in sixteen.chain(four).enumerate() {
+        r.read_ram |= (bits as u128 >> 4 & 1) << page;
+        r.write_ram |= (bits as u128 >> 3 & 1) << page;
+    }
+    r
+}
+
+/// The registers' distance from their reset values, by XOR.
 #[derive(Clone, Debug, snapshot::Snap)]
 pub struct Msrs([u64; STORED]);
 
@@ -63,7 +124,8 @@ impl Msrs {
             MTRR_CAP => Some(MTRR_CAP_VALUE),
             MCG_CAP => Some(model.mcg_cap()),
             _ => {
-                let v = self.0[slot(model, msr)?];
+                let v = self.stored(model, msr)?;
+                let v = if model.k7() && FIXED_MTRRS.contains(&msr) && !self.routing_shown(model) { v & !(RD_MEM | WR_MEM) } else { v };
                 Some(if msr == EBL_CR_POWERON { v & !STRAPS | model.bus_straps() } else { v })
             }
         }
@@ -71,11 +133,38 @@ impl Msrs {
 
     /// False for a register the model does not have, or one that cannot be written.
     pub fn write(&mut self, model: Model, msr: u32, v: u64) -> bool {
-        let slot = slot(model, msr);
-        if let Some(i) = slot {
-            self.0[i] = v;
+        let Some(i) = slot(model, msr) else { return false };
+        let mut v = v;
+        if model.k7() && FIXED_MTRRS.contains(&msr) && !self.routing_shown(model) {
+            v = v & !(RD_MEM | WR_MEM) | self.0[i] & (RD_MEM | WR_MEM);
         }
-        slot.is_some()
+        self.0[i] = v ^ reset_value(msr);
+        true
+    }
+
+    fn stored(&self, model: Model, msr: u32) -> Option<u64> {
+        Some(self.0[slot(model, msr)?] ^ reset_value(msr))
+    }
+
+    fn routing_shown(&self, model: Model) -> bool {
+        self.stored(model, SYSCFG).is_some_and(|v| v & FIXED_DRAM_MODIFY != 0)
+    }
+
+    /// What the K7's registers say about memory below 1 MiB. The other models leave that to the chipset.
+    pub fn legacy_memory(&self, model: Model) -> LegacyMemory {
+        if !model.k7() {
+            return LegacyMemory::default();
+        }
+        let value = |msr| self.stored(model, msr).unwrap_or(0);
+        let on = value(SYSCFG) & FIXED_DRAM_ENABLE != 0;
+        LegacyMemory { routing: on.then(|| routing(value)), smram: value(SMM_MASK) & ASEG_VALID != 0 }
+    }
+
+    /// The part of the K7's name that CPUID leaf 0x80000002 + `part` returns.
+    pub fn brand(&self, model: Model, part: u32) -> [u32; 4] {
+        let half = |i| self.read(model, NAME + 2 * part + i).unwrap_or(0);
+        let (a, b) = (half(0), half(1));
+        [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
     }
 
     pub fn serial_number_off(&self, model: Model) -> bool {
@@ -88,9 +177,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_k7_routes_low_memory_by_its_fixed_mtrrs() {
+        let mut m = Msrs::default();
+        let k7 = Model::Athlon;
+        assert_eq!(m.legacy_memory(k7), LegacyMemory::default());
+        m.write(k7, SYSCFG, FIXED_DRAM_ENABLE | FIXED_DRAM_MODIFY);
+        m.write(k7, 0x259, 0x18 << 8);
+        m.write(k7, 0x26f, 0x15 << 56);
+        m.write(k7, SMM_MASK, ASEG_VALID);
+        let on = Routing { read_ram: 0xf0 | 1 << 95, write_ram: 0xf0 };
+        assert_eq!(m.legacy_memory(k7), LegacyMemory { routing: Some(on), smram: true });
+        m.write(k7, SYSCFG, FIXED_DRAM_ENABLE);
+        assert_eq!(m.read(k7, 0x26f), Some(0x05 << 56));
+        m.write(k7, 0x26f, 0);
+        assert_eq!(m.legacy_memory(k7).routing, Some(on), "software cannot change what it does not see");
+    }
+
+    #[test]
     fn every_register_of_every_model_has_its_own_place() {
-        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::PentiumII, Model::PentiumIII, Model::Core2] {
-            let slots: Vec<usize> = (0..0x1000).filter_map(|m| slot(model, m)).collect();
+        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::PentiumII, Model::PentiumIII, Model::Core2, Model::Athlon, Model::AthlonXp] {
+            let slots: Vec<usize> = (0..0x1000).chain(0xc000_0000..0xc000_1000).chain(0xc001_0000..0xc001_2000).filter_map(|m| slot(model, m)).collect();
             let mut unique = slots.clone();
             unique.sort_unstable();
             unique.dedup();
@@ -115,5 +221,14 @@ mod tests {
         assert_eq!(m.read(Model::PentiumII, 0x19a), None);
         assert!(m.write(Model::Pentium4, 0x200, 6));
         assert_eq!(m.read(Model::Pentium4, 0x200), Some(6));
+    }
+
+    #[test]
+    fn the_bios_names_a_k7() {
+        let mut m = Msrs::default();
+        let name = |m: &Msrs| (0..3).flat_map(|p| m.brand(Model::AthlonXp, p)).flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+        assert!(name(&m).starts_with(b"AMD Athlon(tm) Processor\0"));
+        assert!(m.write(Model::AthlonXp, NAME + 1, u64::from_le_bytes(*b"n(tm) XP")));
+        assert_eq!(name(&m)[8..16], *b"n(tm) XP");
     }
 }

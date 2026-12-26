@@ -89,6 +89,7 @@ scripts/vm stop xp
   - **First start with an empty `--nvram`:** it stops at the JumperFree menu. `wait-text p4b 2300MHz`, press `key down` 16 times about 0.1 s apart, `key enter` (the screen shows `[2400MHz]`), `key f10`, `key enter`. Then copy that directory for later runs: they boot straight through.
   - The BIOS tries the floppy before the CD. Insert a disk that cannot boot (such as an answer file for Windows Setup) with `ctl NAME "fda IMG"` once the CD has started.
   - **ASUS P3B-F:** `--board p3bf` (`--cpu p2` for the Pentium II). The first start stops at a CMOS checksum error: `key f1`. Windows needs an installation made on this board (PIC HAL). One installed with the APIC HAL hangs in hal.dll.
+  - **ASUS A7V133:** `--board a7v133` (`--cpu athlon` for the Athlon before the XP). `key f1` on the first start, too, and Windows needs a PIC HAL as well.
   - **Traces for BIOS work:** `PCSLOP_PORT_TRACE` (ports nobody answers), `PCSLOP_SMM_TRACE`, `PCSLOP_SMBUS_TRACE`, `PCSLOP_FLASH_TRACE`, `PCSLOP_CMOS_TRACE`, each `=1`. `status` shows the last POST code and whether the CPU is in SMM.
 - **Firmware:** `references/seabios` and `references/seavgabios` are Nix out-links. After changing the SeaBIOS part of `flake.nix`, run `nix build .#packages.x86_64-linux.seabios --out-link references/seabios` (or `seavgabios`). That needs the flake changes committed in jj (`jj new` first).
 

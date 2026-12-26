@@ -219,12 +219,14 @@ fn card_by_id(id: &str) -> Option<Card> {
 }
 
 /// Each CPU with its names in machine files and on the command line.
-const CPUS: [(&str, &str, &str, Cpu); 5] = [
+const CPUS: [(&str, &str, &str, Cpu); 7] = [
     ("pentium2", "p2", "Intel Pentium II 450 MHz", Cpu::PentiumII),
     ("pentium3", "p3", "Intel Pentium III 1 GHz", Cpu::PentiumIII),
     ("pentium4", "p4", "Intel Pentium 4, 533 MT/s bus", Cpu::Pentium4),
     ("pentium4-400", "p4-400", "Intel Pentium 4, 400 MT/s bus", Cpu::Pentium4Fsb400),
     ("core2", "core2", "Intel Core 2 Duo E6700, one core", Cpu::Core2),
+    ("athlon", "athlon", "AMD Athlon 1.33 GHz", Cpu::Athlon),
+    ("athlon-xp", "athlon-xp", "AMD Athlon XP 1800+", Cpu::AthlonXp),
 ];
 
 const IDES: [(&str, IdeModel); 2] = [("piix3", IdeModel::Piix3), ("ich7", IdeModel::Ich7)];
@@ -954,6 +956,9 @@ mod tests {
             assert!(with(None, &["--board", "p3bf", "--cpu", cpu]).unwrap().sound.is_none());
         }
         assert!(with(None, &["--board", "p3bf", "--cpu", "p4"]).is_err());
+        assert_eq!(with(None, &["--board", "a7v133"]).unwrap().cpu, Cpu::AthlonXp);
+        assert!(with(None, &["--board", "a7v133", "--cpu", "athlon"]).is_ok());
+        assert!(with(None, &["--board", "a7v133", "--cpu", "p3"]).is_err());
     }
 
     #[test]
@@ -980,7 +985,7 @@ mod tests {
     #[test]
     fn every_board_lists_what_fits() {
         let listed = hardware(&[]);
-        let p4b = &listed["boards"][3];
+        let p4b = &listed["boards"][4];
         assert_eq!(p4b["memory"], json!({ "slots": 3, "modules": [64, 128, 256, 512] }));
         assert_eq!(p4b["slots"][0]["cards"], json!(["stdvga", "radeon-9700-pro"]));
         assert_eq!(listed["boards"][1]["slots"][0]["cards"], json!(["radeon-9700-pro"]));

@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use x86::bus::Bus;
+use x86::bus::{Bus, LegacyMemory};
 
 use crate::address_map::AddressMap;
 use crate::audio::{self, Audio};
@@ -486,9 +486,9 @@ impl Board {
     }
 
     /// For each 16 KiB chunk of 0xC0000..0x100000: `Some(writable)` when
-    /// reads go to RAM (a shadowed ROM), `None` when they go to ROM.
+    /// all reads go to RAM (a shadowed ROM), `None` otherwise.
     pub fn shadowed_rom(&self) -> [Option<bool>; 16] {
-        self.core.shadow.map(|s| s.read_ram.then_some(s.write_ram))
+        self.core.shadowed_rom()
     }
 
     fn finish_ide(&mut self) {
@@ -619,15 +619,15 @@ impl Board {
         let addr = core.a20.mask(addr);
         if (LEGACY_START..LEGACY_END).contains(&addr) {
             if addr < 0xc_0000 {
-                if core.smram_visible() {
+                if core.smram_at(addr).read_ram {
                     return core.mem.ram[addr as usize];
                 }
                 return self.devices.get_mut(self.parts.display).with_vga(|v| v.mem_read8(addr));
             }
             return if core.shadow_at(addr).read_ram { core.mem.ram[addr as usize] } else { core.legacy_rom_byte(addr) };
         }
-        if let Some(&b) = core.mem.ram.get(addr as usize) {
-            return b;
+        if let Some(at) = core.ram_offset(addr) {
+            return core.mem.ram[at];
         }
         if addr >= core.rom_base() {
             return core.rom_byte((addr - core.rom_base()) as usize);
@@ -641,7 +641,7 @@ impl Board {
         core.mem.watch.note_write(addr);
         if (LEGACY_START..LEGACY_END).contains(&addr) {
             if addr < 0xc_0000 {
-                if core.smram_visible() {
+                if core.smram_at(addr).write_ram {
                     core.mem.ram[addr as usize] = v;
                 } else {
                     self.devices.get_mut(self.parts.display).with_vga(|vga| vga.mem_write8(addr, v));
@@ -654,8 +654,8 @@ impl Board {
         if addr >= core.rom_base() {
             return core.rom_write(addr, v);
         }
-        match core.mem.ram.get_mut(addr as usize) {
-            Some(b) => *b = v,
+        match core.ram_offset(addr) {
+            Some(at) => core.mem.ram[at] = v,
             None => self.mmio_write(addr, 1, v as u32),
         }
     }
@@ -938,6 +938,18 @@ impl Bus for Board {
 
     fn aperture_epoch(&self) -> u64 {
         self.core.gtlb_epoch
+    }
+
+    fn set_legacy_memory(&mut self, m: LegacyMemory) {
+        self.core.set_legacy_memory(m);
+    }
+
+    fn take_remapped(&mut self) -> bool {
+        self.core.take_remapped()
+    }
+
+    fn ram_in_place(&self) -> bool {
+        self.core.ranks.is_none()
     }
 
     fn a20(&self) -> bool {

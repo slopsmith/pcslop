@@ -1,9 +1,10 @@
 //! Protected-mode machinery: descriptors, segment loads, interrupt delivery
 //! and far control transfers.
 
-use super::{Ctx, Exception, Res, Source, Trap, gp, vector};
+use super::{Ctx, Exception, Res, Source, Trap, gp, ud, vector};
 use crate::bus::Bus;
 use crate::cpu::{CS, DS, ES, FS, GS, SS, Segment, attr, cr0, cr4, flags};
+use crate::msr;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Descriptor {
@@ -845,18 +846,7 @@ impl<B: Bus> Ctx<'_, B> {
             return gp(0);
         }
         self.cpu.eflags &= !(flags::VM | flags::IF | flags::RF);
-        self.cpu.segs[CS] = Segment {
-            selector: cs & !3,
-            attr: attr::P | attr::S | attr::CODE | attr::RW | attr::ACCESSED | attr::DB | attr::G,
-            base: 0,
-            limit: 0xffff_ffff,
-        };
-        self.cpu.segs[SS] = Segment {
-            selector: (cs & !3) + 8,
-            attr: attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G,
-            base: 0,
-            limit: 0xffff_ffff,
-        };
+        self.load_flat_cs_ss(cs & !3, 0);
         self.cpu.regs[4] = self.cpu.sysenter_esp;
         self.cpu.eip = self.cpu.sysenter_eip;
         Ok(())
@@ -867,20 +857,49 @@ impl<B: Bus> Ctx<'_, B> {
         if !self.cpu.protected_mode() || cs & !3 == 0 || self.cpu.cpl() != 0 {
             return gp(0);
         }
-        self.cpu.segs[CS] = Segment {
-            selector: (cs + 16) | 3,
-            attr: attr::P | attr::S | attr::CODE | attr::RW | attr::ACCESSED | attr::DB | attr::G | 3 << 5,
-            base: 0,
-            limit: 0xffff_ffff,
-        };
-        self.cpu.segs[SS] = Segment {
-            selector: (cs + 24) | 3,
-            attr: attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G | 3 << 5,
-            base: 0,
-            limit: 0xffff_ffff,
-        };
+        self.load_flat_cs_ss(cs + 16, 3);
         self.cpu.regs[4] = self.cpu.regs[1];
         self.cpu.eip = self.cpu.regs[2];
+        Ok(())
+    }
+
+    /// Flat 32-bit code at `cs` and stack at the descriptor after it, whatever the GDT says.
+    fn load_flat_cs_ss(&mut self, cs: u16, rpl: u16) {
+        let flat = |selector, kind| Segment {
+            selector: selector | rpl,
+            attr: attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G | kind | rpl << 5,
+            base: 0,
+            limit: 0xffff_ffff,
+        };
+        self.cpu.segs[CS] = flat(cs, attr::CODE);
+        self.cpu.segs[SS] = flat(cs + 8, 0);
+    }
+
+    fn star(&self) -> Res<u64> {
+        let read = |r| self.cpu.msrs.read(self.cpu.model, r).unwrap_or(0);
+        if read(msr::EFER) & msr::SCE == 0 { ud() } else { Ok(read(msr::STAR)) }
+    }
+
+    pub fn syscall(&mut self) -> Res<()> {
+        let star = self.star()?;
+        if !self.cpu.protected_mode() {
+            return ud();
+        }
+        self.cpu.regs[1] = self.cpu.eip;
+        self.cpu.eflags &= !(flags::VM | flags::IF | flags::RF);
+        self.load_flat_cs_ss((star >> 32) as u16 & !3, 0);
+        self.cpu.eip = star as u32;
+        Ok(())
+    }
+
+    pub fn sysret(&mut self) -> Res<()> {
+        let star = self.star()?;
+        if !self.cpu.protected_mode() || self.cpu.cpl() != 0 {
+            return gp(0);
+        }
+        self.cpu.eflags |= flags::IF;
+        self.load_flat_cs_ss((star >> 48) as u16 & !3, 3);
+        self.cpu.eip = self.cpu.regs[1];
         Ok(())
     }
 }

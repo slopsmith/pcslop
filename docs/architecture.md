@@ -157,9 +157,18 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 `--board p3bf` is an Intel 440BX (82443BX, PIIX4E) board for the Pentium II and III, running ASUS's Award BIOS 1008 beta 004 unmodified. It has no I/O APIC and no sound, so Windows needs an installation with the PIC HAL.
 
 - **SMM** (`chipset/piix4.rs`): a write to the APM port raises an SMI even while EOS is clear, which the BIOS relies on to move SMBASE. EOS only holds back causes that are still pending and USB legacy requests. The BIOS also reads and writes its flash chip from SMM.
-- **SMBus** (`boards/asus_p3bf.rs`): SPD EEPROMs, the AS99127F hardware monitor with its two temperature sensors, one of which can reset the board, and the ICS9250-08 clock generator.
+- **SMBus** (`boards/as99127f.rs`, `boards/clock_gen.rs`): SPD EEPROMs, the AS99127F hardware monitor with its two temperature sensors, one of which can reset the board, and the ICS9250-08 clock generator.
 - **DRAM setup** (`chipset/i440.rs`): the BIOS tries DRAM types and row sizes until memory answers. Our RAM always answers, so the row boundaries and the DRAM type are fixed to what fits the modules, as in 86Box.
 - **Keyboard controller** (`i8042.rs`): AMI's firmware, whose extra commands the BIOS waits for.
+
+### ASUS A7V133
+
+`--board a7v133` is a VIA KT133A (VT8363A, VT82C686B) board for Socket A Athlons, running ASUS's Award BIOS 1009 unmodified. It has no I/O APIC and no sound. The BIOS never touches the local APIC, which an Athlon starts with switched off in `APIC_BASE`, so Windows needs an installation with the PIC HAL. The Promise IDE controller of some A7V133s, the AC'97 codec and the modem function are left out.
+
+- **Memory below 1 MiB** (`msr.rs`): an Athlon itself decides what reaches RAM between A0000 and FFFFF, with two bits in each byte of its fixed-range MTRRs, and hides SMRAM with `SMM_MASK`. The CPU tells the board through `Bus::set_legacy_memory`, and that goes before the chipset's shadow registers. The BIOS switches single 4 KiB pages. Only 16 KiB that are RAM throughout get mapped into the VM, and the JIT drops its blocks there when the routing changes.
+- **DRAM setup** (`chipset/vt8363.rs`): the BIOS finds each side of a module by moving it to an address of its own. While the bank registers leave gaps, the board decodes RAM rank by rank and everything runs in the interpreter (`Bus::ram_in_place`).
+- **South bridge** (`chipset/vt82c686.rs`): ISA bridge with a Super I/O, IDE, two USB controllers, power management with SMIs, SMBus and a hardware monitor.
+- **SMBus:** SPD EEPROMs, a clock generator and the same AS99127F as on the P3B-F. The BIOS switches the board off when that is missing.
 
 ### ASUS P4B
 
