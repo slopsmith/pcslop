@@ -1335,14 +1335,13 @@ impl Emit {
         let per = 16 / n;
         let (top, out) = (self.a.label(), self.a.label());
         if matches!(op, 0xa4 | 0xa5) {
-            // A destination less than 16 bytes past the source, in the direction
-            // of the copy, must see each element's copy.
-            if back {
-                self.a.sub(Size::W, T_B, esi, edi);
-            } else {
-                self.a.sub(Size::W, T_B, edi, esi);
-            }
-            self.a.lsr_imm(Size::W, T_B, T_B, 4);
+            // Less than 16 bytes ahead of the source, a copy must see each
+            // element's copy. Less than 16 bytes behind, a chunk's first store
+            // would change its source before the second one page-faults, after
+            // which the instruction starts over from there.
+            self.a.sub(Size::W, T_B, edi, esi);
+            self.a.add_imm(Size::W, T_B, T_B, 15);
+            self.a.lsr_imm(Size::W, T_B, T_B, 5);
             self.a.cbz(Size::W, T_B, out);
         } else {
             let v = self.read_gpr(w, 0, T_A);

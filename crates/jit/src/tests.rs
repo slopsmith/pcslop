@@ -745,6 +745,54 @@ fn bulk_rep_movs_and_stos_match_the_interpreter_with_overlaps() {
 }
 
 #[test]
+fn an_overlapping_rep_movs_survives_a_page_fault_in_the_middle() {
+    let ops: [&[u8]; 3] = [&[0xf3, 0xa4], &[0xf3, 0x66, 0xa5], &[0xf3, 0xa5]];
+    let handler = [
+        0x80, 0x0d, 0x10, 0x10, 0x01, 0, 2, // or byte [0x1_1010], 2: page 0x4000 becomes writable
+        0x0f, 0x01, 0x3d, 0, 0x40, 0, 0, // invlpg [0x4000]
+        0x83, 0xc4, 0x04, // add esp, 4
+        0xcf, // iretd
+    ];
+    for ((op, count), df) in ops.iter().zip([48, 24, 12]).flat_map(|op| [(op, false), (op, true)]) {
+        for gap in [-16i32, -15, -12, -8, -4, 4, 8, 12, 15, 16] {
+            for start in [0, 1, 4, 8, 11, 12, 15] {
+                let dst = if df { 0x4000 + start } else { 0x4000 - 16 - start };
+                let mut code = vec![0u8; 0x140];
+                code[..op.len()].copy_from_slice(op);
+                code[op.len()] = 0xf4;
+                code[0x40..0x40 + handler.len()].copy_from_slice(&handler);
+                code[0x88..0x98].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0, 0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0]);
+                code[0x130..0x138].copy_from_slice(&[0x40, 0x10, 0x08, 0, 0, 0x8e, 0, 0]);
+                let mut a = flat_cpu(0x1000, 0x8000);
+                (a.gdtr.base, a.gdtr.limit) = (0x1080, 0x17);
+                (a.idtr.base, a.idtr.limit) = (0x10c0, 0x7f);
+                (a.regs[6], a.regs[7], a.regs[1]) = ((dst as i32 - gap) as u32, dst, count);
+                if df {
+                    a.eflags |= x86::cpu::flags::DF;
+                }
+                let mut b = a.clone();
+                let (mut bus_a, mut bus_b) = (bus_with(0x1000, &code), bus_with(0x1000, &code));
+                for (cpu, bus) in [(&mut a, &mut bus_a), (&mut b, &mut bus_b)] {
+                    paged(cpu, bus, false);
+                    let ram = bus.ram.as_mut_slice();
+                    ram[0x1_1010..0x1_1014].copy_from_slice(&0x4005u32.to_le_bytes());
+                    for (i, byte) in ram[0x3c00..0x4400].iter_mut().enumerate() {
+                        *byte = (i * 7 + 3) as u8;
+                    }
+                }
+                run_interp(&mut a, &mut bus_a);
+                run_jit(&mut b, &mut bus_b);
+                let case = format!("{op:02x?} df {df} gap {gap} start {start}");
+                assert_eq!(a.cr2 & !0xfff, 0x4000, "{case}: the copy must fault");
+                assert_eq!(a.regs, b.regs, "{case}: registers");
+                let copied = |bus: &FlatBus| bus.ram.as_slice()[0x3c00..0x4400].to_vec();
+                assert!(copied(&bus_a) == copied(&bus_b), "{case}: memory");
+            }
+        }
+    }
+}
+
+#[test]
 fn lazy_fpu_switches_of_cr0_ts_stay_translated() {
     let code = [
         0x0f, 0x20, 0xc0, // mov eax, cr0
