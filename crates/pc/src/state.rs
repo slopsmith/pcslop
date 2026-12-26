@@ -83,9 +83,6 @@ fn save_core(core: &Core, w: &mut Writer) {
         w.put(f);
         w.blob(&core.rom);
     }
-    if let Some(m) = &core.firmware_msrs {
-        w.put(&m.values());
-    }
 }
 
 fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
@@ -122,11 +119,6 @@ fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
             return Err(Error::new("the snapshot has a flash chip of another size"));
         }
         core.rom.copy_from_slice(rom);
-    }
-    if let Some(m) = &mut core.firmware_msrs {
-        let mut values = Vec::new();
-        r.get(&mut values)?;
-        m.set_values(values);
     }
     Ok(())
 }
@@ -212,6 +204,7 @@ mod tests {
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
+            cpu: x86::cpuid::Model::Pentium4,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
@@ -299,6 +292,7 @@ mod tests {
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
+            cpu: x86::cpuid::Model::Pentium4,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
@@ -321,6 +315,7 @@ mod tests {
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
+            cpu: x86::cpuid::Model::Pentium4,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
@@ -345,6 +340,7 @@ mod tests {
                 apic: true,
                 power: battery::Power::default(),
                 board: BoardModel::VirtualI440bx,
+                cpu: x86::cpuid::Model::Pentium4,
                 ide: IdeModel::Piix3,
                 gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
                 hpet: false,

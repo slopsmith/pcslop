@@ -1,14 +1,18 @@
-//! A JEDEC flash chip with SST's software data protection sequences, as an
-//! SST 49LF002A firmware hub: AA/55 unlock cycles at 0x5555 and 0x2AAA, then
+//! A JEDEC flash chip with SST's software data protection sequences: AA/55 unlock cycles at 0x5555 and 0x2AAA, then
 //! a command. Firmware reprograms it to keep ESCD and its own records.
 
 const SECTOR: usize = 0x1000;
 const BLOCK: usize = 0x1_0000;
 const MANUFACTURER: u8 = 0xbf;
-const DEVICE: u8 = 0x57;
 
-#[derive(Default, snapshot::Snap)]
+/// The device ID bytes of the chips on the boards.
+pub(crate) const SST_49LF002A: u8 = 0x57;
+pub(crate) const SST_39SF020: u8 = 0xb6;
+
+#[derive(snapshot::Snap)]
 pub(crate) struct Flash {
+    #[snap(skip)]
+    device: u8,
     state: State,
     id_mode: bool,
 }
@@ -32,15 +36,19 @@ fn trace() -> bool {
 }
 
 impl Flash {
+    pub fn new(device: u8) -> Flash {
+        Flash { device, state: State::Read, id_mode: false }
+    }
+
     pub fn reset(&mut self) {
-        *self = Flash::default();
+        *self = Flash::new(self.device);
     }
 
     /// What the chip answers at `off` instead of its contents.
     pub fn id_byte(&self, off: usize) -> Option<u8> {
         match off & (BLOCK - 1) {
             0 if self.id_mode => Some(MANUFACTURER),
-            1 if self.id_mode => Some(DEVICE),
+            1 if self.id_mode => Some(self.device),
             _ => None,
         }
     }
@@ -98,7 +106,7 @@ mod tests {
     #[test]
     fn programs_and_erases_through_the_unlock_sequences() {
         let mut rom = vec![0xffu8; 0x4_0000];
-        let mut f = Flash::default();
+        let mut f = Flash::new(SST_49LF002A);
         command(&mut f, &mut rom, 0xa0);
         f.write(&mut rom, 0x1_2345, 0x5a);
         assert_eq!(rom[0x1_2345], 0x5a);
@@ -112,7 +120,7 @@ mod tests {
     #[test]
     fn writes_without_the_unlock_sequence_change_nothing() {
         let mut rom = vec![0x5au8; 0x4_0000];
-        let mut f = Flash::default();
+        let mut f = Flash::new(SST_49LF002A);
         f.write(&mut rom, 0x1_2345, 0);
         f.write(&mut rom, 0x5555, 0xaa);
         f.write(&mut rom, 0x1_2345, 0);
@@ -122,9 +130,9 @@ mod tests {
     #[test]
     fn identifies_itself_until_told_to_go_back_to_reading() {
         let mut rom = vec![0xffu8; 0x4_0000];
-        let mut f = Flash::default();
+        let mut f = Flash::new(SST_49LF002A);
         command(&mut f, &mut rom, 0x90);
-        assert_eq!((f.id_byte(0), f.id_byte(1), f.id_byte(2)), (Some(MANUFACTURER), Some(DEVICE), None));
+        assert_eq!((f.id_byte(0), f.id_byte(1), f.id_byte(2)), (Some(MANUFACTURER), Some(SST_49LF002A), None));
         f.write(&mut rom, 0, 0xf0);
         assert_eq!(f.id_byte(0), None);
     }

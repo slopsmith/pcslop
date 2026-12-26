@@ -69,6 +69,7 @@ impl Bus for FlatBus {
 
 fn flat_cpu(eip: u32, esp: u32) -> Cpu {
     let mut cpu = Cpu::new();
+    cpu.model = x86::cpuid::Model::Core2;
     cpu.cr0 = cr0::PE | cr0::ET;
     let data = Segment { selector: 0x10, attr: attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G, base: 0, limit: 0xffff_ffff };
     cpu.segs = [data; 6];
@@ -797,6 +798,7 @@ fn a_run_of_sse_instructions_checks_once_and_keeps_xmm_in_registers() {
     let (_, entries) = runtime::build();
     let c = translate::compile(
         0x1000,
+        x86::isa::Isa::Ssse3,
         |a| code.get(a.wrapping_sub(0x1000) as usize).copied(),
         0x4010_0000,
         0x4000_0000,
@@ -836,6 +838,7 @@ fn sse_code_between_x87_instructions_keeps_the_x87_state_in_registers() {
     let (_, entries) = runtime::build();
     let c = translate::compile(
         0x1000,
+        x86::isa::Isa::Ssse3,
         |a| code.get(a.wrapping_sub(0x1000) as usize).copied(),
         0x4010_0000,
         0x4000_0000,
@@ -4500,4 +4503,13 @@ fn an_interrupt_arrives_in_the_shadow_of_sti_before_a_jump() {
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     kicks.join().unwrap();
     assert_eq!((cpu.halted, cpu.eip), (true, 0x5001), "Windows 98's VMM waits for its timer in this loop");
+}
+
+#[test]
+fn instructions_a_cpu_lacks_go_to_the_interpreter() {
+    use x86::isa::Isa;
+    let translated = |isa, code: &[u8]| translate::decode_for(isa, true, |i| code.get(i as usize).copied()).is_some();
+    let (movdqa, addps) = ([0x66, 0x0f, 0x6f, 0xc1], [0x0f, 0x58, 0xc1]);
+    assert_eq!([Isa::Mmx, Isa::Sse, Isa::Sse2].map(|i| translated(i, &addps)), [false, true, true]);
+    assert_eq!([Isa::Mmx, Isa::Sse, Isa::Sse2].map(|i| translated(i, &movdqa)), [false, false, true]);
 }

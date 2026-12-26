@@ -48,6 +48,12 @@ impl Machine {
         Machine { cpu, ram: Ram(vec![0; 1 << 20]) }
     }
 
+    fn with_ssse3() -> Machine {
+        let mut mc = Machine::new();
+        mc.cpu.model = crate::cpuid::Model::Core2;
+        mc
+    }
+
     fn run(&mut self, code: &[u8]) -> Result<(), Exception> {
         self.ram.0[CODE as usize..CODE as usize + code.len()].copy_from_slice(code);
         self.cpu.eip = CODE;
@@ -835,7 +841,7 @@ fn ia32_pat_rejects_reserved_memory_types() {
 #[test]
 fn rdmsr_of_an_unknown_msr_raises_gp() {
     let mut mc = Machine::new();
-    mc.cpu.regs[crate::cpu::ECX] = 0x2a;
+    mc.cpu.regs[crate::cpu::ECX] = 0x9999;
     assert_eq!(mc.run(&[0x0f, 0x32]), Err(Exception::with_error(vector::GP, 0)));
 }
 
@@ -1212,7 +1218,7 @@ fn fisttp_with_empty_stack_reports_stack_underflow() {
 
 #[test]
 fn movddup_movsldup_and_movshdup_duplicate_lanes() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.cpu.xmm[1] = 0x4444_4444_3333_3333_2222_2222_1111_1111;
     mc.run(&[0xf2, 0x0f, 0x12, 0xc1, 0xf3, 0x0f, 0x12, 0xd1, 0xf3, 0x0f, 0x16, 0xd9]).unwrap();
     assert_eq!(mc.cpu.xmm[0], 0x2222_2222_1111_1111_2222_2222_1111_1111);
@@ -1222,7 +1228,7 @@ fn movddup_movsldup_and_movshdup_duplicate_lanes() {
 
 #[test]
 fn movddup_reads_eight_unaligned_bytes() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.put(DATA + 8, &0x0123_4567_89ab_cdefu64.to_le_bytes());
     let c = code(&[&[0xf2, 0x0f, 0x12, m(0)], &addr(DATA + 8)]);
     mc.run(&c).unwrap();
@@ -1231,7 +1237,7 @@ fn movddup_reads_eight_unaligned_bytes() {
 
 #[test]
 fn movshdup_faults_on_misaligned_memory_and_f2_0f_16_is_undefined() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     let c = code(&[&[0xf3, 0x0f, 0x16, m(0)], &addr(DATA + 8)]);
     assert_eq!(mc.run(&c), Err(Exception::with_error(vector::GP, 0)));
     assert_eq!(mc.run(&[0xf2, 0x0f, 0x16, 0xc1]), Err(Exception::new(vector::UD)));
@@ -1239,7 +1245,7 @@ fn movshdup_faults_on_misaligned_memory_and_f2_0f_16_is_undefined() {
 
 #[test]
 fn horizontal_add_and_subtract() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     let (a, b) = (ps4([1.0, 2.0, 3.0, 4.0]), ps4([10.0, 20.0, 30.0, 40.0]));
     mc.cpu.xmm[0] = a;
     mc.cpu.xmm[1] = b;
@@ -1259,7 +1265,7 @@ fn horizontal_add_and_subtract() {
 
 #[test]
 fn addsub_subtracts_even_lanes_and_adds_odd_lanes() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.cpu.xmm[0] = ps4([1.0, 2.0, 3.0, 4.0]);
     mc.cpu.xmm[1] = ps4([10.0, 20.0, 30.0, 40.0]);
     mc.run(&[0xf2, 0x0f, 0xd0, 0xc1]).unwrap();
@@ -1280,14 +1286,14 @@ fn sse3_arithmetic_without_a_mandatory_prefix_is_undefined() {
 
 #[test]
 fn haddps_faults_on_misaligned_memory() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     let c = code(&[&[0xf2, 0x0f, 0x7c, m(0)], &addr(DATA + 4)]);
     assert_eq!(mc.run(&c), Err(Exception::with_error(vector::GP, 0)));
 }
 
 #[test]
 fn haddpd_on_snan_with_unmasked_invalid_raises_xm_and_keeps_destination() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     let snan = f64::from_bits(0x7ff0_0000_0000_0001);
     mc.cpu.xmm[0] = pd2(snan, 1.0);
     mc.cpu.xmm[1] = pd2(2.0, 3.0);
@@ -1302,7 +1308,7 @@ fn haddpd_on_snan_with_unmasked_invalid_raises_xm_and_keeps_destination() {
 
 #[test]
 fn lddqu_loads_unaligned_memory_and_rejects_registers() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     let bytes: Vec<u8> = (1..=16).collect();
     mc.put(DATA + 3, &bytes);
     let c = code(&[&[0xf2, 0x0f, 0xf0, m(2)], &addr(DATA + 3)]);
@@ -1325,7 +1331,7 @@ fn seq16(first: u8) -> u128 {
 
 #[test]
 fn pshufb_selects_bytes_and_zeroes_on_bit_7() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.cpu.xmm[0] = seq16(0x10);
     mc.cpu.xmm[1] = u128::from_le_bytes([15, 0x80, 0, 0x11, 0xff, 0x7f, 2, 2, 8, 9, 10, 11, 12, 13, 14, 1]);
     mc.run(&[0x66, 0x0f, 0x38, 0x00, 0xc1]).unwrap();
@@ -1339,7 +1345,7 @@ fn pshufb_selects_bytes_and_zeroes_on_bit_7() {
 
 #[test]
 fn horizontal_integer_add_and_subtract() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     let a = words(&[1, 2, 3, 0xffff]) as u64;
     let b = words(&[0x7fff, 1, 10, 20]) as u64;
     let run = |mc: &mut Machine, op: u8, a: u64, b: u64| {
@@ -1370,7 +1376,7 @@ fn horizontal_integer_add_and_subtract() {
 
 #[test]
 fn pmaddubsw_multiplies_unsigned_by_signed_bytes_with_saturation() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.cpu.fpu.set_mm(0, u64::from_le_bytes([255, 255, 1, 2, 0xff, 0xff, 0, 0]));
     mc.cpu.fpu.set_mm(1, u64::from_le_bytes([127, 127, 0xff, 3, 0x80, 0x80, 5, 5]));
     mc.run(&[0x0f, 0x38, 0x04, 0xc1]).unwrap();
@@ -1379,7 +1385,7 @@ fn pmaddubsw_multiplies_unsigned_by_signed_bytes_with_saturation() {
 
 #[test]
 fn psign_negates_zeroes_or_keeps_by_source_sign() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.cpu.fpu.set_mm(0, u64::from_le_bytes([5, 5, 5, 0x80, 7, 7, 7, 7]));
     mc.cpu.fpu.set_mm(1, u64::from_le_bytes([0xff, 0, 1, 0xff, 0x80, 0x7f, 0, 1]));
     mc.run(&[0x0f, 0x38, 0x08, 0xc1]).unwrap();
@@ -1396,7 +1402,7 @@ fn psign_negates_zeroes_or_keeps_by_source_sign() {
 
 #[test]
 fn pmulhrsw_rounds_the_scaled_product() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.cpu.xmm[0] = words(&[0x4000, 0x8000, 0x8000, 0x7fff, 1, 0xffff, 0x6000, 0]);
     mc.cpu.xmm[1] = words(&[0x4000, 0x8000, 0x7fff, 0x7fff, 1, 1, 0x6000, 5]);
     mc.run(&[0x66, 0x0f, 0x38, 0x0b, 0xc1]).unwrap();
@@ -1405,7 +1411,7 @@ fn pmulhrsw_rounds_the_scaled_product() {
 
 #[test]
 fn pabs_takes_absolute_value_of_the_source() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.cpu.fpu.set_mm(1, u64::from_le_bytes([0x80, 0xff, 0x7f, 0, 1, 0xfe, 0x81, 0x10]));
     mc.run(&[0x0f, 0x38, 0x1c, 0xc1]).unwrap();
     assert_eq!(mc.cpu.fpu.mm(0), u64::from_le_bytes([0x80, 1, 0x7f, 0, 1, 2, 0x7f, 0x10]));
@@ -1419,7 +1425,7 @@ fn pabs_takes_absolute_value_of_the_source() {
 
 #[test]
 fn palignr_shifts_the_concatenation_and_zeroes_past_it() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     let mut xmm = |imm: u8| {
         mc.cpu.xmm[0] = seq16(0x10);
         mc.cpu.xmm[1] = seq16(0);
@@ -1443,7 +1449,7 @@ fn palignr_shifts_the_concatenation_and_zeroes_past_it() {
 
 #[test]
 fn ssse3_xmm_forms_fault_on_misaligned_memory_but_mmx_forms_do_not() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     let c = code(&[&[0x66, 0x0f, 0x38, 0x00, m(0)], &addr(DATA + 8)]);
     assert_eq!(mc.run(&c), Err(Exception::with_error(vector::GP, 0)));
     let c = code(&[&[0x66, 0x0f, 0x3a, 0x0f, m(0)], &addr(DATA + 4), &[1]]);
@@ -1470,7 +1476,7 @@ fn undefined_three_byte_opcodes_and_prefixes_raise_ud() {
 
 #[test]
 fn ssse3_mmx_forms_switch_the_fpu_to_mmx_and_honour_cr0() {
-    let mut mc = Machine::new();
+    let mut mc = Machine::with_ssse3();
     mc.run(&[0xd9, 0xe8, 0x0f, 0x38, 0x1c, 0xc1]).unwrap();
     assert_eq!((mc.cpu.fpu.top(), mc.cpu.fpu.tags), (0, 0xff));
     mc.cpu.cr0 |= cr0::TS;
@@ -1515,6 +1521,51 @@ fn rsm_returns_to_the_interrupted_code_with_its_state() {
     assert_eq!((mc.cpu.eflags, mc.cpu.cr0, mc.cpu.cr4), (eflags, cr0, cr4));
     let back = mc.cpu.segs[CS];
     assert_eq!((back.selector, back.base, back.limit, back.attr), (cs.selector, cs.base, cs.limit, cs.attr));
+}
+
+#[test]
+fn a_cpu_raises_ud_for_simd_instructions_from_after_its_time() {
+    use crate::cpuid::Model::*;
+    let runs = |model, code: &[u8]| {
+        let mut mc = Machine::new();
+        mc.cpu.model = model;
+        mc.cpu.cr4 |= crate::cpu::cr4::OSFXSR;
+        match mc.run(code) {
+            Ok(_) => true,
+            Err(e) => {
+                assert_eq!(e.vector, super::vector::UD, "{model:?} {code:x?}");
+                false
+            }
+        }
+    };
+    let (paddb, addps, pshufw, addpd) = ([0x0f, 0xfc, 0xc1], [0x0f, 0x58, 0xc1], [0x0f, 0x70, 0xc1, 0], [0x66, 0x0f, 0x58, 0xc1]);
+    let (haddps, pabsb) = ([0xf2, 0x0f, 0x7c, 0xc1], [0x66, 0x0f, 0x38, 0x1c, 0xc1]);
+    for (model, newest) in [(PentiumII, 1), (PentiumIII, 3), (Pentium4, 4), (Core2, 6)] {
+        let codes: [&[u8]; 6] = [&paddb, &addps, &pshufw, &addpd, &haddps, &pabsb];
+        for (i, code) in codes.into_iter().enumerate() {
+            assert_eq!(runs(model, code), i < newest, "{model:?} {code:x?}");
+        }
+    }
+}
+
+#[test]
+fn the_serial_number_disappears_from_cpuid_until_a_reset() {
+    use crate::cpu::{EAX, ECX, EDX};
+    use crate::cpuid::{Model, edx};
+    let mut mc = Machine::new();
+    mc.cpu.model = Model::PentiumIII;
+    let cpuid = |mc: &mut Machine, leaf| {
+        mc.cpu.regs[EAX] = leaf;
+        mc.run(&[0x0f, 0xa2]).unwrap();
+        (mc.cpu.regs[EAX], mc.cpu.regs[EDX])
+    };
+    assert_eq!(cpuid(&mut mc, 0).0, 3);
+    assert_ne!(cpuid(&mut mc, 1).1 & edx::PSN, 0);
+    (mc.cpu.regs[ECX], mc.cpu.regs[EAX]) = (0x119, 1 << 21);
+    mc.run(&[0x0f, 0x30]).unwrap();
+    assert_eq!(cpuid(&mut mc, 0).0, 2);
+    assert_eq!(cpuid(&mut mc, 1).1 & edx::PSN, 0);
+    assert_eq!(cpuid(&mut mc, 3), cpuid(&mut mc, 2));
 }
 
 #[test]

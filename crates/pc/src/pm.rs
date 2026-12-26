@@ -103,14 +103,19 @@ pub struct Pm {
     apm_sts: u8,
     smb: [u8; SMBUS_LEN as usize],
     pub power_off_requested: bool,
-    /// The chipset's SLP_TYP value of the soft-off state.
+    /// The SLP_TYP values that turn the machine off.
     #[snap(skip)]
-    soft_off: u16,
+    soft_off: &'static [u16],
 }
 
 impl Pm {
-    pub fn with_soft_off(soft_off: u16) -> Pm {
+    pub fn with_soft_off(soft_off: &'static [u16]) -> Pm {
         Pm { soft_off, ..Pm::default() }
+    }
+
+    /// The firmware released the global lock and wants the OS to know.
+    pub fn raise_global_status(&mut self) {
+        self.sts |= pm1::GBL;
     }
 
     /// Raises the fixed power button event.
@@ -195,7 +200,7 @@ impl Pm {
                 set_byte(&mut self.cnt, offset == 5);
                 if self.cnt & pm1::SLP_EN != 0 {
                     self.cnt &= !pm1::SLP_EN;
-                    if (self.cnt & pm1::SLP_TYP) >> pm1::SLP_TYP_SHIFT == self.soft_off {
+                    if self.soft_off.contains(&((self.cnt & pm1::SLP_TYP) >> pm1::SLP_TYP_SHIFT)) {
                         self.power_off_requested = true;
                     }
                 }
@@ -252,7 +257,7 @@ pub(crate) struct PowerManagement {
 
 impl PowerManagement {
     pub fn new(function: usize) -> PowerManagement {
-        PowerManagement { pm: Pm::with_soft_off(SLP_TYP_SOFF), function }
+        PowerManagement { pm: Pm::with_soft_off(&[SLP_TYP_SOFF]), function }
     }
 
     pub fn raise_gpe(&mut self, bit: u8, core: &mut Core) {
@@ -385,7 +390,7 @@ mod tests {
 
     #[test]
     fn writing_sleep_enable_with_type_zero_powers_off() {
-        let mut pm = Pm::default();
+        let mut pm = Pm::with_soft_off(&[SLP_TYP_SOFF]);
         pm.write(reg::PM1_CNT, 2, (SLP_TYP_SOFF << pm1::SLP_TYP_SHIFT | pm1::SLP_EN) as u32, 0);
         assert!(pm.power_off_requested);
         assert_eq!(pm.read(reg::PM1_CNT, 2, 0) as u16 & pm1::SLP_EN, 0);
@@ -393,14 +398,14 @@ mod tests {
 
     #[test]
     fn other_sleep_types_do_not_power_off() {
-        let mut pm = Pm::default();
+        let mut pm = Pm::with_soft_off(&[SLP_TYP_SOFF]);
         pm.write(reg::PM1_CNT, 2, (1 << pm1::SLP_TYP_SHIFT | pm1::SLP_EN) as u32, 0);
         assert!(!pm.power_off_requested);
     }
 
     #[test]
     fn byte_writes_to_the_control_register_power_off() {
-        let mut pm = Pm::default();
+        let mut pm = Pm::with_soft_off(&[SLP_TYP_SOFF]);
         pm.write(reg::PM1_CNT, 1, pm1::SCI_EN as u32, 0);
         pm.write(reg::PM1_CNT + 1, 1, (pm1::SLP_EN >> 8) as u32, 0);
         assert!(pm.power_off_requested);

@@ -357,7 +357,7 @@ impl Device for I8042 {
     }
 
     fn reset(&mut self, core: &mut Core) {
-        *self = I8042::default();
+        self.power_on();
         core.a20.set_keyboard(self.a20());
     }
 

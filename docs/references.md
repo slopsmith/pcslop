@@ -65,6 +65,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | GPU | ATI R3xx databook (`ati-r300/r3xx_databook.pdf`) | Shared privately; no public source found yet, so it stays local |
 | GPU | Radeon 9700 Pro video BIOS (`ati-r300/ATI.9700NP.128.Infineon.021216.rom`) | ATI's copyrighted firmware, COMBIOS, PCI ID `1002:4E44`. Never committed or shipped |
 | GPU | OpenGL `ARB_vertex_program`, `ARB_fragment_program` specs ([Khronos registry](https://registry.khronos.org/OpenGL/index_gl.php)) | The semantics R300's shader units were designed around |
+| Firmware | ASUS P3B-F BIOS 1008 beta 004 (`references/bios/1008.004.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ASUS P4B BIOS 1012 (`references/bios/asus-p4b/1012.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Host | Arm Architecture Reference Manual, A-profile (DDI 0487 M.d) | 129 MB |
 | General | [OSDev wiki](https://wiki.osdev.org/) | Pages on PIC, PIT, CMOS, PS/2, APIC, PCI, ATA, ATAPI, VGA |

@@ -259,6 +259,7 @@ pub struct Cpu {
     pub debugctl: u32,
     /// IA32_PAT. Stored only: we give every page the same memory type.
     pub pat: u64,
+    pub msrs: crate::msr::Msrs,
     /// Revision of the microcode update firmware or the OS loaded, 0 for none.
     pub microcode: u32,
     pub halted: bool,
@@ -315,6 +316,7 @@ impl Cpu {
             debugctl: 0,
             microcode: 0,
             pat: crate::cpuid::PAT_RESET,
+            msrs: crate::msr::Msrs::default(),
             halted: false,
             interrupt_shadow: false,
             fpu: crate::fpu::Fpu::default(),
@@ -351,6 +353,7 @@ impl Cpu {
         self.cr4 = 0;
         self.dr = [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400];
         self.pat = crate::cpuid::PAT_RESET;
+        self.msrs = crate::msr::Msrs::default();
         self.microcode = 0;
         self.write_tsc(0);
         self.halted = false;

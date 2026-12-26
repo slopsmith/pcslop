@@ -129,14 +129,14 @@ struct Cli {
     /// VGA BIOS for the stdvga display.
     #[arg(long, value_name = "FILE")]
     vgabios: Option<String>,
-    /// CPU the guest sees: p4 (a Pentium 4) or core2 (a Core 2 Duo E6700 with one core,
-    /// SSE3, SSSE3 and PAE, but no long mode), or p4-400 (a Pentium 4 on a 400 MT/s bus)
-    /// [default: the one that fits the board, p4 on fx and bx]
-    #[arg(long, value_name = "p4|core2|p4-400", value_parser = machine::parse_cpu)]
+    /// CPU the guest sees: p2 (a 450 MHz Pentium II), p3 (a 1 GHz Pentium III), p4 (a Pentium 4),
+    /// p4-400 (a Pentium 4 on a 400 MT/s bus) or core2 (a Core 2 Duo E6700 with one core,
+    /// SSE3, SSSE3 and PAE, but no long mode) [default: the one that fits the board, p4 on fx and bx]
+    #[arg(long, value_name = "p2|p3|p4|p4-400|core2", value_parser = machine::parse_cpu)]
     cpu: Option<x86::cpuid::Model>,
-    /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP) or p4b (an ASUS P4B,
-    /// Intel 845, with ASUS's own BIOS) [default: fx, or bx with --gpu radeon]
-    #[arg(long, value_name = "fx|bx|p4b", value_parser = machine::parse_board)]
+    /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP), p3bf (an ASUS P3B-F,
+    /// Intel 440BX) or p4b (an ASUS P4B, Intel 845), both with ASUS's own BIOS [default: fx, or bx with --gpu radeon]
+    #[arg(long, value_name = "fx|bx|p3bf|p4b", value_parser = machine::parse_board)]
     board: Option<BoardModel>,
     /// IDE controller the guest sees: piix3 (the PIIX3's own) or ich (an ICH7 parallel ATA
     /// controller, which Mac OS X drives with DMA instead of word-by-word PIO) [default: piix3]
@@ -664,7 +664,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let added = match args.machine.sound {
         Some(machine::SoundCard::Ac97(model)) => board.add_ac97(Some(model), Box::new(audio_out)),
         Some(machine::SoundCard::Hda) => board.add_hda(Box::new(audio_out)),
-        None if args.machine.board.vendor_bios() => board.add_ac97(None, Box::new(audio_out)),
+        None if board.has_onboard_sound() => board.add_ac97(None, Box::new(audio_out)),
         None => {
             _speaker_only = Some(audio_out);
             Ok(())
@@ -1693,6 +1693,7 @@ fn main() -> ExitCode {
         vgabios,
         apic: true,
         board: args.machine.board,
+        cpu: args.machine.cpu,
         ide: args.machine.ide,
         gpu,
         power,

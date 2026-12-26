@@ -8,6 +8,7 @@
 
 use a64::{Asm, Cond, Extend, Label, Logic, Narrow, Reg, Shift, Size, V, Width, ZR, r};
 use x86::decode::{Insn, MemOperand, NO_REG, Rep, decode};
+use x86::isa::{self, Isa};
 
 use crate::layout;
 use crate::runtime::{AF_AUX, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
@@ -3114,7 +3115,15 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool 
 
 /// The flags each instruction of the block at `eip` must produce, `superblock`
 /// meaning conditional branches leave through side exits. `exact` is verify mode.
-fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, exact: bool, superblock: bool, seg: Option<Seg>) -> Vec<u8> {
+fn flag_needs(
+    eip: u32,
+    isa: Isa,
+    byte: &mut impl FnMut(u32) -> Option<u8>,
+    user: bool,
+    exact: bool,
+    superblock: bool,
+    seg: Option<Seg>,
+) -> Vec<u8> {
     let base = seg.map_or(0, |s| s.cs_base);
     let code16 = seg.is_some_and(|s| s.code16);
     let page = eip.wrapping_add(base) & !0xfff;
@@ -3123,7 +3132,7 @@ fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, ex
     let mut stop_after_next = false;
     let mut live_out = None;
     while effects.len() < MAX_INSNS {
-        let Ok(insn) = decode::<()>(!code16, |i| fetch(byte, seg, pc, i).ok_or(())) else { break };
+        let Some(insn) = decode_for(isa, !code16, |i| fetch(byte, seg, pc, i)) else { break };
         let end = pc.wrapping_add(insn.len as u32);
         if end.wrapping_sub(1).wrapping_add(base) & !0xfff != page {
             break;
@@ -3138,11 +3147,11 @@ fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, ex
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };
         }
         if let (flags::Flow::Branch, Some(target)) = (e.flow, target) {
-            let taken = if exact { flags::ALL } else { live_in(target, byte, page, seg) };
+            let taken = if exact { flags::ALL } else { live_in(target, isa, byte, page, seg) };
             e.reads |= taken;
             e.flow = if superblock && !stop_after_next { flags::Flow::Next } else { flags::Flow::End };
             if e.flow == flags::Flow::End {
-                live_out = Some(if exact { flags::ALL } else { live_in(end, byte, page, seg) });
+                live_out = Some(if exact { flags::ALL } else { live_in(end, isa, byte, page, seg) });
             }
         }
         effects.push(e);
@@ -3153,7 +3162,7 @@ fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, ex
                 && matches!(insn.op, 0xe9 | 0xeb)
                 && let Some(target) = target
             {
-                live_out = Some(live_in(target, byte, page, seg));
+                live_out = Some(live_in(target, isa, byte, page, seg));
             }
             break;
         }
@@ -3162,9 +3171,15 @@ fn flag_needs(eip: u32, byte: &mut impl FnMut(u32) -> Option<u8>, user: bool, ex
     let live_out = live_out.unwrap_or(if exact || effects.last().is_some_and(|e| e.flow == flags::Flow::End) {
         flags::ALL
     } else {
-        live_in(pc, byte, page, seg)
+        live_in(pc, isa, byte, page, seg)
     });
     flags::needed(&effects, live_out)
+}
+
+/// Decodes an instruction, unless a CPU with `isa` has no such one: it then
+/// goes to the interpreter, which raises #UD.
+pub(super) fn decode_for(isa: Isa, code32: bool, mut byte: impl FnMut(u32) -> Option<u8>) -> Option<Insn> {
+    decode::<()>(code32, |i| byte(i).ok_or(())).ok().filter(|insn| isa::needs(insn) <= isa)
 }
 
 /// Byte `i` of the instruction at EIP `pc`, read at its linear address; None
@@ -3180,7 +3195,7 @@ fn fetch(byte: &mut impl FnMut(u32) -> Option<u8>, seg: Option<Seg>, pc: u32, i:
 
 /// Flags code at EIP `at` may read before writing them. Stays on the linear
 /// `page`, whose code cannot change without dropping the block that asked.
-pub(super) fn live_in(at: u32, byte: &mut impl FnMut(u32) -> Option<u8>, page: u32, seg: Option<Seg>) -> u8 {
+pub(super) fn live_in(at: u32, isa: Isa, byte: &mut impl FnMut(u32) -> Option<u8>, page: u32, seg: Option<Seg>) -> u8 {
     let base = seg.map_or(0, |s| s.cs_base);
     let code16 = seg.is_some_and(|s| s.code16);
     let (mut live, mut written) = (0, 0);
@@ -3189,7 +3204,7 @@ pub(super) fn live_in(at: u32, byte: &mut impl FnMut(u32) -> Option<u8>, page: u
         if pc.wrapping_add(base) & !0xfff != page {
             break;
         }
-        let Ok(insn) = decode::<()>(!code16, |i| fetch(byte, seg, pc, i).ok_or(())) else { break };
+        let Some(insn) = decode_for(isa, !code16, |i| fetch(byte, seg, pc, i)) else { break };
         let end = pc.wrapping_add(insn.len as u32);
         if end.wrapping_sub(1).wrapping_add(base) & !0xfff != page {
             break;
@@ -3212,6 +3227,7 @@ pub(super) fn live_in(at: u32, byte: &mut impl FnMut(u32) -> Option<u8>, page: u
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     eip: u32,
+    isa: Isa,
     mut byte: impl FnMut(u32) -> Option<u8>,
     block_va: u64,
     rt_va: u64,
@@ -3224,8 +3240,8 @@ pub fn compile(
     seg: Option<Seg>,
 ) -> Compiled {
     let superblock = chain;
-    let need = if self_check { Vec::new() } else { flag_needs(eip, &mut byte, user, exact_flags, superblock, seg) };
-    let mut pass = |head| compile_pass(eip, &mut byte, block_va, rt_va, rt, chain, user, self_check, &need, head, counters, seg);
+    let need = if self_check { Vec::new() } else { flag_needs(eip, isa, &mut byte, user, exact_flags, superblock, seg) };
+    let mut pass = |head| compile_pass(eip, isa, &mut byte, block_va, rt_va, rt, chain, user, self_check, &need, head, counters, seg);
     let (mut out, mut seen) = pass(None);
     // A loop of x87 code: translate it again assuming at its start the x87
     // state its back edge has, until the back edge matches.
@@ -3244,6 +3260,7 @@ pub fn compile(
 #[allow(clippy::too_many_arguments)]
 fn compile_pass(
     eip: u32,
+    isa: Isa,
     mut byte: impl FnMut(u32) -> Option<u8>,
     block_va: u64,
     rt_va: u64,
@@ -3323,12 +3340,12 @@ fn compile_pass(
     let mut count_sites = vec![(0usize, 0usize)];
     loop {
         let mut missing = false;
-        let insn = decode::<()>(seg.is_none_or(|s| !s.code16), |i| {
+        let insn = decode_for(isa, seg.is_none_or(|s| !s.code16), |i| {
             let b = fetch(&mut byte, seg, pc, i);
             missing |= b.is_none();
-            b.ok_or(())
+            b
         });
-        let Ok(insn) = insn else {
+        let Some(insn) = insn else {
             if let Some(at) = sti {
                 e.x87 = sti_x87;
                 e.back_to_sti(at, &mut pc, &mut insns, &mut boundaries);

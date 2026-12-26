@@ -6,13 +6,12 @@ use x86::cpuid::Model;
 
 use crate::board::{Ac97Model, Board, Parts, Slots, Sound};
 use crate::boards::{self, BoardModel, Config, MemorySlots, SlotKind, Spec};
-use crate::chipset::ich2::{self, Chip, Lpc, Smbus};
+use crate::chipset::ich2::{self, Lpc, Smbus};
 use crate::chipset::i845::{self, Mch};
 use crate::core::Core;
 use crate::device::Devices;
 use crate::display::{self, Gpu};
-use crate::firmware_msrs::FirmwareMsrs;
-use crate::flash::Flash;
+use crate::flash::{self, Flash};
 use crate::i8042::I8042;
 use crate::interrupts::Interrupts;
 use crate::legacy::{Floppies, SerialPorts, SystemTimer};
@@ -20,8 +19,9 @@ use crate::pci::Bdf;
 use crate::pci_bus::PciBus;
 use crate::roms::Rom;
 use crate::rtc::Rtc;
+use crate::smbus::{self, Chip, Registers};
 use crate::storage::Ide;
-use crate::super_io::{ParallelPort, SuperIo};
+use crate::super_io::{self, ParallelPort, SuperIo};
 use crate::uart::Uart;
 use crate::usb_host::UsbHost;
 
@@ -72,10 +72,8 @@ fn pirq(at: Bdf, pin: u8) -> Option<usize> {
 
 pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let ram_bytes = cfg.ram_bytes();
-    let dimms = cfg.memory.iter().map(|&mib| ranks(mib)).collect();
     let mut core = Core::new(ram_bytes, cfg.bios, Interrupts::new(cfg.apic), PciBus::new(ich2::wiring(LPC, pirq)));
-    core.flash = Some(Flash::default());
-    core.firmware_msrs = Some(FirmwareMsrs::default());
+    core.flash = Some(Flash::new(flash::SST_49LF002A));
     let mut d = Devices::default();
 
     // The MCH also resets the AGP bridge, the last function of the chipset below.
@@ -90,7 +88,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         d.get_mut(ide).ide.attach_cdrom(1, 0, None);
     }
     let usb = d.add_pci(&mut core, hub(ich2::USB1), ich2::usb1(), |f| UsbHost::new(f, cfg.usb_keyboard).with_legacy_support());
-    d.add_pci(&mut core, hub(ich2::SMBUS), ich2::smbus(), |f| Smbus::new(f, chips(dimms)));
+    d.add_pci(&mut core, hub(ich2::SMBUS), ich2::smbus(), |f| Smbus::new(f, chips(&cfg.memory)));
     d.add_pci(&mut core, hub(ich2::USB2), ich2::usb2(), |f| UsbHost::empty(f).with_legacy_support());
     core.pci.add_bridge(Bdf::new(0, ich2::HUB_BRIDGE_DEVICE, 0), ich2::hub_bridge(), PCI_BUS);
     let agp_bridge = core.pci.add_bridge(Bdf::new(0, AGP_BRIDGE_DEVICE, 0), i845::agp_bridge(), AGP_BUS);
@@ -103,7 +101,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     // The BIOS stops at every start if the floppy drive it expects is missing.
     d.get_mut(floppies).fdc.add_drive(0);
     let serial = d.add(SerialPorts((0..2).map(|_| Uart::new(Box::new(std::io::sink()))).collect()));
-    d.add(SuperIo::default());
+    d.add(SuperIo::new(&super_io::ITE));
     d.add(ParallelPort::default());
     d.add(ich2::Gpio::new(LPC));
     let keyboard = d.add(I8042::default());
@@ -142,72 +140,15 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     Ok(board)
 }
 
-const MIB: u32 = 1 << 20;
-
-/// The size and number of the ranks on a DIMM of `mib`.
-fn ranks(mib: u32) -> (u32, u8) {
-    if mib > 256 { (mib / 2 * MIB, 2) } else { (mib * MIB, 1) }
-}
-
-fn chips(dimms: Vec<(u32, u8)>) -> Vec<(u8, Box<dyn Chip>)> {
+fn chips(memory: &[u32]) -> Vec<(u8, Box<dyn Chip>)> {
     let mut chips: Vec<(u8, Box<dyn Chip>)> = vec![
         (ASIC, Box::new(Asic::new())),
         (ASB100, Box::new(Registers(asb100()))),
         (ASB100_TEMP2, Box::new(Registers([40; 256]))),
         (CLOCK_GEN, Box::new(ClockGen::new())),
     ];
-    for (addr, (rank, ranks)) in (FIRST_DIMM..).zip(dimms) {
-        chips.push((addr, Box::new(Spd(spd_sdram(rank, ranks)))));
-    }
+    chips.extend(smbus::dimms(memory));
     chips
-}
-
-const FIRST_DIMM: u8 = 0x50;
-
-/// The EEPROM on a DIMM that describes it.
-struct Spd([u8; 128]);
-
-impl Chip for Spd {
-    fn read(&mut self, reg: u8) -> u8 {
-        self.0.get(reg as usize).copied().unwrap_or(0xff)
-    }
-}
-
-/// SPD bytes of an unbuffered, non-ECC PC133 CL3 SDRAM DIMM with `ranks`
-/// ranks of `rank_bytes` each, built from x8 chips with four banks and
-/// 1024 columns (JEDEC SPD for SDRAM, revision 1.2).
-fn spd_sdram(rank_bytes: u32, ranks: u8) -> [u8; 128] {
-    let row_bits = (rank_bytes / (4 * 8 * 1024)).trailing_zeros() as u8;
-    let density = (rank_bytes / (4 * MIB)).trailing_zeros();
-    let mut s = [0u8; 128];
-    #[rustfmt::skip]
-    let head = [
-        0x80, 0x08, 0x04, row_bits, 10, ranks, 0x40, 0x00, 0x01, 0x75, 0x54, 0x00, 0x80, 0x08, 0x00, 0x01, 0x8f, 0x04, 0x06, 0x01, 0x01,
-        0x00, 0x0e, 0xa0, 0x60, 0x00, 0x00, 0x14, 0x0f, 0x14, 0x2d, 1 << density, 0x15, 0x08, 0x15, 0x08,
-    ];
-    s[..head.len()].copy_from_slice(&head);
-    s[62] = 0x12;
-    s[63] = s[..63].iter().fold(0u8, |a, &b| a.wrapping_add(b));
-    s[126] = 0x64;
-    s[127] = 0xc5;
-    s
-}
-
-/// A chip that keeps whatever is written to it.
-struct Registers([u8; 256]);
-
-impl Chip for Registers {
-    fn read(&mut self, reg: u8) -> u8 {
-        self.0[reg as usize]
-    }
-
-    fn write(&mut self, reg: u8, v: u8) {
-        self.0[reg as usize] = v;
-    }
-
-    fn state(&mut self) -> &mut [u8] {
-        &mut self.0
-    }
 }
 
 const ASIC: u8 = 0x48;
@@ -364,13 +305,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spd_describes_256_mib_as_one_rank_of_13_row_bits() {
-        let s = spd_sdram(256 * MIB, 1);
-        assert_eq!((s[2], s[3], s[4], s[5], s[31]), (0x04, 13, 10, 1, 0x40));
-        assert_eq!(s[63], s[..63].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
-    }
-
-    #[test]
     fn ram_has_to_fit_in_three_dimms() {
         let memory = SPEC.memory;
         assert_eq!(memory.split(768), [512, 256]);
@@ -379,7 +313,6 @@ mod tests {
             assert!(memory.check(&modules).is_err(), "{modules:?}");
         }
         assert!(memory.check(&[64, 512, 128]).is_ok());
-        assert_eq!((ranks(512), ranks(128)), ((256 * MIB, 2), (128 * MIB, 1)));
     }
 
     #[test]

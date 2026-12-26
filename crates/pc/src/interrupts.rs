@@ -13,9 +13,10 @@ pub(crate) const PIRQ_PIN: u8 = 16;
 
 pub(crate) struct Interrupts {
     pub pic: Pic,
-    /// Both APICs are there or neither is.
     pub lapic: Option<LocalApic>,
     pub ioapic: IoApic,
+    /// The board has an I/O APIC to go with the CPU's local one.
+    ioapic_fitted: bool,
     /// Level of the ACPI system control interrupt.
     pub sci: bool,
     /// The interrupt the SCI goes to: an ISA IRQ, or an I/O APIC input above those.
@@ -34,6 +35,7 @@ impl Interrupts {
             pic: Pic::default(),
             lapic: apic.then(LocalApic::default),
             ioapic: IoApic::default(),
+            ioapic_fitted: true,
             sci: false,
             sci_irq: pm::SCI_IRQ,
             timers_replaced: false,
@@ -42,9 +44,14 @@ impl Interrupts {
         }
     }
 
+    /// Interrupts on a board for a single CPU, without an I/O APIC.
+    pub fn without_ioapic(apic: bool) -> Interrupts {
+        Interrupts { ioapic_fitted: false, ..Interrupts::new(apic) }
+    }
+
     pub fn reset(&mut self) {
         let stats = self.lapic.as_ref().map(|l| l.stats);
-        *self = Interrupts::new(self.lapic.is_some());
+        *self = Interrupts { ioapic_fitted: self.ioapic_fitted, ..Interrupts::new(self.lapic.is_some()) };
         if let (Some(l), Some(stats)) = (self.lapic.as_mut(), stats) {
             l.stats = stats;
         }
@@ -127,7 +134,7 @@ impl Interrupts {
         if l.claims(addr) {
             return Some(l.read(addr - l.base(), now()));
         }
-        (addr.wrapping_sub(ioapic::BASE) < ioapic::SIZE).then(|| self.ioapic.read(addr - ioapic::BASE))
+        (self.ioapic_fitted && addr.wrapping_sub(ioapic::BASE) < ioapic::SIZE).then(|| self.ioapic.read(addr - ioapic::BASE))
     }
 
     /// Writes an APIC register. Only aligned 32-bit writes do anything,
@@ -143,7 +150,7 @@ impl Interrupts {
             }
             return true;
         }
-        if addr.wrapping_sub(ioapic::BASE) < ioapic::SIZE {
+        if self.ioapic_fitted && addr.wrapping_sub(ioapic::BASE) < ioapic::SIZE {
             if aligned {
                 self.ioapic.write(addr - ioapic::BASE, v);
                 self.service_ioapic();

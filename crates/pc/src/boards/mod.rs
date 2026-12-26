@@ -7,11 +7,13 @@ use crate::display::Gpu;
 use crate::roms::Rom;
 use crate::smc;
 
+mod asus_p3bf;
 mod asus_p4b;
 mod virtual_i440;
 
 pub struct Config {
     pub board: BoardModel,
+    pub cpu: x86::cpuid::Model,
     /// The size of each memory module in MiB.
     pub memory: Vec<u32>,
     pub bios: Vec<u8>,
@@ -55,6 +57,8 @@ pub enum BoardModel {
     VirtualI440fx,
     /// A virtual 440BX board: its AGP bridge at 00:01 leads to bus 1, and the PIIX3 moves to 00:07.
     VirtualI440bx,
+    /// An ASUS P3B-F: Intel 440BX and PIIX4E, Slot 1, running ASUS's own BIOS.
+    AsusP3bF,
     /// An ASUS P4B: Intel 845 and ICH2, socket 478, running ASUS's own BIOS.
     AsusP4b,
 }
@@ -161,12 +165,13 @@ impl Spec {
 }
 
 impl BoardModel {
-    pub const ALL: [BoardModel; 3] = [BoardModel::VirtualI440fx, BoardModel::VirtualI440bx, BoardModel::AsusP4b];
+    pub const ALL: [BoardModel; 4] = [BoardModel::VirtualI440fx, BoardModel::VirtualI440bx, BoardModel::AsusP3bF, BoardModel::AsusP4b];
 
     pub fn spec(self) -> &'static Spec {
         match self {
             BoardModel::VirtualI440fx => &virtual_i440::FX,
             BoardModel::VirtualI440bx => &virtual_i440::BX,
+            BoardModel::AsusP3bF => &asus_p3bf::SPEC,
             BoardModel::AsusP4b => &asus_p4b::SPEC,
         }
     }
@@ -208,6 +213,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     check(&cfg)?;
     match cfg.board {
         BoardModel::VirtualI440fx | BoardModel::VirtualI440bx => Ok(virtual_i440::build(cfg)),
+        BoardModel::AsusP3bF => Ok(asus_p3bf::build(cfg)),
         BoardModel::AsusP4b => asus_p4b::build(cfg),
     }
 }

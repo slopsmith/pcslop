@@ -35,6 +35,7 @@ enum Pending {
     AuxOutput,
     AuxWrite,
     KbdArg(u8),
+    AmiMode,
 }
 
 #[derive(snapshot::Snap)]
@@ -51,6 +52,9 @@ pub struct I8042 {
     pub reset_requested: bool,
     #[snap(skip)]
     last: u8,
+    /// It runs AMI's firmware, which has commands of its own.
+    #[snap(skip)]
+    ami: bool,
 }
 
 #[derive(Default, snapshot::Snap)]
@@ -98,11 +102,31 @@ impl Default for I8042 {
             mouse: Mouse { sample_rate: 100, resolution: 2, ..Default::default() },
             reset_requested: false,
             last: 0,
+            ami: false,
         }
     }
 }
 
+/// AMI's commands: the firmware's version letter, and whether the
+/// controller works like an AT's or a PS/2's.
+mod ami {
+    pub const VERSION: u8 = 0xa1;
+    pub const READ_MODE: u8 = 0xca;
+    pub const WRITE_MODE: u8 = 0xcb;
+    pub const AMIKEY_2: u8 = b'H';
+    pub const PS2: u8 = 1;
+}
+
 impl I8042 {
+    /// A controller with AMI's KEY-2 firmware, as in Winbond's Super I/O chips.
+    pub fn amikey2() -> I8042 {
+        I8042 { ami: true, ..I8042::default() }
+    }
+
+    pub fn power_on(&mut self) {
+        *self = I8042 { ami: self.ami, ..I8042::default() };
+    }
+
     pub fn a20(&self) -> bool {
         self.output_port & 2 != 0
     }
@@ -259,6 +283,7 @@ impl I8042 {
                 }
             }
             Pending::KbdArg(cmd) => self.kbd_arg(cmd, v),
+            Pending::AmiMode => {}
             Pending::None => self.kbd_command(v),
         }
     }
@@ -283,6 +308,9 @@ impl I8042 {
                 self.refill();
             }
             0xc0 => self.controller_reply(0x80),
+            ami::VERSION if self.ami => self.controller_reply(ami::AMIKEY_2),
+            ami::READ_MODE if self.ami => self.controller_reply(ami::PS2),
+            ami::WRITE_MODE if self.ami => self.pending = Pending::AmiMode,
             0xd0 => self.controller_reply(self.output_port),
             0xd1 => self.pending = Pending::OutputPort,
             0xd2 => self.pending = Pending::KbdOutput,

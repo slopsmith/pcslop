@@ -184,6 +184,9 @@ impl<B: Bus> Ctx<'_, B> {
         if insn.lock && !(lockable(insn.op, insn.reg()) && insn.mem.is_some()) {
             return ud();
         }
+        if insn.op >= 0x100 && crate::isa::needs(&insn) > self.cpu.model.isa() {
+            return ud();
+        }
         match insn.op >> 8 {
             0 => self.exec_1(),
             1 => self.exec_0f(),
@@ -1124,7 +1127,10 @@ impl<B: Bus> Ctx<'_, B> {
                 self.set_sp(self.sp().wrapping_add(self.opsz()));
             }
             0xa2 => {
-                let [a, b, c, mut d] = crate::cpuid::cpuid(self.cpu.model, self.cpu.regs[EAX], self.cpu.regs[ECX]);
+                let model = self.cpu.model;
+                let without_psn = self.cpu.msrs.serial_number_off(model);
+                let cpuid = if without_psn { crate::cpuid::cpuid_without_serial_number } else { crate::cpuid::cpuid };
+                let [a, b, c, mut d] = cpuid(model, self.cpu.regs[EAX], self.cpu.regs[ECX]);
                 if self.cpu.regs[EAX] == 1 && self.bus.apic_present() {
                     d |= crate::cpuid::edx::APIC;
                 }
@@ -1299,21 +1305,24 @@ impl<B: Bus> Ctx<'_, B> {
             0x10 => self.cpu.read_tsc(),
             0x17 => self.cpu.model.platform_id(),
             0x8b => (self.cpu.microcode as u64) << 32,
-            0x179 | 0x17a => 0,
+            0x17a if !self.cpu.model.p6() => 0,
             0x2a if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_EBL_CR_POWERON,
             0xcd if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_FSB_FREQ,
             0x198 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS,
             0x199 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS & 0xffff,
             0xe2 if self.cpu.model == Model::Core2 => 0,
-            0x2c => self.cpu.model.ebc_frequency_id(),
-            0x1a0 => crate::cpuid::MISC_ENABLE,
+            0x2c if !self.cpu.model.p6() => self.cpu.model.ebc_frequency_id(),
+            0x1a0 if !self.cpu.model.p6() => crate::cpuid::MISC_ENABLE,
             0x174 => self.cpu.sysenter_cs as u64,
             0x175 => self.cpu.sysenter_esp as u64,
             0x176 => self.cpu.sysenter_eip as u64,
             0x1d7 | 0x1d8 | 0x1da..=0x1de => 0,
             0x1d9 => self.cpu.debugctl as u64,
             0x277 => self.cpu.pat,
-            _ => return self.bus.rdmsr(msr).map_or_else(|| gp(0), Ok),
+            _ => match self.cpu.msrs.read(self.cpu.model, msr) {
+                Some(v) => v,
+                None => return self.bus.rdmsr(msr).map_or_else(|| gp(0), Ok),
+            },
         })
     }
 
@@ -1335,15 +1344,16 @@ impl<B: Bus> Ctx<'_, B> {
     fn wrmsr(&mut self, msr: u32, v: u64) -> Res<()> {
         match msr {
             0x10 => self.cpu.write_tsc(v),
-            0x79 if self.cpu.model == Model::Pentium4Fsb400 => self.load_microcode(v as u32)?,
-            0x8b | 0x1a0 => {}
+            0x79 => self.load_microcode(v as u32)?,
+            0x8b => {}
+            0x1a0 if !self.cpu.model.p6() => {}
             0xe2 | 0x199 if self.cpu.model == Model::Core2 => {}
             0x174 => self.cpu.sysenter_cs = v as u32,
             0x175 => self.cpu.sysenter_esp = v as u32,
             0x176 => self.cpu.sysenter_eip = v as u32,
             0x1d9 => self.cpu.debugctl = v as u32 & DEBUGCTL_BITS,
             0x277 if v.to_le_bytes().iter().all(|&t| matches!(t, 0 | 1 | 4..=7)) => self.cpu.pat = v,
-            _ if self.bus.wrmsr(msr, v) => {}
+            _ if self.cpu.msrs.write(self.cpu.model, msr, v) || self.bus.wrmsr(msr, v) => {}
             _ => return gp(0),
         }
         Ok(())

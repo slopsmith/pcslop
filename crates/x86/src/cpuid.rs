@@ -1,6 +1,8 @@
 //! CPUID and model-specific registers of the CPU models the guest can see,
 //! each with a single core and thread.
 
+use crate::isa::Isa;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Model {
     /// Pentium 4 "Northwood" 2.8 GHz (family 15, model 2, stepping 7).
@@ -12,6 +14,10 @@ pub enum Model {
     /// Core 2 Duo E6700 "Conroe" (family 6, model 15, stepping 6) at 2.66 GHz,
     /// without long mode, XD, VMX or EIST.
     Core2,
+    /// Pentium II "Deschutes" 450 MHz on a 100 MHz bus (family 6, model 5, stepping 2).
+    PentiumII,
+    /// Pentium III "Coppermine" 1 GHz on a 100 MHz bus (family 6, model 8, stepping 6), for Slot 1.
+    PentiumIII,
 }
 
 impl Model {
@@ -19,6 +25,8 @@ impl Model {
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => 0x0000_0f27,
             Model::Core2 => 0x0000_06f6,
+            Model::PentiumII => 0x0000_0652,
+            Model::PentiumIII => 0x0000_0686,
         }
     }
 
@@ -27,6 +35,44 @@ impl Model {
             Model::Pentium4 => 2.8e9,
             Model::Pentium4Fsb400 => 2.4e9,
             Model::Core2 => CORE2_BUS_HZ * CORE2_RATIO as f64,
+            Model::PentiumII => 450e6,
+            Model::PentiumIII => 1e9,
+        }
+    }
+
+    /// Whether it is a family 6 part from before the Pentium 4.
+    pub fn p6(self) -> bool {
+        matches!(self, Model::PentiumII | Model::PentiumIII)
+    }
+
+    /// The newest SIMD extension it has.
+    pub fn isa(self) -> Isa {
+        match self {
+            Model::PentiumII => Isa::Mmx,
+            Model::PentiumIII => Isa::Sse,
+            Model::Pentium4 | Model::Pentium4Fsb400 => Isa::Sse2,
+            Model::Core2 => Isa::Ssse3,
+        }
+    }
+
+    /// The multiplier and bus frequency in MSR_EBL_CR_POWERON on a P6: bits 27
+    /// and 25:22 encode the ratio, bits 19:18 hold 2 for a 100 MHz bus (the
+    /// ratio codes are the ones in Linux's speedstep-lib.c, by Dominik
+    /// Brodowski).
+    pub fn bus_straps(self) -> u64 {
+        const BUS_100: u64 = 2 << 18;
+        match self {
+            Model::PentiumII => 0x06 << 22 | BUS_100,
+            Model::PentiumIII => 0x2b << 22 | BUS_100,
+            _ => 0,
+        }
+    }
+
+    /// IA32_MCG_CAP: the P6 has five machine check banks and MCG_CTL.
+    pub fn mcg_cap(self) -> u64 {
+        match self {
+            Model::PentiumII | Model::PentiumIII => 0x105,
+            _ => 0,
         }
     }
 
@@ -36,7 +82,8 @@ impl Model {
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => base,
-            Model::Core2 => base | cr4::MCE | cr4::PAE,
+            Model::Core2 | Model::PentiumIII => base | cr4::MCE | cr4::PAE,
+            Model::PentiumII => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
         }
     }
 
@@ -44,12 +91,14 @@ impl Model {
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => FEATURES_EDX,
             Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
+            Model::PentiumII => P6_FEATURES_EDX,
+            Model::PentiumIII => P6_FEATURES_EDX | edx::PSN | edx::SSE,
         }
     }
 
     fn features_ecx(self) -> u32 {
         match self {
-            Model::Pentium4 | Model::Pentium4Fsb400 => 0,
+            Model::Pentium4 | Model::Pentium4Fsb400 | Model::PentiumII | Model::PentiumIII => 0,
             Model::Core2 => ecx::SSE3 | ecx::MONITOR | ecx::SSSE3,
         }
     }
@@ -75,8 +124,11 @@ pub mod edx {
     pub const SEP: u32 = 1 << 11;
     pub const MTRR: u32 = 1 << 12;
     pub const PGE: u32 = 1 << 13;
+    pub const MCA: u32 = 1 << 14;
     pub const CMOV: u32 = 1 << 15;
     pub const PAT: u32 = 1 << 16;
+    pub const PSE36: u32 = 1 << 17;
+    pub const PSN: u32 = 1 << 18;
     pub const CLFSH: u32 = 1 << 19;
     pub const MMX: u32 = 1 << 23;
     pub const FXSR: u32 = 1 << 24;
@@ -100,6 +152,25 @@ pub const FEATURES_EDX: u32 = edx::FPU
     | edx::FXSR
     | edx::SSE
     | edx::SSE2;
+
+const P6_FEATURES_EDX: u32 = edx::FPU
+    | edx::VME
+    | edx::DE
+    | edx::PSE
+    | edx::TSC
+    | edx::MSR
+    | edx::PAE
+    | edx::MCE
+    | edx::CX8
+    | edx::SEP
+    | edx::MTRR
+    | edx::PGE
+    | edx::MCA
+    | edx::CMOV
+    | edx::PAT
+    | edx::PSE36
+    | edx::MMX
+    | edx::FXSR;
 
 impl Model {
     /// IA32_PLATFORM_ID: bits 52:50 say which socket the part is for, and so
@@ -141,11 +212,15 @@ pub const CORE2_PERF_STATUS: u64 = CORE2_RATIO << 40 | CORE2_RATIO << 8;
 /// MSR_EBL_CR_POWERON (0x2A): bus ratio 10 in bits 26:22.
 pub const CORE2_EBL_CR_POWERON: u64 = CORE2_RATIO << 22;
 
+/// What leaf 3 returns, the lower half of the processor serial number.
+const SERIAL_NUMBER: u64 = 0x0000_8086_0000_0686;
+
 fn brand(model: Model) -> &'static [u8; 48] {
     match model {
         Model::Pentium4 => b"              Intel(R) Pentium(R) 4 CPU 2.80GHz\0",
         Model::Pentium4Fsb400 => b"              Intel(R) Pentium(R) 4 CPU 2.40GHz\0",
         Model::Core2 => b"Intel(R) Core(TM)2 CPU          6700  @ 2.66GHz\0",
+        Model::PentiumII | Model::PentiumIII => unreachable!("a P6 has no brand string"),
     }
 }
 
@@ -173,6 +248,19 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             _ if leaf < 0x8000_0000 => cpuid(model, 2, 0),
             _ => [0; 4],
         },
+        // Leaves above the highest one, the extended ones too, return the
+        // highest one's data. The cache descriptors are AP-485's for the part.
+        Model::PentiumII => match leaf {
+            0 => [2, vendor[0], vendor[1], vendor[2]],
+            1 => [model.signature(), 0, 0, model.features_edx()],
+            _ => [0x0302_0101, 0, 0, 0x0c04_0843],
+        },
+        Model::PentiumIII => match leaf {
+            0 => [3, vendor[0], vendor[1], vendor[2]],
+            1 => [model.signature(), 2, 0, model.features_edx()],
+            2 => [0x0302_0101, 0, 0, 0x0c04_0882],
+            _ => [0, 0, SERIAL_NUMBER as u32, (SERIAL_NUMBER >> 32) as u32],
+        },
         Model::Core2 => match leaf {
             0 => [0xa, vendor[0], vendor[1], vendor[2]],
             1 => [model.signature(), 8 << 8 | 1 << 16, model.features_ecx(), model.features_edx()],
@@ -196,4 +284,15 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             _ => [0; 4],
         },
     }
+}
+
+/// `cpuid` on a CPU whose serial number has been switched off.
+pub fn cpuid_without_serial_number(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
+    let mut out = cpuid(model, if model == Model::PentiumIII && leaf > 2 { 2 } else { leaf }, subleaf);
+    match leaf {
+        0 if model == Model::PentiumIII => out[0] = 2,
+        1 => out[3] &= !edx::PSN,
+        _ => {}
+    }
+    out
 }

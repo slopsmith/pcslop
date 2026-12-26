@@ -3,7 +3,7 @@
 //! controllers and the SMBus controller. Register offsets follow its
 //! datasheet (290687).
 
-use snapshot::{Error, Reader, Result, Snap, Writer};
+use snapshot::{Reader, Result, Snap, Writer};
 
 use crate::chipset::isa;
 use crate::core::Core;
@@ -11,6 +11,7 @@ use crate::device::{Claims, Device, Io, bytes_le, floating};
 use crate::pci::{self, BarKind, Bdf, ConfigSpace};
 use crate::pci_bus::{PciBus, Wiring};
 use crate::pm::{self, Pm};
+use crate::smbus::{self, Chip, Chips, Transaction, protocol};
 use crate::usb_host::UsbHost;
 
 /// The PCI device number of all functions but the hub interface bridge.
@@ -225,7 +226,7 @@ pub(crate) struct PowerManagement {
 
 impl PowerManagement {
     pub fn new(lpc: usize) -> PowerManagement {
-        PowerManagement { function: lpc, pm: Pm::with_soft_off(SOFT_OFF), regs: [0; (PM_IO_LEN - EXTRA) as usize], apm: [0; 2] }
+        PowerManagement { function: lpc, pm: Pm::with_soft_off(&[SOFT_OFF]), regs: [0; (PM_IO_LEN - EXTRA) as usize], apm: [0; 2] }
     }
 
     fn base(&self, pci: &PciBus) -> Option<u16> {
@@ -472,45 +473,6 @@ mod host {
     pub const START: u8 = 1 << 6;
 }
 
-mod protocol {
-    pub const QUICK: u8 = 0;
-    pub const BYTE: u8 = 1;
-    pub const BYTE_DATA: u8 = 2;
-    pub const WORD_DATA: u8 = 3;
-    pub const BLOCK: u8 = 5;
-}
-
-/// A chip on the SMBus with byte registers.
-pub(crate) trait Chip {
-    fn read(&mut self, reg: u8) -> u8;
-    fn write(&mut self, _reg: u8, _v: u8) {}
-
-    /// Bytes a block read returns, on chips that support it.
-    fn block_len(&self) -> Option<u8> {
-        None
-    }
-
-    /// The board's reset signal.
-    fn reset(&mut self) {}
-
-    /// The chip switched the board off.
-    fn powers_off(&self) -> bool {
-        false
-    }
-
-    /// The state to save, empty for a chip that has none.
-    fn state(&mut self) -> &mut [u8] {
-        &mut []
-    }
-
-    /// What standby power keeps while the board is off, and the name of the file for it.
-    fn standby(&self) -> Option<(&'static str, Vec<u8>)> {
-        None
-    }
-
-    fn restore_standby(&mut self, _data: &[u8]) {}
-}
-
 /// The block transfer in progress.
 #[derive(Clone, Copy, Default, Snap)]
 struct Block {
@@ -521,24 +483,18 @@ struct Block {
     left: u8,
 }
 
-/// `PCSLOP_SMBUS_TRACE` logs every transaction.
-fn trace_smbus() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PCSLOP_SMBUS_TRACE").is_some_and(|v| !v.is_empty()))
-}
-
 /// The SMBus host controller (datasheet chapter 12) and the chips on the bus
 /// by their 7-bit addresses.
 pub(crate) struct Smbus {
     function: usize,
     regs: [u8; 16],
     block: Option<Block>,
-    chips: Vec<(u8, Box<dyn Chip>)>,
+    chips: Chips,
 }
 
 impl Smbus {
     pub fn new(function: usize, chips: Vec<(u8, Box<dyn Chip>)>) -> Smbus {
-        Smbus { function, regs: [0; 16], block: None, chips }
+        Smbus { function, regs: [0; 16], block: None, chips: Chips(chips) }
     }
 
     fn read_register(&mut self, off: u16) -> u8 {
@@ -581,14 +537,14 @@ impl Smbus {
     }
 
     fn transfer_block_byte(&mut self, b: Block) {
-        let (addr, chip) = &mut self.chips[b.chip];
+        let chip = self.chips.chip(b.chip);
         if b.read {
             self.regs[host::BLOCK] = chip.read(b.next);
         } else {
             chip.write(b.next, self.regs[host::BLOCK]);
         }
-        if trace_smbus() {
-            eprintln!("smbus: {addr:02x} block {} [{:02x}] {:02x}", if b.read { "read" } else { "write" }, b.next, self.regs[host::BLOCK]);
+        if smbus::trace() {
+            eprintln!("smbus: block {} [{:02x}] {:02x}", if b.read { "read" } else { "write" }, b.next, self.regs[host::BLOCK]);
         }
         self.block = Some(Block { next: b.next.wrapping_add(1), left: b.left - 1, ..b });
         self.regs[0] |= host::BYTE_DONE;
@@ -596,11 +552,11 @@ impl Smbus {
 
     fn start(&mut self, protocol: u8) {
         let (addr, read, cmd) = (self.regs[host::ADDR] >> 1, self.regs[host::ADDR] & 1 != 0, self.regs[host::CMD]);
-        let done = self.transact(protocol, addr, read, cmd);
+        let done = self.transact(Transaction { protocol, addr, read, cmd });
         if !done {
             self.regs[0] |= host::DEV_ERR;
         }
-        if trace_smbus() {
+        if smbus::trace() {
             let d0 = self.regs[host::D0];
             let answer = if done { format!("{d0:02x}") } else { "no answer".into() };
             eprintln!("smbus: {addr:02x} {} [{cmd:02x}] protocol {protocol} {answer}", if read { "read" } else { "write" });
@@ -608,37 +564,25 @@ impl Smbus {
     }
 
     /// Runs one transaction, or the first byte of a block transfer. False if nothing answers.
-    fn transact(&mut self, protocol: u8, addr: u8, read: bool, cmd: u8) -> bool {
-        let Some(at) = self.chips.iter().position(|(a, _)| *a == addr) else { return false };
-        let chip = &mut self.chips[at].1;
-        let regs = &mut self.regs;
-        match (protocol, read) {
-            (protocol::QUICK, _) | (protocol::BYTE, false) => {}
-            (protocol::BYTE, true) => regs[host::D0] = chip.read(0),
-            (protocol::BYTE_DATA, true) => regs[host::D0] = chip.read(cmd),
-            (protocol::BYTE_DATA, false) => chip.write(cmd, regs[host::D0]),
-            (protocol::WORD_DATA, true) => {
-                regs[host::D0] = chip.read(cmd);
-                regs[host::D1] = chip.read(cmd.wrapping_add(1));
+    fn transact(&mut self, t: Transaction) -> bool {
+        if t.protocol != protocol::BLOCK {
+            let mut data = [self.regs[host::D0], self.regs[host::D1]];
+            let done = self.chips.transact(t, &mut data);
+            if done {
+                [self.regs[host::D0], self.regs[host::D1]] = data;
+                self.regs[0] |= host::INTR;
             }
-            (protocol::WORD_DATA, false) => {
-                chip.write(cmd, regs[host::D0]);
-                chip.write(cmd.wrapping_add(1), regs[host::D1]);
-            }
-            (protocol::BLOCK, _) => {
-                let Some(len) = chip.block_len() else { return false };
-                let left = if read { len } else { regs[host::D0] };
-                if left == 0 {
-                    return false;
-                }
-                regs[host::D0] = left;
-                regs[0] |= host::BUSY;
-                self.transfer_block_byte(Block { chip: at, read, next: cmd, left });
-                return true;
-            }
-            _ => return false,
+            return done;
         }
-        self.regs[0] |= host::INTR;
+        let Some(chip) = self.chips.find(t.addr) else { return false };
+        let Some(len) = self.chips.chip(chip).block_len() else { return false };
+        let left = if t.read { len } else { self.regs[host::D0] };
+        if left == 0 {
+            return false;
+        }
+        self.regs[host::D0] = left;
+        self.regs[0] |= host::BUSY;
+        self.transfer_block_byte(Block { chip, read: t.read, next: t.cmd, left });
         true
     }
 }
@@ -660,25 +604,21 @@ impl Device for Smbus {
 
     fn io_write8(&mut self, at: Io, v: u8, core: &mut Core) {
         self.write_register(at.off, v);
-        core.power_off_requested |= self.chips.iter().any(|(_, c)| c.powers_off());
+        core.power_off_requested |= self.chips.power_off();
     }
 
     fn reset(&mut self, _core: &mut Core) {
         self.regs = [0; 16];
         self.block = None;
-        for (_, chip) in &mut self.chips {
-            chip.reset();
-        }
+        self.chips.reset();
     }
 
     fn nonvolatile(&self) -> Option<(&'static str, Vec<u8>)> {
-        self.chips.iter().find_map(|(_, c)| c.standby())
+        self.chips.standby()
     }
 
     fn restore_nonvolatile(&mut self, data: &[u8]) {
-        for (_, chip) in &mut self.chips {
-            chip.restore_standby(data);
-        }
+        self.chips.restore_standby(data);
     }
 
     fn schema(&self) -> u64 {
@@ -688,22 +628,13 @@ impl Device for Smbus {
     fn save(&mut self, w: &mut Writer) {
         w.put(&self.regs);
         w.put(&self.block);
-        for (_, chip) in &mut self.chips {
-            w.blob(chip.state());
-        }
+        self.chips.save(w);
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
         r.get(&mut self.regs)?;
         r.get(&mut self.block)?;
-        for (addr, chip) in &mut self.chips {
-            let (saved, state) = (r.blob()?, chip.state());
-            if saved.len() != state.len() {
-                return Err(Error::new(format!("the snapshot has another chip at SMBus address {addr:#x}")));
-            }
-            state.copy_from_slice(saved);
-        }
-        Ok(())
+        self.chips.load(r)
     }
 }
 

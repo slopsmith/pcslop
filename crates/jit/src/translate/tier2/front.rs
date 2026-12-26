@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use a64::Width as AW;
-use x86::decode::{Insn, MemOperand, Rep, decode};
+use x86::decode::{Insn, MemOperand, Rep};
+use x86::isa::Isa;
 
 use super::super::x87::{K, classify};
 use super::ir::*;
@@ -20,7 +21,7 @@ const MAX_BLOCK_INSNS: u32 = 64;
 /// not one the front end handles.
 /// `x87` is the control word and the slots full (relative to TOP) as the
 /// region is entered, when x87 instructions may be compiled.
-pub fn build(entry: u32, byte: &mut dyn FnMut(u32) -> Option<u8>, x87: Option<(u16, u8)>) -> Option<Func> {
+pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, x87: Option<(u16, u8)>) -> Option<Func> {
     let page = entry & !0xfff;
     let mut f = Func::default();
     // Exceptions masked, as the region's entry checks.
@@ -44,7 +45,7 @@ pub fn build(entry: u32, byte: &mut dyn FnMut(u32) -> Option<u8>, x87: Option<(u
             if n >= MAX_BLOCK_INSNS || total >= MAX_INSNS || pc & !0xfff != page {
                 break Term::Exit(pc);
             }
-            let Some(insn) = fetch(pc, page, byte) else { break Term::Exit(pc) };
+            let Some(insn) = fetch(pc, page, isa, byte) else { break Term::Exit(pc) };
             let next = pc.wrapping_add(insn.len as u32);
             if next.wrapping_sub(1) & !0xfff != page {
                 break Term::Exit(pc);
@@ -95,7 +96,7 @@ pub fn build(entry: u32, byte: &mut dyn FnMut(u32) -> Option<u8>, x87: Option<(u
     }
     for b in &mut f.blocks {
         if let Term::Exit(t) = b.term {
-            b.exit_flags = super::super::live_in(t, &mut |a| byte(a), page, None);
+            b.exit_flags = super::super::live_in(t, isa, &mut |a| byte(a), page, None);
         }
     }
     Some(f)
@@ -115,16 +116,11 @@ fn empty(f: &mut Func, eip: u32) -> Block {
     Block { eip, insns: 0, params, insts: Vec::new(), outs: params, term: Term::Exit(eip), x87_in: (0, 0), exit_flags: super::opt::ALL }
 }
 
-fn fetch(pc: u32, page: u32, byte: &mut dyn FnMut(u32) -> Option<u8>) -> Option<Insn> {
-    let insn = decode::<()>(true, |i| {
+fn fetch(pc: u32, page: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>) -> Option<Insn> {
+    super::super::decode_for(isa, true, |i| {
         let a = pc.wrapping_add(i);
-        if a & !0xfff != page {
-            return Err(());
-        }
-        byte(a).ok_or(())
+        if a & !0xfff == page { byte(a) } else { None }
     })
-    .ok()?;
-    Some(insn)
 }
 
 enum Flow {

@@ -5,5 +5,7 @@ pub mod decode;
 pub mod fparith;
 pub mod fpu;
 pub mod interp;
+pub mod isa;
+pub mod msr;
 pub mod smm;
 pub mod trig;

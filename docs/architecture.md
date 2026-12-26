@@ -43,7 +43,7 @@ Design rule from these numbers: **anything hot must be handled inside the VM**. 
 
 ## CPU model
 
-- **Model:** a single-core Pentium 4 (Northwood): i686 plus MMX, SSE and SSE2, no Hyper-Threading, no PAE at first. XP needs at most PSE, `CMPXCHG8B`, `SYSENTER`, `FXSAVE`, and SSE/SSE2.
+- **Models** (`x86/src/cpuid.rs`): Pentium II, Pentium III, Pentium 4 (Northwood) and Core 2, each with one core and no Hyper-Threading. A model has its own CPUID, MSRs (`msr.rs`) and SIMD extensions (`isa.rs`): instructions it lacks raise #UD, and the JIT leaves them to the interpreter. XP needs at most PSE, `CMPXCHG8B`, `SYSENTER`, `FXSAVE`, and SSE/SSE2.
 - **Privilege mapping:** x86 CPL 3 runs at ARM EL0, and CPL 0 at EL1. The shadow PTE's AP bits then enforce the x86 U/S bit in hardware, and CR0.WP maps onto read-only AP. Changing CPL means switching exception level, which costs about 17 ns.
 - **Segmentation:** XP uses flat 4 GiB segments, except FS (the TEB in user mode, the KPCR in kernel mode). Flat code (32-bit protected mode at CPL 0 or 3, flat CS, SS, DS and ES) costs nothing, and FS gets a base add. Everything else Windows 98 runs is *segmented code*, translated through a general path (`translate/seg.rs`): real mode, V86 mode, 16-bit protected mode, and 32-bit protected mode with segment bases or limits, which is how Windows 98 runs Win32 code (DS, ES and SS on an expand-down segment above 64 KiB that catches null pointers). See "Segmented code" below.
 - **Flags:** arithmetic flags live in ARM NZCV wherever possible, using FlagM (`CFINV`, `RMIF`, `SETF8/16`) and storing the carry inverted for subtraction, as Rosetta 2 does. PF and AF come from a saved result and operands only when something reads them. Flag-liveness analysis inside a block removes dead flag work.
@@ -151,6 +151,15 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **`board.rs`:** the assembled board. It implements the CPU's `Bus` and what the host does to a machine: keys, disks, frames, save states.
 
 **From a file to a board:** `crates/pcslop/src/machine.rs` reads [machine files](machine-format.md). The file, the options and `--set` all become changes to one JSON value, which is then checked once against the board's `Spec`. `--list-hardware` prints the same specs, and the Mac app builds its settings from that, so a new board shows up there without Swift code.
+
+### ASUS P3B-F
+
+`--board p3bf` is an Intel 440BX (82443BX, PIIX4E) board for the Pentium II and III, running ASUS's Award BIOS 1008 beta 004 unmodified. It has no I/O APIC and no sound, so Windows needs an installation with the PIC HAL.
+
+- **SMM** (`chipset/piix4.rs`): a write to the APM port raises an SMI even while EOS is clear, which the BIOS relies on to move SMBASE. EOS only holds back causes that are still pending and USB legacy requests. The BIOS also reads and writes its flash chip from SMM.
+- **SMBus** (`boards/asus_p3bf.rs`): SPD EEPROMs, the AS99127F hardware monitor with its two temperature sensors, one of which can reset the board, and the ICS9250-08 clock generator.
+- **DRAM setup** (`chipset/i440.rs`): the BIOS tries DRAM types and row sizes until memory answers. Our RAM always answers, so the row boundaries and the DRAM type are fixed to what fits the modules, as in 86Box.
+- **Keyboard controller** (`i8042.rs`): AMI's firmware, whose extra commands the BIOS waits for.
 
 ### ASUS P4B
 

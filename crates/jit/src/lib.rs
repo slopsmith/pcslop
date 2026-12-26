@@ -1811,6 +1811,7 @@ impl Jit {
         };
         // Only flat blocks are revived or go to tier 2, which need their source.
         let mut source = seg.is_none().then(Vec::new);
+        let isa = cpu.model.isa();
         let mut byte = |a: u32| {
             if a & !0xfff == lin_page {
                 let b = bus.read8(page | (a & 0xfff));
@@ -1831,7 +1832,7 @@ impl Jit {
             None => (self.tier2_eager, x87_entry),
         };
         let tier2 = (want_tier2 && !self.verify && !self_check && seg.is_none())
-            .then(|| translate::tier2::compile_region(eip, &mut byte, block_va, rt_va, &entries, user, tier2_x87))
+            .then(|| translate::tier2::compile_region(eip, isa, &mut byte, block_va, rt_va, &entries, user, tier2_x87))
             .flatten();
         let tier2_done = tier2.is_some();
         self.stats.tier2_regions += tier2.is_some() as u64;
@@ -1839,11 +1840,12 @@ impl Jit {
         let compiled = match tier2 {
             Some(c) => {
                 let tail_va = block_va + 4 * c.code.len() as u64;
-                let tail = translate::compile(eip, byte, tail_va, rt_va, &entries, true, user, false, false, None, None);
+                let tail = translate::compile(eip, isa, byte, tail_va, rt_va, &entries, true, user, false, false, None, None);
                 c.append(tail)
             }
             None => translate::compile(
                 eip,
+                isa,
                 byte,
                 block_va,
                 rt_va,
@@ -2416,7 +2418,7 @@ impl Jit {
                 let Ok(insn) = x86::decode::decode::<()>(code32, |i| Ok(bus.read8(phys.wrapping_add(i)))) else { return Ahead::Stop };
                 let a = if insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf) {
                     Ahead::Stop
-                } else if translate::translatable(&insn, cpu.eip, user, seg) {
+                } else if x86::isa::needs(&insn) <= cpu.model.isa() && translate::translatable(&insn, cpu.eip, user, seg) {
                     Ahead::Runs
                 } else {
                     Ahead::Exits

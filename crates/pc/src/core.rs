@@ -8,7 +8,6 @@ use std::time::Instant;
 use crate::agp::Aperture;
 use crate::audio::SharedClock;
 use crate::dma::Dma;
-use crate::firmware_msrs::FirmwareMsrs;
 use crate::flash::Flash;
 use crate::interrupts::Interrupts;
 use crate::pci_bus::PciBus;
@@ -179,8 +178,6 @@ pub(crate) struct Core {
     pub rom: Vec<u8>,
     /// The ROM is a flash chip that firmware can write.
     pub flash: Option<Flash>,
-    /// MSRs that vendor firmware programs, on boards that run one.
-    pub firmware_msrs: Option<FirmwareMsrs>,
     pub smram: Smram,
     /// The CPU is in system management mode.
     pub smm: bool,
@@ -215,7 +212,6 @@ impl Core {
             a20: A20::new(),
             rom,
             flash: None,
-            firmware_msrs: None,
             smram: Smram::default(),
             smm: false,
             smi: false,
@@ -295,9 +291,6 @@ impl Core {
         self.usb_smi = 0;
         if let Some(f) = &mut self.flash {
             f.reset();
-        }
-        if let Some(m) = &mut self.firmware_msrs {
-            m.reset();
         }
         self.reset_requested = false;
     }

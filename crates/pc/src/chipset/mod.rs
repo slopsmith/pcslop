@@ -5,3 +5,4 @@ pub(crate) mod i845;
 pub(crate) mod ich2;
 mod isa;
 pub(crate) mod piix;
+pub(crate) mod piix4;

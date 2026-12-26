@@ -65,6 +65,8 @@ pub(crate) enum Sound {
     Slot(Bdf),
     /// The south bridge's own AC'97 function, with its interrupt pin.
     Onboard { at: Bdf, pin: u8, model: Ac97Model },
+    /// Only the PC speaker.
+    None,
 }
 
 /// Where expansion cards go.
@@ -147,6 +149,7 @@ impl Board {
             Sound::Slot(at) => (at, 1, model.unwrap_or_default()),
             Sound::Onboard { at, pin, model: own } if model.is_none_or(|m| m == own) => (at, pin, own),
             Sound::Onboard { .. } => return Err(format!("the {} has another AC'97 controller built in", self.model.spec().name)),
+            Sound::None => return Err(format!("the {} has no place for an AC'97 controller", self.model.spec().name)),
         };
         let device = match model {
             Ac97Model::Ich => ac97::PCI_DEVICE,
@@ -165,6 +168,11 @@ impl Board {
             None => self.add_sound(at, c, card),
         }
         Ok(())
+    }
+
+    /// Whether the board has a sound chip of its own.
+    pub fn has_onboard_sound(&self) -> bool {
+        matches!(self.slots.sound, Sound::Onboard { .. })
     }
 
     /// Adds an ICH7 HD Audio controller that plays into `out`.
@@ -869,10 +877,7 @@ impl Bus for Board {
     }
 
     fn rdmsr(&mut self, msr: u32) -> Option<u64> {
-        if msr == apic::msr::APIC_BASE {
-            return self.core.irq.lapic.as_ref().map(|l| l.msr());
-        }
-        self.core.firmware_msrs.as_ref()?.read(msr)
+        self.core.irq.lapic.as_ref().filter(|_| msr == apic::msr::APIC_BASE).map(|l| l.msr())
     }
 
     fn wrmsr(&mut self, msr: u32, value: u64) -> bool {
@@ -881,7 +886,7 @@ impl Bus for Board {
                 l.set_msr(value);
                 true
             }
-            _ => self.core.firmware_msrs.as_mut().is_some_and(|m| m.write(msr, value)),
+            _ => false,
         }
     }
 

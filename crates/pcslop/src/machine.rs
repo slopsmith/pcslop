@@ -219,7 +219,9 @@ fn card_by_id(id: &str) -> Option<Card> {
 }
 
 /// Each CPU with its names in machine files and on the command line.
-const CPUS: [(&str, &str, &str, Cpu); 3] = [
+const CPUS: [(&str, &str, &str, Cpu); 5] = [
+    ("pentium2", "p2", "Intel Pentium II 450 MHz", Cpu::PentiumII),
+    ("pentium3", "p3", "Intel Pentium III 1 GHz", Cpu::PentiumIII),
     ("pentium4", "p4", "Intel Pentium 4, 533 MT/s bus", Cpu::Pentium4),
     ("pentium4-400", "p4-400", "Intel Pentium 4, 400 MT/s bus", Cpu::Pentium4Fsb400),
     ("core2", "core2", "Intel Core 2 Duo E6700, one core", Cpu::Core2),
@@ -948,6 +950,10 @@ mod tests {
             assert!(with(None, &[&["--board", "p4b"], args].concat()).is_err(), "{args:?}");
         }
         assert!(with(None, &["--board", "p4b", "--no-audio"]).unwrap().audio_silent);
+        for cpu in ["p2", "p3"] {
+            assert!(with(None, &["--board", "p3bf", "--cpu", cpu]).unwrap().sound.is_none());
+        }
+        assert!(with(None, &["--board", "p3bf", "--cpu", "p4"]).is_err());
     }
 
     #[test]
@@ -974,7 +980,7 @@ mod tests {
     #[test]
     fn every_board_lists_what_fits() {
         let listed = hardware(&[]);
-        let p4b = &listed["boards"][2];
+        let p4b = &listed["boards"][3];
         assert_eq!(p4b["memory"], json!({ "slots": 3, "modules": [64, 128, 256, 512] }));
         assert_eq!(p4b["slots"][0]["cards"], json!(["stdvga", "radeon-9700-pro"]));
         assert_eq!(listed["boards"][1]["slots"][0]["cards"], json!(["radeon-9700-pro"]));

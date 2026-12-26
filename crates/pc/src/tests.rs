@@ -10,6 +10,7 @@ fn board() -> Board {
         vgabios: None,
         apic: true,
         board: BoardModel::VirtualI440fx,
+        cpu: x86::cpuid::Model::Pentium4,
         ide: IdeModel::Piix3,
         gpu: Gpu::StdVga,
         power: battery::Power::default(),
@@ -478,6 +479,7 @@ fn bx_board() -> Board {
         apic: true,
         power: battery::Power::default(),
         board: BoardModel::VirtualI440bx,
+        cpu: x86::cpuid::Model::Pentium4,
         ide: IdeModel::Piix3,
         gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
         hpet: false,
@@ -495,6 +497,7 @@ fn ich7_ide_model_reports_its_id_with_both_channels_decoding() {
         vgabios: None,
         apic: true,
         board: BoardModel::VirtualI440fx,
+        cpu: x86::cpuid::Model::Pentium4,
         ide: IdeModel::Ich7,
         gpu: Gpu::StdVga,
         power: battery::Power::default(),
@@ -644,6 +647,7 @@ fn p4b_config() -> Config {
         vgabios: None,
         apic: true,
         board: BoardModel::AsusP4b,
+        cpu: x86::cpuid::Model::Pentium4Fsb400,
         ide: IdeModel::default(),
         gpu: Gpu::StdVga,
         power: battery::Power::default(),
@@ -652,6 +656,10 @@ fn p4b_config() -> Config {
         usb_keyboard: false,
         cdrom_drive: true,
     }
+}
+
+fn p3bf_config() -> Config {
+    Config { board: BoardModel::AsusP3bF, cpu: x86::cpuid::Model::PentiumII, apic: false, ..p4b_config() }
 }
 
 fn function_config(b: &mut Board, func: u32, off: u32, v: u32) {
@@ -677,6 +685,19 @@ fn a_real_board_takes_only_parts_that_fit() {
     assert!(b.add_serial_port(Box::new(std::io::sink())).is_ok());
     assert!(b.add_serial_port(Box::new(std::io::sink())).is_err(), "it has two serial ports");
     assert!(!b.set_boot_order(&[BootDevice::Cdrom]));
+}
+
+#[test]
+fn the_p3b_f_has_isa_era_parts_and_no_sound() {
+    let gpu = Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false };
+    assert!(Board::new(Config { gpu, ..p3bf_config() }).is_ok());
+    assert!(Board::new(Config { memory: vec![512], ..p3bf_config() }).is_err(), "the 440BX takes 256 MiB a module");
+    let mut b = Board::new(p3bf_config()).unwrap();
+    assert!(b.add_ac97(Some(Ac97Model::Ich), Box::new(ac97::NullOut)).is_err());
+    for v in [0x87, 0x87, 0x20] {
+        b.io_write(0x3f0, 1, v);
+    }
+    assert_eq!(b.io_read(0x3f1, 1), 0x52, "the W83977EF's ID");
 }
 
 #[test]
