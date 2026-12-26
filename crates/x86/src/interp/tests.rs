@@ -1496,3 +1496,45 @@ fn a_loop_to_itself_takes_real_time_in_slices() {
     assert_eq!((mc.cpu.eip, mc.cpu.regs[ECX], steps), (0x5002, 0, 3), "interrupts get a chance between slices");
     assert!(start.elapsed() >= std::time::Duration::from_micros(100), "Windows 95's IOS times a million of these");
 }
+
+#[test]
+fn rsm_returns_to_the_interrupted_code_with_its_state() {
+    use crate::cpu::{CS, EAX, ESP};
+    let mut mc = Machine::new();
+    mc.cpu.regs[EAX] = 0x1234_5678;
+    mc.cpu.regs[ESP] = 0x9_0000;
+    mc.cpu.eip = 0x1234;
+    let (eflags, cr0, cr4, cs) = (mc.cpu.eflags, mc.cpu.cr0, mc.cpu.cr4, mc.cpu.segs[CS]);
+    crate::smm::enter(&mut mc.cpu, &mut mc.ram);
+    assert!(mc.cpu.smm);
+    assert_eq!((mc.cpu.segs[CS].base, mc.cpu.eip, mc.cpu.cr0 & cr0::PE), (mc.cpu.smbase, 0x8000, 0));
+    mc.cpu.regs[EAX] = 0;
+    crate::smm::rsm(&mut mc.cpu, &mut mc.ram);
+    assert!(!mc.cpu.smm);
+    assert_eq!((mc.cpu.regs[EAX], mc.cpu.regs[ESP], mc.cpu.eip), (0x1234_5678, 0x9_0000, 0x1234));
+    assert_eq!((mc.cpu.eflags, mc.cpu.cr0, mc.cpu.cr4), (eflags, cr0, cr4));
+    let back = mc.cpu.segs[CS];
+    assert_eq!((back.selector, back.base, back.limit, back.attr), (cs.selector, cs.base, cs.limit, cs.attr));
+}
+
+#[test]
+fn a_microcode_update_loads_only_on_the_cpu_it_is_for() {
+    use crate::cpu::{EAX, ECX, EDX};
+    let mut mc = Machine::new();
+    mc.cpu.model = crate::cpuid::Model::Pentium4Fsb400;
+    for (at, v) in [(0x5000, 1), (0x5004, 0x24), (0x500c, 0xf27), (0x5018, 0b10)] {
+        mc.ram.write32(at, v);
+    }
+    let load = |mc: &mut Machine| {
+        mc.cpu.regs[ECX] = 0x79;
+        mc.cpu.regs[EAX] = 0x5030;
+        mc.cpu.regs[EDX] = 0;
+        mc.run(&[0x0f, 0x30]).unwrap();
+        mc.cpu.regs[ECX] = 0x8b;
+        mc.run(&[0x0f, 0x32]).unwrap();
+        mc.cpu.regs[EDX]
+    };
+    assert_eq!(load(&mut mc), 0, "for another socket");
+    mc.ram.write32(0x5018, 0b100);
+    assert_eq!(load(&mut mc), 0x24);
+}

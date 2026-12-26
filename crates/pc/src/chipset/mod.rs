@@ -1,4 +1,7 @@
-//! Northbridges and southbridges.
+//! Host bridges and south bridges.
 
 pub(crate) mod i440;
+pub(crate) mod i845;
+pub(crate) mod ich2;
+mod isa;
 pub(crate) mod piix;

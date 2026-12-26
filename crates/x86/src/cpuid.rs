@@ -102,6 +102,15 @@ pub const FEATURES_EDX: u32 = edx::FPU
     | edx::SSE2;
 
 impl Model {
+    /// IA32_PLATFORM_ID: bits 52:50 say which socket the part is for, and so
+    /// which microcode updates it takes.
+    pub fn platform_id(self) -> u64 {
+        match self {
+            Model::Pentium4Fsb400 => 2 << 50,
+            _ => 0,
+        }
+    }
+
     /// MSR_EBC_FREQUENCY_ID (0x2C): the core ratio in bits 31:24 and the bus
     /// in bits 18:16, 0 for 100 MHz and 1 for 133 MHz. XP's intelppm.sys
     /// reads it on every family 15 CPU, board firmware to pick the bus speed.

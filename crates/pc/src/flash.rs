@@ -1,0 +1,131 @@
+//! A JEDEC flash chip with SST's software data protection sequences, as an
+//! SST 49LF002A firmware hub: AA/55 unlock cycles at 0x5555 and 0x2AAA, then
+//! a command. Firmware reprograms it to keep ESCD and its own records.
+
+const SECTOR: usize = 0x1000;
+const BLOCK: usize = 0x1_0000;
+const MANUFACTURER: u8 = 0xbf;
+const DEVICE: u8 = 0x57;
+
+#[derive(Default, snapshot::Snap)]
+pub(crate) struct Flash {
+    state: State,
+    id_mode: bool,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, snapshot::Snap)]
+enum State {
+    #[default]
+    Read,
+    Unlock1,
+    Unlock2,
+    Program,
+    EraseSetup,
+    EraseUnlock1,
+    EraseUnlock2,
+}
+
+/// `PCSLOP_FLASH_TRACE` logs every write to the chip.
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PCSLOP_FLASH_TRACE").is_some_and(|v| !v.is_empty()))
+}
+
+impl Flash {
+    pub fn reset(&mut self) {
+        *self = Flash::default();
+    }
+
+    /// What the chip answers at `off` instead of its contents.
+    pub fn id_byte(&self, off: usize) -> Option<u8> {
+        match off & (BLOCK - 1) {
+            0 if self.id_mode => Some(MANUFACTURER),
+            1 if self.id_mode => Some(DEVICE),
+            _ => None,
+        }
+    }
+
+    pub fn write(&mut self, rom: &mut [u8], off: usize, v: u8) {
+        use State::*;
+        if trace() {
+            eprintln!("flash: write {off:05x} <- {v:02x} in {:?}", self.state);
+        }
+        let mut erase = |len: usize| {
+            let start = off & !(len - 1);
+            rom[start..start + len].fill(0xff);
+            Read
+        };
+        self.state = match (self.state, off & 0x7fff, v) {
+            (Program, _, _) => {
+                rom[off] &= v;
+                Read
+            }
+            (_, _, 0xf0) => {
+                self.id_mode = false;
+                Read
+            }
+            (Read, 0x5555, 0xaa) => Unlock1,
+            (Unlock1, 0x2aaa, 0x55) => Unlock2,
+            (Unlock2, 0x5555, 0xa0) => Program,
+            (Unlock2, 0x5555, 0x80) => EraseSetup,
+            (Unlock2, 0x5555, 0x90) => {
+                self.id_mode = true;
+                Read
+            }
+            (EraseSetup, 0x5555, 0xaa) => EraseUnlock1,
+            (EraseUnlock1, 0x2aaa, 0x55) => EraseUnlock2,
+            (EraseUnlock2, 0x5555, 0x10) => {
+                rom.fill(0xff);
+                Read
+            }
+            (EraseUnlock2, _, 0x30) => erase(SECTOR),
+            (EraseUnlock2, _, 0x50) => erase(BLOCK),
+            _ => Read,
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(f: &mut Flash, rom: &mut [u8], c: u8) {
+        f.write(rom, 0x5555, 0xaa);
+        f.write(rom, 0x2aaa, 0x55);
+        f.write(rom, 0x5555, c);
+    }
+
+    #[test]
+    fn programs_and_erases_through_the_unlock_sequences() {
+        let mut rom = vec![0xffu8; 0x4_0000];
+        let mut f = Flash::default();
+        command(&mut f, &mut rom, 0xa0);
+        f.write(&mut rom, 0x1_2345, 0x5a);
+        assert_eq!(rom[0x1_2345], 0x5a);
+        command(&mut f, &mut rom, 0x80);
+        f.write(&mut rom, 0x5555, 0xaa);
+        f.write(&mut rom, 0x2aaa, 0x55);
+        f.write(&mut rom, 0x1_2000, 0x30);
+        assert_eq!(rom[0x1_2345], 0xff);
+    }
+
+    #[test]
+    fn writes_without_the_unlock_sequence_change_nothing() {
+        let mut rom = vec![0x5au8; 0x4_0000];
+        let mut f = Flash::default();
+        f.write(&mut rom, 0x1_2345, 0);
+        f.write(&mut rom, 0x5555, 0xaa);
+        f.write(&mut rom, 0x1_2345, 0);
+        assert!(rom.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn identifies_itself_until_told_to_go_back_to_reading() {
+        let mut rom = vec![0xffu8; 0x4_0000];
+        let mut f = Flash::default();
+        command(&mut f, &mut rom, 0x90);
+        assert_eq!((f.id_byte(0), f.id_byte(1), f.id_byte(2)), (Some(MANUFACTURER), Some(DEVICE), None));
+        f.write(&mut rom, 0, 0xf0);
+        assert_eq!(f.id_byte(0), None);
+    }
+}

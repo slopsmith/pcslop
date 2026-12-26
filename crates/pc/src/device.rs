@@ -160,6 +160,22 @@ pub(crate) trait Device: Any {
 
     fn reset(&mut self, _core: &mut Core) {}
 
+    /// The power button was pressed.
+    fn power_button(&mut self, _core: &mut Core) {}
+
+    /// The ACPI PM timer's port, on the device that has it, while it decodes.
+    fn pm_timer_port(&self, _pci: &PciBus) -> Option<u16> {
+        None
+    }
+
+    /// What the device keeps without power, and the name of the file for it.
+    fn nonvolatile(&self) -> Option<(&'static str, Vec<u8>)> {
+        None
+    }
+
+    /// Takes back what `nonvolatile` returned in an earlier run.
+    fn restore_nonvolatile(&mut self, _data: &[u8]) {}
+
     /// Finishes work in flight, so that the device can be saved.
     fn settle(&mut self, _core: &mut Core) {}
 
@@ -193,6 +209,12 @@ impl<T> Clone for Handle<T> {
 
 impl<T> Copy for Handle<T> {}
 
+impl<T> Handle<T> {
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Devices {
     list: Vec<Box<dyn Device>>,
@@ -223,6 +245,10 @@ impl Devices {
     pub fn get_mut<T: Device>(&mut self, h: Handle<T>) -> &mut T {
         let d: &mut dyn Any = &mut *self.list[h.index];
         d.downcast_mut().expect("a handle names a device of its type")
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
     }
 
     pub fn at(&self, index: usize) -> &dyn Device {

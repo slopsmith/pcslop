@@ -4,8 +4,8 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-/// Options whose value is a host file.
-const PATH_OPTIONS: &[&str] = &["bios", "vgabios", "vga-rom", "gpu-trace", "cdrom", "hda", "hdb", "fda", "fdb", "script", "audio-wav", "load"];
+/// Options whose value is a host file or folder.
+const PATH_OPTIONS: &[&str] = &["bios", "vgabios", "vga-rom", "gpu-trace", "cdrom", "hda", "hdb", "fda", "fdb", "script", "audio-wav", "load", "roms", "nvram"];
 
 /// The command line with the options of any `--machine FILE` put in front.
 pub fn expand(args: Vec<OsString>, cmd: &clap::Command) -> Result<Vec<OsString>, String> {

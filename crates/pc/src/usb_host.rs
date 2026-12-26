@@ -4,15 +4,30 @@ use snapshot::{Error, Reader, Result, Snap, Writer};
 
 use crate::core::{Core, RamDma};
 use crate::device::{Claims, Device, Io};
+use crate::pci::ConfigSpace;
 use crate::pci_bus::PciBus;
 
 const BAR: usize = 4;
 const TABLET_PORT: usize = 0;
 const KEYBOARD_PORT: usize = 1;
 
+/// The ICH's USB legacy support register, through which firmware takes the
+/// controller's interrupts as SMIs.
+mod legkey {
+    pub const REG: usize = 0xc0;
+    pub const SMI_ENABLE: u32 = 1 << 4;
+    pub const BY_USB: u32 = 1 << 12;
+    pub const PIRQ_ENABLE: u32 = 1 << 13;
+    pub const WRITABLE: u32 = 0x20bf;
+}
+
 pub(crate) struct UsbHost {
     uhci: usb::Uhci,
     function: usize,
+    /// The controller has the legacy support register.
+    legacy_support: bool,
+    /// Its interrupts reach INTx.
+    pirq: bool,
 }
 
 impl UsbHost {
@@ -23,7 +38,41 @@ impl UsbHost {
         if keyboard {
             uhci.attach(KEYBOARD_PORT, Box::new(usb::Keyboard::new()));
         }
-        UsbHost { uhci, function }
+        UsbHost { uhci, function, legacy_support: false, pirq: true }
+    }
+
+    /// A controller with nothing plugged in.
+    pub fn empty(function: usize) -> UsbHost {
+        UsbHost { uhci: usb::Uhci::new(), function, legacy_support: false, pirq: true }
+    }
+
+    pub fn with_legacy_support(mut self) -> UsbHost {
+        self.legacy_support = true;
+        self
+    }
+
+    pub fn add_legacy_support(c: &mut ConfigSpace) {
+        c.set16(legkey::REG, legkey::PIRQ_ENABLE as u16);
+        c.set_mask32(legkey::REG, legkey::WRITABLE);
+    }
+
+    /// Sends the interrupt where the legacy support register says.
+    fn route_irq(&mut self, core: &mut Core) {
+        core.irq.pci_changed = true;
+        if !self.legacy_support {
+            return;
+        }
+        let irq = self.uhci.irq();
+        let c = core.pci.cfg_mut(self.function);
+        let v = c.read(legkey::REG, 2);
+        self.pirq = v & legkey::PIRQ_ENABLE != 0;
+        c.set16(legkey::REG, (if irq { v | legkey::BY_USB } else { v & !legkey::BY_USB }) as u16);
+        let bit = 1 << self.function;
+        if irq && v & legkey::SMI_ENABLE != 0 {
+            core.usb_smi |= bit;
+        } else {
+            core.usb_smi &= !bit;
+        }
     }
 
     /// Presses or releases a key if the guest polls a USB keyboard.
@@ -83,12 +132,20 @@ impl Device for UsbHost {
 
     fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
         self.uhci.write(at.off, at.size, v, core.now_ns());
-        core.irq.pci_changed = true;
+        self.route_irq(core);
         true
     }
 
     fn intx(&self) -> bool {
-        self.uhci.irq()
+        self.pirq && self.uhci.irq()
+    }
+
+    fn config_written(&mut self, core: &mut Core) {
+        self.route_irq(core);
+    }
+
+    fn loaded(&mut self, core: &mut Core) {
+        self.route_irq(core);
     }
 
     fn ticks(&self) -> bool {
@@ -97,7 +154,11 @@ impl Device for UsbHost {
 
     fn tick(&mut self, now: u64, core: &mut Core) {
         if core.pci.cfg(self.function).bus_master() {
+            let irq = self.uhci.irq();
             self.uhci.run(now, &mut RamDma(&mut core.mem));
+            if self.legacy_support && self.uhci.irq() != irq {
+                self.route_irq(core);
+            }
         }
     }
 
@@ -107,6 +168,7 @@ impl Device for UsbHost {
 
     fn reset(&mut self, _core: &mut Core) {
         self.uhci.reset();
+        self.pirq = true;
     }
 
     fn schema(&self) -> u64 {

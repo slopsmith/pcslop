@@ -2,8 +2,9 @@
 //! run by SeaBIOS. No real board carries their optional parts.
 
 use crate::acpi;
-use crate::battery::{Power, PowerDevice};
-use crate::board::{Board, Parts, Slots};
+use crate::battery::PowerDevice;
+use crate::board::{Battery, Board, Parts, Slots, Sound};
+use crate::boards::{BoardModel, Config, Spec};
 use crate::chipset::{i440::HostBridge, piix};
 use crate::core::Core;
 use crate::device::Devices;
@@ -18,58 +19,30 @@ use crate::pci_bus::PciBus;
 use crate::pm::{self, PowerManagement};
 use crate::rtc::Rtc;
 use crate::seabios::SeaBios;
-use crate::smc::{self, Smc};
+use crate::smc::Smc;
 use crate::storage::Ide;
 use crate::uart::Uart;
 use crate::usb_host::UsbHost;
+use x86::cpuid::Model;
 
-pub struct Config {
-    pub ram_bytes: u32,
-    pub bios: Vec<u8>,
-    pub vgabios: Option<Vec<u8>>,
-    /// Adds a local APIC and an I/O APIC.
-    pub apic: bool,
-    pub chipset: Chipset,
-    pub ide: IdeModel,
-    pub gpu: Gpu,
-    pub power: Power,
-    /// Adds an HPET at 0xFED00000 with its ACPI table and device.
-    pub hpet: bool,
-    /// Adds an Apple SMC that hands out this OSK.
-    pub smc_osk: Option<[u8; smc::OSK_LEN]>,
-    /// Plugs a USB keyboard into the second USB port.
-    pub usb_keyboard: bool,
-}
+pub(crate) const FX: Spec = Spec { id: "fx", name: "virtual 440FX", roms: &[], cpus: CPUS, agp: false, nic_slots: SLOTS.nics.len() };
+pub(crate) const BX: Spec = Spec { id: "bx", name: "virtual 440BX", roms: &[], cpus: CPUS, agp: true, nic_slots: SLOTS.nics.len() };
 
-/// The PCI identity of the IDE function. Both are the same controller with
-/// bus master DMA; drivers pick it by ID.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum IdeModel {
-    /// The PIIX3's own IDE function (8086:7010).
-    #[default]
-    Piix3,
-    /// An ICH7 parallel ATA controller (8086:27df), which Mac OS X drives with DMA.
-    Ich7,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Chipset {
-    /// 440FX: the PIIX3 at 00:01, the display at 00:02.
-    #[default]
-    I440fx,
-    /// 440BX: its AGP bridge at 00:01 leads to bus 1, and the PIIX3 moves to 00:07.
-    I440bx,
-}
-
+const CPUS: &[Model] = &[Model::Pentium4, Model::Pentium4Fsb400, Model::Core2];
 const HOST: usize = 0;
 const ISA: usize = 1;
 const AGP_BUS: u8 = 1;
-const SLOTS: Slots = Slots { sound: 4, nics: &NIC_SLOTS };
-/// The PCI slots network cards go in, first to last.
-pub const NIC_SLOTS: [u8; 8] = [3, 5, 6, 8, 9, 10, 11, 12];
+const SLOTS: Slots = Slots {
+    sound: Sound::Slot(slot(4)),
+    nics: &[slot(3), slot(5), slot(6), slot(8), slot(9), slot(10), slot(11), slot(12)],
+};
+
+const fn slot(dev: u8) -> Bdf {
+    Bdf::new(0, dev, 0)
+}
 
 pub(crate) fn build(cfg: Config) -> Board {
-    let agp = cfg.chipset == Chipset::I440bx;
+    let agp = cfg.board == BoardModel::VirtualI440bx;
     let piix = if agp { 7 } else { 1 };
     let mut core = Core::new(cfg.ram_bytes, cfg.bios, Interrupts::new(cfg.apic), PciBus::new(piix::wiring(ISA)));
     let mut d = Devices::default();
@@ -109,7 +82,6 @@ pub(crate) fn build(cfg: Config) -> Board {
             d.add_pci(&mut core, Bdf::new(0, 2, 0), config, make)
         }
         Gpu::Radeon { rom, trace, metal } => {
-            assert!(agp, "the Radeon sits on the 440BX's AGP bus");
             let (config, make) = display::radeon(rom, trace, metal);
             let card = core.pci.functions().len();
             let display = d.add_pci(&mut core, Bdf::new(AGP_BUS, 0, 0), config, make);
@@ -120,10 +92,20 @@ pub(crate) fn build(cfg: Config) -> Board {
 
     let layout = acpi::Layout { piix, agp, hpet: cfg.hpet, smc: cfg.smc_osk.is_some(), hda: false, serial_ports: 1 };
     let seabios = SeaBios::new(fw_cfg, rtc, layout, &mut d, &core);
-    let name = match cfg.chipset {
-        Chipset::I440fx => "440FX",
-        Chipset::I440bx => "440BX",
+    let parts = Parts {
+        timer,
+        rtc,
+        floppies,
+        serial,
+        keyboard,
+        battery: Some(Battery { device: power, pm }),
+        ide,
+        usb,
+        pm: pm.index(),
+        display,
+        sound: None,
+        nics: Vec::new(),
+        watchdog: false,
     };
-    let parts = Parts { timer, rtc, floppies, serial, keyboard, power, ide, usb, pm, display, sound: None, nics: Vec::new() };
-    Board::assemble(name, d, core, parts, SLOTS, seabios)
+    Board::assemble(cfg.board, d, core, parts, SLOTS, Some(seabios))
 }

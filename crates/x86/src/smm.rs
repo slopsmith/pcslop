@@ -90,9 +90,7 @@ pub fn enter<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
     cpu.eflags = flags::FIXED1;
     cpu.eip = 0x8000;
     let data = Segment { selector: 0, attr: attr::P | attr::S | attr::RW | attr::ACCESSED, base: 0, limit: 0xffff_ffff };
-    for seg in &mut cpu.segs {
-        *seg = data;
-    }
+    cpu.segs.fill(data);
     cpu.segs[CS] = Segment {
         selector: (cpu.smbase >> 4) as u16,
         attr: attr::P | attr::S | attr::CODE | attr::RW | attr::ACCESSED,

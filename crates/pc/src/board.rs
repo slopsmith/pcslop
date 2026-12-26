@@ -20,7 +20,7 @@ use crate::seabios::{self, BootDevice, SeaBios};
 use crate::storage::Ide;
 use crate::uart::{self, Uart};
 use crate::usb_host::UsbHost;
-use crate::{Config, apic, nic, pic, pm};
+use crate::{BoardModel, Config, acpi, apic, boards, nic, nonvolatile, pic, pm, roms};
 
 /// The PCI identity of the AC'97 function; drivers pick it by ID.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -39,30 +39,54 @@ pub(crate) struct Parts {
     pub floppies: Handle<Floppies>,
     pub serial: Handle<SerialPorts>,
     pub keyboard: Handle<I8042>,
-    pub power: Handle<PowerDevice>,
+    pub battery: Option<Battery>,
     pub ide: Handle<Ide>,
     pub usb: Handle<UsbHost>,
-    pub pm: Handle<PowerManagement>,
+    /// Index of the device with the ACPI PM timer.
+    pub pm: usize,
     pub display: Handle<Display>,
     pub sound: Option<Handle<Audio>>,
     pub nics: Vec<Handle<nic::Card>>,
+    /// The board resets a CPU that halted for good.
+    pub watchdog: bool,
 }
 
-/// The PCI slots that cards go in.
+/// The battery's registers, and the function whose GPE says they changed.
+#[derive(Clone, Copy)]
+pub(crate) struct Battery {
+    pub device: Handle<PowerDevice>,
+    pub pm: Handle<PowerManagement>,
+}
+
+/// Where a board's sound comes from.
+pub(crate) enum Sound {
+    /// A card in this slot.
+    Slot(Bdf),
+    /// The south bridge's own AC'97 function, with its interrupt pin.
+    Onboard { at: Bdf, pin: u8, model: Ac97Model },
+}
+
+/// Where expansion cards go.
 pub(crate) struct Slots {
-    pub sound: u8,
-    pub nics: &'static [u8],
+    pub sound: Sound,
+    pub nics: &'static [Bdf],
 }
 
 pub struct Board {
-    pub(crate) name: &'static str,
+    pub(crate) model: BoardModel,
     // Devices stop their threads when dropped, so they go before the RAM those threads use.
     pub(crate) devices: Devices,
     pub(crate) core: Core,
     map: AddressMap,
     pub(crate) parts: Parts,
     slots: Slots,
-    seabios: SeaBios,
+    /// Only on boards that run SeaBIOS.
+    seabios: Option<SeaBios>,
+    /// Of the firmware the board was built with, before the guest reprogrammed any of it.
+    pub(crate) rom_sha256: String,
+    pub(crate) nonvolatile: Option<nonvolatile::Store>,
+    /// Serial ports that something is connected to.
+    serial_used: usize,
     /// The ISO in the CD-ROM drive.
     cdrom: Option<String>,
 }
@@ -73,13 +97,23 @@ const CONFIG_DATA: u16 = 0xcfc;
 /// Longest time between ticks while the CPU is halted.
 const MAX_WAIT_NS: u64 = 1_000_000;
 
+/// `PCSLOP_PORT_TRACE` logs accesses to ports that no device answers, except the POST delay port.
+fn trace_unclaimed(what: &str, port: u16, v: u8) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if port != 0xe1 && *ON.get_or_init(|| std::env::var_os("PCSLOP_PORT_TRACE").is_some_and(|v| !v.is_empty())) {
+        eprintln!("port: {what} {port:04x} {v:02x}");
+    }
+}
+
 impl Board {
-    pub fn new(cfg: Config) -> Self {
-        crate::boards::virtual_i440::build(cfg)
+    /// Builds the board that `cfg` describes, or says which part does not fit on it.
+    pub fn new(cfg: Config) -> Result<Self, String> {
+        boards::build(cfg)
     }
 
-    pub(crate) fn assemble(name: &'static str, devices: Devices, core: Core, parts: Parts, slots: Slots, seabios: SeaBios) -> Board {
-        let mut b = Board { name, devices, core, map: AddressMap::new(), parts, slots, seabios, cdrom: None };
+    pub(crate) fn assemble(model: BoardModel, devices: Devices, core: Core, parts: Parts, slots: Slots, seabios: Option<SeaBios>) -> Board {
+        let rom_sha256 = roms::sha256(&core.rom);
+        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None };
         b.remap();
         b
     }
@@ -105,8 +139,14 @@ impl Board {
         }
     }
 
-    /// Adds an AC'97 audio controller that plays into `out`.
-    pub fn add_ac97(&mut self, model: Ac97Model, out: Box<dyn ac97::AudioOut>) {
+    /// Adds an AC'97 audio controller that plays into `out`. A board that has
+    /// one built in connects that to `out` instead, and takes no other `model`.
+    pub fn add_ac97(&mut self, model: Option<Ac97Model>, out: Box<dyn ac97::AudioOut>) -> Result<(), String> {
+        let (at, pin, model) = match self.slots.sound {
+            Sound::Slot(at) => (at, 1, model.unwrap_or_default()),
+            Sound::Onboard { at, pin, model: own } if model.is_none_or(|m| m == own) => (at, pin, own),
+            Sound::Onboard { .. } => return Err(format!("the {} has another AC'97 controller built in", self.model.spec().name)),
+        };
         let device = match model {
             Ac97Model::Ich => ac97::PCI_DEVICE,
             Ac97Model::Ich2 => ac97::ICH2_PCI_DEVICE,
@@ -117,13 +157,21 @@ impl Board {
         c.add_bar(0, pci::BarKind::Io, ac97::NAM_LEN as u32);
         c.add_bar(1, pci::BarKind::Io, ac97::NABM_LEN as u32);
         c.writable[0x04] |= 0x04;
-        c.data[pci::INTERRUPT_PIN] = 1;
-        self.add_sound(c, audio::Card::Ac97(ac97::Ac97::new(out)));
+        c.data[pci::INTERRUPT_PIN] = pin;
+        let card = audio::Card::Ac97(ac97::Ac97::new(out));
+        match self.parts.sound {
+            Some(built_in) => self.devices.get_mut(built_in).plug_speakers(card),
+            None => self.add_sound(at, c, card),
+        }
+        Ok(())
     }
 
     /// Adds an ICH7 HD Audio controller that plays into `out`.
-    pub fn add_hda(&mut self, out: Box<dyn sound::AudioOut>) {
-        self.seabios.change_layout(&mut self.devices, &self.core, |l| l.hda = true);
+    pub fn add_hda(&mut self, out: Box<dyn sound::AudioOut>) -> Result<(), String> {
+        let Sound::Slot(at) = self.slots.sound else {
+            return Err(format!("the {} has no HD Audio", self.model.spec().name));
+        };
+        self.change_layout(|l| l.hda = true);
         let mut c = ConfigSpace::new(hda::PCI_VENDOR, hda::PCI_DEVICE, hda::PCI_CLASS_CODE, hda::PCI_REVISION, 0x00);
         // The Core Duo Mac mini's controller carries its codec's ID as subsystem,
         // which Linux's quirk tables key on.
@@ -135,11 +183,18 @@ impl Board {
         c.data[hda::PCI_HDCTL] = 1;
         c.writable[hda::PCI_HDCTL] = 1;
         c.writable[hda::PCI_TCSEL] = 7;
-        self.add_sound(c, audio::Card::Hda(hda::Hda::new(out)));
+        self.add_sound(at, c, audio::Card::Hda(hda::Hda::new(out)));
+        Ok(())
     }
 
-    fn add_sound(&mut self, cfg: ConfigSpace, card: audio::Card) {
-        let at = Bdf::new(0, self.slots.sound, 0);
+    /// Tells SeaBIOS, on a board that runs it, about a changed set of parts.
+    fn change_layout(&mut self, f: impl FnOnce(&mut acpi::Layout)) {
+        if let Some(s) = &mut self.seabios {
+            s.change_layout(&mut self.devices, &self.core, f);
+        }
+    }
+
+    fn add_sound(&mut self, at: Bdf, cfg: ConfigSpace, card: audio::Card) {
         self.parts.sound = Some(self.devices.add_pci(&mut self.core, at, cfg, |f| Audio::new(card, f)));
         self.remap();
     }
@@ -185,9 +240,9 @@ impl Board {
     /// to `backend`. Call it before the guest starts, so the firmware sees the card.
     pub fn attach_nic(&mut self, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
         let slots = self.slots.nics;
-        let slot = *slots.get(self.parts.nics.len()).ok_or_else(|| format!("at most {} network cards fit", slots.len()))?;
+        let at = *slots.get(self.parts.nics.len()).ok_or_else(|| format!("at most {} network cards fit", slots.len()))?;
         let card = nic::Nic::new(model, mac, backend);
-        let h = self.devices.add_pci(&mut self.core, Bdf::new(0, slot, 0), nic::Nic::config_space(model), |f| nic::Card::new(card, f));
+        let h = self.devices.add_pci(&mut self.core, at, nic::Nic::config_space(model), |f| nic::Card::new(card, f));
         self.parts.nics.push(h);
         self.remap();
         Ok(())
@@ -226,7 +281,7 @@ impl Board {
     /// and `mul` and `add` such that the 24-bit count is
     /// `umulh(host ticks, mul) + add`.
     pub fn pm_timer(&self) -> Option<(u16, u64, u64)> {
-        let port = self.devices.get(self.parts.pm).timer_port(&self.core.pci)?;
+        let port = self.devices.at(self.parts.pm).pm_timer_port(&self.core.pci)?;
         let (mul, add) = self.core.clock.pm_timer_formula();
         Some((port, mul, add))
     }
@@ -260,28 +315,41 @@ impl Board {
 
     /// Whether the guest has asked to enter the soft-off state.
     pub fn power_off_requested(&self) -> bool {
-        self.devices.get(self.parts.pm).pm.power_off_requested
+        self.core.power_off_requested
     }
 
-    fn raise_gpe(&mut self, bit: u8) {
-        self.devices.get_mut(self.parts.pm).raise_gpe(bit, &mut self.core);
+    /// Presses the power button.
+    pub fn power_button(&mut self) {
+        let core = &mut self.core;
+        self.devices.for_each(|d| d.power_button(core));
         self.sync_changed_irqs();
     }
 
-    /// Presses the power button. The DSDT turns the GPE into a notification.
-    pub fn power_button(&mut self) {
-        self.raise_gpe(pm::GPE_POWER_BUTTON);
-    }
-
-    /// Updates the battery and AC adapter, raising a GPE if the guest should look again.
+    /// Updates the battery and AC adapter, raising a GPE if the guest should
+    /// look again. Boards without a battery ignore it.
     pub fn set_power(&mut self, power: battery::Power) {
-        if self.devices.get_mut(self.parts.power).set(power) {
-            self.raise_gpe(pm::GPE_BATTERY);
+        if let Some(b) = self.parts.battery
+            && self.devices.get_mut(b.device).set(power)
+        {
+            self.devices.get_mut(b.pm).raise_gpe(pm::GPE_BATTERY, &mut self.core);
+            self.sync_changed_irqs();
         }
     }
 
     pub fn power(&self) -> battery::Power {
-        self.devices.get(self.parts.power).power()
+        self.parts.battery.map(|b| self.devices.get(b.device).power()).unwrap_or_default()
+    }
+
+    /// The CPU halted with interrupts off, which only a reset ends.
+    pub fn halted_for_good(&mut self) {
+        if self.parts.watchdog {
+            eprintln!("watchdog: the CPU halted with interrupts off; resetting the board");
+            self.core.reset_requested = true;
+        }
+    }
+
+    pub fn post_code(&self) -> u8 {
+        self.core.post_code
     }
 
     /// Timer interrupts not yet delivered; it grows when the guest falls behind.
@@ -325,12 +393,17 @@ impl Board {
     /// Adds the next of COM2 to COM4. Call it before the guest starts.
     pub fn add_serial_port(&mut self, out: Box<dyn Write + Send>) -> Result<(), String> {
         let ports = &mut self.devices.get_mut(self.parts.serial).0;
-        if ports.len() == uart::PORTS.len() {
-            return Err(format!("at most {} serial ports fit", uart::PORTS.len()));
+        self.serial_used += 1;
+        if let Some(built_in) = ports.get_mut(self.serial_used - 1) {
+            built_in.set_output(out);
+            return Ok(());
+        }
+        if self.model.vendor_bios() || ports.len() == uart::PORTS.len() {
+            return Err(format!("the {} has {} serial ports", self.model.spec().name, ports.len()));
         }
         ports.push(Uart::new(out));
         let count = ports.len() as u8;
-        self.seabios.change_layout(&mut self.devices, &self.core, |l| l.serial_ports = count);
+        self.change_layout(|l| l.serial_ports = count);
         self.remap();
         Ok(())
     }
@@ -436,7 +509,9 @@ impl Board {
         self.devices.get_mut(self.parts.floppies).fdc.add_drive(n);
         self.change_floppy(n, image)?;
         let size = image.map(|p| std::fs::metadata(p).map(|m| m.len())).transpose()?;
-        seabios::describe_floppy(self.devices.get_mut(self.parts.rtc), n, size.and_then(Geometry::for_size));
+        if self.seabios.is_some() {
+            seabios::describe_floppy(self.devices.get_mut(self.parts.rtc), n, size.and_then(Geometry::for_size));
+        }
         Ok(())
     }
 
@@ -469,13 +544,15 @@ impl Board {
     }
 
     /// Makes SeaBIOS try `order` first, in that order, then the drives left out.
-    pub fn set_boot_order(&mut self, order: &[BootDevice]) {
-        self.seabios.set_boot_order(&mut self.devices, order);
+    /// False on boards whose own BIOS keeps the boot order in its setup.
+    pub fn set_boot_order(&mut self, order: &[BootDevice]) -> bool {
+        self.seabios.as_ref().map(|s| s.set_boot_order(&mut self.devices, order)).is_some()
     }
 
     /// Has SeaBIOS offer its boot menu (Esc or F12) for `wait_ms` before booting.
-    pub fn enable_boot_menu(&mut self, wait_ms: u16) {
-        self.seabios.enable_boot_menu(&mut self.devices, wait_ms);
+    /// False on boards with their own BIOS.
+    pub fn enable_boot_menu(&mut self, wait_ms: u16) -> bool {
+        self.seabios.as_ref().map(|s| s.enable_boot_menu(&mut self.devices, wait_ms)).is_some()
     }
 
     /// Attaches a raw disk image as the primary master.
@@ -491,7 +568,9 @@ impl Board {
         if len >= 512 {
             ide::BlockBackend::read_at(&mut b, 0, &mut mbr)?;
         }
-        seabios::describe_disk(self.devices.get_mut(self.parts.rtc), slot, &mbr, len);
+        if self.seabios.is_some() {
+            seabios::describe_disk(self.devices.get_mut(self.parts.rtc), slot, &mbr, len);
+        }
         self.finish_ide();
         self.devices.get_mut(self.parts.ide).ide.attach_disk(0, slot, Box::new(b));
         Ok(())
@@ -521,6 +600,9 @@ impl Board {
         let addr = core.a20.mask(addr);
         if (LEGACY_START..LEGACY_END).contains(&addr) {
             if addr < 0xc_0000 {
+                if core.smram_visible() {
+                    return core.mem.ram[addr as usize];
+                }
                 return self.devices.get_mut(self.parts.display).with_vga(|v| v.mem_read8(addr));
             }
             return if core.shadow_at(addr).read_ram { core.mem.ram[addr as usize] } else { core.legacy_rom_byte(addr) };
@@ -529,7 +611,7 @@ impl Board {
             return b;
         }
         if addr >= core.rom_base() {
-            return core.rom[(addr - core.rom_base()) as usize];
+            return core.rom_byte((addr - core.rom_base()) as usize);
         }
         self.mmio_read(addr, 1) as u8
     }
@@ -540,11 +622,18 @@ impl Board {
         core.mem.watch.note_write(addr);
         if (LEGACY_START..LEGACY_END).contains(&addr) {
             if addr < 0xc_0000 {
-                self.devices.get_mut(self.parts.display).with_vga(|vga| vga.mem_write8(addr, v));
+                if core.smram_visible() {
+                    core.mem.ram[addr as usize] = v;
+                } else {
+                    self.devices.get_mut(self.parts.display).with_vga(|vga| vga.mem_write8(addr, v));
+                }
             } else if core.shadow_at(addr).write_ram {
                 core.mem.ram[addr as usize] = v;
             }
             return;
+        }
+        if addr >= core.rom_base() {
+            return core.rom_write(addr, v);
         }
         match core.mem.ram.get_mut(addr as usize) {
             Some(b) => *b = v,
@@ -725,7 +814,10 @@ impl Bus for Board {
             let port = port.wrapping_add(i as u16);
             match self.map.port(port) {
                 Some(c) => self.devices.at_mut(c.dev as usize).io_read8(Self::port_access(c, port, 1), &mut self.core),
-                None => 0xff,
+                None => {
+                    trace_unclaimed("read", port, 0xff);
+                    0xff
+                }
             }
         })
     }
@@ -750,6 +842,8 @@ impl Bus for Board {
                 self.core.reset_requested = true;
             } else if let Some(c) = self.map.port(port) {
                 self.devices.at_mut(c.dev as usize).io_write8(Self::port_access(c, port, 1), v, &mut self.core);
+            } else {
+                trace_unclaimed("write", port, v);
             }
         }
         self.sync_changed_irqs();
@@ -764,8 +858,10 @@ impl Bus for Board {
     }
 
     fn rdmsr(&mut self, msr: u32) -> Option<u64> {
-        let l = self.core.irq.lapic.as_ref()?;
-        (msr == apic::msr::APIC_BASE).then(|| l.msr())
+        if msr == apic::msr::APIC_BASE {
+            return self.core.irq.lapic.as_ref().map(|l| l.msr());
+        }
+        self.core.firmware_msrs.as_ref()?.read(msr)
     }
 
     fn wrmsr(&mut self, msr: u32, value: u64) -> bool {
@@ -774,8 +870,16 @@ impl Bus for Board {
                 l.set_msr(value);
                 true
             }
-            _ => false,
+            _ => self.core.firmware_msrs.as_mut().is_some_and(|m| m.write(msr, value)),
         }
+    }
+
+    fn take_smi(&mut self) -> bool {
+        std::mem::take(&mut self.core.smi)
+    }
+
+    fn set_smm(&mut self, smm: bool) {
+        self.core.smm = smm;
     }
 
     fn apic_present(&self) -> bool {

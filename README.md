@@ -38,7 +38,15 @@ The board always has a CD-ROM drive, empty unless `--cdrom ISO` is given. Swap d
 
 By default the guest runs translated code in the VM and gets an AC'97 sound card, an RTL8139 network card and a battery that mirrors the Mac's. Turn them off with `--no-jit`, `--no-audio`, `--no-net` and `--no-battery`. Sound plays on the Mac's default output device; `--audio-wav out.wav` also records it and `--audio-silent` plays nothing.
 
-`--gpu radeon --vga-rom ROM` swaps the stdvga for an ATI Radeon 9700 Pro on a 440BX board's AGP bus, running the card's own video BIOS, which you supply. It must come from a 9700 Pro (PCI device `4E44`): with a plain Radeon 9700's video BIOS (`4E45`) the machine never shows a picture. `--gpu-trace PATH` logs the card's register accesses, and `--gpu-3d cpu` draws its 3D engine on the CPU instead of with Metal. See [docs/gpu.md](docs/gpu.md).
+`--board` picks the board. `fx` and `bx` are virtual 440FX and 440BX boards that run SeaBIOS (`--bios`) and take every option. `p4b` is a real one, an ASUS P4B with an Intel 845 and a 2.4 GHz Pentium 4, running ASUS's own BIOS:
+
+```sh
+cargo run --release -p pcslop -- --board p4b --nvram p4b-nvram --vgabios references/seavgabios/share/seabios/vgabios.bin
+```
+
+A real board finds its BIOS in the ROM folders: each `--roms DIR`, the folders in `PCSLOP_ROMS`, and `~/Library/Application Support/pcslop/roms`. Files are recognized by their contents. [pcslop-roms](https://github.com/slopsmith/pcslop-roms) has the images; clone it into the last of those folders. `--nvram DIR` keeps the CMOS and flash chip, so that BIOS settings last. On its first start the P4B asks for the CPU speed: pick 2400MHz, then F10 to save. Boot order is in the BIOS setup (Del).
+
+`--gpu radeon` swaps the stdvga for an ATI Radeon 9700 Pro on the AGP bus of `bx` (the default with it) or `p4b`, running the card's own video BIOS from the ROM folders or `--vga-rom ROM`. It must come from a 9700 Pro (PCI device `4E44`): with a plain Radeon 9700's video BIOS (`4E45`) the machine never shows a picture. `--gpu-trace PATH` logs the card's register accesses, and `--gpu-3d cpu` draws its 3D engine on the CPU instead of with Metal. See [docs/gpu.md](docs/gpu.md).
 
 The network card sits on a user-mode network (no host privileges needed), with QEMU's addresses: the guest is 10.0.2.15 and the gateway 10.0.2.2. `--nic user,hostfwd=tcp::2222-:22` forwards a host port into the guest. It needs libslirp, so build inside `nix develop`, which provides it through pkg-config. A plain `cargo build` still works, but leaves the network card out.
 

@@ -9,14 +9,14 @@ fn board() -> Board {
         bios: vec![0; 0x2_0000],
         vgabios: None,
         apic: true,
-        chipset: Chipset::I440fx,
+        board: BoardModel::VirtualI440fx,
         ide: IdeModel::Piix3,
         gpu: Gpu::StdVga,
         power: battery::Power::default(),
         hpet: false,
         smc_osk: None,
         usb_keyboard: false,
-    })
+    }).unwrap()
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn pci_write(b: &mut Board, dev: u32, off: u32, v: u32) {
 #[test]
 fn ich2_ac97_model_reports_the_ich2_id() {
     let mut b = board();
-    b.add_ac97(Ac97Model::Ich2, Box::new(ac97::NullOut));
+    b.add_ac97(Some(Ac97Model::Ich2), Box::new(ac97::NullOut)).unwrap();
     b.io_write(0xcf8, 4, 0x8000_0000 | 4 << 11);
     assert_eq!(b.io_read(0xcfc, 4), 0x2445_8086);
 }
@@ -136,7 +136,7 @@ fn ich2_ac97_model_reports_the_ich2_id() {
 /// it finishes on the first tick after a millisecond.
 fn ac97_playing_short_buffer() -> Board {
     let mut b = board();
-    b.add_ac97(Ac97Model::Ich, Box::new(ac97::NullOut));
+    b.add_ac97(Some(Ac97Model::Ich), Box::new(ac97::NullOut)).unwrap();
     pci_write(&mut b, 4, 0x10, 0xc000);
     pci_write(&mut b, 4, 0x14, 0xc100);
     pci_write(&mut b, 4, 0x04, 5);
@@ -206,7 +206,7 @@ fn board_has_no_sound_card_unless_one_is_added() {
     let mut b = board();
     b.io_write(0xcf8, 4, 0x8000_0000 | 4 << 11);
     assert_eq!(b.io_read(0xcfc, 4), u32::MAX);
-    b.add_ac97(Ac97Model::Ich, Box::new(ac97::NullOut));
+    b.add_ac97(Some(Ac97Model::Ich), Box::new(ac97::NullOut)).unwrap();
     assert_eq!(b.io_read(0xcfc, 4), 0x2415_8086);
 }
 
@@ -217,7 +217,7 @@ const HDA_BAR: u32 = 0xfebf_0000;
 /// the first tick after a millisecond.
 fn hda_playing_short_buffer() -> Board {
     let mut b = board();
-    b.add_hda(Box::new(sound::NullOut));
+    b.add_hda(Box::new(sound::NullOut)).unwrap();
     pci_write(&mut b, 4, 0x10, HDA_BAR);
     pci_write(&mut b, 4, 0x04, 6);
     b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | pci::PIRQRC as u32);
@@ -242,7 +242,7 @@ fn hda_playing_short_buffer() -> Board {
 #[test]
 fn hda_sits_in_the_sound_slot_as_an_audio_device_with_a_memory_bar() {
     let mut b = board();
-    b.add_hda(Box::new(sound::NullOut));
+    b.add_hda(Box::new(sound::NullOut)).unwrap();
     assert_eq!(pci_read(&mut b, 4, 0), 0x27d8_8086);
     assert_eq!(pci_read(&mut b, 4, 0x08) >> 8, 0x04_03_00);
     pci_write(&mut b, 4, 0x10, u32::MAX);
@@ -474,13 +474,13 @@ fn bx_board() -> Board {
         vgabios: None,
         apic: true,
         power: battery::Power::default(),
-        chipset: Chipset::I440bx,
+        board: BoardModel::VirtualI440bx,
         ide: IdeModel::Piix3,
         gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
         hpet: false,
         smc_osk: None,
         usb_keyboard: false,
-    })
+    }).unwrap()
 }
 
 #[test]
@@ -490,14 +490,14 @@ fn ich7_ide_model_reports_its_id_with_both_channels_decoding() {
         bios: vec![0; 0x2_0000],
         vgabios: None,
         apic: true,
-        chipset: Chipset::I440fx,
+        board: BoardModel::VirtualI440fx,
         ide: IdeModel::Ich7,
         gpu: Gpu::StdVga,
         power: battery::Power::default(),
         hpet: false,
         smc_osk: None,
         usb_keyboard: false,
-    });
+    }).unwrap();
     let mut read = |off: u32| {
         b.io_write(0xcf8, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | off);
         b.io_read(0xcfc, 4)
@@ -630,4 +630,127 @@ fn radeon_scratch_writeback_reaches_ram_through_the_aperture() {
     config_write(&mut b, 1, 0, 0x04, 0x0006);
     b.write32(0xfe00_0000 + radeon::regs::SCRATCH_REG0, 0xdead_beef);
     assert_eq!(b.read32(0x0030_0100), 0xdead_beef);
+}
+
+fn p4b_config() -> Config {
+    Config {
+        ram_bytes: 64 << 20,
+        bios: vec![0xff; 0x4_0000],
+        vgabios: None,
+        apic: true,
+        board: BoardModel::AsusP4b,
+        ide: IdeModel::default(),
+        gpu: Gpu::StdVga,
+        power: battery::Power::default(),
+        hpet: false,
+        smc_osk: None,
+        usb_keyboard: false,
+    }
+}
+
+fn function_config(b: &mut Board, func: u32, off: u32, v: u32) {
+    b.io_write(0xcf8, 4, 0x8000_0000 | 0x1f << 11 | func << 8 | off & 0xfc);
+    b.io_write(0xcfc, 4, v);
+}
+
+#[test]
+fn a_real_board_takes_only_parts_that_fit() {
+    assert!(Board::new(p4b_config()).is_ok());
+    for misfit in [
+        Config { hpet: true, ..p4b_config() },
+        Config { ide: IdeModel::Ich7, ..p4b_config() },
+        Config { smc_osk: Some([0; smc::OSK_LEN]), ..p4b_config() },
+        Config { ram_bytes: 32 << 20, ..p4b_config() },
+    ] {
+        assert!(Board::new(misfit).is_err());
+    }
+    let mut b = Board::new(p4b_config()).unwrap();
+    assert!(b.add_hda(Box::new(sound::NullOut)).is_err());
+    assert!(b.add_ac97(Some(Ac97Model::Ich), Box::new(ac97::NullOut)).is_err());
+    assert!(b.add_ac97(None, Box::new(ac97::NullOut)).is_ok());
+    assert!(b.add_serial_port(Box::new(std::io::sink())).is_ok());
+    assert!(b.add_serial_port(Box::new(std::io::sink())).is_err(), "it has two serial ports");
+    assert!(!b.set_boot_order(&[BootDevice::Cdrom]));
+}
+
+#[test]
+fn the_radeon_needs_an_agp_slot() {
+    let gpu = || Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false };
+    assert!(Board::new(Config { board: BoardModel::VirtualI440fx, gpu: gpu(), ..p4b_config() }).is_err());
+    assert!(Board::new(Config { gpu: gpu(), ..p4b_config() }).is_ok());
+}
+
+#[test]
+fn cmos_and_flash_last_over_restarts_and_belong_to_one_bios_version() {
+    const HIGH_ROM: u32 = 0xfffc_0000;
+    let dir = std::env::temp_dir().join(format!("pcslop-nvram-{}", std::process::id()));
+    let start = |bios_byte: u8| {
+        let mut b = Board::new(Config { bios: vec![bios_byte; 0x4_0000], ..p4b_config() }).unwrap();
+        b.keep_nonvolatile(&dir).unwrap();
+        b
+    };
+    let mut b = start(0xff);
+    b.io_write(0x72, 1, 0x20);
+    b.io_write(0x73, 1, 0x5a);
+    for (off, v) in [(0x5555, 0xaa), (0x2aaa, 0x55), (0x5555, 0xa0), (0x100, 0x12)] {
+        b.write8(HIGH_ROM + off, v);
+    }
+    assert_eq!(b.read8(HIGH_ROM + 0x100), 0x12);
+    b.save_nonvolatile().unwrap();
+
+    let mut b = start(0xff);
+    b.io_write(0x72, 1, 0x20);
+    assert_eq!((b.io_read(0x73, 1), b.read8(HIGH_ROM + 0x100)), (0x5a, 0x12));
+    let mut other_version = start(0xfe);
+    assert_eq!(other_version.read8(HIGH_ROM + 0x100), 0xfe);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_super_io_answers_only_while_its_registers_are_open() {
+    let mut b = Board::new(p4b_config()).unwrap();
+    let read = |b: &mut Board, reg: u32| {
+        b.io_write(0x2e, 1, reg);
+        b.io_read(0x2f, 1)
+    };
+    assert_eq!(read(&mut b, 0x07), 0xff);
+    b.io_write(0x2e, 1, 0x87);
+    b.io_write(0x2e, 1, 0x87);
+    b.io_write(0x2e, 1, 0x07);
+    b.io_write(0x2f, 1, 1);
+    assert_eq!((read(&mut b, 0x60), read(&mut b, 0x61)), (0x03, 0xf8), "COM1's address");
+    b.io_write(0x2e, 1, 0x02);
+    b.io_write(0x2f, 1, 2);
+    assert_eq!(read(&mut b, 0x60), 0xff);
+}
+
+#[test]
+fn usb_legacy_support_turns_the_controllers_interrupt_into_an_smi() {
+    const USB1: u32 = 2;
+    const BASE: u32 = 0x1000;
+    const PMBASE: u32 = 0x4000;
+    let mut b = Board::new(p4b_config()).unwrap();
+    function_config(&mut b, 0, 0x40, PMBASE);
+    function_config(&mut b, 0, 0x44, 0x10);
+    b.io_write(PMBASE as u16 + 0x30, 4, 1 << 3 | 1);
+    function_config(&mut b, USB1, 0x20, BASE);
+    function_config(&mut b, USB1, 0x04, 5);
+    // A frame list whose only TD is active, asks for an interrupt and goes to an empty address.
+    b.write32(0x2000, 0x3000);
+    b.write32(0x3000, 1);
+    b.write32(0x3004, 1 << 24 | 1 << 23);
+    b.write32(0x3008, 0x7f << 8 | 0x69);
+    b.io_write(BASE as u16 + 8, 4, 0x2000);
+    b.io_write(BASE as u16 + 4, 2, 0xf);
+    b.io_write(BASE as u16, 2, 1);
+    let interrupts = |b: &mut Board| {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        b.tick();
+        (b.core.irq.pci_irqs, b.core.usb_smi != 0)
+    };
+    function_config(&mut b, 0, 0x60, 0x0a00_0000);
+    assert_eq!(interrupts(&mut b), (1 << 10, false));
+    function_config(&mut b, USB1, 0xc0, 1 << 4);
+    assert_eq!(interrupts(&mut b), (0, true));
+    assert!(b.take_smi());
 }

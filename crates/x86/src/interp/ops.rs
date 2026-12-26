@@ -1297,7 +1297,9 @@ impl<B: Bus> Ctx<'_, B> {
     fn rdmsr(&mut self, msr: u32) -> Res<u64> {
         Ok(match msr {
             0x10 => self.cpu.read_tsc(),
-            0x17 | 0x8b | 0x179 | 0x17a => 0,
+            0x17 => self.cpu.model.platform_id(),
+            0x8b => (self.cpu.microcode as u64) << 32,
+            0x179 | 0x17a => 0,
             0x2a if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_EBL_CR_POWERON,
             0xcd if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_FSB_FREQ,
             0x198 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS,
@@ -1315,9 +1317,25 @@ impl<B: Bus> Ctx<'_, B> {
         })
     }
 
+    /// Takes the revision of a microcode update whose data is at `lin`, if it is
+    /// for this CPU (SDM vol. 3, 11.11). Nothing else of it matters here.
+    fn load_microcode(&mut self, lin: u32) -> Res<()> {
+        const HEADER_LEN: u32 = 48;
+        let header = lin.wrapping_sub(HEADER_LEN);
+        let revision = self.read_sys(header.wrapping_add(4), 4)?;
+        let signature = self.read_sys(header.wrapping_add(12), 4)?;
+        let platforms = self.read_sys(header.wrapping_add(24), 4)?;
+        let platform = 1 << (self.cpu.model.platform_id() >> 50 & 7);
+        if signature == self.cpu.model.signature() && platforms & platform != 0 {
+            self.cpu.microcode = revision;
+        }
+        Ok(())
+    }
+
     fn wrmsr(&mut self, msr: u32, v: u64) -> Res<()> {
         match msr {
             0x10 => self.cpu.write_tsc(v),
+            0x79 if self.cpu.model == Model::Pentium4Fsb400 => self.load_microcode(v as u32)?,
             0x8b | 0x1a0 => {}
             0xe2 | 0x199 if self.cpu.model == Model::Core2 => {}
             0x174 => self.cpu.sysenter_cs = v as u32,

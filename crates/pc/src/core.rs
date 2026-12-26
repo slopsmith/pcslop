@@ -8,6 +8,8 @@ use std::time::Instant;
 use crate::agp::Aperture;
 use crate::audio::SharedClock;
 use crate::dma::Dma;
+use crate::firmware_msrs::FirmwareMsrs;
+use crate::flash::Flash;
 use crate::interrupts::Interrupts;
 use crate::pci_bus::PciBus;
 use crate::pm::PM_TIMER_HZ;
@@ -148,6 +150,24 @@ pub struct Shadow {
     pub write_ram: bool,
 }
 
+/// The seven PAM registers of an Intel host bridge, from 0xF0000 up and then from 0xC0000 up.
+pub(crate) fn shadow_from_pam(pam: &[u8]) -> [Shadow; 16] {
+    let shadow = |bits: u8| Shadow { read_ram: bits & 1 != 0, write_ram: bits & 2 != 0 };
+    std::array::from_fn(|chunk| match chunk {
+        12.. => shadow(pam[0] >> 4),
+        c => shadow(pam[1 + c / 2] >> (4 * (c & 1))),
+    })
+}
+
+/// When 0xA0000..0xC0000 reaches SMRAM instead of the display.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Smram {
+    /// While the CPU is in SMM.
+    pub enabled: bool,
+    /// Always, so that firmware can fill it.
+    pub open: bool,
+}
+
 pub(crate) struct Core {
     pub mem: Memory,
     pub clock: Clock,
@@ -157,6 +177,17 @@ pub(crate) struct Core {
     pub a20: A20,
     /// The system firmware's ROM, which ends at 4 GiB and at 1 MiB.
     pub rom: Vec<u8>,
+    /// The ROM is a flash chip that firmware can write.
+    pub flash: Option<Flash>,
+    /// MSRs that vendor firmware programs, on boards that run one.
+    pub firmware_msrs: Option<FirmwareMsrs>,
+    pub smram: Smram,
+    /// The CPU is in system management mode.
+    pub smm: bool,
+    /// The chipset wants the CPU to enter SMM.
+    pub smi: bool,
+    /// USB controllers that ask for an SMI, by function index.
+    pub usb_smi: u32,
     pub shadow: [Shadow; 16],
     /// The AGP aperture while it decodes.
     pub aperture: Option<Aperture>,
@@ -167,6 +198,8 @@ pub(crate) struct Core {
     /// Guest accesses to the aperture that the board translated itself.
     pub aperture_accesses: u64,
     pub reset_requested: bool,
+    /// The guest asked for soft off.
+    pub power_off_requested: bool,
     pub post_code: u8,
 }
 
@@ -181,12 +214,19 @@ impl Core {
             dma: Dma::new(),
             a20: A20::new(),
             rom,
+            flash: None,
+            firmware_msrs: None,
+            smram: Smram::default(),
+            smm: false,
+            smi: false,
+            usb_smi: 0,
             shadow: Default::default(),
             aperture: None,
             gtlb: false,
             gtlb_epoch: 0,
             aperture_accesses: 0,
             reset_requested: false,
+            power_off_requested: false,
             post_code: 0,
         }
     }
@@ -204,7 +244,24 @@ impl Core {
         if addr < 0xe_0000 {
             return 0xff;
         }
-        self.rom[self.rom.len() - 0x2_0000 + (addr - 0xe_0000) as usize]
+        self.rom_byte(self.rom.len() - 0x2_0000 + (addr - 0xe_0000) as usize)
+    }
+
+    pub fn rom_byte(&self, off: usize) -> u8 {
+        self.flash.as_ref().and_then(|f| f.id_byte(off)).unwrap_or(self.rom[off])
+    }
+
+    /// A write to the ROM's alias below 4 GiB, which only a flash chip takes.
+    pub fn rom_write(&mut self, addr: u32, v: u8) {
+        let off = (addr - self.rom_base()) as usize;
+        if let Some(f) = &mut self.flash {
+            f.write(&mut self.rom, off, v);
+        }
+    }
+
+    /// Whether 0xA0000..0xC0000 reaches RAM for the CPU.
+    pub fn smram_visible(&self) -> bool {
+        self.smram.open || (self.smram.enabled && self.smm)
     }
 
     /// Where the ROM's alias below 4 GiB starts.
@@ -233,6 +290,15 @@ impl Core {
         self.a20 = A20::new();
         self.irq.reset();
         self.dma = Dma::new();
+        self.smm = false;
+        self.smi = false;
+        self.usb_smi = 0;
+        if let Some(f) = &mut self.flash {
+            f.reset();
+        }
+        if let Some(m) = &mut self.firmware_msrs {
+            m.reset();
+        }
         self.reset_requested = false;
     }
 }

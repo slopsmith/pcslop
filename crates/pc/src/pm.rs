@@ -47,7 +47,7 @@ pub mod pm1 {
     pub const SLP_EN: u16 = 1 << 13;
 }
 
-/// SLP_TYP value of the soft-off (S5) state.
+/// The PIIX4's SLP_TYP value of the soft-off (S5) state.
 pub const SLP_TYP_SOFF: u16 = 0;
 /// Values written to the APM control port (0xB2) to switch SCI_EN.
 pub const ACPI_ENABLE: u8 = 0xf1;
@@ -103,11 +103,28 @@ pub struct Pm {
     apm_sts: u8,
     smb: [u8; SMBUS_LEN as usize],
     pub power_off_requested: bool,
+    /// The chipset's SLP_TYP value of the soft-off state.
+    #[snap(skip)]
+    soft_off: u16,
 }
 
 impl Pm {
+    pub fn with_soft_off(soft_off: u16) -> Pm {
+        Pm { soft_off, ..Pm::default() }
+    }
+
+    /// Raises the fixed power button event.
+    pub fn press_power_button(&mut self) {
+        self.sts |= pm1::PWRBTN;
+    }
+
+    /// Notes that the machine woke from a sleep state.
+    pub fn wake(&mut self) {
+        self.sts |= pm1::WAK;
+    }
+
     pub fn reset(&mut self) {
-        *self = Pm::default();
+        *self = Pm::with_soft_off(self.soft_off);
     }
 
     fn ticks(now_ns: u64) -> u64 {
@@ -126,6 +143,10 @@ impl Pm {
         let pm1 = self.sts & self.en & (pm1::TMR | pm1::GBL | pm1::PWRBTN | pm1::RTC) != 0;
         let gpe = (self.gpe_sts[0] & self.gpe_en[0]) | (self.gpe_sts[1] & self.gpe_en[1]) != 0;
         pm1 || gpe
+    }
+
+    pub fn acpi_mode(&self) -> bool {
+        self.cnt & pm1::SCI_EN != 0
     }
 
     pub fn raise_gpe(&mut self, bit: u8) {
@@ -174,7 +195,7 @@ impl Pm {
                 set_byte(&mut self.cnt, offset == 5);
                 if self.cnt & pm1::SLP_EN != 0 {
                     self.cnt &= !pm1::SLP_EN;
-                    if (self.cnt & pm1::SLP_TYP) >> pm1::SLP_TYP_SHIFT == SLP_TYP_SOFF {
+                    if (self.cnt & pm1::SLP_TYP) >> pm1::SLP_TYP_SHIFT == self.soft_off {
                         self.power_off_requested = true;
                     }
                 }
@@ -231,12 +252,7 @@ pub(crate) struct PowerManagement {
 
 impl PowerManagement {
     pub fn new(function: usize) -> PowerManagement {
-        PowerManagement { pm: Pm::default(), function }
-    }
-
-    /// The PM timer's port while the guest has it decoded.
-    pub fn timer_port(&self, pci: &PciBus) -> Option<u16> {
-        Some(io_base(pci.cfg(self.function))? + reg::PM_TMR)
+        PowerManagement { pm: Pm::with_soft_off(SLP_TYP_SOFF), function }
     }
 
     pub fn raise_gpe(&mut self, bit: u8, core: &mut Core) {
@@ -278,6 +294,7 @@ impl Device for PowerManagement {
         match at.region {
             PM_REGION => {
                 self.pm.write(at.off, at.size, v, core.now_ns());
+                core.power_off_requested |= self.pm.power_off_requested;
                 self.drive_sci(core);
             }
             SMBUS_REGION => {
@@ -304,6 +321,15 @@ impl Device for PowerManagement {
 
     fn tick(&mut self, now: u64, core: &mut Core) {
         core.irq.sci = self.pm.sci(now);
+    }
+
+    // The DSDT turns this GPE into a notification.
+    fn power_button(&mut self, core: &mut Core) {
+        self.raise_gpe(GPE_POWER_BUTTON, core);
+    }
+
+    fn pm_timer_port(&self, pci: &PciBus) -> Option<u16> {
+        Some(io_base(pci.cfg(self.function))? + reg::PM_TMR)
     }
 
     fn reset(&mut self, core: &mut Core) {

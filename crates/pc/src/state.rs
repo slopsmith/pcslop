@@ -48,13 +48,14 @@ impl Machine {
 
 /// Identifies the layout of what the board's shared resources save. Each device adds its own schema.
 const CORE_SCHEMA: u64 = snapshot::mix(
-    snapshot::fnv(b"board core v1"),
+    snapshot::fnv(b"board core v2"),
     &[
         crate::pci::ConfigSpace::SCHEMA,
         crate::pic::Pic::SCHEMA,
         crate::apic::LocalApic::SCHEMA,
         crate::ioapic::IoApic::SCHEMA,
         crate::dma::Dma::SCHEMA,
+        crate::flash::Flash::SCHEMA,
     ],
 );
 
@@ -75,6 +76,16 @@ fn save_core(core: &Core, w: &mut Writer) {
     w.put(&core.irq.ioapic);
     w.put(&core.dma);
     w.put(&core.post_code);
+    w.put(&core.smm);
+    w.put(&core.smi);
+    w.put(&core.usb_smi);
+    if let Some(f) = &core.flash {
+        w.put(f);
+        w.blob(&core.rom);
+    }
+    if let Some(m) = &core.firmware_msrs {
+        w.put(&m.values());
+    }
 }
 
 fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
@@ -100,7 +111,24 @@ fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
     }
     r.get(&mut core.irq.ioapic)?;
     r.get(&mut core.dma)?;
-    r.get(&mut core.post_code)
+    r.get(&mut core.post_code)?;
+    r.get(&mut core.smm)?;
+    r.get(&mut core.smi)?;
+    r.get(&mut core.usb_smi)?;
+    if let Some(f) = &mut core.flash {
+        r.get(f)?;
+        let rom = r.blob()?;
+        if rom.len() != core.rom.len() {
+            return Err(Error::new("the snapshot has a flash chip of another size"));
+        }
+        core.rom.copy_from_slice(rom);
+    }
+    if let Some(m) = &mut core.firmware_msrs {
+        let mut values = Vec::new();
+        r.get(&mut values)?;
+        m.set_values(values);
+    }
+    Ok(())
 }
 
 impl Board {
@@ -108,7 +136,7 @@ impl Board {
         let display = self.devices.get(self.parts.display);
         Machine {
             ram_bytes: self.core.mem.ram.len() as u32,
-            board: self.name.into(),
+            board: self.model.spec().name.into(),
             display: display.name().into(),
             apic: self.core.irq.lapic.is_some(),
             pci: self
@@ -118,7 +146,7 @@ impl Board {
                 .iter()
                 .map(|f| ((f.at.bus as u32) << 16 | (f.at.dev as u32) << 8 | f.at.func as u32, f.cfg.read(0, 4)))
                 .collect(),
-            bios_hash: snapshot::fnv(&self.core.rom),
+            bios_hash: snapshot::fnv(self.rom_sha256.as_bytes()),
             vgabios_hash: snapshot::fnv(display.vgabios()),
             sound: self.parts.sound.is_some(),
             nics: self.parts.nics.iter().map(|&h| self.devices.get(h).name().to_string()).collect(),
@@ -165,7 +193,7 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Chipset, Config, Gpu, IdeModel, battery};
+    use crate::{BoardModel, Config, Gpu, IdeModel, battery};
     use x86::bus::Bus;
 
     struct Silent;
@@ -183,15 +211,15 @@ mod tests {
             bios: vec![0; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx,
+            board: BoardModel::VirtualI440fx,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
             smc_osk: None,
             usb_keyboard: false,
-        });
-        b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
+        }).unwrap();
+        b.add_ac97(Some(crate::Ac97Model::Ich), Box::new(ac97::NullOut)).unwrap();
         b.attach_nic(crate::nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
         b
     }
@@ -269,15 +297,15 @@ mod tests {
             bios: vec![0; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx,
+            board: BoardModel::VirtualI440fx,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
             smc_osk: None,
             usb_keyboard: false,
-        });
-        b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
+        }).unwrap();
+        b.add_ac97(Some(crate::Ac97Model::Ich), Box::new(ac97::NullOut)).unwrap();
         assert!(b.load_devices(&mut Reader::new(&saved)).is_err());
         assert!(!a.machine().differences(&b.machine()).is_empty());
     }
@@ -290,15 +318,15 @@ mod tests {
             bios: vec![1; 0x2_0000],
             vgabios: None,
             apic: true,
-            chipset: Chipset::I440fx,
+            board: BoardModel::VirtualI440fx,
             ide: IdeModel::Piix3,
             gpu: Gpu::StdVga,
             power: battery::Power::default(),
             hpet: false,
             smc_osk: None,
             usb_keyboard: false,
-        });
-        b.add_ac97(crate::Ac97Model::Ich, Box::new(ac97::NullOut));
+        }).unwrap();
+        b.add_ac97(Some(crate::Ac97Model::Ich), Box::new(ac97::NullOut)).unwrap();
         b.attach_nic(crate::nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
         assert_eq!(a.machine().differences(&b.machine()).len(), 2);
         assert!(a.machine().differences(&board().machine()).is_empty());
@@ -313,13 +341,13 @@ mod tests {
                 vgabios: None,
                 apic: true,
                 power: battery::Power::default(),
-                chipset: Chipset::I440bx,
+                board: BoardModel::VirtualI440bx,
                 ide: IdeModel::Piix3,
                 gpu: Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false },
                 hpet: false,
                 smc_osk: None,
                 usb_keyboard: false,
-            })
+            }).unwrap()
         };
         let mut a = radeon();
         let mut w = Writer::new();

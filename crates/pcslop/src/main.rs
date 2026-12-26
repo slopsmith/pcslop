@@ -20,17 +20,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pc::battery::{Battery, Power};
-use pc::{Board, Config};
+use pc::roms::{self, Rom};
+use pc::{Board, BoardModel, Config};
 use x86::cpu::Cpu;
 use x86::interp::{Exit, step};
 
 struct Args {
-    bios: String,
+    bios: Option<String>,
+    roms: Vec<PathBuf>,
+    nvram: Option<PathBuf>,
     cpu: x86::cpuid::Model,
     ide: pc::IdeModel,
-    ac97: pc::Ac97Model,
+    ac97: Option<pc::Ac97Model>,
     vgabios: Option<String>,
-    board: Option<pc::Chipset>,
+    board: BoardModel,
     radeon: bool,
     vga_rom: Option<String>,
     gpu_trace: Option<String>,
@@ -83,6 +86,7 @@ enum BatterySource {
 /// The version and the commit this binary was built from (see `build.rs`).
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SLOP_COMMIT"), ")");
 const BOOT_MENU_MS: u16 = 3000;
+const NVRAM_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const BATTERY_USAGE: &str = "host | off | PERCENT[:ac]";
 
 /// `host` mirrors the Mac, `off` has no battery on AC power, and `PERCENT`
@@ -131,31 +135,40 @@ fn describe_power(p: &Power) -> String {
 #[derive(clap::Parser)]
 #[command(name = "pcslop", version = VERSION)]
 struct Cli {
-    /// SeaBIOS image.
+    /// The board's BIOS: SeaBIOS for fx and bx. A real board finds its own in the ROM folders.
     #[arg(long, value_name = "FILE")]
-    bios: String,
+    bios: Option<String>,
+    /// Folder with ROM images, recognized by their contents; may repeat. PCSLOP_ROMS and
+    /// ~/Library/Application Support/pcslop/roms are searched too.
+    #[arg(long, value_name = "DIR")]
+    roms: Vec<PathBuf>,
+    /// Keep the CMOS and flash chip of a real board in DIR, so that its BIOS settings last.
+    #[arg(long, value_name = "DIR")]
+    nvram: Option<PathBuf>,
     /// VGA BIOS for the stdvga display.
     #[arg(long, value_name = "FILE")]
     vgabios: Option<String>,
     /// CPU the guest sees: p4 (a Pentium 4) or core2 (a Core 2 Duo E6700 with one core,
-    /// SSE3, SSSE3 and PAE, but no long mode)
-    #[arg(long, value_name = "p4|core2", default_value = "p4", value_parser = parse_cpu)]
-    cpu: x86::cpuid::Model,
-    /// Chipset: fx (440FX) or bx (440BX with AGP).
-    #[arg(long, value_name = "fx|bx", value_parser = parse_board)]
-    board: Option<pc::Chipset>,
+    /// SSE3, SSSE3 and PAE, but no long mode), or p4-400 (a Pentium 4 on a 400 MT/s bus)
+    /// [default: the one that fits the board, p4 on fx and bx]
+    #[arg(long, value_name = "p4|core2|p4-400", value_parser = parse_cpu)]
+    cpu: Option<x86::cpuid::Model>,
+    /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP) or p4b (an ASUS P4B,
+    /// Intel 845, with ASUS's own BIOS) [default: fx, or bx with --gpu radeon]
+    #[arg(long, value_name = "fx|bx|p4b", value_parser = parse_board)]
+    board: Option<BoardModel>,
     /// IDE controller the guest sees: piix3 (the PIIX3's own) or ich (an ICH7 parallel ATA
     /// controller, which Mac OS X drives with DMA instead of word-by-word PIO)
     #[arg(long, value_name = "piix3|ich", default_value = "piix3", value_parser = parse_ide)]
     ide: pc::IdeModel,
     /// AC'97 controller the guest sees: ich (82801AA) or ich2 (82801BA, which Mac OS X's
-    /// AppleAC97Audio drives)
-    #[arg(long, value_name = "ich|ich2", default_value = "ich", value_parser = parse_ac97)]
-    ac97: pc::Ac97Model,
-    /// Display card: stdvga or radeon (a Radeon 9700 Pro on the 440BX's AGP bus).
+    /// AppleAC97Audio drives) [default: the board's own, ich on fx and bx]
+    #[arg(long, value_name = "ich|ich2", value_parser = parse_ac97)]
+    ac97: Option<pc::Ac97Model>,
+    /// Display card: stdvga or radeon (a Radeon 9700 Pro on the AGP bus).
     #[arg(long, value_name = "stdvga|radeon", default_value = "stdvga", value_parser = ["stdvga", "radeon"])]
     gpu: String,
-    /// A Radeon 9700 Pro's video BIOS, which you supply.
+    /// A Radeon 9700 Pro's video BIOS, instead of the one in the ROM folders.
     #[arg(long, value_name = "FILE")]
     vga_rom: Option<String>,
     /// Log the Radeon's register accesses to FILE.
@@ -296,12 +309,15 @@ fn parse_boot(v: &str) -> Result<Vec<pc::BootDevice>, String> {
         .collect()
 }
 
+const CPUS: [(&str, x86::cpuid::Model); 3] =
+    [("p4", x86::cpuid::Model::Pentium4), ("core2", x86::cpuid::Model::Core2), ("p4-400", x86::cpuid::Model::Pentium4Fsb400)];
+
 fn parse_cpu(v: &str) -> Result<x86::cpuid::Model, String> {
-    match v {
-        "p4" => Ok(x86::cpuid::Model::Pentium4),
-        "core2" => Ok(x86::cpuid::Model::Core2),
-        _ => Err("expected p4 or core2".into()),
-    }
+    CPUS.into_iter().find(|(name, _)| *name == v).map(|(_, m)| m).ok_or_else(|| "expected p4, core2 or p4-400".into())
+}
+
+fn cpu_name(m: x86::cpuid::Model) -> &'static str {
+    CPUS.into_iter().find(|(_, model)| *model == m).map_or("?", |(name, _)| name)
 }
 
 fn parse_ide(v: &str) -> Result<pc::IdeModel, String> {
@@ -334,12 +350,11 @@ fn parse_sound(v: &str) -> Result<Sound, String> {
     }
 }
 
-fn parse_board(v: &str) -> Result<pc::Chipset, String> {
-    match v {
-        "fx" => Ok(pc::Chipset::I440fx),
-        "bx" => Ok(pc::Chipset::I440bx),
-        _ => Err("expected fx or bx".into()),
-    }
+fn parse_board(v: &str) -> Result<BoardModel, String> {
+    BoardModel::by_id(v).ok_or_else(|| {
+        let ids: Vec<_> = BoardModel::ALL.iter().map(|b| b.spec().id).collect();
+        format!("expected {}", ids.join(", "))
+    })
 }
 
 fn parse_screenshot(v: &str) -> Result<(f64, PathBuf), String> {
@@ -352,16 +367,29 @@ fn parse_args() -> Result<Args, String> {
     let argv = machine::expand(std::env::args_os().collect(), &cmd)?;
     let cli = <Cli as clap::Parser>::parse_from(argv);
     let radeon = cli.gpu == "radeon";
-    if radeon {
-        if cli.board == Some(pc::Chipset::I440fx) {
-            return Err("--gpu radeon needs the 440BX's AGP bus, so it cannot go with --board fx".into());
-        }
-        if cli.vga_rom.is_none() {
-            return Err("--gpu radeon needs --vga-rom with the card's video BIOS".into());
-        }
-    } else if cli.vga_rom.is_some() || cli.gpu_trace.is_some() {
+    if !radeon && (cli.vga_rom.is_some() || cli.gpu_trace.is_some()) {
         return Err("--vga-rom and --gpu-trace go with --gpu radeon".into());
     }
+    let board = cli.board.unwrap_or(if radeon { BoardModel::VirtualI440bx } else { BoardModel::VirtualI440fx });
+    let spec = board.spec();
+    let cpu = cli.cpu.unwrap_or(spec.cpus[0]);
+    if !spec.cpus.contains(&cpu) {
+        let fits: Vec<_> = spec.cpus.iter().map(|&m| cpu_name(m)).collect();
+        return Err(format!("the {} takes the CPUs {}, not {}", spec.name, fits.join(", "), cpu_name(cpu)));
+    }
+    if board.vendor_bios() {
+        if cli.boot.is_some() || cli.boot_menu {
+            return Err(format!("the boot order of the {} is in its BIOS setup, so --boot and --boot-menu do not work with it", spec.name));
+        }
+        if matches!(cli.battery, Some(BatterySource::Fixed(Power { battery: Some(_), .. }))) {
+            return Err(format!("the {} has no battery", spec.name));
+        }
+    } else if cli.nvram.is_some() {
+        return Err(format!("--nvram goes with a real board; the {} keeps nothing", spec.name));
+    }
+    let mut roms = cli.roms;
+    roms.extend(std::env::var_os("PCSLOP_ROMS").iter().flat_map(std::env::split_paths));
+    roms.extend(std::env::home_dir().map(|h| h.join("Library/Application Support/pcslop/roms")));
     let nics_asked = !cli.nic.is_empty();
     let mut nic_specs = Vec::new();
     for n in &cli.nic {
@@ -377,18 +405,20 @@ fn parse_args() -> Result<Args, String> {
     if cli.serial.len() > pc::uart::PORTS.len() {
         return Err(format!("at most {} serial ports fit", pc::uart::PORTS.len()));
     }
-    if nic_specs.len() > pc::NIC_SLOTS.len() {
-        return Err(format!("at most {} network cards fit", pc::NIC_SLOTS.len()));
+    if nic_specs.len() > spec.nic_slots {
+        return Err(format!("at most {} network cards fit", spec.nic_slots));
     }
     let load = cli.load.as_deref().map(savestate::read).transpose()?;
     let ram_mb = cli.ram_mb.or(load.as_ref().map(|s| s.machine.ram_bytes >> 20)).unwrap_or(256);
     Ok(Args {
         bios: cli.bios,
-        cpu: cli.cpu,
+        roms,
+        nvram: cli.nvram,
+        cpu,
         ide: cli.ide,
         ac97: cli.ac97,
         vgabios: cli.vgabios,
-        board: cli.board,
+        board,
         radeon,
         vga_rom: cli.vga_rom,
         gpu_trace: cli.gpu_trace,
@@ -691,7 +721,19 @@ fn interactive_qos() {
 fn interactive_qos() {}
 
 fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: Arc<Shared>) -> ExitCode {
-    let mut board = Board::new(board_cfg);
+    let mut board = match Board::new(board_cfg) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(dir) = args.nvram.as_ref().filter(|_| args.load.is_none())
+        && let Err(e) = board.keep_nonvolatile(dir)
+    {
+        eprintln!("cannot keep the BIOS settings in {}: {e}", dir.display());
+        return ExitCode::FAILURE;
+    }
     if !args.boot.is_empty() {
         board.set_boot_order(&args.boot);
     }
@@ -706,10 +748,16 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     }
     if args.audio {
         match audio::HostAudio::new(!args.audio_silent, args.audio_wav.as_deref(), args.audio_latency) {
-            Ok(out) => match args.sound {
-                Sound::Ac97 => board.add_ac97(args.ac97, Box::new(out)),
-                Sound::Hda => board.add_hda(Box::new(out)),
-            },
+            Ok(out) => {
+                let added = match args.sound {
+                    Sound::Ac97 => board.add_ac97(args.ac97, Box::new(out)),
+                    Sound::Hda => board.add_hda(Box::new(out)),
+                };
+                if let Err(e) = added {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            }
             Err(e) if args.audio_asked => {
                 eprintln!("cannot start audio: {e}");
                 return ExitCode::FAILURE;
@@ -876,6 +924,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         }
     };
     let mut next_frame = Instant::now();
+    let mut next_nvram_save = Instant::now() + NVRAM_SAVE_INTERVAL;
     let mut scratch = Vec::new();
     // Sleeps of the emulation thread that `stall` asks for: how long, how often, and the next one.
     let mut stall: Option<(Duration, Duration, Instant)> = None;
@@ -921,6 +970,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         }
         match outcome {
             Some(Exit::Halted) => {
+                if !cpu.flag(x86::cpu::flags::IF) {
+                    board.halted_for_good();
+                }
                 let wait = board.next_event_ns().min(1_000_000);
                 let t = Instant::now();
                 std::thread::park_timeout(Duration::from_nanos(wait));
@@ -958,6 +1010,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                 continue;
             }
             paused_for_reset = false;
+            save_nonvolatile(&mut board);
             cpu.reset();
             board.reset();
         }
@@ -1069,10 +1122,12 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             last_time = time;
                             let mode = if jit.is_some() && jit::supported(&cpu) { "jit" } else { "interp" };
                             let mut out = format!(
-                                "time {:.1}s instructions {total} ({jit_insns} translated) mips {mips:.1} mode {mode} cpl {} halted {} paused {paused}\n{}",
+                                "time {:.1}s instructions {total} ({jit_insns} translated) mips {mips:.1} mode {mode} cpl {} halted {} smm {} paused {paused} post code {:02x}\n{}",
                                 started.elapsed().as_secs_f64(),
                                 cpu.cpl(),
                                 cpu.halted,
+                                cpu.smm,
+                                board.post_code(),
                                 format_regs(&cpu)
                             );
                             let [m, sl] = board.pic().registers();
@@ -1173,6 +1228,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             match savestate::read(Path::new(rest)).and_then(|s| savestate::restore(&s, &mut cpu, &mut board, None)) {
                                 Ok((m, mut msg)) => {
                                     media = m;
+                                    board.forget_nonvolatile();
                                     if let Some(j) = jit.as_mut() {
                                         j.forget_guest();
                                     }
@@ -1342,6 +1398,10 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             eprintln!("found {text:?} after {:.2}s", started.elapsed().as_secs_f64());
             break ExitCode::SUCCESS;
         }
+        if Instant::now() >= next_nvram_save {
+            next_nvram_save = Instant::now() + NVRAM_SAVE_INTERVAL;
+            save_nonvolatile(&mut board);
+        }
         if Instant::now() >= next_frame {
             next_frame = Instant::now() + Duration::from_millis(16);
             if jit.as_mut().is_some_and(|j| j.take_framebuffer_written().unwrap_or(true)) {
@@ -1361,6 +1421,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             break ExitCode::SUCCESS;
         }
     };
+    save_nonvolatile(&mut board);
     let secs = started.elapsed().as_secs_f64();
     let jit_insns = jit.as_mut().map_or(0, |j| j.instructions());
     let total = executed + jit_insns;
@@ -1392,6 +1453,13 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     shared.done.store(true, Ordering::Relaxed);
     shared.wake();
     code
+}
+
+fn save_nonvolatile(board: &mut Board) {
+    if let Err(e) = board.save_nonvolatile() {
+        eprintln!("cannot save the BIOS settings: {e}; they are lost when this run ends");
+        board.forget_nonvolatile();
+    }
 }
 
 /// Host time spent running translated code, interpreting, and sleeping in HLT.
@@ -1615,6 +1683,46 @@ fn stdin_commands(tx: Sender<Event>) {
     }
 }
 
+fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
+}
+
+fn find_rom(what: &str, option: &str, dirs: &[PathBuf], wanted: &'static [Rom]) -> Result<Vec<u8>, String> {
+    let Some(found) = roms::find(dirs, wanted) else {
+        let known: Vec<_> = wanted.iter().map(|r| format!("  {} ({} bytes, SHA-256 {})", r.name, r.len, r.sha256)).collect();
+        let dirs: Vec<_> = dirs.iter().map(|d| format!("  {}", d.display())).collect();
+        return Err(format!(
+            "no {what} in the ROM folders:\n{}\nPut one of these there, or name a file with {option}:\n{}",
+            dirs.join("\n"),
+            known.join("\n")
+        ));
+    };
+    eprintln!("{what}: {} from {}", found.rom.name, found.path.display());
+    Ok(found.data)
+}
+
+fn read_bios(args: &Args) -> Result<Vec<u8>, String> {
+    let spec = args.board.spec();
+    match &args.bios {
+        Some(path) => {
+            let bios = read_file(path)?;
+            if args.board.vendor_bios() && !spec.roms.iter().any(|r| r.sha256 == roms::sha256(&bios)) {
+                eprintln!("warning: {path} is not a BIOS that the {} is known to run", spec.name);
+            }
+            Ok(bios)
+        }
+        None if args.board.vendor_bios() => find_rom(&format!("{} BIOS", spec.name), "--bios", &args.roms, spec.roms),
+        None => Err(format!("the {} needs --bios with a SeaBIOS image", spec.name)),
+    }
+}
+
+fn read_vga_rom(args: &Args) -> Result<Vec<u8>, String> {
+    match &args.vga_rom {
+        Some(path) => read_file(path),
+        None => find_rom("Radeon 9700 Pro video BIOS", "--vga-rom", &args.roms, roms::RADEON_9700_PRO),
+    }
+}
+
 const HOST_POWER_INTERVAL: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
@@ -1626,24 +1734,23 @@ fn main() -> ExitCode {
         }
     };
     eprintln!("pcslop {VERSION}");
-    let read = |p: &str| std::fs::read(p).map_err(|e| format!("cannot read {p}: {e}"));
-    let bios = match read(&args.bios) {
+    let bios = match read_bios(&args) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
-    let vgabios = match args.vgabios.as_deref().map(read).transpose() {
+    let vgabios = match args.vgabios.as_deref().map(read_file).transpose() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
-    let gpu = match (&args.radeon, &args.vga_rom) {
-        (true, Some(path)) => {
-            let rom = match read(path) {
+    let gpu = match args.radeon {
+        true => {
+            let rom = match read_vga_rom(&args) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("{e}");
@@ -1659,9 +1766,8 @@ fn main() -> ExitCode {
             };
             pc::Gpu::Radeon { rom, trace, metal: args.gpu_3d_metal }
         }
-        _ => pc::Gpu::StdVga,
+        false => pc::Gpu::StdVga,
     };
-    let chipset = args.board.unwrap_or(if args.radeon { pc::Chipset::I440bx } else { pc::Chipset::I440fx });
     let power = match args.battery {
         BatterySource::Host => host_power::read(),
         BatterySource::Fixed(p) => p,
@@ -1671,7 +1777,7 @@ fn main() -> ExitCode {
         bios,
         vgabios,
         apic: true,
-        chipset,
+        board: args.board,
         ide: args.ide,
         gpu,
         power,

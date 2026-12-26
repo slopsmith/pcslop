@@ -1,6 +1,6 @@
 [package]
 name = "pc"
-description = "i440FX/PIIX PC board and legacy devices"
+description = "PC boards, chipsets and legacy devices"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,3 +17,4 @@ net = { path = "../net" }
 usb = { path = "../usb" }
 vga = { path = "../vga" }
 x86 = { path = "../x86" }
+sha2 = "0.10"

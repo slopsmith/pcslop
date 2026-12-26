@@ -28,10 +28,36 @@ const CENTURY: usize = 0x32;
 /// The IBM PS/2 century byte, which the non-ACPI Windows HAL reads.
 const CENTURY_PS2: usize = 0x37;
 
+/// Which RTC a board has.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    /// 128 bytes that the emulator fills in at each start, with the century
+    /// at 0x37 as well, where the PS/2 had it.
+    #[default]
+    Virtual,
+    /// An ICH's: 256 battery-backed bytes that belong to the board's firmware.
+    Ich,
+}
+
+/// An ICH answers at 0x74 to 0x77 as at 0x70 to 0x73, and here lets the index be read.
+const INDEX_ALIAS: u16 = 0x74;
+const UPPER_INDEX: u16 = 0x72;
+const UPPER_DATA: u16 = 0x73;
+
+/// `PCSLOP_CMOS_TRACE` logs every CMOS access, to follow what a board's firmware keeps there.
+fn trace(what: &str, index: u8, v: u8) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("PCSLOP_CMOS_TRACE").is_some_and(|v| !v.is_empty())) {
+        eprintln!("cmos: {what} {index:02x} {v:02x}");
+    }
+}
+
 #[derive(snapshot::Snap)]
 pub struct Rtc {
     pub ram: [u8; 128],
     index: u8,
+    /// Bit 7 of the index port, which masks NMIs. We raise none.
+    nmi_off: u8,
     /// Seconds added to the host clock by guest writes to the time registers.
     offset: i64,
     next_periodic_ns: u64,
@@ -40,6 +66,10 @@ pub struct Rtc {
     missed_periodic: u32,
     /// The RTC second the update and alarm checks last saw.
     last_second: Option<i64>,
+    #[snap(skip)]
+    kind: Kind,
+    upper: [u8; 128],
+    upper_index: u8,
 }
 
 /// Periodic interrupts remembered for catch-up; beyond this, time is lost.
@@ -51,7 +81,7 @@ impl Default for Rtc {
         ram[REG_A] = 0x26;
         ram[REG_B] = B_24H;
         ram[REG_D] = 0x80;
-        Rtc { ram, index: 0, offset: 0, next_periodic_ns: 0, missed_periodic: 0, last_second: None }
+        Rtc { ram, index: 0, nmi_off: 0, offset: 0, next_periodic_ns: 0, missed_periodic: 0, last_second: None, kind: Kind::Virtual, upper: [0; 128], upper_index: 0 }
     }
 }
 
@@ -173,7 +203,9 @@ impl Rtc {
         self.ram[0x08] = self.enc(mo);
         self.ram[0x09] = self.enc((y % 100) as u32);
         self.ram[CENTURY] = self.enc((y / 100) as u32);
-        self.ram[CENTURY_PS2] = self.ram[CENTURY];
+        if self.kind == Kind::Virtual {
+            self.ram[CENTURY_PS2] = self.ram[CENTURY];
+        }
     }
 
     fn commit_time(&mut self) {
@@ -197,6 +229,32 @@ impl Rtc {
         }
         let rate = if rate < 3 { rate + 7 } else { rate };
         Some(1_000_000_000u64 * (1 << (rate - 1)) / 32_768)
+    }
+
+    pub fn ich() -> Rtc {
+        Rtc { kind: Kind::Ich, ..Rtc::default() }
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The battery-backed bytes, both banks.
+    pub fn cmos(&self) -> Vec<u8> {
+        let mut ram = self.ram;
+        ram[..REG_A].fill(0);
+        ram[REG_C] = 0;
+        [ram, self.upper].concat()
+    }
+
+    /// Puts back what `cmos` returned. The time keeps following the host clock.
+    pub fn set_cmos(&mut self, data: &[u8]) {
+        if let Some((lower, upper)) = data.split_first_chunk::<128>()
+            && let Ok(upper) = upper.try_into()
+        {
+            self.ram = *lower;
+            self.upper = upper;
+        }
     }
 
     /// Returns true when an interrupt should be raised on IRQ 8.
@@ -282,13 +340,33 @@ impl Rtc {
         self.dec(raw)
     }
 
+    /// Whether index `i` holds part of the date or time.
+    fn is_time(&self, i: usize) -> bool {
+        matches!(i, 0x00..=0x09 | CENTURY) || (i == CENTURY_PS2 && self.kind == Kind::Virtual)
+    }
+
     pub fn read(&mut self, port: u16) -> u8 {
-        if port == 0x70 {
-            return 0xff;
+        match port {
+            0x70 => 0xff,
+            INDEX_ALIAS => self.index | self.nmi_off,
+            UPPER_INDEX | 0x76 => self.upper_index,
+            UPPER_DATA | 0x77 => {
+                let v = self.upper[self.upper_index as usize];
+                trace("read", self.upper_index | 0x80, v);
+                v
+            }
+            _ => {
+                let v = self.read_indexed();
+                trace("read", self.index, v);
+                v
+            }
         }
+    }
+
+    fn read_indexed(&mut self) -> u8 {
         let i = self.index as usize;
         match i {
-            0x00..=0x09 | CENTURY | CENTURY_PS2 => {
+            _ if self.is_time(i) => {
                 self.refresh_time();
                 self.ram[i]
             }
@@ -306,10 +384,24 @@ impl Rtc {
     }
 
     pub fn write(&mut self, port: u16, v: u8) {
-        if port == 0x70 {
-            self.index = v & 0x7f;
-            return;
+        match port {
+            0x70 | INDEX_ALIAS => {
+                self.index = v & 0x7f;
+                self.nmi_off = v & 0x80;
+            }
+            UPPER_INDEX | 0x76 => self.upper_index = v & 0x7f,
+            UPPER_DATA | 0x77 => {
+                trace("write", self.upper_index | 0x80, v);
+                self.upper[self.upper_index as usize] = v;
+            }
+            _ => {
+                trace("write", self.index, v);
+                self.write_indexed(v);
+            }
         }
+    }
+
+    fn write_indexed(&mut self, v: u8) {
         let i = self.index as usize;
         match i {
             REG_A => self.ram[REG_A] = v & 0x7f,
@@ -324,7 +416,7 @@ impl Rtc {
                 }
             }
             REG_C | REG_D => {}
-            0x00..=0x09 | CENTURY | CENTURY_PS2 => {
+            _ if self.is_time(i) => {
                 self.refresh_time();
                 self.ram[i] = v;
                 if i == CENTURY_PS2 {

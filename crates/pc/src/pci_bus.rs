@@ -11,14 +11,17 @@ pub(crate) struct Function {
     /// Index of the device behind the function.
     pub owner: Option<usize>,
     has_msi: bool,
+    /// The chipset hides the function's configuration space.
+    pub hidden: bool,
     /// Whether the interrupt was raised when last looked at, for MSI's edges.
     msi_raised: bool,
 }
 
 /// How a board and its chipset connect PCI interrupts.
 pub(crate) struct Wiring {
-    /// The PIRQ line (0 = PIRQA) that INTx `pin` (1 = INTA#) of a slot on bus 0 reaches.
-    pub pirq: fn(slot: u8, pin: u8) -> usize,
+    /// The PIRQ line (0 = PIRQA) that INTx `pin` (1 = INTA#) of the function is
+    /// wired to, or None behind a bridge that passes the pins on to its own bus.
+    pub pirq: fn(at: Bdf, pin: u8) -> Option<usize>,
     /// Index of the function with the PIRQ routing registers.
     pub router: usize,
     /// The ISA IRQ that function routes a PIRQ line to.
@@ -50,7 +53,7 @@ impl PciBus {
 
     pub fn add(&mut self, at: Bdf, cfg: ConfigSpace, owner: Option<usize>) -> usize {
         let has_msi = cfg.capability(CAP_MSI).is_some();
-        self.functions.push(Function { at, cfg, owner, has_msi, msi_raised: false });
+        self.functions.push(Function { at, cfg, owner, has_msi, hidden: false, msi_raised: false });
         self.functions.len() - 1
     }
 
@@ -96,19 +99,28 @@ impl PciBus {
             n => self.bridges.iter().find(|(_, f)| self.cfg(*f).data[SECONDARY_BUS] == n)?.0,
         };
         let at = Bdf::new(bus, (self.addr >> 11) as u8 & 0x1f, (self.addr >> 8) as u8 & 7);
-        self.functions.iter().position(|f| f.at == at)
+        self.functions.iter().position(|f| f.at == at && !f.hidden)
     }
 
-    /// The PIRQ line that `pin` of the function at `at` reaches. Each bridge
-    /// on the way rotates the pins by the device number.
+    /// Hides the configuration space of the function at `at`, or shows it again.
+    pub fn set_hidden(&mut self, at: Bdf, hidden: bool) {
+        for f in self.functions.iter_mut().filter(|f| f.at == at) {
+            f.hidden = hidden;
+        }
+    }
+
+    /// The PIRQ line that `pin` of the function at `at` reaches. Bridges
+    /// that pass the pins on rotate them by the device number.
     fn pirq(&self, at: Bdf, pin: u8) -> usize {
         let (mut at, mut pin) = (at, pin);
-        while at.bus != 0 {
+        loop {
+            if let Some(pirq) = (self.wiring.pirq)(at, pin) {
+                return pirq;
+            }
             pin = (pin - 1 + at.dev) % 4 + 1;
-            let bridge = self.bridges.iter().find(|(bus, _)| *bus == at.bus).expect("every bus has a bridge").1;
+            let bridge = self.bridges.iter().find(|(bus, _)| *bus == at.bus).expect("a board wires every pin on bus 0").1;
             at = self.functions[bridge].at;
         }
-        (self.wiring.pirq)(at.dev, pin)
     }
 
     /// Collects the interrupts of the functions whose owner `raised` says
@@ -157,7 +169,11 @@ mod tests {
 
     /// A router, a bridge in slot 1 of bus 0 and another behind it in slot 2.
     fn bus() -> PciBus {
-        let mut b = PciBus::new(Wiring { pirq: |slot, pin| (slot + pin - 1) as usize % 4, router: ROUTER, route: |_, pirq| Some(8 + pirq as u8) });
+        let mut b = PciBus::new(Wiring {
+            pirq: |at, pin| (at.bus == 0).then_some((at.dev + pin - 1) as usize % 4),
+            router: ROUTER,
+            route: |_, pirq| Some(8 + pirq as u8),
+        });
         b.add(Bdf::new(0, 0, 0), function(0), None);
         b.add_bridge(Bdf::new(0, 1, 0), function(0), 1);
         b.add_bridge(Bdf::new(1, 2, 0), function(0), 2);

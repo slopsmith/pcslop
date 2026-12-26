@@ -151,6 +151,11 @@ impl Audio {
         Audio { shared: sound::Shared::new(dev), hda, function, thread: None }
     }
 
+    /// Replaces the card with a fresh one of the same kind and another output, before the guest starts.
+    pub fn plug_speakers(&mut self, card: Card) {
+        *self.shared.lock() = card;
+    }
+
     pub fn describe(&self) -> String {
         self.shared.lock().describe()
     }

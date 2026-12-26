@@ -2,7 +2,7 @@
 //! the same layout.
 
 use crate::agp::Aperture;
-use crate::core::{Core, Shadow};
+use crate::core::{Core, shadow_from_pam};
 use crate::device::Device;
 use crate::pci::{self, PAM0, bx};
 
@@ -39,11 +39,7 @@ impl HostBridge {
 
     fn follow_registers(&self, core: &mut Core) {
         let host = core.pci.cfg(self.function);
-        let shadow = |bits: u8| Shadow { read_ram: bits & 1 != 0, write_ram: bits & 2 != 0 };
-        let shadow = std::array::from_fn(|chunk| match chunk {
-            12.. => shadow(host.data[PAM0] >> 4),
-            c => shadow(host.data[PAM0 + 1 + c / 2] >> (4 * (c & 1))),
-        });
+        let shadow = shadow_from_pam(&host.data[PAM0..PAM0 + PAM_REGISTERS]);
         if self.agp {
             // The 82443BX caches GATT entries in its GTLB and only rereads them once
             // software clears AGPCTRL.GTLB_EN (datasheet 3.3.34). Linux's intel-agp

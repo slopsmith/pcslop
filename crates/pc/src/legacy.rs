@@ -11,7 +11,7 @@ use crate::hpet::{self, Hpet};
 use crate::i8042::I8042;
 use crate::pci_bus::PciBus;
 use crate::pit::{self, Pit};
-use crate::rtc::Rtc;
+use crate::rtc::{self, Rtc};
 use crate::uart::{self, Uart};
 
 /// The PIT and its interrupt.
@@ -90,7 +90,15 @@ impl Device for Rtc {
     }
 
     fn claims(&self, _pci: &PciBus, c: &mut Claims) {
-        c.ports(0, 0x70..0x72);
+        c.ports(0, 0x70..if self.kind() == rtc::Kind::Ich { 0x78 } else { 0x72 });
+    }
+
+    fn nonvolatile(&self) -> Option<(&'static str, Vec<u8>)> {
+        (self.kind() == rtc::Kind::Ich).then(|| ("cmos.bin", self.cmos()))
+    }
+
+    fn restore_nonvolatile(&mut self, data: &[u8]) {
+        self.set_cmos(data);
     }
 
     fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {

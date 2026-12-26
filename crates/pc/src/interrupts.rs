@@ -8,7 +8,7 @@ use crate::pm;
 /// The I/O APIC input that ISA IRQ 0 drives. QEMU wires it the same way
 /// (hw/intc/ioapic.c), and SeaBIOS's MP table says so with etc/irq0-override.
 pub(crate) const IRQ0_PIN: u8 = 2;
-/// I/O APIC inputs wired straight to PIRQA..PIRQD.
+/// I/O APIC inputs wired straight to PIRQA..PIRQH.
 pub(crate) const PIRQ_PIN: u8 = 16;
 
 pub(crate) struct Interrupts {
@@ -18,6 +18,8 @@ pub(crate) struct Interrupts {
     pub ioapic: IoApic,
     /// Level of the ACPI system control interrupt.
     pub sci: bool,
+    /// The interrupt the SCI goes to: an ISA IRQ, or an I/O APIC input above those.
+    pub sci_irq: u8,
     /// The HPET took over IRQ 0 and IRQ 8 from the PIT and the RTC.
     pub timers_replaced: bool,
     /// A device changed its PCI interrupt line, and the board has to look.
@@ -33,6 +35,7 @@ impl Interrupts {
             lapic: apic.then(LocalApic::default),
             ioapic: IoApic::default(),
             sci: false,
+            sci_irq: pm::SCI_IRQ,
             timers_replaced: false,
             pci_changed: false,
             pci_irqs: 0,
@@ -76,13 +79,15 @@ impl Interrupts {
     /// sees them, and `irqs` as the chipset routes them to ISA IRQs. The SCI
     /// shares those.
     pub fn set_pci_lines(&mut self, pirqs: u8, irqs: u16) {
+        let sci = (self.sci as u32) << self.sci_irq;
         if self.lapic.is_some() {
-            for i in 0..4 {
-                self.ioapic.set_irq(PIRQ_PIN + i, pirqs & 1 << i != 0);
+            let pins = (pirqs as u32) << PIRQ_PIN | sci;
+            for pin in PIRQ_PIN..PIRQ_PIN + 8 {
+                self.ioapic.set_irq(pin, pins & 1 << pin != 0);
             }
             self.service_ioapic();
         }
-        let levels = irqs | (self.sci as u16) << pm::SCI_IRQ;
+        let levels = irqs | sci as u16;
         let changed = levels ^ self.pci_irqs;
         self.pci_irqs = levels;
         for irq in 0..16 {
