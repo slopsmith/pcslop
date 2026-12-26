@@ -31,6 +31,7 @@ pub(crate) const SPEC: Spec = Spec {
     id: "asus-a7v133",
     short: "a7v133",
     name: "ASUS A7V133",
+    chipset: "VIA KT133A",
     roms: &[Rom { name: "1009", len: 0x4_0000, sha256: "8848137ecfb02ac8ce40952ed7baf573b05715523ea639bf7c7a9c42f73da8f2" }],
     cpus: &[Model::AthlonXp, Model::Athlon],
     sockets: 1,

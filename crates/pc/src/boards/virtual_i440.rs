@@ -29,6 +29,7 @@ pub(crate) const FX: Spec = Spec {
     id: "virtual-i440fx",
     short: "fx",
     name: "virtual 440FX",
+    chipset: "Intel 440FX",
     roms: &[],
     cpus: CPUS,
     sockets: 8,
@@ -36,7 +37,7 @@ pub(crate) const FX: Spec = Spec {
     slots: PCI_SLOTS,
     serial_ports: PORTS.len(),
 };
-pub(crate) const BX: Spec = Spec { id: "virtual-i440bx", short: "bx", name: "virtual 440BX", slots: AGP_AND_PCI_SLOTS, ..FX };
+pub(crate) const BX: Spec = Spec { id: "virtual-i440bx", short: "bx", name: "virtual 440BX", chipset: "Intel 440BX with AGP", slots: AGP_AND_PCI_SLOTS, ..FX };
 
 const CPUS: &[Model] = &[Model::Pentium4, Model::Pentium4Fsb400, Model::Core2, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Athlon, Model::AthlonXp];
 const HOST: usize = 0;

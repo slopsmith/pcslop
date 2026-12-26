@@ -29,6 +29,7 @@ pub(crate) const SPEC: Spec = Spec {
     id: "asus-p4b",
     short: "p4b",
     name: "ASUS P4B",
+    chipset: "Intel 845",
     roms: &[Rom { name: "1012", len: 0x4_0000, sha256: "a48f15af3be1753b8fdd7942172f602d45ddca43ec2bd5a6625567b8adae776d" }],
     cpus: &[Model::Pentium4Fsb400],
     sockets: 1,

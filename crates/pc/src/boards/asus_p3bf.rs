@@ -31,6 +31,7 @@ pub(crate) const SPEC: Spec = Spec {
     id: "asus-p3b-f",
     short: "p3bf",
     name: "ASUS P3B-F",
+    chipset: "Intel 440BX",
     roms: &[Rom { name: "1008.004", len: 0x4_0000, sha256: "423abf7157c8a04f0922c0a1b44fee87575e21bfa201111aeb5ace94db1e923c" }],
     cpus: &[Model::PentiumIII, Model::PentiumII],
     sockets: 1,

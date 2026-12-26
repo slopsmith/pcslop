@@ -19,8 +19,6 @@ pub enum SerialSpec {
     Tcp(String),
 }
 
-pub const USAGE: &str = "none | - | tcp:HOST:PORT | [file:]PATH";
-
 pub fn parse(spec: &str) -> Result<SerialSpec, String> {
     Ok(match spec {
         "none" => SerialSpec::None,

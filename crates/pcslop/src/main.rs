@@ -1,5 +1,6 @@
 mod audio;
 mod capture;
+mod cli;
 mod cpus;
 mod host_power;
 mod keys;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use pc::battery::{Battery, Power};
 use pc::roms::{self, Rom};
 use pc::{Board, BoardModel, Config};
+use cli::{Cli, VERSION};
 use cpus::OtherCpus;
 use x86::cpu::Cpu;
 use x86::interp::{Exit, step};
@@ -61,8 +63,6 @@ enum BatterySource {
     Fixed(Power),
 }
 
-/// The version and the commit this binary was built from (see `build.rs`).
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SLOP_COMMIT"), ")");
 const BOOT_MENU_MS: u16 = 3000;
 const NVRAM_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const SMC_OSK_VAR: &str = "PCSLOP_SMC_OSK";
@@ -108,202 +108,6 @@ fn describe_power(p: &Power) -> String {
         b.present_mv,
         b.design_mv
     )
-}
-
-/// An x86 PC for Windows XP and Linux guests, on Hypervisor.framework.
-#[derive(clap::Parser)]
-#[command(name = "pcslop", version = VERSION)]
-struct Cli {
-    /// The board's BIOS, instead of --seabios or the one that a real board finds in the ROM folders.
-    #[arg(long, value_name = "FILE")]
-    bios: Option<String>,
-    /// SeaBIOS image, which the virtual boards run and real ones ignore [default:
-    /// references/seabios in a checkout that holds the program or the current folder]
-    #[arg(long, value_name = "FILE")]
-    seabios: Option<String>,
-    /// Folder with ROM images, recognized by their contents; may repeat. PCSLOP_ROMS and
-    /// ~/Library/Application Support/pcslop/roms are searched too.
-    #[arg(long, value_name = "DIR")]
-    roms: Vec<PathBuf>,
-    /// Keep the CMOS and flash chip of a real board in DIR, so that its BIOS settings last
-    /// [default: nvram next to the --machine file]
-    #[arg(long, value_name = "DIR")]
-    nvram: Option<PathBuf>,
-    /// VGA BIOS for the stdvga display [default: references/seavgabios, found like --seabios]
-    #[arg(long, value_name = "FILE")]
-    vgabios: Option<String>,
-    /// CPU the guest sees: p2 (a 450 MHz Pentium II), p3 (a 1 GHz Pentium III),
-    /// p3-133 (the same on a 133 MHz bus), p4 (a Pentium 4),
-    /// p4-400 (a Pentium 4 on a 400 MT/s bus), core2 (a Core 2 Duo E6700 with one core,
-    /// SSE3, SSSE3 and PAE, but no long mode), athlon (a 1.33 GHz Athlon) or
-    /// athlon-xp (an Athlon XP 1800+) [default: the one that fits the board, p4 on fx and bx]
-    #[arg(long, value_name = "p2|p3|p3-133|p4|p4-400|core2|athlon|athlon-xp", value_parser = machine::parse_cpu)]
-    cpu: Option<x86::cpuid::Model>,
-    /// How many CPUs the machine has.
-    #[arg(long, value_name = "N")]
-    cpus: Option<usize>,
-    /// Board: fx (a virtual 440FX), bx (a virtual 440BX with AGP), p3bf (an ASUS P3B-F,
-    /// Intel 440BX), a7v133 (an ASUS A7V133, VIA KT133A), p4b (an ASUS P4B, Intel 845),
-    /// p4p800 (an ASUS P4P800, Intel 865PE) or rx360ds (a Sony VAIO PCV-RX360DS, Intel 815E),
-    /// all but the first two with their maker's own BIOS [default: fx, or bx with --gpu radeon]
-    #[arg(long, value_name = "fx|bx|p3bf|a7v133|p4b|p4p800|rx360ds", value_parser = machine::parse_board)]
-    board: Option<BoardModel>,
-    /// IDE controller the guest sees: piix3 (the PIIX3's own) or ich (an ICH7 parallel ATA
-    /// controller, which Mac OS X drives with DMA instead of word-by-word PIO) [default: piix3]
-    #[arg(long, value_name = "piix3|ich", value_parser = ["piix3", "ich", "ich7"])]
-    ide: Option<String>,
-    /// AC'97 controller the guest sees: ich (82801AA) or ich2 (82801BA, which Mac OS X's
-    /// AppleAC97Audio drives) [default: ich]
-    #[arg(long, value_name = "ich|ich2", value_parser = ["ich", "ich2"], conflicts_with = "sound")]
-    ac97: Option<String>,
-    /// Display card: stdvga or radeon (a Radeon 9700 Pro on the AGP bus) [default: stdvga]
-    #[arg(long, value_name = "stdvga|radeon", value_parser = ["stdvga", "radeon"])]
-    gpu: Option<String>,
-    /// A Radeon 9700 Pro's video BIOS, instead of the one in the ROM folders.
-    #[arg(long, value_name = "FILE")]
-    vga_rom: Option<String>,
-    /// Log the Radeon's register accesses to FILE.
-    #[arg(long, value_name = "FILE")]
-    gpu_trace: Option<String>,
-    /// Where the Radeon's 3D engine draws: metal (the default) or cpu, the
-    /// reference. PCSLOP_R3D sets the default.
-    #[arg(long = "gpu-3d", value_name = "metal|cpu", value_parser = ["metal", "cpu"])]
-    gpu_3d: Option<String>,
-    /// Run the Radeon's command processor on a thread of its own (on, the
-    /// default) or on the emulation thread (off). PCSLOP_GPU_THREAD sets the default.
-    #[arg(long = "gpu-thread", value_name = "on|off", value_parser = ["on", "off"])]
-    gpu_thread: Option<String>,
-    /// CD-ROM image on the secondary master.
-    #[arg(long, value_name = "ISO")]
-    cdrom: Option<String>,
-    /// Raw disk image on the primary master.
-    #[arg(long, value_name = "IMG")]
-    hda: Option<String>,
-    /// Floppy drive A: with this disk image in it, or empty without IMG.
-    #[arg(long, value_name = "IMG", num_args = 0..=1, default_missing_value = "")]
-    fda: Option<String>,
-    /// Floppy drive B: with this disk image in it, or empty without IMG.
-    #[arg(long, value_name = "IMG", num_args = 0..=1, default_missing_value = "")]
-    fdb: Option<String>,
-    /// Raw disk image on the primary slave.
-    #[arg(long, value_name = "IMG", conflicts_with = "load")]
-    hdb: Option<String>,
-    /// What COM1 connects to, then COM2 to COM4 when repeated: a file, - for
-    /// stderr, tcp:HOST:PORT to dial a server (e.g. softmodem --tcp), or none.
-    #[arg(long, value_name = serial::USAGE, value_parser = serial::parse)]
-    serial: Vec<serial::SerialSpec>,
-    /// Guest RAM in MiB [default: 256, or the snapshot's with --load].
-    #[arg(long = "ram", value_name = "MiB")]
-    ram_mb: Option<u32>,
-    /// Stop after N instructions.
-    #[arg(long, value_name = "N")]
-    max_instructions: Option<u64>,
-    /// Run without a window.
-    #[arg(long)]
-    headless: bool,
-    /// Interpret every instruction instead of running translated code in the VM.
-    #[arg(long)]
-    no_jit: bool,
-    /// Save a screenshot at SECONDS after start; may repeat.
-    #[arg(long = "screenshot", value_name = "SECONDS:PATH", value_parser = parse_screenshot)]
-    screenshots: Vec<(f64, PathBuf)>,
-    /// Exit successfully once TEXT appears on a text-mode screen.
-    #[arg(long, value_name = "TEXT")]
-    exit_on_text: Option<String>,
-    /// Run the input steps in FILE.
-    #[arg(long, value_name = "FILE")]
-    script: Option<PathBuf>,
-    /// Listen for control commands on this Unix socket.
-    #[arg(long, value_name = "SOCKET")]
-    control: Option<PathBuf>,
-    /// Serve the screen over VNC.
-    #[arg(long, value_name = "[ADDR:]PORT", value_parser = vnc::parse_addr)]
-    vnc: Option<String>,
-    /// Leave out the sound card and play nothing on the Mac.
-    #[arg(long, conflicts_with_all = ["audio_wav", "audio_silent"])]
-    no_audio: bool,
-    /// Sound card: ac97 (an ICH AC'97 controller) or hda (an ICH7 HD Audio controller with
-    /// the SigmaTel codec of the first Intel Macs, for guests without AC'97 drivers) [default: ac97]
-    #[arg(long, value_name = "ac97|hda", value_parser = ["ac97", "hda"])]
-    sound: Option<String>,
-    /// Also record what the guest plays to a WAV file.
-    #[arg(long, value_name = "PATH")]
-    audio_wav: Option<PathBuf>,
-    /// Keep the sound card and the PC speaker in real time but play nothing on the Mac.
-    #[arg(long)]
-    audio_silent: bool,
-    /// How far ahead of the speaker the sound card queues audio.
-    #[arg(long, value_name = "MS", default_value_t = audio::LATENCY_MS, value_parser = clap::value_parser!(u32).range(10..=300))]
-    audio_latency: u32,
-    /// Leave out the network card.
-    #[arg(long, conflicts_with = "nic")]
-    no_net: bool,
-    /// A network card, as with QEMU's -nic: user[,hostfwd=...] or a hub shared
-    /// over multicast, socket,mcast=230.0.0.1:1234. May repeat [default: user].
-    #[arg(long, alias = "net", value_name = "TYPE[,OPTION...]", value_parser = nics::parse)]
-    nic: Vec<String>,
-    /// Battery the guest sees: host mirrors the Mac, or a fixed PERCENT[:ac].
-    #[arg(long, value_name = BATTERY_USAGE, value_parser = check_battery, conflicts_with = "no_battery")]
-    battery: Option<String>,
-    /// No battery: the guest runs on AC power.
-    #[arg(long)]
-    no_battery: bool,
-    /// Add an HPET, which Mac OS X 10.5 and later need.
-    #[arg(long)]
-    hpet: bool,
-    /// Add an Apple SMC that gives Mac OS X this 64-character OSK, which
-    /// Dont Steal Mac OS X needs to run Apple's protected programs. PCSLOP_SMC_OSK
-    /// holds the OSK for a --machine file with an SMC.
-    #[arg(long, value_name = "KEY", value_parser = parse_osk)]
-    smc_osk: Option<[u8; pc::smc::OSK_LEN]>,
-    /// Plug in a USB keyboard. Keys go to it while the guest polls it and
-    /// to the PS/2 keyboard otherwise. Mac OS X has no PS/2 driver.
-    #[arg(long)]
-    usb_keyboard: bool,
-    /// Start the guest's clock at this local date and time instead of the Mac's
-    /// (also over a --load snapshot's), e.g. for betas that expire.
-    #[arg(long, value_name = "YYYY-MM-DD[THH:MM[:SS]]", value_parser = check_date)]
-    rtc_base: Option<String>,
-    /// Run the machine in a JSON file (docs/machine-format.md). The other options change it for this run.
-    #[arg(long, value_name = "FILE")]
-    machine: Option<PathBuf>,
-    /// Change one value of the machine file for this run, e.g. hardware.slots.pci1.card=ne2k-pci
-    /// or hardware.memory=[512]; null removes it. May repeat.
-    #[arg(long, value_name = "KEY=VALUE", value_parser = machine::parse_set)]
-    set: Vec<(String, serde_json::Value)>,
-    /// Print the machine that the other options describe as a machine file, and exit.
-    #[arg(long)]
-    print_machine: bool,
-    /// Print the boards and what fits on them as JSON, and exit.
-    #[arg(long)]
-    list_hardware: bool,
-    /// Start from the snapshot in DIR (made with the control socket's save) instead of booting.
-    #[arg(long, value_name = "DIR", conflicts_with = "hda")]
-    load: Option<PathBuf>,
-    /// What captures the mouse besides Ctrl+Option+G: key (nothing else), click
-    /// (a click in the window) or auto (a click while the guest has no tablet driver) [default: key]
-    #[arg(long, value_name = "key|click|auto", value_parser = ["key", "click", "auto"])]
-    capture_mouse: Option<String>,
-    /// Drives to boot from, in order: a and b are the floppy drives, c and e
-    /// the primary master and slave disks, d the CD-ROM [default: the BIOS's own order].
-    #[arg(long, value_name = "ORDER", value_parser = machine::parse_boot)]
-    boot: Option<String>,
-    /// Offer SeaBIOS's boot menu (Esc or F12) for a few seconds at startup.
-    #[arg(long)]
-    boot_menu: bool,
-}
-
-fn check_battery(v: &str) -> Result<String, String> {
-    parse_battery(v).map(|_| v.into())
-}
-
-fn check_date(v: &str) -> Result<String, String> {
-    pc::rtc::parse_date(v).map(|_| v.into())
-}
-
-fn parse_screenshot(v: &str) -> Result<(f64, PathBuf), String> {
-    let (secs, path) = v.split_once(':').ok_or("expected SECONDS:PATH")?;
-    Ok((secs.parse().map_err(|_| "expected SECONDS:PATH")?, PathBuf::from(path)))
 }
 
 /// What the command line asks for, or None if it only wanted something printed.

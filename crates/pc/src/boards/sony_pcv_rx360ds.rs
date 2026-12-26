@@ -30,6 +30,7 @@ pub(crate) const SPEC: Spec = Spec {
     id: "sony-pcv-rx360ds",
     short: "rx360ds",
     name: "Sony VAIO PCV-RX360DS",
+    chipset: "Intel 815E",
     roms: &[Rom { name: "1004", len: 0x4_0000, sha256: "11d251282194fab15fb133e4c538bc620a6090137c95cbf2201a553d72c7b0c3" }],
     cpus: &[Model::PentiumIIIFsb133],
     sockets: 1,

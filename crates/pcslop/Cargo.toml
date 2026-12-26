@@ -11,7 +11,7 @@ default = ["window"]
 window = ["dep:winit", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quartz-core", "dep:objc2-core-foundation", "dep:objc2-core-graphics"]
 
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
 ac97 = { path = "../ac97" }
 sound = { path = "../sound" }
 pc = { path = "../pc" }

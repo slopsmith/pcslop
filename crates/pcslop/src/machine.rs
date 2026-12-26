@@ -219,7 +219,7 @@ fn card_by_id(id: &str) -> Option<Card> {
 }
 
 /// Each CPU with its names in machine files and on the command line.
-const CPUS: [(&str, &str, &str, Cpu); 8] = [
+pub const CPUS: [(&str, &str, &str, Cpu); 8] = [
     ("pentium2", "p2", "Intel Pentium II 450 MHz", Cpu::PentiumII),
     ("pentium3", "p3", "Intel Pentium III 1 GHz", Cpu::PentiumIII),
     ("pentium3-133", "p3-133", "Intel Pentium III 1 GHz, 133 MHz bus", Cpu::PentiumIIIFsb133),
@@ -266,6 +266,17 @@ fn cpu_id(m: Cpu) -> &'static str {
 pub fn parse_board(v: &str) -> Result<BoardModel, String> {
     let known = BoardModel::ALL.iter().map(|b| b.spec().short);
     BoardModel::ALL.into_iter().find(|b| b.spec().short == v || b.spec().id == v).ok_or_else(|| format!("expected {}", list(known)))
+}
+
+/// The board's chipset and the CPUs it takes, for the command line's help.
+pub fn describe_board(board: BoardModel) -> String {
+    let spec = board.spec();
+    let cpus = match spec.cpus {
+        all if all.len() == CPUS.len() => "any CPU".into(),
+        some => list(some.iter().filter_map(|m| CPUS.iter().find(|c| c.3 == *m)).map(|c| c.1)),
+    };
+    let name = if board.vendor_bios() { spec.name } else { "Virtual board" };
+    format!("{name}, {} ({cpus})", spec.chipset)
 }
 
 pub fn parse_boot(v: &str) -> Result<String, String> {
@@ -489,12 +500,11 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
     if cli.audio_silent || cli.no_audio {
         set(r, "host.audio", "silent".into())?;
     }
-    let sound = match (cli.sound.as_deref(), cli.ac97.as_deref()) {
-        (Some("hda"), _) => Some("hda-ich7"),
-        (_, Some("ich2")) => Some("ac97-ich2"),
-        (Some(_), _) | (_, Some(_)) => Some("ac97-ich"),
-        (None, None) => None,
-    };
+    let sound = cli.sound.as_deref().map(|card| match card {
+        "ac97" => "ac97-ich",
+        "hda" => "hda-ich7",
+        id => id,
+    });
     if let Some(card) = sound.filter(|_| !cli.no_audio) {
         set(r, "hardware.slots.sound", json!({ "card": card }))?;
     }
@@ -533,9 +543,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
     if let Some(start) = &cli.rtc_base {
         set(r, "hardware.clock.start", start.as_str().into())?;
     }
-    if cli.no_battery {
-        set(r, "hardware.board.battery", "none".into())?;
-    } else if let Some(b) = &cli.battery {
+    if let Some(b) = &cli.battery {
         let fixed = |b: &str| match b.strip_suffix(":ac") {
             Some(p) => json!({ "percent": p.parse::<u8>().ok(), "ac": true }),
             None => json!({ "percent": b.parse::<u8>().ok() }),
@@ -974,6 +982,14 @@ mod tests {
         assert_eq!(vaio.unwrap().nics.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [0, 1]);
         assert!(with(None, &["--board", "rx360ds", "--nic", "user,model=ne2k_pci"]).is_err(), "its own network chip is an RTL8139");
         assert!(with(None, &["--board", "rx360ds", "--ram", "768"]).is_err());
+    }
+
+    #[test]
+    fn sound_picks_the_card_and_battery_off_removes_the_battery() {
+        for (name, card) in [("ac97", SoundCard::Ac97(Ac97Model::Ich)), ("ac97-ich2", SoundCard::Ac97(Ac97Model::Ich2)), ("hda", SoundCard::Hda), ("hda-ich7", SoundCard::Hda)] {
+            assert_eq!(with(None, &["--sound", name]).unwrap().sound, Some(card), "{name}");
+        }
+        assert!(matches!(with(None, &["--battery", "off"]).unwrap().battery, BatterySource::Fixed(Power { battery: None, .. })));
     }
 
     #[test]

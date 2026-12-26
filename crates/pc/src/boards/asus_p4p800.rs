@@ -31,6 +31,7 @@ pub(crate) const SPEC: Spec = Spec {
     id: "asus-p4p800",
     short: "p4p800",
     name: "ASUS P4P800",
+    chipset: "Intel 865PE",
     roms: &[Rom { name: "1019", len: 0x8_0000, sha256: "c49dbdefe4eb0756dc8d1d009362659e379af50432cc4a5551fbc0717d8ac552" }],
     cpus: &[Model::Pentium4, Model::Pentium4Fsb400],
     sockets: 1,

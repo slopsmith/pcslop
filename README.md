@@ -29,7 +29,7 @@ cargo run --release -p cputest -- references/src/SingleStepTests-80386/v1_ex_rea
 
 The two Nix builds above are the firmware of the virtual boards and of the stdvga. A pcslop run from a checkout finds them there; `--seabios` and `--vgabios` name other files.
 
-SeaBIOS's debug output (port 0x402) goes to stdout. `pcslop --help` lists every option.
+SeaBIOS's debug output (port 0x402) goes to stdout. `pcslop -h` lists every option, and `--help` explains them, with the boards and CPUs to choose from.
 
 The board always has a CD-ROM drive, empty unless `--cdrom ISO` is given. Swap discs while the guest runs through the control socket (`--control SOCKET`, driven by `scripts/ctl SOCKET COMMAND`): `cdrom ISO` inserts one, `cdrom` alone shows the current one and `eject` empties the drive. The guest sees a medium change, as on a real drive.
 
@@ -39,7 +39,7 @@ The board always has a CD-ROM drive, empty unless `--cdrom ISO` is given. Swap d
 
 `save DIR` on the control socket snapshots the running machine into a directory, with an APFS clone of the disk image; `load DIR` goes back to it, and `--load DIR` starts from it instead of booting. Start with the same `--ram`, sound, network and firmware options as when saving. See [Save states](docs/architecture.md#save-states).
 
-By default the guest runs translated code in the VM and gets an AC'97 sound card, an RTL8139 network card and a battery that mirrors the Mac's. Turn them off with `--no-jit`, `--no-audio`, `--no-net` and `--no-battery`. Sound plays on the Mac's default output device; `--audio-wav out.wav` also records it and `--audio-silent` plays nothing. Every machine has a PC speaker, which plays there too, so BIOS beeps and DOS games are heard without a sound card.
+By default the guest runs translated code in the VM and gets an AC'97 sound card, an RTL8139 network card and a battery that mirrors the Mac's. Turn them off with `--no-jit`, `--no-audio`, `--no-net` and `--battery off`. Sound plays on the Mac's default output device; `--audio-wav out.wav` also records it and `--audio-silent` plays nothing. Every machine has a PC speaker, which plays there too, so BIOS beeps and DOS games are heard without a sound card.
 
 `--board` picks the board. `fx` and `bx` are virtual 440FX and 440BX boards that run SeaBIOS (`--seabios`) and take every option. The others are real ones that run their maker's own BIOS: `p3bf` is an ASUS P3B-F with an Intel 440BX and a Pentium III (or a Pentium II with `--cpu p2`), `a7v133` an ASUS A7V133 with a VIA KT133A and an Athlon XP (or an earlier Athlon with `--cpu athlon`), `p4b` an ASUS P4B with an Intel 845 and a 2.4 GHz Pentium 4, `p4p800` an ASUS P4P800 with an Intel 865PE, DDR memory and a 2.8 GHz Pentium 4 (or the 2.4 GHz one with `--cpu p4-400`), and `rx360ds` a Sony VAIO PCV-RX360DS with an Intel 815E, a 1 GHz Pentium III and a built-in network chip:
 
@@ -59,7 +59,7 @@ The network card sits on a user-mode network (no host privileges needed), with Q
 
 `--cpus N` gives `fx` and `bx` up to eight CPUs, each on a thread of its own on the Mac. Windows chooses between its single- and multiprocessor kernels when it is installed, so install it with the CPUs it is to use.
 
-`--machine machine.json` runs the machine that a file describes: board, CPU, memory modules, cards in their slots, drives and ports. The Mac app keeps its machines in the same format, so `pcslop --machine ~/Library/Application\ Support/pcslop/machines/UUID/machine.json` runs one of them. Options on the command line change the file's machine for one run, and `--set hardware.memory=[512]` changes any single value. `--print-machine` prints the machine that the other options describe, and `--list-hardware` prints what each board takes. See [Machine files](docs/machine-format.md).
+`--machine machine.json` runs the machine that a file describes: board, CPU, memory modules, cards in their slots, drives and ports. The Mac app keeps its machines in the same format, so `pcslop --machine ~/Library/Application\ Support/pcslop/machines/UUID/machine.json` runs one of them. Options on the command line change the file's machine for one run, and `--set 'hardware.memory=[512]'` changes any single value. `--print-machine` prints the machine that the other options describe, and `--list-hardware` prints what each board takes. See [Machine files](docs/machine-format.md).
 
 ```sh
 pcslop --print-machine --hda xp.img --ram 512 --nic user,hostfwd=tcp::3389-:3389 > machine.json

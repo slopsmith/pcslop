@@ -164,6 +164,7 @@ pub struct Spec {
     /// The name on the command line.
     pub short: &'static str,
     pub name: &'static str,
+    pub chipset: &'static str,
     /// The board's own firmware, newest first. Empty for the virtual boards, which run SeaBIOS.
     pub roms: &'static [Rom],
     /// The CPUs it takes, the default one first.
