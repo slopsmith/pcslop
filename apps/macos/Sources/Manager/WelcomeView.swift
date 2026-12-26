@@ -43,9 +43,9 @@ struct WelcomeView: View {
 
     private func useDiskImage() {
         guard let url = FilePicker.open(kinds: [], message: "Choose a disk image or a CD image."),
-            let request = ContentView.request(from: [url])
+            let machine = Machine.new(from: [url])
         else { return }
-        editor.newMachine(request)
+        editor.newMachine(machine)
     }
 }
 

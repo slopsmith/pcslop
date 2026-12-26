@@ -59,7 +59,6 @@ shot machine-light --store "$tmp/store" --appearance light --select "Windows XP"
 shot settings --store "$tmp/store" --appearance dark --select "Windows XP" --open settings
 shot settings-light --store "$tmp/store" --appearance light --select "Ubuntu 8.04" --open settings
 shot new-machine --store "$tmp/store" --appearance dark --open new
-shot new-machine-drives --store "$tmp/store" --appearance dark --open new-drives
 shot settings-system --store "$tmp/store" --appearance dark --select "Windows XP" --open settings --page system
 shot preferences --store "$tmp/store" --appearance dark --open preferences
 shot display-no-rom --store "$tmp/store" --appearance dark --select "Windows XP" --open settings --page display

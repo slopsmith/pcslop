@@ -41,6 +41,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 struct MachineSettings: View {
     @State var machine: Machine
     let save: (Machine) -> Void
+    // Undoes what was made for a new machine that is not kept. Nil when editing one.
+    private let discard: ((Machine) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var page: SettingsPage? = ManagerApp.argument("--page").flatMap(SettingsPage.init) ?? .information
     // Text fields that hold a list keep their text here, so that typing a separator works.
@@ -48,11 +50,20 @@ struct MachineSettings: View {
     @State private var extraArgs: String
     @AppStorage(Defaults.smcKey) private var smcKey = ""
 
+    init(newMachine: Machine, save: @escaping (Machine) -> Void, discard: @escaping (Machine) -> Void) {
+        self.init(machine: newMachine, save: save, discard: discard)
+    }
+
     init(machine: Machine, save: @escaping (Machine) -> Void) {
+        self.init(machine: machine, save: save, discard: nil)
+    }
+
+    private init(machine: Machine, save: @escaping (Machine) -> Void, discard: ((Machine) -> Void)?) {
         _machine = State(initialValue: machine)
         _forwards = State(initialValue: machine.config.hardware.slots.compactMapValues { $0.network?.forward.joined(separator: " ") })
         _extraArgs = State(initialValue: ShellWords.join(machine.config.host.args ?? []))
         self.save = save
+        self.discard = discard
     }
 
     private var catalog: HardwareCatalog { Hardware.shared.catalog }
@@ -138,9 +149,12 @@ struct MachineSettings: View {
                     .help(problems.joined(separator: "\n"))
             }
             Spacer()
-            Button("Cancel", role: .cancel) { dismiss() }
-                .keyboardShortcut(.cancelAction)
-            Button("Save") {
+            Button("Cancel", role: .cancel) {
+                discard?(machine)
+                dismiss()
+            }
+            .keyboardShortcut(.cancelAction)
+            Button(discard == nil ? "Save" : "Create") {
                 save(edited)
                 dismiss()
             }

@@ -120,22 +120,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-struct NewMachineRequest: Identifiable {
-    let id = UUID()
-    var preset: Preset?
-    var disk: String?
-    var cdrom: String?
-}
-
 @MainActor
 @Observable
 final class EditorRequest {
-    var creating: NewMachineRequest?
+    var creating: Machine?
     var editing: Machine?
     var renamingFolder: SidebarFolder.ID?
 
-    func newMachine(_ request: NewMachineRequest = NewMachineRequest()) {
-        creating = request
+    func newMachine(_ machine: Machine = .new()) {
+        creating = machine
     }
 
     func edit(_ machine: Machine) {

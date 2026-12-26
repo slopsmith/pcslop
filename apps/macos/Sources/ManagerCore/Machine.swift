@@ -12,6 +12,12 @@ public struct OSKind: Sendable, Hashable, Codable {
     public static let windowsXP = OSKind("Windows XP")
     public static let ubuntu = OSKind("Ubuntu")
 
+    init(guessedFrom fileName: String) {
+        let words = Set(fileName.lowercased().split { !$0.isLetter && !$0.isNumber })
+        let has = { (word: Substring) in words.contains(word) }
+        self = has("xp") || has("winxp") ? .windowsXP : has("ubuntu") ? .ubuntu : .other
+    }
+
     // The ids machines were saved with before systems were named after their logos.
     private static let legacy = [
         "windows-98": "Windows 98", "windows-2000": "Windows 98", "windows-xp": "Windows XP",
@@ -466,6 +472,24 @@ public struct Machine: Sendable, Hashable, Codable, Identifiable {
         try c.encode(Info(id: id, name: name, os: os, notes: notes, created: created), forKey: .info)
         try c.encode(config.hardware, forKey: .hardware)
         try c.encode(config.host, forKey: .host)
+    }
+
+    public static func new(name: String = "New Machine", os: OSKind = .other) -> Machine {
+        var machine = Machine(name: name, os: os)
+        machine.config.hardware.memory = [512]
+        return machine
+    }
+
+    /// A new machine around the first disk image and the first CD image in `files`. Nil if there is neither.
+    public static func new(from files: [URL]) -> Machine? {
+        func first(_ kinds: [String]) -> URL? { files.first { kinds.contains($0.pathExtension.lowercased()) } }
+        let (disk, cd) = (first(["img", "raw", "hdd", "bin"]), first(["iso", "cdr"]))
+        guard let named = disk ?? cd else { return nil }
+        let name = named.deletingPathExtension().lastPathComponent
+        var machine = Machine.new(name: name, os: OSKind(guessedFrom: name))
+        machine.config.setImage("primary-master", .disk, disk?.path)
+        machine.config.setImage("secondary-master", .cdrom, cd?.path)
+        return machine
     }
 
     public func matches(_ query: String) -> Bool {

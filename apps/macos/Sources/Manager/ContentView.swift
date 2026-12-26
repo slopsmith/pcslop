@@ -25,15 +25,20 @@ struct ContentView: View {
             detail
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .sheet(item: $editor.creating) { request in
-            NewMachineWizard(request: request) { machine in selection = machine.id }
+        .sheet(item: $editor.creating) { machine in
+            MachineSettings(newMachine: machine) {
+                library.save($0)
+                selection = $0.id
+            } discard: {
+                try? library.store.delete($0.id)
+            }
         }
         .sheet(item: $editor.editing) { machine in
             MachineSettings(machine: machine) { library.save($0) }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            guard let request = Self.request(from: urls) else { return false }
-            editor.newMachine(request)
+            guard let machine = Machine.new(from: urls) else { return false }
+            editor.newMachine(machine)
             return true
         } isTargeted: {
             dropTargeted = $0
@@ -111,7 +116,6 @@ struct ContentView: View {
         }
         switch ManagerApp.argument("--open") {
         case "new": editor.newMachine()
-        case "new-drives": editor.newMachine(NewMachineRequest(preset: .windowsXPRadeon))
         case "preferences": openSettings()
         case "start":
             if let machine = library.machine(selection) {
@@ -120,18 +124,5 @@ struct ContentView: View {
         case "settings": if let machine = library.machine(selection) { editor.edit(machine) }
         default: break
         }
-    }
-
-    static func request(from urls: [URL]) -> NewMachineRequest? {
-        let disks = urls.filter { ["img", "raw", "hdd", "bin"].contains($0.pathExtension.lowercased()) }
-        let isos = urls.filter { ["iso", "cdr"].contains($0.pathExtension.lowercased()) }
-        guard !disks.isEmpty || !isos.isEmpty else { return nil }
-        let name = (disks.first ?? isos.first)!.deletingPathExtension().lastPathComponent
-        let preset: Preset =
-            name.localizedCaseInsensitiveContains("xp") || name.localizedCaseInsensitiveContains("win")
-            ? .windowsXPRadeon
-            : ["ubuntu", "linux", "debian", "fedora"].contains { name.localizedCaseInsensitiveContains($0) }
-                ? .ubuntuRadeon : .custom
-        return NewMachineRequest(preset: preset, disk: disks.first?.path, cdrom: isos.first?.path)
     }
 }
