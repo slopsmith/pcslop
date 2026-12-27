@@ -189,6 +189,8 @@ const DEAD_PAGES: usize = 4096;
 const SELF_CHECK_AFTER: u32 = 4;
 /// Room for nearly every block's code; the rest are translated again in the next chunk.
 const BLOCK_BYTES: usize = 8 << 10;
+/// More than any block's code, which may run past its chunk's end before it moves to the next.
+const MAX_BLOCK_BYTES: usize = 256 << 10;
 /// How far B and BL reach.
 const BRANCH_REACH: usize = 128 << 20;
 
@@ -2158,12 +2160,16 @@ impl Jit {
     /// Where blocks in the current chunk branch to: the runtime, or if that is
     /// too far, jumps to it at the start of the chunk.
     fn near_entries(&self) -> Entries {
-        if self.cache.current().end <= BRANCH_REACH { self.entries } else { self.entries.moved_to(self.cache.current().start) }
+        if self.runtime_in_reach() { self.entries } else { self.entries.moved_to(self.cache.current().start) }
+    }
+
+    fn runtime_in_reach(&self) -> bool {
+        self.cache.current().end + MAX_BLOCK_BYTES <= BRANCH_REACH
     }
 
     fn open_chunk(&mut self) {
         let chunk = self.cache.current();
-        if chunk.end > BRANCH_REACH {
+        if !self.runtime_in_reach() {
             let code = self.entries.far_jumps(chunk.start);
             self.mem.write_words(chunk.start, &code);
             self.code_changed(chunk.start, code.len() * 4);

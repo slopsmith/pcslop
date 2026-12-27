@@ -4053,8 +4053,7 @@ fn framebuffer_writes_skip_the_host_and_are_reported_once() {
     assert_eq!(reports, [true, false], "the display must redraw after writes, and only then");
 }
 
-#[test]
-fn a_long_block_moves_on_when_its_chunk_of_the_code_cache_is_nearly_full() {
+fn long_block_at_the_end_of_a_chunk(chunk_ends_at: Option<usize>) {
     let mut code = Vec::new();
     for _ in 0..31 {
         code.extend([0xd9, 0x03, 0xd9, 0x5b, 0x04]); // fld dword [ebx]; fstp dword [ebx+4]
@@ -4063,8 +4062,26 @@ fn a_long_block_moves_on_when_its_chunk_of_the_code_cache_is_nearly_full() {
     let mut cpu = flat_cpu(0x1000, 0x8000);
     cpu.regs[3] = 0x3000;
     let mut bus = bus_with(0x1000, &code);
-    run_jit_with(&mut cpu, &mut bus, |j| j.cache.take(j.cache.current().len() - super::BLOCK_BYTES), |_| {});
+    let fill = |j: &mut Jit| {
+        while chunk_ends_at.is_some_and(|end| j.cache.current().end < end) {
+            j.cache.advance();
+        }
+        j.open_chunk();
+        j.cache.take(j.cache.current().end - j.cache.next() - super::BLOCK_BYTES);
+    };
+    run_jit_with(&mut cpu, &mut bus, fill, |_| {});
     assert_eq!(bus.ram.as_slice()[0x3008], 1, "a long block near the end of its chunk must translate and run");
+}
+
+#[test]
+fn a_long_block_moves_on_when_its_chunk_of_the_code_cache_is_nearly_full() {
+    long_block_at_the_end_of_a_chunk(None);
+}
+
+#[test]
+fn a_long_block_moves_on_when_its_chunk_ends_where_branches_stop_reaching_the_runtime() {
+    CODE_CACHE.with(|c| c.set(Some(256 << 20)));
+    long_block_at_the_end_of_a_chunk(Some(super::BRANCH_REACH));
 }
 
 #[test]
