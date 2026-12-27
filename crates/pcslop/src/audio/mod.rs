@@ -76,6 +76,20 @@ impl Ring {
         [v as i16, (v >> 16) as i16]
     }
 
+    fn describe(&self) -> String {
+        format!(
+            "host ring {} frames at {} Hz, ran dry {} times, {} frames of silence",
+            self.len(),
+            self.rate(),
+            self.dry_spells.load(Ordering::Relaxed),
+            self.starved.load(Ordering::Relaxed)
+        )
+    }
+
+    fn latency(&self, rate: u32, ms: u32) -> usize {
+        ((rate as u64 * ms as u64 / 1000) as usize).clamp(1, RING_FRAMES / 2)
+    }
+
     pub fn rate(&self) -> u32 {
         self.rate.load(Ordering::Relaxed)
     }
@@ -102,6 +116,32 @@ impl Resampler {
     }
 }
 
+/// A ring as it is heard at the player's rate.
+struct Stream {
+    ring: Arc<Ring>,
+    pos: f64,
+    prev: [f32; 2],
+    cur: [f32; 2],
+}
+
+impl Stream {
+    fn new(ring: Arc<Ring>) -> Stream {
+        Stream { ring, pos: 1.0, prev: [0.0; 2], cur: [0.0; 2] }
+    }
+
+    /// The next frame at `rate` Hz, from -1 to 1.
+    fn next(&mut self, rate: f64) -> [f32; 2] {
+        while self.pos >= 1.0 {
+            self.prev = self.cur;
+            self.cur = self.ring.pop().map(|s| s as f32 / 32768.0);
+            self.pos -= 1.0;
+        }
+        let t = self.pos as f32;
+        self.pos += self.ring.rate() as f64 / rate;
+        [0, 1].map(|c| self.prev[c] + (self.cur[c] - self.prev[c]) * t)
+    }
+}
+
 enum Player {
     CoreAudio {
         _output: coreaudio::Output,
@@ -122,6 +162,8 @@ impl Drop for Player {
 
 pub struct HostAudio {
     ring: Arc<Ring>,
+    /// More sound cards, mixed with the one that plays into `ring`.
+    others: Vec<Arc<Ring>>,
     player: Player,
     speaker: Option<SpeakerPlayer>,
     play: bool,
@@ -135,7 +177,7 @@ impl HostAudio {
     /// real-time speed. `wav` records what the speaker gets.
     pub fn new(play: bool, wav: Option<&Path>, latency_ms: u32) -> std::io::Result<Self> {
         let wav = wav.map(wav::Writer::create).transpose()?;
-        Ok(HostAudio { ring: Arc::new(Ring::new()), player: Player::Idle, speaker: None, play, wav, latency_ms })
+        Ok(HostAudio { ring: Arc::new(Ring::new()), others: Vec::new(), player: Player::Idle, speaker: None, play, wav, latency_ms })
     }
 
     /// Adds a PC speaker and starts playing, so that a beep during the boot is not cut short.
@@ -146,7 +188,18 @@ impl HostAudio {
         speaker
     }
 
-    fn start(&mut self) {
+    /// Output for another sound card, heard together with this one. Call
+    /// it before the player starts, and [`HostAudio::start`] if nothing else does.
+    pub fn add_input(&mut self) -> Box<dyn ac97::AudioOut> {
+        let ring = Arc::new(Ring::new());
+        self.others.push(ring.clone());
+        Box::new(Input { ring, latency_ms: self.latency_ms })
+    }
+
+    pub fn start(&mut self) {
+        if !matches!(self.player, Player::Idle) {
+            return;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let tap = self.wav.take().map(|w| {
             let tap = Arc::new(Ring::new());
@@ -156,7 +209,8 @@ impl HostAudio {
         });
         let mut speaker = self.speaker.take();
         if self.play {
-            match coreaudio::Output::start(self.ring.clone(), tap.clone(), &mut speaker) {
+            let rings = [&self.ring].into_iter().chain(&self.others).cloned().collect();
+            match coreaudio::Output::start(rings, tap.clone(), &mut speaker) {
                 Ok(o) => {
                     eprintln!("audio: playing on the default output device at {} Hz", o.device_rate());
                     self.player = Player::CoreAudio { _output: o, _recorder: stop };
@@ -165,25 +219,18 @@ impl HostAudio {
                 Err(e) => eprintln!("audio: cannot open the default output device ({e}); playing silently"),
             }
         }
-        let (ring, done) = (self.ring.clone(), stop.clone());
-        std::thread::spawn(move || drain_by_clock(&ring, speaker, tap.as_deref(), &done));
+        let (ring, others, done) = (self.ring.clone(), self.others.iter().cloned().map(Stream::new).collect(), stop.clone());
+        std::thread::spawn(move || drain_by_clock(&ring, others, speaker, tap.as_deref(), &done));
         self.player = Player::Clock(stop);
     }
 
     /// The ring's fill level and how often the player found it empty.
     pub fn describe(&self) -> String {
-        let r = &self.ring;
-        format!(
-            "host ring {} frames at {} Hz, ran dry {} times, {} frames of silence",
-            r.len(),
-            r.rate(),
-            r.dry_spells.load(Ordering::Relaxed),
-            r.starved.load(Ordering::Relaxed)
-        )
+        self.ring.describe()
     }
 }
 
-fn drain_by_clock(ring: &Ring, mut speaker: Option<SpeakerPlayer>, tap: Option<&Ring>, stop: &AtomicBool) {
+fn drain_by_clock(ring: &Ring, mut others: Vec<Stream>, mut speaker: Option<SpeakerPlayer>, tap: Option<&Ring>, stop: &AtomicBool) {
     let start = Instant::now();
     let mut drained = 0u64;
     let mut rate = ring.rate();
@@ -199,6 +246,10 @@ fn drain_by_clock(ring: &Ring, mut speaker: Option<SpeakerPlayer>, tap: Option<&
         }
         while drained < due {
             let mut f = ring.pop();
+            for o in &mut others {
+                let add = o.next(rate as f64);
+                f = [0, 1].map(|c| f[c].saturating_add((add[c] * 32767.0) as i16));
+            }
             if let Some(s) = &mut speaker {
                 let add = (s.sample() * 32767.0) as i16;
                 f = f.map(|v| v.saturating_add(add));
@@ -234,13 +285,37 @@ fn record(tap: &Ring, mut wav: wav::Writer, stop: &AtomicBool) {
     }
 }
 
+struct Input {
+    ring: Arc<Ring>,
+    latency_ms: u32,
+}
+
+impl ac97::AudioOut for Input {
+    fn queued(&self) -> usize {
+        self.ring.len()
+    }
+
+    fn latency(&self, rate: u32) -> usize {
+        self.ring.latency(rate, self.latency_ms)
+    }
+
+    fn push(&mut self, rate: u32, frames: &[[i16; 2]]) {
+        self.ring.rate.store(rate, Ordering::Relaxed);
+        self.ring.push(frames);
+    }
+
+    fn describe(&self) -> String {
+        self.ring.describe()
+    }
+}
+
 impl ac97::AudioOut for HostAudio {
     fn queued(&self) -> usize {
         self.ring.len()
     }
 
     fn latency(&self, rate: u32) -> usize {
-        ((rate as u64 * self.latency_ms as u64 / 1000) as usize).clamp(1, RING_FRAMES / 2)
+        self.ring.latency(rate, self.latency_ms)
     }
 
     fn push(&mut self, rate: u32, frames: &[[i16; 2]]) {
@@ -283,6 +358,24 @@ mod tests {
         r.pop();
         assert_eq!(r.starved.load(Ordering::Relaxed), 3);
         assert_eq!(r.dry_spells.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_second_card_is_heard_with_the_first_at_its_own_rate() {
+        let (first, second) = (Ring::new(), Arc::new(Ring::new()));
+        let (tap, stop) = (Ring::new(), AtomicBool::new(false));
+        first.push(&[[1000, 0]; 4000]);
+        second.rate.store(24000, Ordering::Relaxed);
+        second.push(&[[0, 2000]; 2000]);
+        std::thread::scope(|s| {
+            s.spawn(|| drain_by_clock(&first, vec![Stream::new(second.clone())], None, Some(&tap), &stop));
+            std::thread::sleep(Duration::from_millis(40));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let heard: Vec<_> = (0..tap.len()).map(|_| tap.pop()).skip(4).collect();
+        assert!(heard.len() > 500);
+        assert!(heard.iter().all(|f| f[0] == 1000 && (1998..=2000).contains(&f[1])), "{heard:?}");
+        assert!((first.len() as i64 - 2 * second.len() as i64).abs() < 8);
     }
 
     #[test]

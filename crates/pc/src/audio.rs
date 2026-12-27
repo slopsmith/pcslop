@@ -81,6 +81,7 @@ pub(crate) enum Card {
     Ac97(ac97::Ac97),
     Via(ac97::via::Via686),
     Hda(hda::Hda),
+    Live(emu10k1::Emu10k1),
 }
 
 impl sound::Card for Card {
@@ -89,6 +90,7 @@ impl sound::Card for Card {
             Card::Ac97(a) => a.run(now_ns, mem),
             Card::Via(a) => a.run(now_ns, mem),
             Card::Hda(h) => h.run(now_ns, mem),
+            Card::Live(e) => e.run(now_ns, mem),
         }
     }
 
@@ -97,6 +99,7 @@ impl sound::Card for Card {
             Card::Ac97(a) => a.irq(),
             Card::Via(a) => a.irq(),
             Card::Hda(h) => h.irq(),
+            Card::Live(e) => e.irq(),
         }
     }
 }
@@ -107,6 +110,7 @@ impl Card {
             Card::Ac97(a) => a.reset(),
             Card::Via(a) => a.reset(),
             Card::Hda(h) => h.reset(),
+            Card::Live(e) => e.reset(),
         }
     }
 
@@ -115,6 +119,7 @@ impl Card {
             Card::Ac97(a) => a.resync(),
             Card::Via(a) => a.resync(),
             Card::Hda(h) => h.resync(),
+            Card::Live(e) => e.resync(),
         }
     }
 
@@ -123,6 +128,7 @@ impl Card {
             Card::Ac97(a) => a.describe(),
             Card::Via(a) => a.describe(),
             Card::Hda(h) => h.describe(),
+            Card::Live(e) => e.describe(),
         }
     }
 
@@ -131,6 +137,7 @@ impl Card {
             Card::Ac97(_) => Kind::Ac97,
             Card::Via(_) => Kind::Via,
             Card::Hda(_) => Kind::Hda,
+            Card::Live(_) => Kind::Live,
         }
     }
 
@@ -157,6 +164,14 @@ impl Card {
             _ => unreachable!("an AC'97 controller has no such memory BAR"),
         }
     }
+
+    /// The Sound Blaster Live; the board only calls this for its BAR.
+    fn live(&mut self) -> &mut emu10k1::Emu10k1 {
+        match self {
+            Card::Live(e) => e,
+            _ => unreachable!("only the Sound Blaster Live has these registers"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +179,7 @@ enum Kind {
     Ac97,
     Via,
     Hda,
+    Live,
 }
 
 /// A sound card in a PCI slot, or built into the south bridge.
@@ -213,6 +229,58 @@ pub(crate) fn hda_config(revision: u8) -> ConfigSpace {
     c
 }
 
+/// The Sound Blaster Live's sound chip and its game port, two functions of one device.
+pub(crate) fn live_config() -> [ConfigSpace; 2] {
+    use emu10k1::{PCI_VENDOR, gameport};
+    const MULTIFUNCTION: u8 = 0x80;
+    let mut sound = ConfigSpace::new(PCI_VENDOR, emu10k1::PCI_DEVICE, emu10k1::PCI_CLASS_CODE, emu10k1::PCI_REVISION, MULTIFUNCTION);
+    sound.add_bar(0, BarKind::Io, emu10k1::IO_LEN);
+    sound.set16(0x2c, PCI_VENDOR);
+    sound.set16(0x2e, emu10k1::PCI_SUBSYSTEM);
+    sound.data[INTERRUPT_PIN] = 1;
+    sound.data[0x3e] = 2;
+    sound.data[0x3f] = 20;
+    let mut joystick = ConfigSpace::new(PCI_VENDOR, gameport::PCI_DEVICE, gameport::PCI_CLASS_CODE, emu10k1::PCI_REVISION, MULTIFUNCTION);
+    joystick.add_bar(0, BarKind::Io, gameport::IO_LEN);
+    joystick.set16(0x2c, PCI_VENDOR);
+    joystick.set16(0x2e, gameport::PCI_SUBSYSTEM);
+    [sound, joystick].map(|mut c| {
+        c.add_capability(0xdc, CAP_PM);
+        c.set16(0xde, 0x0001);
+        c.writable[0xe0] = 0x03;
+        c
+    })
+}
+
+/// A game port on PCI with no joystick in it.
+pub(crate) struct GamePort {
+    function: usize,
+}
+
+impl GamePort {
+    pub fn new(function: usize) -> GamePort {
+        GamePort { function }
+    }
+}
+
+impl Device for GamePort {
+    fn name(&self) -> &'static str {
+        "game port"
+    }
+
+    fn claims(&self, pci: &PciBus, c: &mut Claims) {
+        c.io_bar(pci, self.function, 0);
+    }
+
+    fn io_read(&mut self, at: Io, _core: &mut Core) -> Option<u32> {
+        Some(u32::from_le_bytes([emu10k1::gameport::NO_JOYSTICK; 4]) >> (32 - 8 * at.size as u32))
+    }
+
+    fn io_write(&mut self, _at: Io, _v: u32, _core: &mut Core) -> bool {
+        true
+    }
+}
+
 impl Audio {
     pub fn new(dev: Card, function: usize) -> Audio {
         let kind = dev.kind();
@@ -257,12 +325,14 @@ impl Device for Audio {
             Kind::Ac97 => "AC'97",
             Kind::Via => "VT82C686B AC'97",
             Kind::Hda => "HD Audio",
+            Kind::Live => "EMU10K1",
         }
     }
 
     fn claims(&self, pci: &PciBus, c: &mut Claims) {
         match self.kind {
             Kind::Hda => c.mem_bar(pci, self.function, 0),
+            Kind::Live => c.io_bar(pci, self.function, 0),
             Kind::Via => {
                 c.io_bar(pci, self.function, VIA_REGS_BAR as usize);
                 c.io_bar(pci, self.function, VIA_FM_BAR as usize);
@@ -276,8 +346,10 @@ impl Device for Audio {
         }
     }
 
-    fn io_read(&mut self, at: Io, _core: &mut Core) -> Option<u32> {
+    fn io_read(&mut self, at: Io, core: &mut Core) -> Option<u32> {
+        let now = core.now_ns();
         Some(self.shared.with(|a| match at.region {
+            _ if self.kind == Kind::Live => a.live().read(at.off, at.size, now),
             VIA_REGS_BAR if self.kind == Kind::Via => a.via().read(at.off, at.size),
             _ if self.kind == Kind::Via => 0,
             NAM_BAR => a.ac97().nam_read(at.off, at.size),
@@ -287,6 +359,7 @@ impl Device for Audio {
 
     fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
         self.shared.with(|a| match at.region {
+            _ if self.kind == Kind::Live => a.live().write(at.off, at.size, v),
             VIA_REGS_BAR if self.kind == Kind::Via => a.via().write(at.off, at.size, v, &mut RamDma(&mut core.mem)),
             _ if self.kind == Kind::Via => {}
             NAM_BAR => a.ac97().nam_write(at.off, at.size, v),
@@ -362,6 +435,7 @@ impl Device for Audio {
             Kind::Ac97 => ac97::Ac97::SCHEMA,
             Kind::Via => ac97::via::Via686::SCHEMA,
             Kind::Hda => hda::Hda::SCHEMA,
+            Kind::Live => emu10k1::Emu10k1::SCHEMA,
         }
     }
 
@@ -370,6 +444,7 @@ impl Device for Audio {
             Card::Ac97(a) => w.put(a),
             Card::Via(a) => w.put(a),
             Card::Hda(h) => w.put(h),
+            Card::Live(e) => w.put(e),
         }
     }
 
@@ -379,6 +454,7 @@ impl Device for Audio {
                 Card::Ac97(a) => r.get(a)?,
                 Card::Via(a) => r.get(a)?,
                 Card::Hda(h) => r.get(h)?,
+                Card::Live(e) => r.get(e)?,
             }
             dev.resync();
             Ok(())

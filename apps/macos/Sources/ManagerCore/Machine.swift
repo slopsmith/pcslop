@@ -50,6 +50,7 @@ public enum CardID {
     public static let rtl8139 = "rtl8139"
     public static let ne2k = "ne2k-pci"
     public static let voodoo2 = "voodoo2"
+    public static let sblive = "sblive"
 }
 
 public enum Renderer: String, Sendable, Hashable, Codable, CaseIterable {
@@ -351,7 +352,7 @@ public struct MachineConfig: Sendable, Hashable {
     public var hasRadeon: Bool { displayCard != CardID.stdvga }
     public var ramMiB: Int { hardware.memory.reduce(0, +) }
     public var networkSlots: [String] {
-        hardware.slots.filter { HardwareCatalog.isNetworkSlot($0.key) && $0.value.card != CardID.voodoo2 }.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        hardware.slots.filter { HardwareCatalog.isNetworkSlot($0.key) && !HardwareCatalog.otherCards.contains($0.value.card) }.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     public func image(_ bay: String) -> String? {

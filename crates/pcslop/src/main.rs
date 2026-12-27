@@ -513,19 +513,29 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             return ExitCode::FAILURE;
         }
     };
+    let has_other_sound = args.machine.sound.is_some() || board.has_onboard_sound();
+    let second_input = args.machine.live.filter(|_| has_other_sound).map(|_| audio_out.add_input());
     let speaker = (!args.machine.audio_silent || args.audio_wav.is_some()).then(|| audio_out.start_with_speaker());
     if let Some(s) = &speaker {
         board.plug_speaker(s.clone());
     }
-    let mut _speaker_only = None;
+    let mut unused = None;
+    if let Some(input) = second_input {
+        audio_out.start();
+        unused = Some(input);
+    }
     let added = match args.machine.sound {
         Some(machine::SoundCard::Ac97(model)) => board.add_ac97(Some(model), Box::new(audio_out)),
         Some(machine::SoundCard::Hda) => board.add_hda(Box::new(audio_out)),
         None if board.has_onboard_sound() => board.connect_onboard_sound(Box::new(audio_out)),
         None => {
-            _speaker_only = Some(audio_out);
+            unused = Some(Box::new(audio_out));
             Ok(())
         }
+    };
+    let added = match args.machine.live {
+        Some(slot) => added.and_then(|()| board.attach_live(slot, unused.take().unwrap_or_else(|| Box::new(sound::NullOut)))),
+        None => added,
     };
     if let Err(e) = added {
         eprintln!("{e}");
@@ -939,7 +949,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 sl.2
                             );
                             out += &format!("\npci interrupts:{}", board.describe_pci_interrupts());
-                            if let Some(a) = board.describe_audio() {
+                            for a in board.describe_audio() {
                                 out += &format!("\n{a}");
                             }
                             if let Some(g) = board.describe_gpu() {

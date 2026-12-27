@@ -75,7 +75,9 @@ A slot holds `{ "card": ... }`:
 | `video` (virtual boards) | `stdvga` |
 | `sound` (virtual boards) | `ac97-ich`, `ac97-ich2`, `hda-ich7` |
 | `lan` (the network chip of the `sony-pcv-rx360ds`) | `rtl8139` |
-| `pci1`, `pci2`, ... | `rtl8139`, `ne2k-pci`, and in one of them `voodoo2` |
+| `pci1`, `pci2`, ... | `rtl8139`, `ne2k-pci`, and one each of `voodoo2` and `sblive` |
+
+The Sound Blaster Live! (`sblive`) works beside the card in `sound` or the sound chip on the board, and the Mac plays both. `--sound sblive` puts it into the last free PCI slot, because network cards fill them from the first.
 
 Network cards also take a `mac` and a `network`: `{ "type": "user", "forward": ["tcp::2222-:22"] }` for a private network behind the Mac, or `{ "type": "hub", "group": "230.0.0.1:1234", "localAddress": "192.168.1.5" }` for an Ethernet hub shared by every machine on that multicast group. Without `network` the card has no cable. Without `mac` the address is 52:54:00:12:34:56 in `pci1` and one more in each slot after it.
 

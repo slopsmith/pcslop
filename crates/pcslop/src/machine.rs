@@ -188,9 +188,10 @@ enum Card {
     Sound(SoundCard),
     Nic(pc::nic::Model),
     Voodoo2,
+    Live,
 }
 
-const CARDS: [(&str, &str, Card); 9] = [
+const CARDS: [(&str, &str, Card); 10] = [
     ("stdvga", "Standard VGA", Card::StdVga),
     ("radeon-9700-pro", "ATI Radeon 9700 Pro", Card::Radeon(RadeonChip::R300)),
     ("radeon-x1600", "ATI Radeon X1600", Card::Radeon(RadeonChip::Rv530)),
@@ -200,6 +201,7 @@ const CARDS: [(&str, &str, Card); 9] = [
     ("rtl8139", "Realtek RTL8139", Card::Nic(pc::nic::Model::Rtl8139)),
     ("ne2k-pci", "NE2000 PCI (Realtek RTL8029)", Card::Nic(pc::nic::Model::Ne2kPci)),
     ("voodoo2", "3dfx Voodoo 2", Card::Voodoo2),
+    ("sblive", "Sound Blaster Live! Value", Card::Live),
 ];
 
 impl Card {
@@ -211,6 +213,7 @@ impl Card {
             Card::Sound(_) => slot == SlotKind::Sound,
             Card::Nic(model) => slot == SlotKind::Pci || slot == SlotKind::Lan && model == pc::nic::Model::Rtl8139,
             Card::Voodoo2 => slot == SlotKind::Pci,
+            Card::Live => slot == SlotKind::Pci,
         }
     }
 }
@@ -321,6 +324,8 @@ pub struct Machine {
     pub sound: Option<SoundCard>,
     /// The Voodoo 2's place in [`Spec::nic_slots`].
     pub voodoo2: Option<usize>,
+    /// The Sound Blaster Live's place in [`Spec::nic_slots`].
+    pub live: Option<usize>,
     /// Each network card with its place in [`Spec::nic_slots`].
     pub nics: Vec<(usize, NicSpec)>,
     pub disks: [Option<String>; 2],
@@ -523,7 +528,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         set(r, &format!("hardware.slots.{slot}"), json!({ "card": card_id(card) }))?;
     }
     if cli.no_audio {
-        unplug(r, |c| matches!(c, Card::Sound(_)));
+        unplug(r, |c| matches!(c, Card::Sound(_) | Card::Live));
     }
     if cli.audio_silent || cli.no_audio {
         set(r, "host.audio", "silent".into())?;
@@ -533,8 +538,13 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         "hda" => "hda-ich7",
         id => id,
     });
-    if let Some(card) = sound.filter(|_| !cli.no_audio) {
+    let live = sound == Some(card_id(Card::Live)) && !cli.no_audio;
+    if let Some(card) = sound.filter(|_| !cli.no_audio && !live) {
+        unplug(r, |c| c == Card::Live);
         set(r, "hardware.slots.sound", json!({ "card": card }))?;
+    }
+    if live {
+        unplug(r, |c| matches!(c, Card::Sound(_)));
     }
     if cli.no_net || !cli.nic.is_empty() {
         unplug(r, |c| matches!(c, Card::Nic(_)));
@@ -554,6 +564,11 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         let free = board.slots.iter().rev().find(|s| s.kind == SlotKind::Pci && !in_use(r, s.id));
         let slot = free.ok_or_else(|| format!("the {} has no free PCI slot for a Voodoo 2", board.name))?;
         set(r, &format!("hardware.slots.{}", slot.id), json!({ "card": card_id(Card::Voodoo2) }))?;
+    }
+    if live && find_card(r, Card::Live).is_none() {
+        let free = board.slots.iter().rev().find(|s| s.kind == SlotKind::Pci && !in_use(r, s.id));
+        let slot = free.ok_or_else(|| format!("the {} has no free PCI slot for a Sound Blaster Live", board.name))?;
+        set(r, &format!("hardware.slots.{}", slot.id), json!({ "card": card_id(Card::Live) }))?;
     }
     let disks = [("primary-master", "disk", &cli.hda), ("primary-slave", "disk", &cli.hdb), ("secondary-master", "cdrom", &cli.cdrom)];
     for (bay, kind, image) in disks.into_iter().chain([("floppy-a", "floppy", &cli.fda), ("floppy-b", "floppy", &cli.fdb)]) {
@@ -691,6 +706,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
     let mut sound = None;
     let mut nics = Vec::new();
     let mut voodoo2 = None;
+    let mut live = None;
     for (id, c) in &hw.slots {
         let key = format!("hardware.slots.{id}");
         let slot = spec
@@ -717,6 +733,11 @@ pub fn build(value: &Value) -> Result<Machine, String> {
             Card::Voodoo2 => {
                 if voodoo2.replace(spec.nic_slot(id).unwrap_or_default()).is_some() {
                     return Err(format!("{key}: only one Voodoo 2 works at a time"));
+                }
+            }
+            Card::Live => {
+                if live.replace(spec.nic_slot(id).unwrap_or_default()).is_some() {
+                    return Err(format!("{key}: only one Sound Blaster Live works at a time"));
                 }
             }
             Card::Nic(model) => {
@@ -791,6 +812,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
         },
         sound,
         voodoo2,
+        live,
         nics,
         disks: [hda, hdb],
         cdrom_drive: cdrom.is_some(),
@@ -1051,6 +1073,21 @@ mod tests {
         assert_eq!(places(with(Some(&both), &["--voodoo2", "--nic", "user", "--nic", "user"])), (Some(0), vec![1, 2]));
         assert!(with(Some(&both), &["--set", "hardware.slots.pci2.card=voodoo2"]).is_err(), "SLI is not emulated");
         assert!(with(None, &["--board", "imac41", "--voodoo2"]).is_err());
+    }
+
+    #[test]
+    fn a_sound_blaster_live_shares_the_pci_slots_and_leaves_onboard_sound_alone() {
+        let places = |m: Result<Machine, String>| m.map(|m| (m.live, m.sound, m.nics.iter().map(|n| n.0).collect::<Vec<_>>())).unwrap();
+        assert_eq!(places(with(None, &["--board", "p3bf", "--sound", "sblive"])), (Some(5), None, vec![0]));
+        assert_eq!(places(with(None, &["--sound", "sblive"])).1, None, "instead of the default card");
+        let source = file(XP);
+        let in_first = ["--set", "hardware.slots.pci1.card=sblive"];
+        assert_eq!(places(with(Some(&source), &in_first)), (Some(0), Some(SoundCard::Hda), vec![2]), "a file may have both");
+        let both = Source { folder: "/".into(), value: describe(Some(&source), &cli(&in_first), None).unwrap() };
+        assert_eq!(places(with(Some(&both), &["--sound", "sblive", "--nic", "user", "--nic", "user"])), (Some(0), None, vec![1, 2]));
+        assert_eq!(places(with(Some(&both), &["--no-audio"])), (None, None, vec![2]));
+        assert!(with(Some(&both), &["--set", "hardware.slots.pci2.card=sblive"]).is_err());
+        assert!(with(None, &["--board", "imac41", "--sound", "sblive"]).is_err(), "no PCI slot");
     }
 
     #[test]

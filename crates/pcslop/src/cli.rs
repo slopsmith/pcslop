@@ -121,11 +121,12 @@ pub struct Cli {
     #[arg(long, help_heading = "Display", value_name = "[ADDR:]PORT", value_parser = vnc::parse_addr)]
     pub vnc: Option<String>,
 
-    /// Sound card of a virtual board [default: ac97]
+    /// Sound card, of a virtual board but for sblive [default: ac97]
     #[arg(long, help_heading = "Sound", value_name = "CARD", value_parser = choices([
         PossibleValue::new("ac97").alias("ac97-ich").help("An ICH AC'97 controller"),
         PossibleValue::new("ac97-ich2").help("An ICH2 AC'97 controller, which Mac OS X's AppleAC97Audio drives"),
         PossibleValue::new("hda").alias("hda-ich7").help("An ICH7 HD Audio controller with the SigmaTel codec of the first Intel Macs"),
+        PossibleValue::new("sblive").help("A Sound Blaster Live! Value, in the last free PCI slot of any board"),
     ]))]
     pub sound: Option<String>,
     /// Leave out the sound card and play nothing on the Mac

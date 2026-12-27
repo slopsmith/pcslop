@@ -60,6 +60,16 @@ struct BoardChooserTests {
         #expect(config == start)
     }
 
+    @Test func aSoundBlasterWithoutASlotIsNamedAndComesBack() throws {
+        var start = full
+        start.hardware.slots["pci1"] = SlotCard(card: CardID.sblive)
+        var (config, boards) = (start, BoardChooser(start))
+        try move(&config, &boards, to: "apple-imac41")
+        #expect(boards.change?.dropped.contains("Sound Blaster Live! Value") == true)
+        try move(&config, &boards, to: BoardID.bx)
+        #expect(config == start)
+    }
+
     @Test func realBoardsHaveAFloppyDriveWithoutASetting() {
         let config = MachineConfig()
         #expect(config.hasFloppyA(on: catalog.board("asus-p4b")))
