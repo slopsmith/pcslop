@@ -10,27 +10,21 @@ struct SettingsView: View {
     @AppStorage(Defaults.vgaBIOS) private var vgaBIOS = ""
     @AppStorage(Defaults.checkForUpdates) private var checkForUpdates = true
 
+    private var firmware: [ROMFile] {
+        let (catalog, mac) = (Hardware.shared.catalog, Hardware.shared.mac)
+        return catalog.boards.filter(\.ownBIOS).map { ROMFile(name: $0.name, found: $0.hasBIOS) }
+            + catalog.cards.filter { $0.hasBIOS != nil }.map { ROMFile(name: $0.name, found: mac.hasVideoBIOS(for: $0.id)) }
+    }
+
     var body: some View {
         Form {
             Section {
-                LabeledContent("ROM folder") {
-                    HStack {
-                        Button("Show in Finder") { showROMFolder() }
-                        Button("Look Again") { Hardware.shared.refresh() }
-                    }
-                }
-                ForEach(Hardware.shared.catalog.boards.filter(\.ownBIOS)) { board in
-                    FirmwareRow(name: "\(board.name) BIOS", found: board.hasBIOS)
-                }
-                ForEach(Hardware.shared.catalog.cards.filter { $0.hasBIOS != nil }) { card in
-                    FirmwareRow(name: "\(card.name) video BIOS", found: Hardware.shared.mac.hasVideoBIOS(for: card.id))
-                }
+                FirmwareRow(firmware: firmware)
                 if !radeonROM.isEmpty {
                     FileField(
                         title: "Video BIOS from a file", path: $radeonROM.optional, placeholder: "None",
                         message: "Choose a ROM image of a Radeon 9700 Pro's video BIOS.", detail: fileSize(radeonROM))
                 }
-                Link("Get the ROMs", destination: URL(string: "https://github.com/slopsmith/pcslop-roms")!)
             } header: {
                 Text("Firmware")
             } footer: {
@@ -87,15 +81,35 @@ struct SettingsView: View {
     }
 }
 
-private struct FirmwareRow: View {
+private struct ROMFile {
     let name: String
     let found: Bool
+}
+
+private struct FirmwareRow: View {
+    let firmware: [ROMFile]
+
+    private var missing: [String] { firmware.filter { !$0.found }.map(\.name) }
 
     var body: some View {
-        LabeledContent(name) {
-            Label(found ? "Found" : "Missing", systemImage: found ? "checkmark.circle.fill" : "xmark.circle")
-                .foregroundStyle(found ? .green : .secondary)
+        LabeledContent {
+            HStack {
+                if !missing.isEmpty {
+                    Link("Get the ROMs", destination: URL(string: "https://github.com/slopsmith/pcslop-roms")!)
+                }
+                Button("Show in Finder") { showROMFolder() }
+                Button("Look Again") { Hardware.shared.refresh() }
+            }
+        } label: {
+            Text("ROM folder")
+            Text(status)
         }
+    }
+
+    private var status: String {
+        if missing.count == firmware.count { return "Nothing found" }
+        if missing.isEmpty { return "All \(firmware.count) found" }
+        return "Missing: \(missing.formatted(.list(type: .and)))"
     }
 }
 
