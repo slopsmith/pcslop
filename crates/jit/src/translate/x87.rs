@@ -74,6 +74,8 @@ pub(super) struct X87Block {
     fds: u32,
     /// SSE code ran since entry: FPSR must be saved again before more x87 code.
     resave: bool,
+    /// The cached values can also be infinities, NaNs and denormals, as in tier 2.
+    any_value: bool,
     /// In a tier-2 region, what SW's TOP field and TAGS do not show yet.
     stack: Option<Stack>,
 }
@@ -124,7 +126,7 @@ impl X87Block {
     /// The state at a point of a tier-2 region that leaves it: the `dirty`
     /// slots are written back from their registers, with SW and TAGS.
     pub(super) fn region_body(dirty: u8, stack: Stack) -> X87Block {
-        X87Block { entered: true, fpcr: true, cached: dirty, dirty, meta: true, stack: Some(stack), ..X87Block::default() }
+        X87Block { entered: true, fpcr: true, cached: dirty, dirty, meta: true, any_value: true, stack: Some(stack), ..X87Block::default() }
     }
 
     /// Whether a jump back to the block's start with this state could keep
@@ -1839,6 +1841,57 @@ impl Emit {
             self.a.orr(Size::W, T_E, T_E, T_D);
             self.a.str(Width::W, T_E, STATE, field as i32);
         }
+        if self.x87.any_value {
+            for r in (0..8).filter(|r| cached & dirty & 1 << r != 0) {
+                self.keep_extended(r);
+            }
+        }
+    }
+
+    /// Gives slot `r` its 80-bit value instead of the double just written
+    /// back unless that is a zero or normal, the only doubles tier 1 expects.
+    fn keep_extended(&mut self, r: usize) {
+        let (special, done) = (self.a.label(), self.a.label());
+        self.a.fmov_xd(T_C, cv(r));
+        self.a.ubfx(Size::X, T_E, T_C, 52, 11);
+        self.a.add_imm(Size::W, U, T_E, 1);
+        self.and_imm(Size::W, U, U, 0x7fe);
+        self.a.cbz(Size::W, U, special);
+        self.a.bind(done);
+        self.defer(move |e| {
+            let (denormal, store) = (e.a.label(), e.a.label());
+            e.a.bind(special);
+            e.a.lsl_imm(Size::X, M, T_C, 12);
+            e.a.cbz(Size::W, T_E, denormal);
+            e.a.lsr_imm(Size::X, M, M, 1);
+            let ok = e.a.logic_imm(Logic::Orr, Size::X, M, M, 1 << 63);
+            assert!(ok);
+            e.a.mov_imm(Size::W, S, 0x7fff);
+            e.a.b(store);
+            e.a.bind(denormal);
+            e.a.cbz(Size::X, M, done);
+            e.a.clz(Size::X, U, M);
+            e.a.lslv(Size::X, M, M, U);
+            e.a.mov_imm(Size::W, S, 0x3c00);
+            e.a.sub(Size::W, S, S, U);
+            e.a.bind(store);
+            e.a.lsr_imm(Size::X, U, T_C, 63);
+            e.a.logic_shift(Logic::Orr, false, Size::W, S, S, U, Shift::Lsl, 15);
+            e.a.add_imm(Size::W, P, TOP, r as u32);
+            e.and_imm(Size::W, P, P, 7);
+            e.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);
+            e.a.str(Width::X, M, U, state::MM as i32);
+            e.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 1);
+            e.a.str(Width::H, S, U, state::FSE as i32);
+            e.a.movz(Size::W, U, 1, 0);
+            e.a.lslv(Size::W, U, U, P);
+            for at in [state::FP64_VALID, state::FP80_STALE] {
+                e.a.ldr(Width::W, T_E, STATE, at as i32);
+                e.a.bic(Size::W, T_E, T_E, U);
+                e.a.str(Width::W, T_E, STATE, at as i32);
+            }
+            e.a.b(done);
+        });
     }
 
     /// Stores SW and TAGS, and FIP and FOP unless no instruction set them
