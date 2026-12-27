@@ -73,7 +73,7 @@ scripts/vm stop xp
 
 - **Never modify `~/xp-nomp.img`, `~/xp-acpi.img` or any ISO.** Run on an APFS clone and delete it afterwards:
   `img=$SCRATCH/x.img; cp -c ~/xp-acpi.img "$img"`
-- **`~/xp-nomp.img`:** XP SP3 with the "Standard PC" HAL (8259 PIC, no ACPI). Runs at 1440x900.
+- **`~/xp-nomp.img`:** (no longer on this Mac; `target/bench` of the main checkout has XP images) XP SP3 with the "Standard PC" HAL (8259 PIC, no ACPI). Runs at 1440x900.
 - **`~/xp-acpi.img`:** XP SP3 with the "ACPI Uniprocessor PC" HAL (APIC, ACPI). Runs at 800x600. Needed to test ACPI, APIC or battery behaviour in XP.
 - **First boot of a clone with new hardware.** Every fresh clone sees new hardware (network card, sound card, a different board) on its first boot and installs drivers during it. That makes it slower and can show a restart prompt. Pass `--no-net`/`--no-audio` when you need comparable boot times.
 - **Ubuntu 8.04.4 live:** `--cdrom /Volumes/SSD/ISOs/ubuntu-8.04.4-desktop-i386.iso --ram 512`. The default menu entry reaches the GNOME desktop in about 2 minutes under the JIT.

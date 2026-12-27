@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# Boots a clone of ~/xp-nomp.img with the XP benchmark CD (bench/xp, built
+# Boots a clone of an XP image with the XP benchmark CD (bench/xp, built
 # by scripts/build-bench into target/bench/xpbench.iso when missing or out of
 # date), reports the time to an idle desktop, runs D:\run.bat and prints the
 # results it sends to COM1. See bench/README.md.
 # Usage: scripts/bench-xp [DISK]; VM_BIN picks the emulator binary.
+# DISK (or BENCH_DISK) defaults to target/bench/xp-k8n51.img in the main
+# checkout. The NVRAM directory with the disk's name (xp-k8n51.nvram) is
+# cloned along with it; BENCH_NVRAM names another one.
+# BENCH_BOARD is the board the image was installed on, "" for the emulator's
+# default; it follows from the names xp-k8n51* and xp-aopen*. BENCH_RAM
+# defaults to 256 MB.
+# BENCH_STATE=DIR skips the boot: the first run saves the idle desktop
+# there, later runs load it. Delete DIR after a change to the devices.
 # BENCH_ISO picks another CD.
 # BENCH_TEST=NAME [BENCH_REPEAT=N] runs one test N times through D:\one.bat
 # (int sort memcpy fp syscall file pagefault ctxsw process xform blit path
@@ -15,7 +23,15 @@
 # is how many seconds to wait for the tests.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-disk=${1:-$HOME/xp-nomp.img}
+disk=${1:-${BENCH_DISK:-$("$root/scripts/main-checkout")/target/bench/xp-k8n51.img}}
+[ -e "$disk" ] || { echo "no XP image at $disk; see bench/README.md" >&2; exit 1; }
+case $(basename "$disk") in
+xp-k8n51*) board=k8n51gmf ;;
+xp-aopen*) board=i945gtm ;;
+*) board= ;;
+esac
+board=${BENCH_BOARD-$board}
+nvram=${BENCH_NVRAM:-${disk%.img}.nvram}
 iso=${BENCH_ISO:-$root/target/bench/xpbench.iso}
 if [ -z "${BENCH_ISO:-}" ]; then
 	if [ ! -e "$iso" ] || [ -n "$(find "$root/bench/xp" "$root/nix/xpbench.nix" "$root/scripts/build-bench" -newer "$iso" 2>/dev/null)" ]; then
@@ -27,31 +43,58 @@ batch='D:\run.bat'
 tmp=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "${TMPDIR:-/tmp}")
 tmp=${tmp%/}
 name=xpb$$
-img=$tmp/$name.img
+# On the same volume as the images, so that copies are APFS clones.
+work=$root/target/bench/$name
+mkdir -p "$work"
+img=$work/hda.img
 serial=$tmp/$name.serial
-cp -c "$disk" "$img"
+state=${BENCH_STATE:-}
+case $state in "" | /*) ;; *) state=$PWD/$state ;; esac
+loaded=0
+[ -n "$state" ] && [ -e "$state/state.bin" ] && loaded=1
+[ $loaded = 1 ] || cp -c "$disk" "$img"
+machine=(--ram "${BENCH_RAM:-256}")
+[ -n "$board" ] && machine+=(--board "$board")
+if [ -d "$nvram" ]; then
+	cp -c -R "$nvram" "$work/nvram"
+	machine+=(--nvram "$work/nvram")
+fi
 : >"$serial"
 cleanup() {
 	"$root/scripts/vm" stop "$name" >/dev/null 2>&1 || true
 	if [ -n "${BENCH_LOG:-}" ]; then cp "$serial" "$BENCH_LOG"; fi
-	rm -f "$img" "$serial"
+	rm -rf "$work" "$serial"
 }
 trap cleanup EXIT
 vm() { "$root/scripts/vm" "$@"; }
 mips() { vm status "$name" | sed -n 's/.*mips \([0-9.]*\).*/\1/p' | cut -d. -f1; }
 start=$(date +%s)
 [ -n "${BENCH_PROFILE:-}" ] && export PCSLOP_JIT_PROFILE=1
+if [ $loaded = 1 ]; then
+	# Two guests cannot share one state directory's running copy of the disk.
+	cp -c -R "$state" "$work/state"
+	source=(--load "$work/state")
+else
+	source=(--hda "$img")
+fi
 # shellcheck disable=SC2086
-VM_TIMEOUT=${VM_TIMEOUT:-900} vm start "$name" --hda "$img" --cdrom "$iso" --ram 256 --no-net --serial "$serial" ${BENCH_FLAGS:-} >/dev/null
-busy=0 low=0
-for _ in $(seq 300); do
-	sleep 1
-	m=$(mips || echo 0)
-	[ "${m:-0}" -gt 20 ] && busy=1
-	if [ $busy = 1 ] && [ "${m:-0}" -lt 3 ]; then low=$((low + 1)); else low=0; fi
-	[ $low -ge 4 ] && break
-done
-echo "idle desktop after $(($(date +%s) - start - 4)) s"
+VM_TIMEOUT=${VM_TIMEOUT:-900} vm start "$name" "${source[@]}" --cdrom "$iso" "${machine[@]}" --no-net --serial "$serial" ${BENCH_FLAGS:-} >/dev/null
+if [ $loaded = 0 ]; then
+	busy=0 low=0
+	for _ in $(seq 300); do
+		sleep 1
+		m=$(mips || echo 0)
+		[ "${m:-0}" -gt 20 ] && busy=1
+		if [ $busy = 1 ] && [ "${m:-0}" -lt 3 ]; then low=$((low + 1)); else low=0; fi
+		[ $low -ge 4 ] && break
+	done
+	echo "idle desktop after $(($(date +%s) - start - 4)) s"
+	if [ -n "$state" ]; then
+		mkdir -p "$(dirname "$state")"
+		saved=$(vm ctl "$name" "save $state")
+		[ -e "$state/state.bin" ] || { echo "no state saved: $saved" >&2; exit 1; }
+	fi
+fi
 if [ -n "${BENCH_PROFILE:-}" ]; then
 	mkdir -p "$BENCH_PROFILE"
 	vm ctl "$name" "profile on" >/dev/null
