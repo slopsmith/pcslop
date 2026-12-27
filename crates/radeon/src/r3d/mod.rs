@@ -789,28 +789,29 @@ impl Radeon {
         }
     }
 
-    /// The VAP's output vector for each vertex attribute the GA receives.
-    fn setup_vertex(&self, out: &[V4; pvs::OUTPUTS]) -> Vertex {
+    /// The vertex that the GA receives. A program's outputs have no gaps, but
+    /// with PVS_BYPASS each attribute has its own place, as in Mesa's r300.
+    fn setup_vertex(&self, out: &[V4; pvs::OUTPUTS], bypass: bool) -> Vertex {
         let fmt0 = self.reg(VAP_OUT_VTX_FMT_0);
         let fmt1 = self.reg(VAP_OUT_VTX_FMT_1);
         let mut slot = 0;
-        let mut next = || {
-            let v = out.get(slot).copied().unwrap_or([0.0; 4]);
+        let mut next = |fixed: usize| {
+            let v = out.get(if bypass { fixed } else { slot }).copied().unwrap_or([0.0; 4]);
             slot += 1;
             v
         };
-        let mut v = Vertex { pos: next(), ..Default::default() };
+        let mut v = Vertex { pos: next(0), ..Default::default() };
         if fmt0 & (1 << 16) != 0 {
-            v.psize = Some(next()[0]);
+            v.psize = Some(next(pvs::POINT_SIZE)[0]);
         }
         for c in 0..4 {
             if fmt0 & (2 << c) != 0 {
-                v.colours[c] = next();
+                v.colours[c] = next(pvs::COLOURS + c);
             }
         }
         for t in 0..8 {
             if bits(fmt1, 3 * t, 3) != 0 {
-                v.tex[t as usize] = next();
+                v.tex[t as usize] = next(pvs::TEXTURES + t as usize);
             }
         }
         v.tex[8] = v.colours[2];
@@ -963,7 +964,7 @@ impl Radeon {
     /// The texture coordinate sets shaded flat, one bit each. A solid set
     /// counts as smooth: Mesa clears the register and still interpolates.
     fn tex_flat(&self) -> u32 {
-        if self.chip != Chip::Rv530 {
+        if self.chip != Chip::Rv530 || self.reg(GB_PS3_ENABLE) & 1 == 0 {
             return 0;
         }
         (0..TEX_SETS as u32).filter(|&t| bits(self.reg(GA_COLOR_CONTROL_PS3), 2 * t, 2) == 1).fold(0, |m, t| m | 1 << t)
@@ -1218,7 +1219,7 @@ impl Radeon {
                 parts.into_iter().flat_map(|h| h.join().unwrap()).collect()
             })
         };
-        let shaded: Vec<Vertex> = outputs.iter().map(|o| self.setup_vertex(o)).collect();
+        let shaded: Vec<Vertex> = outputs.iter().map(|o| self.setup_vertex(o, bypass)).collect();
         let vertices: Vec<Vertex> = match &remap {
             Some(r) => r.iter().map(|&k| shaded[k as usize]).collect(),
             None => shaded,

@@ -80,6 +80,7 @@ pub const GA_US_VECTOR_INDEX: u32 = 0x4250;
 pub const SU_PERF: u32 = 0x42cc;
 pub const SU_PERF3_SEL: u32 = 31 << 24;
 pub const GA_COLOR_CONTROL_PS3: u32 = 0x4258;
+pub const GB_PS3_ENABLE: u32 = 0x4118;
 pub const GA_US_VECTOR_DATA: u32 = 0x4254;
 pub const US_VECTOR_CONST: u32 = 1 << 16;
 pub const US_VECTOR_CLAMP: u32 = 1 << 17;

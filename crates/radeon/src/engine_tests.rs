@@ -255,6 +255,18 @@ fn blits_land_at_dst_pitch_offset() {
 }
 
 #[test]
+fn a_blit_swaps_the_bytes_of_its_source_as_dp_src_endian_says() {
+    let gmc = NO_BRUSH | SRC_COLOR | FROM_VRAM | 0xcc << 16;
+    for (swap, want) in [(0, 0x1122_3344), (1, 0x2211_4433), (2, 0x4433_2211), (3, 0x3344_1122)] {
+        let (mut r, dt) = engine(6);
+        set_px(&mut r, 4, 3, 0, 0x1122_3344);
+        w(&mut r, DP_SRC_ENDIAN, swap);
+        copy(&mut r, dt | gmc, 3, (3, 0), (1, 1), (1, 1));
+        assert_eq!(px(&r, 4, 1, 1), want, "swap {swap}");
+    }
+}
+
+#[test]
 fn destination_compare_keeps_pixels_of_the_reference_colour() {
     let (mut r, dt) = engine(6);
     set_px(&mut r, 4, 0, 1, 5);

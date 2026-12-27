@@ -7,6 +7,10 @@
 //! (hw/display/ati.c, BALATON Zoltan, GPL-2.0-or-later); the packet layouts
 //! follow AMD's R5xx Acceleration guide (v1.5, section 6.2.2).
 //!
+//! DP_SRC_ENDIAN's address and name come from Linux's radeonfb
+//! (include/video/radeon.h, Ani Joshi, Ben Herrenschmidt and others, GPL-2.0).
+//! Mac OS X uploads GL_UNSIGNED_INT_8_8_8_8 textures with it.
+//!
 //! Tiled surfaces are kept linear: the CRTC scans them out linearly too, and
 //! CPU accesses through the SURFACE_* ranges are linear on real hardware.
 
@@ -368,6 +372,12 @@ impl Radeon {
         }
     }
 
+    /// DP_SRC_ENDIAN as the address bits that differ between a byte and the
+    /// one it swaps with. Encoded like TX_OFFSET's ENDIAN_SWAP.
+    fn src_swap(&self) -> usize {
+        [0, 1, 3, 2][(self.reg(DP_SRC_ENDIAN) & 3) as usize]
+    }
+
     fn copy_from_vram(&mut self, rect: Rect, (sx, sy): (i32, i32), mem: &mut dyn BusMemory) {
         self.gpu_sync();
         let Some(bpp) = bytes_per_pixel(self.datatype()) else {
@@ -376,7 +386,8 @@ impl Radeon {
         let src = self.engine.src;
         let pitch = src.pitch as usize;
         let (w, h) = (rect.w as usize, rect.h as usize);
-        if self.simple_copy(rect, (sx, sy), bpp) {
+        let swap = self.src_swap();
+        if swap == 0 && self.simple_copy(rect, (sx, sy), bpp) {
             return;
         }
         let staged = match self.surface_vram(src.offset) {
@@ -404,8 +415,8 @@ impl Radeon {
                     continue;
                 }
                 let a = base.wrapping_add(row as usize * pitch + col as usize * bpp);
-                if let Some(px) = data.get(a..a + bpp) {
-                    pixels[(j * w + i) * bpp..][..bpp].copy_from_slice(px);
+                for (b, p) in pixels[(j * w + i) * bpp..][..bpp].iter_mut().enumerate() {
+                    *p = data.get(a.wrapping_add(b) ^ swap).copied().unwrap_or(0);
                 }
             }
         }

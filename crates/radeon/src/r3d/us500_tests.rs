@@ -294,17 +294,18 @@ fn the_block_formats_and_depth_textures_of_the_r500_decode() {
 }
 
 #[test]
-fn a_flat_texture_coordinate_keeps_its_first_vertexs_value() {
-    for (shading, red) in [(0, 0.59375), (1, 0.0), (2, 0.59375)] {
+fn a_flat_texture_coordinate_keeps_its_first_vertexs_value_in_ps3_mode() {
+    for (ps3, shading, red) in [(1, 0, 0.59375), (1, 1, 0.0), (1, 2, 0.59375), (0, 1, 0.59375)] {
         let g = both(|g| {
             g.w(VAP_OUT_VTX_FMT_0, 1);
             g.w(VAP_OUT_VTX_FMT_1, 4);
             g.w(R500_RS_IP_0, 1 << 6 | 2 << 12 | 3 << 18);
             g.w(R500_RS_INST_0, 1 << 4);
+            g.w(GB_PS3_ENABLE, ps3);
             g.w(GA_COLOR_CONTROL_PS3, shading);
             ramp(g);
         });
-        assert!((g.rgba(9, 5)[0] - red).abs() < 1e-3, "shading {shading}: {:?}", g.rgba(9, 5));
+        assert!((g.rgba(9, 5)[0] - red).abs() < 1e-3, "PS3 mode {ps3}, shading {shading}: {:?}", g.rgba(9, 5));
     }
 }
 
@@ -320,6 +321,7 @@ fn stuffed_coordinates_vary_over_a_flat_shaded_point() {
         g.w(VAP_OUT_VTX_FMT_0, 1);
         g.w(R500_RS_IP_0, 1 << 6 | 62 << 12 | 63 << 18);
         g.w(R500_RS_INST_0, 1 << 4);
+        g.w(GB_PS3_ENABLE, 1);
         g.w(GA_COLOR_CONTROL_PS3, 5);
         g.draw(1, &[v(8.0, 8.0, RED)]);
     });

@@ -176,6 +176,7 @@ pub const DST_X_Y: u32 = 0x1594;
 pub const DST_WIDTH_HEIGHT: u32 = 0x1598;
 pub const SRC_OFFSET: u32 = 0x15ac;
 pub const SRC_PITCH: u32 = 0x15b0;
+pub const DP_SRC_ENDIAN: u32 = 0x15d4;
 pub const DST_LINE_START: u32 = 0x1600;
 pub const DST_LINE_END: u32 = 0x1604;
 pub const DST_LINE_PATCOUNT: u32 = 0x1608;

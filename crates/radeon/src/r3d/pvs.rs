@@ -25,6 +25,10 @@ pub(crate) const TEMPS: usize = 128;
 const ALTS: usize = 64;
 pub(crate) const INPUTS: usize = 32;
 pub(crate) const OUTPUTS: usize = 16;
+/// Where attributes are with PVS_BYPASS, after the position.
+pub(crate) const POINT_SIZE: usize = 1;
+pub(crate) const COLOURS: usize = 2;
+pub(crate) const TEXTURES: usize = 6;
 
 pub(crate) struct Program<'a> {
     /// The VAP's vector memory, four dwords per vector.

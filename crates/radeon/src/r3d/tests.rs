@@ -1158,6 +1158,30 @@ mod against_metal {
     }
 
     #[test]
+    fn without_a_vertex_program_colours_start_at_vector_2_and_texture_coordinates_at_6() {
+        let tex = checker(16, 4, &[0x10, 0x80, 0xf0, 0xff], &[0xf0, 0x20, 0x40, 0x80], 0);
+        let scene = |bypass: bool| {
+            let tex = &tex;
+            move |g: &mut Gpu| {
+                texture(g, 12, 16, 0, 0, tex);
+                if bypass {
+                    g.w(VAP_CNTL_STATUS, PVS_BYPASS);
+                    g.w(VAP_PROG_STREAM_CNTL_0, 3 | 3 << 16 | 2 << 24);
+                    g.w(VAP_PROG_STREAM_CNTL_0 + 4, 1 | 6 << 8 | 1 << 13);
+                }
+                draw_uv(g, [(0.0, 0.0, 0.0, 0.0), (64.0, 0.0, 1.0, 0.0), (64.0, 64.0, 1.0, 1.0), (0.0, 64.0, 0.0, 1.0)]);
+            }
+        };
+        same(scene(true), 0, 0);
+        let [with, without] = [false, true].map(|bypass| {
+            let mut g = Gpu::new();
+            scene(bypass)(&mut g);
+            (0..64 * 64).map(|i| g.px(i % 64, i / 64)).collect::<Vec<_>>()
+        });
+        assert!(with == without, "the texture has to come out the same as with a program");
+    }
+
+    #[test]
     fn nearest_bilinear_and_mipmapped_textures_match() {
         let tex = checker(16, 4, &[0x10, 0x80, 0xf0, 0xff], &[0xf0, 0x20, 0x40, 0x80], 4);
         for filter in [0, 2 << 9 | 2 << 11, 2 << 9 | 2 << 11 | 1 << 13] {

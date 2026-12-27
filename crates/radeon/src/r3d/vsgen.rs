@@ -235,21 +235,22 @@ impl VsDesc {
     fn setup(&self, f: &mut String, slots: &[usize], flat: &[u32]) {
         let fmt0 = self.fmt[0];
         let mut slot = 1;
-        let mut next = || {
-            let s = if slot < 16 { format!("o[{slot}]") } else { "float4(0)".into() };
+        let bypass = self.code.is_empty();
+        let mut next = |fixed: usize| {
+            let at = if bypass { fixed } else { slot };
             slot += 1;
-            s
+            if at < 16 { format!("o[{at}]") } else { "float4(0)".into() }
         };
         if fmt0 & (1 << 16) != 0 {
-            next();
+            next(pvs::POINT_SIZE);
         }
         for c in 0..4 {
-            let v = if fmt0 & (2 << c) != 0 { next() } else { "float4(0)".into() };
+            let v = if fmt0 & (2 << c) != 0 { next(pvs::COLOURS + c) } else { "float4(0)".into() };
             let _ = writeln!(f, "    float4 col{c} = {v};");
         }
         let counts = self.tex_counts();
         for (t, n) in counts.iter().enumerate().take(8) {
-            let v = if *n != 0 { next() } else { "float4(0)".into() };
+            let v = if *n != 0 { next(pvs::TEXTURES + t) } else { "float4(0)".into() };
             let _ = writeln!(f, "    float4 tex{t} = {v};");
         }
         for k in 0..2 {
