@@ -74,7 +74,8 @@ fn known(insn: &Insn) -> (u8, u8, Flow) {
         }
     };
     match op {
-        0x17 => (0, 0, EndAfterNext),
+        0x17 | 0x1b2 => (0, 0, EndAfterNext),
+        0xc4 | 0xc5 | 0x1b4 | 0x1b5 | 0xc8 | 0xc9 => (0, 0, Next),
         0x8e if reg == 2 => (0, 0, EndAfterNext),
         0x00..=0x3f if op & 7 < 6 => alu((op >> 3) as usize & 7),
         0x40..=0x4f => (0, ALL & !CF, Next),

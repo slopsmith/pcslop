@@ -362,6 +362,11 @@ fn compare_forms(letters: &str, tier2: bool, chain: usize, wanted: impl Fn(&Insn
             if !a.halted {
                 continue;
             }
+            if wild && chain > 1 {
+                // The random data can hold what `untestable` leaves out.
+                vm.broken = true;
+                continue;
+            }
             if wild {
                 // It ran the random data, which changed since the JIT last saw it.
                 let pages = 0..STATE_END as u32 >> 12;
@@ -387,7 +392,7 @@ fn compare_forms(letters: &str, tier2: bool, chain: usize, wanted: impl Fn(&Insn
             }
             ran += 1;
             let frame = a.regs[4] as usize % (RAM - 8);
-            let other_fault = vm.mine.ram.as_slice()[frame..][..8] != vm.theirs.ram.as_slice()[frame..][..8];
+            let other_fault = a.regs[4] as usize > RAM - 8 || vm.mine.ram.as_slice()[frame..][..8] != vm.theirs.ram.as_slice()[frame..][..8];
             // A fault in the middle of a block may leave stale flags, see `flags.rs`.
             let handler = (a.segs[CS].base.wrapping_add(a.eip) as usize).wrapping_sub(1);
             if (chain > 1 || steps > 2) && (HANDLERS..HANDLERS + 0x100).contains(&handler) {

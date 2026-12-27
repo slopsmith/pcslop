@@ -74,10 +74,7 @@ impl Emit {
     }
 
     /// POP to a segment register (07, 1F, 0F A1, 0F A9).
-    pub(super) fn pop_seg(&mut self, insn: &Insn, eip: u32, seg: usize) -> bool {
-        if !insn.op32 {
-            return false;
-        }
+    pub(super) fn pop_seg(&mut self, eip: u32, seg: usize) {
         let (slow, done) = (self.a.label(), self.a.label());
         let esp = guest_reg(4);
         self.a.mov(Size::W, T_ADDR, esp);
@@ -86,7 +83,6 @@ impl Emit {
         self.a.add_imm(Size::W, esp, esp, 4);
         self.cold_exit(slow, eip);
         self.a.bind(done);
-        true
     }
 
     /// MOV Sreg, r/m16 (8E) for ES, DS, FS and GS.
@@ -111,11 +107,11 @@ impl Emit {
         true
     }
 
-    /// Loads `seg` with the selector in T_A or branches to `slow`: ES and DS keep
+    /// Loads `seg` with the selector in T_A or branches to `slow`: ES, SS and DS keep
     /// their selector; FS and GS take a present, accessed GDT data descriptor.
-    fn load_seg(&mut self, seg: usize, slow: Label) {
-        if matches!(seg, ES | DS) {
-            let at = if seg == ES { state::ES_SEL } else { state::DS_SEL };
+    pub(super) fn load_seg(&mut self, seg: usize, slow: Label) {
+        if !matches!(seg, FS | GS) {
+            let at = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_SEL][seg];
             self.a.ldr(Width::W, T_B, STATE, at as i32);
             self.a.eor(Size::W, T_B, T_B, T_A);
             self.a.cbnz(Size::W, T_B, slow);

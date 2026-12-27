@@ -9,7 +9,7 @@
 use a64::{Cond, Label, Logic, Reg, Shift, Size, Width, ZR, r};
 use x86::decode::{Insn, Rep};
 
-use super::{CHAIN_TMP, Emit, Ow, SS, SegKind, Step, T_A, T_ADDR, T_B, T_C, T_D, T_E, T_RES, rel_target};
+use super::{CHAIN_TMP, Emit, Ow, SS, Seg, SegKind, Step, T_A, T_ADDR, T_B, T_C, T_D, T_E, T_RES, rel_target};
 use crate::layout;
 use crate::runtime::{AF_AUX, PF_RESULT, STATE, guest_reg};
 use crate::state;
@@ -42,17 +42,40 @@ pub(super) fn seg_shared(insn: &Insn) -> bool {
         0x69 | 0x6b => op32,
         0x190..=0x19f | 0x1b6 | 0x1be | 0x1ba | 0x1c8..=0x1cf => true,
         0x1b7 | 0x1bf => op32,
+        0x1a3 | 0x1ab | 0x1b3 | 0x1bb => true,
         0x1b0 | 0x1c0 | 0x1b1 | 0x1c1 => true,
         0x1a4 | 0x1a5 | 0x1ac | 0x1ad => op32,
         _ => false,
     }
 }
 
+/// What flat code would be if it had segments.
+const FLAT: Seg = Seg { kind: SegKind::Pm, code16: false, stack16: false, cs_base: 0 };
+
+/// Whether flat code translates `insn` as segmented code does: 16-bit operand
+/// and address sizes, and stack and segment register forms too rare to have a
+/// flat version.
+pub(super) fn flat_shared(insn: &Insn) -> bool {
+    let (op, reg) = (insn.op, insn.reg());
+    let own_base = !insn.addr32 || matches!(insn.seg_override, Some(4 | 5));
+    match op {
+        0x06 | 0x0e | 0x16 | 0x1e | 0x1a0 | 0x1a8 | 0x07 | 0x1f | 0x1a1 | 0x1a9 => !insn.op32,
+        0x50..=0x5f | 0x60 | 0x68 | 0x6a | 0x70..=0x7f | 0x180..=0x18f | 0x9c | 0x9d | 0xc2 | 0xc3 | 0xc9 | 0xe8 | 0xe9 | 0xeb => !insn.op32,
+        0x17 | 0x61 | 0xc4 | 0xc5 | 0xc8 | 0x1b2 | 0x1b4 | 0x1b5 => true,
+        0x8e => reg == SS,
+        0x8f => reg == 0,
+        0xff => !insn.op32 && matches!(reg, 2 | 4 | 6),
+        0xe0..=0xe3 => !insn.op32 || !insn.addr32,
+        0xa4..=0xa7 | 0xaa..=0xaf | 0xd7 => own_base,
+        _ => false,
+    }
+}
+
 impl Emit {
     /// Translates `insn` when its segmented form is its own; None leaves it
-    /// to `insn` and `seg_shared`.
+    /// to `insn` and `seg_shared`. Flat code comes here for `flat_shared`.
     pub(super) fn seg_insn(&mut self, insn: &Insn, eip: u32) -> Option<Step> {
-        let seg = self.seg?;
+        let seg = self.seg.unwrap_or(FLAT);
         let op = insn.op;
         if insn.rep != Rep::None && !matches!(op, 0xa4..=0xa7 | 0xaa..=0xaf) {
             return None;
@@ -79,7 +102,7 @@ impl Emit {
                 self.push_n(T_B, w);
                 Step::Next
             }
-            0x06 | 0x0e | 0x16 | 0x1e | 0x1a0 | 0x1a8 if !insn.op32 => {
+            0x06 | 0x0e | 0x16 | 0x1e | 0x1a0 | 0x1a8 => {
                 let s = match op {
                     0x06 => 0,
                     0x0e => 1,
@@ -89,10 +112,10 @@ impl Emit {
                     _ => 5,
                 };
                 self.a.ldr(Width::W, T_A, STATE, SEL[s] as i32);
-                self.push_n(T_A, Width::H);
+                self.push_n(T_A, w);
                 Step::Next
             }
-            0x07 | 0x17 | 0x1f | 0x1a1 | 0x1a9 if !insn.op32 => {
+            0x07 | 0x17 | 0x1f | 0x1a1 | 0x1a9 => {
                 let s = match op {
                     0x07 => 0,
                     0x17 => 2,
@@ -103,8 +126,8 @@ impl Emit {
                 let (slow, done) = (self.a.label(), self.a.label());
                 self.stack_at(0);
                 self.load(Width::H, T_A);
-                self.seg_load(s, slow);
-                self.a.add_imm(Size::W, T_B, guest_reg(4), 2);
+                self.load_sreg(s, slow);
+                self.a.add_imm(Size::W, T_B, guest_reg(4), if insn.op32 { 4 } else { 2 });
                 self.set_sp(T_B);
                 self.cold_exit(slow, eip);
                 self.a.bind(done);
@@ -117,7 +140,7 @@ impl Emit {
                     self.a.uxth(T_A, v);
                 }
                 let (slow, done) = (self.a.label(), self.a.label());
-                self.seg_load(s, slow);
+                self.load_sreg(s, slow);
                 self.cold_exit(slow, eip);
                 self.a.bind(done);
                 if s == SS { Step::Sti } else { Step::Next }
@@ -133,15 +156,11 @@ impl Emit {
                 let m = insn.mem.unwrap();
                 self.ea(insn, &m);
                 self.load(w, T_A);
-                self.a.add_imm(Size::W, T_ADDR, T_ADDR, if insn.op32 { 4 } else { 2 });
-                if !insn.addr32 {
-                    self.a.uxth(T_ADDR, T_ADDR);
-                }
-                self.load(Width::H, T_C);
                 self.a.mov(Size::W, T_RES, T_A);
-                self.a.mov(Size::W, T_A, T_C);
+                self.ea(insn, &x86::decode::MemOperand { disp: m.disp.wrapping_add(if insn.op32 { 4 } else { 2 }), ..m });
+                self.load(Width::H, T_A);
                 let (slow, done) = (self.a.label(), self.a.label());
-                self.seg_load(s, slow);
+                self.load_sreg(s, slow);
                 self.cold_exit(slow, eip);
                 self.a.bind(done);
                 self.write_gpr(ow, insn.reg(), T_RES);
@@ -176,7 +195,7 @@ impl Emit {
                 self.ret_predicted(T_A);
                 Step::End
             }
-            0xc2 | 0xc3 if insn.op32 != code16 => {
+            0xc2 | 0xc3 => {
                 self.pop_n(T_A, w);
                 if op == 0xc2 && insn.imm & 0xffff != 0 {
                     self.add_const(T_B, guest_reg(4), insn.imm & 0xffff);
@@ -192,9 +211,6 @@ impl Emit {
                 Step::End
             }
             0xff if matches!(insn.reg(), 2 | 4) => {
-                if !insn.op32 && !code16 {
-                    return Some(Step::Unsupported);
-                }
                 let t = self.rm_w(insn, ow, false)?;
                 self.a.mov(Size::W, T_C, t);
                 if insn.op32 && code16 {
@@ -240,14 +256,14 @@ impl Emit {
             }
             0x61 => {
                 let n = if insn.op32 { 4 } else { 2 };
-                for i in (0..8).filter(|&i| i != 4) {
-                    self.a.add_imm(Size::W, T_ADDR, guest_reg(4), n * (7 - i as u32));
-                    if seg.stack16 {
-                        self.a.uxth(T_ADDR, T_ADDR);
-                    }
-                    self.mseg = Some(SS);
-                    self.load(w, T_A);
-                    self.write_gpr(ow, i, T_A);
+                // A fault in the middle must leave every register alone.
+                let vals = [T_A, T_RES, T_B, T_C, T_D, T_E, r(0), r(1)];
+                for (i, v) in vals.into_iter().enumerate() {
+                    self.stack_at(n * i as u32);
+                    self.load(w, v);
+                }
+                for (i, v) in vals.into_iter().rev().enumerate().filter(|&(i, _)| i != 4) {
+                    self.write_gpr(ow, i, v);
                 }
                 self.a.add_imm(Size::W, T_B, guest_reg(4), 8 * n);
                 self.set_sp(T_B);
@@ -312,7 +328,9 @@ impl Emit {
                 if !insn.addr32 {
                     self.a.uxth(T_ADDR, T_ADDR);
                 }
-                self.mseg = Some(insn.seg_override.unwrap_or(3) as usize);
+                let s = insn.seg_override.unwrap_or(3) as usize;
+                self.mseg = Some(s);
+                self.add_flat_base(s);
                 self.load(Width::B, T_A);
                 self.a.bfi(Size::W, guest_reg(0), T_A, 0, 8);
                 Step::Next
@@ -330,13 +348,25 @@ impl Emit {
                 self.rotate_carry1(insn, bits)?;
                 Step::Next
             }
-            0x8f if insn.reg() == 0 && insn.mem.is_some_and(|m| m.base != 4 && m.index != 4) => {
-                let m = insn.mem.unwrap();
+            0x8f if insn.reg() == 0 => {
+                let (mut m, n) = (insn.mem?, if insn.op32 { 4 } else { 2 });
+                if m.base == 4 {
+                    // The address uses the ESP the pop leaves behind.
+                    m.disp = m.disp.wrapping_add(n);
+                    if seg.stack16 {
+                        let (slow, done) = (self.a.label(), self.a.label());
+                        self.a.uxth(T_A, guest_reg(4));
+                        self.a.add_imm(Size::W, T_A, T_A, n);
+                        self.a.tbnz(T_A, 16, slow);
+                        self.cold_exit(slow, eip);
+                        self.a.bind(done);
+                    }
+                }
                 self.stack_at(0);
                 self.load(w, T_A);
                 self.ea(insn, &m);
                 self.store(w, T_A);
-                self.a.add_imm(Size::W, T_B, guest_reg(4), if insn.op32 { 4 } else { 2 });
+                self.a.add_imm(Size::W, T_B, guest_reg(4), n);
                 self.set_sp(T_B);
                 Step::Next
             }
@@ -410,6 +440,11 @@ impl Emit {
             }
             _ => return None,
         })
+    }
+
+    /// `seg_load`, or in flat code `load_seg`.
+    fn load_sreg(&mut self, s: usize, slow: Label) {
+        if self.seg.is_some() { self.seg_load(s, slow) } else { self.load_seg(s, slow) }
     }
 
     /// Loads segment register `s` with the selector in T_A, or branches to
@@ -763,6 +798,7 @@ impl Emit {
 
     /// T_ADDR = SP + `n` (or ESP + `n`), a stack offset.
     fn stack_at(&mut self, n: u32) {
+        self.fold = None;
         self.a.add_imm(Size::W, T_ADDR, guest_reg(4), n);
         if self.stack16() {
             self.a.uxth(T_ADDR, T_ADDR);
@@ -802,7 +838,7 @@ impl Emit {
     /// stays here, where IF may change but IOPL may not.
     fn seg_popf(&mut self, insn: &Insn, eip: u32, next: u32) -> Step {
         use x86::cpu::flags;
-        let seg = self.seg.unwrap();
+        let seg = self.seg.unwrap_or(FLAT);
         let cpl0 = seg.kind == SegKind::Real || (seg.kind == SegKind::Pm && !self.user);
         let slow = self.a.label();
         // Below IOPL 3, V86 mode faults and protected mode keeps IF.
@@ -952,6 +988,7 @@ impl Emit {
                 e.a.mov(Size::W, T_ADDR, r);
             }
             e.mseg = Some(seg);
+            e.add_flat_base(seg);
         };
         let step = |e: &mut Self, r: Reg| {
             if back {

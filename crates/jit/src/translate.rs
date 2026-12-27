@@ -68,15 +68,14 @@ pub struct Seg {
     pub cs_base: u32,
 }
 
-/// Where a branch to `next + rel` goes, or None when its operand size is not
-/// the code's default (a 16-bit branch in 32-bit code) or a 32-bit branch in
-/// 16-bit code leaves the 64 KiB segment, which faults.
+/// Where a branch to `next + rel` goes, or None when a 32-bit branch in 16-bit
+/// code leaves the 64 KiB segment, which faults.
 fn rel_target(code16: bool, insn: &Insn, next: u32, rel: u32) -> Option<u32> {
     let t = next.wrapping_add(rel);
-    if insn.op32 == code16 {
-        return (code16 && t <= 0xffff).then_some(t);
+    if insn.op32 {
+        return (!code16 || t <= 0xffff).then_some(t);
     }
-    Some(if code16 { t & 0xffff } else { t })
+    Some(t & 0xffff)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -701,31 +700,25 @@ impl Emit {
             }
             return true;
         }
+        self.offset(m);
         if !insn.addr32 {
-            return false;
+            self.a.uxth(T_ADDR, T_ADDR);
         }
-        let seg_base = match insn.seg_override {
-            Some(4) => Some(state::FS_BASE),
-            Some(5) => Some(state::GS_BASE),
-            _ => None,
+        self.add_flat_base(insn.seg_override.unwrap_or(3) as usize);
+        true
+    }
+
+    /// Adds the base of `seg` to T_ADDR in flat code, where only FS and GS have one.
+    fn add_flat_base(&mut self, seg: usize) {
+        let base = match seg {
+            4 => state::FS_BASE,
+            5 => state::GS_BASE,
+            _ => return,
         };
-        match (m.base, m.index) {
-            (NO_REG, NO_REG) => self.a.mov_imm(Size::W, T_ADDR, m.disp as u64),
-            (b, NO_REG) => self.add_const(T_ADDR, guest_reg(b as usize), m.disp),
-            (NO_REG, i) => {
-                self.a.mov_imm(Size::W, T_ADDR, m.disp as u64);
-                self.a.add_shift(Size::W, T_ADDR, T_ADDR, guest_reg(i as usize), Shift::Lsl, m.scale as u32);
-            }
-            (b, i) => {
-                self.a.add_shift(Size::W, T_ADDR, guest_reg(b as usize), guest_reg(i as usize), Shift::Lsl, m.scale as u32);
-                self.add_const(T_ADDR, T_ADDR, m.disp);
-            }
-        }
-        if let Some(off) = seg_base {
-            self.a.ldr(Width::W, T_D, STATE, off as i32);
+        if self.seg.is_none() {
+            self.a.ldr(Width::W, T_D, STATE, base as i32);
             self.a.add(Size::W, T_ADDR, T_ADDR, T_D);
         }
-        true
     }
 
     /// `base + (index << scale) + disp` of `m` into T_ADDR.
@@ -1005,6 +998,7 @@ impl Emit {
     /// Pushes the low `w` bytes of `value`.
     fn push_n(&mut self, value: Reg, w: Width) {
         let esp = guest_reg(4);
+        self.fold = None;
         self.a.sub_imm(Size::W, T_ADDR, esp, if w == Width::H { 2 } else { 4 });
         if self.stack16() {
             self.a.uxth(T_ADDR, T_ADDR);
@@ -1017,6 +1011,7 @@ impl Emit {
     /// Pops `w` bytes into `dst`, which must not be T_ADDR.
     fn pop_n(&mut self, dst: Reg, w: Width) {
         let esp = guest_reg(4);
+        self.fold = None;
         if self.stack16() {
             self.a.uxth(T_ADDR, esp);
         } else {
@@ -1258,12 +1253,9 @@ impl Emit {
 
     /// MOVS/STOS/LODS/CMPS/SCAS with optional REP/REPE/REPNE. DF=1 falls
     /// back to the interpreter at run time.
-    fn string_op(&mut self, insn: &Insn, _eip: u32) -> bool {
+    fn string_op(&mut self, insn: &Insn) {
         let op = insn.op;
         self.need = flags::ALL;
-        if !insn.addr32 || matches!(insn.seg_override, Some(4) | Some(5)) {
-            return false;
-        }
         let w = Ow::of(op, insn.op32);
         let n = match w {
             Ow::B => 1,
@@ -1278,7 +1270,6 @@ impl Emit {
         self.a.bind(back);
         self.string_loop(insn, w, n, true);
         self.a.bind(done);
-        true
     }
 
     /// One string instruction (with its REP loop) stepping forward, or back for DF = 1.
@@ -1491,11 +1482,11 @@ impl Emit {
         if self.smp && (insn.lock || is_mem_xchg(insn)) {
             return if self.locked(insn) { Step::Next } else { Step::Unsupported };
         }
-        if self.seg.is_some() {
+        if self.seg.is_some() || seg::flat_shared(insn) {
             if let Some(step) = self.seg_insn(insn, eip) {
                 return step;
             }
-            if !seg_shared(insn) {
+            if self.seg.is_some() && !seg_shared(insn) {
                 return Step::Unsupported;
             }
         }
@@ -1572,7 +1563,7 @@ impl Emit {
                 let reg = guest_reg((op & 7) as usize);
                 self.inc_dec(op >= 0x48, reg, reg);
             }
-            0xd7 if insn.addr32 && insn.seg_override.is_none_or(|s| s < 4) => {
+            0xd7 => {
                 self.a.ubfx(Size::W, T_A, guest_reg(0), 0, 8);
                 self.a.add(Size::W, T_ADDR, guest_reg(3), T_A);
                 self.load(Width::B, T_A);
@@ -1593,9 +1584,6 @@ impl Emit {
             }
             0x70..=0x7f | 0x180..=0x18f => {
                 let rel = if op < 0x100 { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
-                if !op32 {
-                    return Step::Unsupported;
-                }
                 return self.jcc(op, next, next.wrapping_add(rel));
             }
             0x80..=0x83 => {
@@ -1664,11 +1652,7 @@ impl Emit {
                 }
                 self.write_gpr(if op32 { Ow::D } else { Ow::H }, insn.reg(), T_ADDR);
             }
-            0xa4..=0xa7 | 0xaa..=0xaf => {
-                if !self.string_op(insn, eip) {
-                    return Step::Unsupported;
-                }
-            }
+            0xa4..=0xa7 | 0xaa..=0xaf => self.string_op(insn),
             0xcb if op32 => {
                 let esp = guest_reg(4);
                 let slow = self.a.label();
@@ -1767,9 +1751,6 @@ impl Emit {
                 self.a.lsr_imm(Size::X, guest_reg(2), T_A, 32);
             }
             0xa0..=0xa3 => {
-                if !insn.addr32 && self.seg.is_none() {
-                    return Step::Unsupported;
-                }
                 let w = Ow::of(op, op32);
                 let m = MemOperand { base: NO_REG, index: NO_REG, scale: 0, disp: insn.imm, default_seg: 3 };
                 if !self.ea(insn, &m) {
@@ -1815,7 +1796,7 @@ impl Emit {
                 self.write_rm(insn, Ow::D, T_RES);
                 self.a.bind(skip);
             }
-            0xe3 if insn.addr32 && op32 => {
+            0xe3 => {
                 let rel = insn.imm as u8 as i8 as i32 as u32;
                 let taken = self.a.label();
                 self.a.cbz(Size::W, guest_reg(1), taken);
@@ -1825,7 +1806,7 @@ impl Emit {
                 return Step::End;
             }
             0xe2 if insn.imm as u8 == 0xfe => return Step::Unsupported,
-            0xe0..=0xe2 if insn.addr32 && op32 => {
+            0xe0..=0xe2 => {
                 self.loop_cx(insn, next, next.wrapping_add(insn.imm as u8 as i8 as i32 as u32));
                 return Step::End;
             }
@@ -2308,31 +2289,6 @@ impl Emit {
                 self.a.ldr(Width::W, T_A, STATE, at as i32);
                 self.push(T_A);
             }
-            0x8f if op32 && insn.reg() == 0 => {
-                let esp = guest_reg(4);
-                match insn.mem {
-                    Some(m) if m.base != 4 && m.index != 4 => {
-                        if !self.ea(insn, &m) {
-                            return Step::Unsupported;
-                        }
-                        self.a.mov(Size::X, T_E, T_ADDR);
-                        self.load(Width::W, T_B);
-                        self.store(Width::W, T_B);
-                        self.a.mov(Size::W, T_ADDR, esp);
-                        self.load(Width::W, T_A);
-                        self.a.mov(Size::X, T_ADDR, T_E);
-                        self.store(Width::W, T_A);
-                        self.a.add_imm(Size::W, esp, esp, 4);
-                    }
-                    Some(_) => return Step::Unsupported,
-                    None => {
-                        self.a.mov(Size::W, T_ADDR, esp);
-                        self.load(Width::W, T_A);
-                        self.a.add_imm(Size::W, esp, esp, 4);
-                        self.a.mov(Size::W, guest_reg(insn.rm()), T_A);
-                    }
-                }
-            }
             0x60 if op32 => {
                 let esp = guest_reg(4);
                 self.a.mov(Size::W, T_B, esp);
@@ -2341,14 +2297,6 @@ impl Emit {
                     self.store(Width::W, if r == 4 { T_B } else { guest_reg(r) });
                 }
                 self.a.mov(Size::W, esp, T_ADDR);
-            }
-            0x61 if op32 => {
-                let esp = guest_reg(4);
-                for r in (0..8).filter(|&r| r != 4) {
-                    self.a.add_imm(Size::W, T_ADDR, esp, 28 - 4 * r as u32);
-                    self.load(Width::W, guest_reg(r));
-                }
-                self.a.add_imm(Size::W, esp, esp, 32);
             }
             0x91..=0x97 if op32 => {
                 let r = guest_reg((op & 7) as usize);
@@ -2410,9 +2358,7 @@ impl Emit {
                     0x1a1 => 4,
                     _ => 5,
                 };
-                if !self.pop_seg(insn, eip, seg) {
-                    return Step::Unsupported;
-                }
+                self.pop_seg(eip, seg);
             }
             0x8c if insn.reg() <= 5 => {
                 let at = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_SEL, state::FS_SEL, state::GS_SEL][insn.reg()];
@@ -2514,45 +2460,7 @@ impl Emit {
                 self.cold_exit(slow, eip);
                 self.a.bind(done);
             }
-            0x1a3 | 0x1ab | 0x1b3 | 0x1bb if op32 => {
-                let kind = (op as usize >> 3) & 3;
-                let idx = guest_reg(insn.reg());
-                let a = match insn.mem {
-                    Some(m) => {
-                        if !self.ea(insn, &m) {
-                            return Step::Unsupported;
-                        }
-                        self.a.asr_imm(Size::W, T_B, idx, 5);
-                        self.a.add_shift(Size::W, T_ADDR, T_ADDR, T_B, Shift::Lsl, 2);
-                        self.load(Width::W, T_A);
-                        T_A
-                    }
-                    None => guest_reg(insn.rm()),
-                };
-                let ok = self.a.logic_imm(a64::Logic::And, Size::W, T_C, idx, 31);
-                assert!(ok);
-                self.a.lsrv(Size::W, T_B, a, T_C);
-                if kind != 0 {
-                    self.a.movz(Size::W, T_D, 1, 0);
-                    self.a.lslv(Size::W, T_D, T_D, T_C);
-                    let (logic, invert) = match kind {
-                        1 => (a64::Logic::Orr, false),
-                        2 => (a64::Logic::And, true),
-                        _ => (a64::Logic::Eor, false),
-                    };
-                    self.a.logic_shift(logic, invert, Size::W, T_RES, a, T_D, Shift::Lsl, 0);
-                    match insn.mem {
-                        Some(_) => self.store(Width::W, T_RES),
-                        None => self.a.mov(Size::W, guest_reg(insn.rm()), T_RES),
-                    }
-                }
-                let ok = self.a.logic_imm(a64::Logic::And, Size::W, T_B, T_B, 1);
-                assert!(ok);
-                let ok = self.a.logic_imm(a64::Logic::Eor, Size::W, T_B, T_B, 1);
-                assert!(ok);
-                self.a.lsl_imm(Size::W, T_B, T_B, 1);
-                self.a.rmif(T_B, 0, 0b0010);
-            }
+            0x1a3 | 0x1ab | 0x1b3 | 0x1bb => self.bit_reg(insn),
             0xdb if insn.modrm == 0xe3 => self.fpu_reset(eip, true),
             0x177 if !insn.opsize_prefix && insn.rep == Rep::None => self.fpu_reset(eip, false),
             0x10e => self.fpu_reset(eip, false),
@@ -2681,6 +2589,59 @@ impl Emit {
         self.write_rm(insn, w, T_RES);
         self.a.bind(skip);
         true
+    }
+
+    /// The address of the 16- or 32-bit element that holds bit `reg` of the bit
+    /// string at `m`, into T_ADDR.
+    fn bit_ea(&mut self, insn: &Insn, m: &MemOperand) {
+        let idx = guest_reg(insn.reg());
+        self.mseg = Some(insn.seg(m));
+        self.offset(m);
+        if insn.op32 {
+            self.a.asr_imm(Size::W, T_B, idx, 5);
+        } else {
+            self.a.sbfx(Size::W, T_B, idx, 4, 12);
+        }
+        self.a.add_shift(Size::W, T_ADDR, T_ADDR, T_B, Shift::Lsl, if insn.op32 { 2 } else { 1 });
+        if !insn.addr32 {
+            self.a.uxth(T_ADDR, T_ADDR);
+        }
+        self.add_flat_base(insn.seg_override.unwrap_or(3) as usize);
+    }
+
+    /// BT, BTS, BTR and BTC with the bit number in a register.
+    fn bit_reg(&mut self, insn: &Insn) {
+        let kind = (insn.op as usize >> 3) & 3;
+        let w = if insn.op32 { Ow::D } else { Ow::H };
+        let a = match insn.mem {
+            Some(m) => {
+                self.bit_ea(insn, &m);
+                self.load(w.mem(), T_A);
+                T_A
+            }
+            None => guest_reg(insn.rm()),
+        };
+        let bits = if insn.op32 { 31 } else { 15 };
+        let ok = self.a.logic_imm(a64::Logic::And, Size::W, T_C, guest_reg(insn.reg()), bits);
+        assert!(ok);
+        self.a.lsrv(Size::W, T_B, a, T_C);
+        if kind != 0 {
+            self.a.movz(Size::W, T_D, 1, 0);
+            self.a.lslv(Size::W, T_D, T_D, T_C);
+            let (logic, invert) = match kind {
+                1 => (a64::Logic::Orr, false),
+                2 => (a64::Logic::And, true),
+                _ => (a64::Logic::Eor, false),
+            };
+            self.a.logic_shift(logic, invert, Size::W, T_RES, a, T_D, Shift::Lsl, 0);
+            self.write_rm(insn, w, T_RES);
+        }
+        let ok = self.a.logic_imm(a64::Logic::And, Size::W, T_B, T_B, 1);
+        assert!(ok);
+        let ok = self.a.logic_imm(a64::Logic::Eor, Size::W, T_B, T_B, 1);
+        assert!(ok);
+        self.a.lsl_imm(Size::W, T_B, T_B, 1);
+        self.a.rmif(T_B, 0, 0b0010);
     }
 
     /// Sets ARM C and V from x86 CF in T_B and OF in T_C (each 0 or 1); N and Z stay.
@@ -3169,7 +3130,7 @@ fn is_recent(insn: &Insn) -> bool {
         0x1ae | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x7a | 0x7b | 0x18a | 0x18b | 0x14a | 0x14b | 0x19a | 0x19b | 0xed | 0x9e => true,
         0x1c0 | 0x1c1 | 0x1b0 | 0x1b1 | 0x1c7 | 0x1a4 | 0x1a5 | 0x1ac | 0x1ad | 0xfb => true,
         0xd8..=0xdf | 0x9b => true,
-        _ if sse::is_sse(insn) => true,
+        _ if sse::is_sse(insn) || seg::flat_shared(insn) || !insn.addr32 => true,
         0x160..=0x17f | 0x1d0..=0x1ff => !insn.opsize_prefix && insn.rep == Rep::None,
         0xc1 | 0xd1 | 0xd3 => !op32 || reg < 2,
         0xf6 | 0xf7 => matches!(reg, 2 | 3) && !(op == 0xf7 && op32),
