@@ -222,6 +222,7 @@ pub struct State {
     /// Set by translated code after LLDT loaded the null selector in `ldtr_sel`.
     pub ldtr_nulled: u32,
     pub ldtr_sel: u32,
+    pub tr_sel: u32,
     /// The linear page that maps the local APIC, plus 1, or 0. The fault
     /// handler serves 32-bit TPR accesses on it from `tpr` at CPL 0.
     pub apic_va: u64,
@@ -351,6 +352,7 @@ pub const PORT_DATA: usize = offset_of!(State, port_data);
 pub const DR: usize = offset_of!(State, dr);
 pub const LDTR_NULLED: usize = offset_of!(State, ldtr_nulled);
 pub const LDTR_SEL: usize = offset_of!(State, ldtr_sel);
+pub const TR_SEL: usize = offset_of!(State, tr_sel);
 pub const APIC_VA: usize = offset_of!(State, apic_va);
 pub const TPR: usize = offset_of!(State, tpr);
 pub const TPR_THRESHOLD: usize = offset_of!(State, tpr_threshold);

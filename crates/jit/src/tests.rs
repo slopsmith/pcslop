@@ -1,5 +1,8 @@
 
 use super::*;
+
+mod coverage;
+mod forms;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use x86::cpu::{Segment, attr, cr0};
@@ -13,6 +16,8 @@ struct FlatBus {
     ram: GuestMemory,
     gart: Option<Gart>,
     a20: bool,
+    /// Page numbers `take_written_code_pages` reports.
+    written_code: Vec<u32>,
 }
 
 /// A graphics aperture at `APERTURE` translated through a GATT in RAM, as on
@@ -75,6 +80,10 @@ impl Bus for FlatBus {
         self.a20
     }
 
+    fn take_written_code_pages(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.written_code)
+    }
+
     fn aperture_epoch(&self) -> u64 {
         self.gart.as_ref().map_or(0, |g| g.epoch)
     }
@@ -93,7 +102,7 @@ fn flat_cpu(eip: u32, esp: u32) -> Cpu {
 }
 
 fn bus_with(code_at: u32, code: &[u8]) -> FlatBus {
-    let mut bus = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+    let mut bus = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true, written_code: Vec::new() };
     bus.ram.as_mut_slice()[code_at as usize..code_at as usize + code.len()].copy_from_slice(code);
     bus
 }
@@ -1086,6 +1095,29 @@ fn an_overlapping_rep_movs_survives_a_page_fault_in_the_middle() {
 }
 
 #[test]
+fn enter_faults_when_its_final_stack_pointer_is_not_writable() {
+    let mut code = vec![0u8; 0x140];
+    code[..5].copy_from_slice(&[0xc8, 0x40, 0, 0, 0xf4]); // enter 0x40, 0; hlt
+    code[0x40] = 0xf4;
+    code[0x88..0x98].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0, 0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0]);
+    code[0x130..0x138].copy_from_slice(&[0x40, 0x10, 0x08, 0, 0, 0x8e, 0, 0]);
+    let mut a = flat_cpu(0x1000, 0x8040);
+    (a.gdtr.base, a.gdtr.limit) = (0x1080, 0x17);
+    (a.idtr.base, a.idtr.limit) = (0x10c0, 0x7f);
+    let mut b = a.clone();
+    let (mut bus_a, mut bus_b) = (bus_with(0x1000, &code), bus_with(0x1000, &code));
+    for (cpu, bus) in [(&mut a, &mut bus_a), (&mut b, &mut bus_b)] {
+        paged(cpu, bus, false);
+        bus.ram.as_mut_slice()[0x1101c..0x11020].copy_from_slice(&0x7005u32.to_le_bytes());
+    }
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    for cpu in [&a, &b] {
+        assert_eq!((cpu.cr2, cpu.eip, cpu.regs[4]), (0x7ffc, 0x1041, 0x8040 - 16));
+    }
+}
+
+#[test]
 fn lazy_fpu_switches_of_cr0_ts_stay_translated() {
     let code = [
         0x0f, 0x20, 0xc0, // mov eax, cr0
@@ -1921,6 +1953,29 @@ fn code_rewritten_every_iteration_matches_the_interpreter() {
 }
 
 #[test]
+fn a_stale_self_checking_block_keeps_the_mmx_registers() {
+    let code = [
+        0xb9, 0x40, 0, 0, 0, // mov ecx, 64
+        0x88, 0x0d, 0x0c, 0x10, 0, 0, // loop: mov [0x100c], cl (imm of the next mov)
+        0xb8, 0, 0, 0, 0, // mov eax, imm32
+        0x0f, 0x6e, 0xd0, // movd mm2, eax
+        0x0f, 0xfe, 0xc2, // paddd mm0, mm2
+        0xeb, 0x00, // jmp next
+        0x0f, 0x77, // emms
+        0xd9, 0xe8, // fld1, which leaves mm0 alone
+        0xeb, 0x00, // jmp next
+        0xd8, 0xc0, // fadd st0, st0
+        0xdd, 0xd8, // fstp st0
+        0x49, // dec ecx
+        0x75, 0xe0, // jnz loop
+        0x0f, 0x7e, 0xc0, // movd eax, mm0
+        0xf4,
+    ];
+    let stats = compare(&code, |_| {});
+    assert!(stats.stale_blocks > 0, "the page should have switched to self-checking blocks: {stats:?}");
+}
+
+#[test]
 fn rewritten_x87_code_leaves_its_self_checking_block_cleanly() {
     let code = [
         0xb9, 0x40, 0, 0, 0, // mov ecx, 64
@@ -2174,7 +2229,7 @@ fn code_at_an_address_hypervisor_framework_reads_as_an_smccc_query_runs() {
     mem[pte_at..pte_at + 4].copy_from_slice(&0x5007u32.to_le_bytes());
     mem[0x5f03..0x5f03 + target.len()].copy_from_slice(&target);
     let mut b = a.clone();
-    let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+    let mut bus_b = bus_with(0, &[]);
     bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
     run_interp(&mut a, &mut bus_a);
     run_jit(&mut b, &mut bus_b);
@@ -2217,8 +2272,9 @@ fn interpreted_invlpgs_drop_their_pages_without_a_full_flush() {
         0x8b, 0x2d, 0x00, 0x70, 0, 0, // mov ebp, [0x7000]
         0xc7, 0x05, 0x14, 0x10, 0x01, 0x00, 0x07, 0x60, 0, 0, // mov dword [0x11014], 0x6007: PTE of 0x5000
         0xc7, 0x05, 0x1c, 0x10, 0x01, 0x00, 0x07, 0x60, 0, 0, // mov dword [0x1101c], 0x6007: PTE of 0x7000
-        0x67, 0x0f, 0x01, 0x3e, 0x00, 0x50, // invlpg [0x5000], 16-bit address
-        0x67, 0x0f, 0x01, 0x3e, 0x00, 0x70, // invlpg [0x7000], 16-bit address
+        0xe4, 0x80, // in al, 0x80, after which the interpreter goes on
+        0x0f, 0x01, 0x3d, 0x00, 0x50, 0, 0, // invlpg [0x5000]
+        0x0f, 0x01, 0x3d, 0x00, 0x70, 0, 0, // invlpg [0x7000]
     ];
     // Enough NOPs that the interpreter hands back to translated code.
     code.extend([0x90; 16]);
@@ -3645,7 +3701,7 @@ fn sysenter_sysexit_and_fs_loads_match_the_interpreter() {
     }
     assert!(interp::load_segment(&mut a, &mut bus_a, 4, 0x3b));
     let mut b = a.clone();
-    let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+    let mut bus_b = bus_with(0, &[]);
     bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
     run_interp(&mut a, &mut bus_a);
     let stats = run_jit(&mut b, &mut bus_b);
@@ -3677,7 +3733,7 @@ fn a_segment_keeps_its_cached_base_after_its_descriptor_changes() {
     mem[0x5000..0x5004].copy_from_slice(&0x1111_1111u32.to_le_bytes());
     a.gdtr = x86::cpu::DescriptorTable { base: 0x4000, limit: 0x37 };
     let mut b = a.clone();
-    let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+    let mut bus_b = bus_with(0, &[]);
     bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
     run_interp(&mut a, &mut bus_a);
     run_jit(&mut b, &mut bus_b);
@@ -3749,7 +3805,7 @@ fn iret_within_the_kernel_and_to_user_mode_matches_the_interpreter() {
     ]);
     let (mut a, mut bus_a) = ring_test_machine(&user, &kernel);
     let mut b = a.clone();
-    let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+    let mut bus_b = bus_with(0, &[]);
     bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
     run_interp(&mut a, &mut bus_a);
     let stats = run_jit(&mut b, &mut bus_b);
@@ -3758,6 +3814,31 @@ fn iret_within_the_kernel_and_to_user_mode_matches_the_interpreter() {
     assert_eq!(a.eflags & ARITH_MASK, b.eflags & ARITH_MASK);
     assert_eq!(a.segs, b.segs);
     assert!(stats.interp_exits <= 1, "IRET left translated code: {stats:?}");
+}
+
+#[test]
+fn x87_state_survives_an_iret_to_user_mode_in_the_same_block() {
+    let user = [0x40, 0x0f, 0x34]; // inc eax; sysenter
+    let mut kernel = vec![
+        0xd9, 0xe8, // fld1
+        0xd9, 0xeb, // fldpi
+        0x6a, 0x23, // push 0x23
+        0x68, 0x00, 0x80, 0, 0, // push 0x8000
+        0x68, 0x02, 0x02, 0, 0, // push 0x202 (IF)
+        0x6a, 0x1b, // push 0x1b
+        0x68, 0x00, 0x10, 0, 0,    // push 0x1000
+        0xcf, // iretd, to user mode
+    ];
+    kernel.resize(0x100, 0x90);
+    kernel.push(0xf4); // hlt
+    let (mut a, mut bus_a) = ring_test_machine(&user, &kernel);
+    let mut b = a.clone();
+    let mut bus_b = bus_with(0, &[]);
+    bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    assert_eq!(a.regs, b.regs);
+    assert_eq!(a.fpu, b.fpu);
 }
 
 #[test]
@@ -3775,7 +3856,7 @@ fn x87_results_survive_a_store_into_the_running_code() {
     bus_a.ram.as_mut_slice()[0x3000..0x3008].copy_from_slice(&1.5f64.to_le_bytes());
     bus_a.ram.as_mut_slice()[0x3008..0x3010].copy_from_slice(&2.25f64.to_le_bytes());
     let mut b = a.clone();
-    let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+    let mut bus_b = bus_with(0, &[]);
     bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
     run_interp(&mut a, &mut bus_a);
     let stats = run_jit(&mut b, &mut bus_b);
@@ -3815,7 +3896,7 @@ fn abandoning_a_tier_2_region_restores_the_x87_stack() {
             ram[0x3000 + 8 * k..0x3008 + 8 * k].copy_from_slice(&v.to_le_bytes());
         }
         let mut b = a.clone();
-        let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+        let mut bus_b = bus_with(0, &[]);
         bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
         run_interp(&mut a, &mut bus_a);
         let stats = run_jit(&mut b, &mut bus_b);
@@ -3841,7 +3922,7 @@ fn code_mapped_at_two_linear_addresses_pushes_each_return_address() {
     paged(&mut a, &mut bus_a, false);
     bus_a.ram.as_mut_slice()[0x11014..0x11018].copy_from_slice(&0x2007u32.to_le_bytes());
     let mut b = a.clone();
-    let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+    let mut bus_b = bus_with(0, &[]);
     bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
     run_interp(&mut a, &mut bus_a);
     run_jit(&mut b, &mut bus_b);
@@ -4451,7 +4532,7 @@ fn compare_seg(cpu: &Cpu, chunks: &[(u32, &[u8])]) -> (Stats, Cpu) {
 
 fn compare_seg_with(cpu: &Cpu, chunks: &[(u32, &[u8])], before: impl FnOnce(&mut Jit)) -> (Stats, Cpu) {
     let bus = || {
-        let mut bus = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+        let mut bus = bus_with(0, &[]);
         for &(at, bytes) in chunks {
             bus.ram.as_mut_slice()[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
         }
@@ -4896,6 +4977,30 @@ fn lar_and_lsl_read_descriptors_in_the_vm() {
 }
 
 #[test]
+fn lldt_with_a_null_selector_hides_the_old_table() {
+    let code = [
+        0x0f, 0x02, 0xd9, // lar ebx, ecx
+        0x0f, 0x00, 0xd0, // lldt ax
+        0x0f, 0x02, 0xd1, // lar edx, ecx
+        0x0f, 0x94, 0xc0, // sete al
+        0xf4, // hlt
+    ];
+    let mut a = flat_cpu(0x1000, 0x8000);
+    let mut bus_a = bus_with(0x1000, &code);
+    bus_a.ram.as_mut_slice()[0x4000..0x4008].copy_from_slice(&0x00cf_9300_0000_ffffu64.to_le_bytes());
+    a.ldtr = x86::cpu::Segment { selector: 0x28, base: 0x4000, limit: 7, attr: 0x82 };
+    a.regs[0] = 0;
+    a.regs[1] = 4;
+    let mut b = a.clone();
+    let mut bus_b = bus_with(0, &[]);
+    bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    assert_eq!((a.regs[3] >> 8 & 0xff, a.regs[0] & 1), (0x93, 0));
+    assert_eq!(a.regs, b.regs);
+}
+
+#[test]
 fn lar_and_lsl_read_descriptors_in_flat_code() {
     let code = [
         0xb8, 0x10, 0x00, 0x00, 0x00, // mov eax, 0x10
@@ -5171,8 +5276,8 @@ fn a_page_remapped_after_a_full_flush_without_invlpg_reads_the_new_page() {
 }
 
 #[test]
-fn sse3_ssse3_and_fisttp_decode_and_translate_or_go_to_the_interpreter() {
-    let translated: [&[u8]; 14] = [
+fn sse3_ssse3_and_fisttp_decode_and_translate() {
+    let translated: [&[u8]; 20] = [
         &[0xdb, 0x0d, 0x00, 0x30, 0, 0],
         &[0xdd, 0x0d, 0x00, 0x30, 0, 0],
         &[0xdf, 0x0d, 0x00, 0x30, 0, 0],
@@ -5187,8 +5292,6 @@ fn sse3_ssse3_and_fisttp_decode_and_translate_or_go_to_the_interpreter() {
         &[0x66, 0x0f, 0x38, 0x0a, 0xc1],
         &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x05],
         &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x15],
-    ];
-    let interpreted: [&[u8]; 6] = [
         &[0xf2, 0x0f, 0xd0, 0xc1],
         &[0x66, 0x0f, 0xd0, 0xc1],
         &[0x66, 0x0f, 0x38, 0x04, 0xc1],
@@ -5196,10 +5299,10 @@ fn sse3_ssse3_and_fisttp_decode_and_translate_or_go_to_the_interpreter() {
         &[0x0f, 0x38, 0x00, 0xc1],
         &[0x0f, 0x3a, 0x0f, 0xc1, 0x03],
     ];
-    for (bytes, jit) in translated.iter().map(|b| (b, true)).chain(interpreted.iter().map(|b| (b, false))) {
+    for bytes in translated {
         let insn = x86::decode::decode::<()>(true, |i| Ok(bytes[i as usize])).unwrap();
         assert_eq!(insn.len as usize, bytes.len(), "{bytes:x?}");
-        assert_eq!(translate::translatable(&insn, 0x1000, false, None), jit, "{bytes:x?}");
+        assert!(translate::translatable(&insn, 0x1000, false, false, None), "{bytes:x?}");
     }
 }
 

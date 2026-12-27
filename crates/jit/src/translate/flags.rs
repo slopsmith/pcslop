@@ -49,7 +49,8 @@ pub fn effect(insn: &Insn) -> Effect {
     let (reads, writes, flow) = known(insn);
     let may = if flow == Flow::Unknown { ALL } else { 0 };
     let may = match insn.op {
-        0xd2 | 0xd3 => SHIFTED,
+        0xd2 | 0xd3 | 0x1a4 | 0x1a5 | 0x1ac | 0x1ad => SHIFTED,
+        0xc0 | 0xc1 if matches!(insn.reg(), 2 | 3) => CF | OF,
         0xa6 | 0xa7 | 0xae | 0xaf => ALL,
         _ => may,
     };
@@ -68,13 +69,16 @@ fn known(insn: &Insn) -> (u8, u8, Flow) {
         let carry_in = if matches!(reg, 2 | 3) { CF } else { 0 };
         match count.map(|n| n & 31) {
             Some(0) => (0, 0, Next),
+            // Nine rotates of a byte through CF change nothing.
+            Some(2..) if matches!(reg, 2 | 3) => (CF, 0, Next),
             Some(_) if reg < 4 => (carry_in, CF | OF, Next),
             Some(_) => (0, SHIFTED, Next),
             None => (carry_in, 0, Next),
         }
     };
     match op {
-        0x17 => (0, 0, EndAfterNext),
+        0x17 | 0x1b2 => (0, 0, EndAfterNext),
+        0xc4 | 0xc5 | 0x1b4 | 0x1b5 | 0xc8 | 0xc9 => (0, 0, Next),
         0x8e if reg == 2 => (0, 0, EndAfterNext),
         0x00..=0x3f if op & 7 < 6 => alu((op >> 3) as usize & 7),
         0x40..=0x4f => (0, ALL & !CF, Next),
@@ -86,6 +90,8 @@ fn known(insn: &Insn) -> (u8, u8, Flow) {
         0x06 | 0x07 | 0x0e | 0x16 | 0x1e | 0x1f | 0x1a0 | 0x1a1 | 0x1a8 | 0x1a9 | 0x8c | 0x8e | 0x8f | 0x60 | 0x61 => (0, 0, Next),
         0x1bc | 0x1bd => (0, ZF, Next),
         0x1ae if reg == 1 && insn.mem.is_some() => (0, 0, End),
+        0x100 if matches!(reg, 4 | 5) => (0, ZF, Next),
+        0x108 | 0x109 => (0, 0, Next),
         0x121 | 0x123 | 0x100 | 0x101 | 0x120 | 0x122 | 0x106 | 0x131 | 0x1ae | 0xed => (0, 0, Next),
         0x134 | 0x135 => (0, 0, End),
         0xcf => (0, ALL, End),
@@ -100,7 +106,14 @@ fn known(insn: &Insn) -> (u8, u8, Flow) {
             _ => (ALL, 0, Unknown),
         },
         0xfe | 0xff if reg < 2 => (0, ALL & !CF, Next),
-        0x1af | 0x69 | 0x6b => (0, ALL, Next),
+        0x1af | 0x69 | 0x6b | 0xd4 | 0xd5 => (0, ALL, Next),
+        0x27 | 0x2f => (CF | AF, ALL & !OF, Next),
+        0x37 | 0x3f => (AF, CF | AF, Next),
+        0xd6 => (CF, 0, Next),
+        0x62 => (0, 0, Next),
+        0xce => (OF, 0, Next),
+        0x63 | 0x1c7 => (0, ZF, Next),
+        0x1a4 | 0x1a5 | 0x1ac | 0x1ad => (0, 0, Next),
         0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba => (0, CF, Next),
         0xf5 => (CF, CF, Next),
         0xf8 | 0xf9 => (0, CF, Next),

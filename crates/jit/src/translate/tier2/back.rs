@@ -702,6 +702,9 @@ impl<'a> BlockLower<'a> {
         a.b(done);
         let (nearest, chop, mask) = (a.label(), a.label(), a.label());
         a.bind(wide);
+        // Rounding a NaN could carry out of its payload.
+        a.sub_imm(Size::W, SCRATCH, t, 0x7ff - 0x37e);
+        a.cbz(Size::W, SCRATCH, done);
         a.ldr(AW::W, t, STATE, state::FCW as i32);
         a.ubfx(Size::W, t, t, 10, 2);
         a.cbz(Size::W, t, nearest);

@@ -34,7 +34,7 @@ impl<B: Bus> Ctx<'_, B> {
                 2 | 3 => 2,
                 _ => 1,
             };
-            let part = self.read_seg(seg, self.off_add(off, i), sz)?;
+            let part = self.read_seg(seg, self.wide_add(off, i), sz)?;
             v |= (part as u128) << (8 * i);
             i += sz;
         }
@@ -52,7 +52,7 @@ impl<B: Bus> Ctx<'_, B> {
                 2 | 3 => 2,
                 _ => 1,
             };
-            self.write_seg(seg, self.off_add(off, i), sz, (v >> (8 * i)) as u64)?;
+            self.write_seg(seg, self.wide_add(off, i), sz, (v >> (8 * i)) as u64)?;
             i += sz;
         }
         Ok(())
@@ -61,7 +61,7 @@ impl<B: Bus> Ctx<'_, B> {
     /// Checks that the first and last byte of an `n`-byte store are writable.
     pub(super) fn probe_span(&mut self, seg: usize, off: u64, n: u32) -> Res<()> {
         self.probe_write(Loc::Mem(seg, off), 1)?;
-        self.probe_write(Loc::Mem(seg, self.off_add(off, n - 1)), 1)
+        self.probe_write(Loc::Mem(seg, self.wide_add(off, n - 1)), 1)
     }
 
     pub(super) fn fwait(&mut self) -> Res<()> {
@@ -808,6 +808,7 @@ impl<B: Bus> Ctx<'_, B> {
                             }
                             y * if trig::log2_fast(x) { trig::log2(x) } else { x.log2() }
                         }
+                        0xf9 if trig::log2p1_fast(x) => y * trig::log2p1(x),
                         0xf9 => y * x.ln_1p() * std::f64::consts::LOG2_E,
                         _ if trig::atan2_fast(y, x) => trig::atan2(y, x),
                         _ => y.atan2(x),

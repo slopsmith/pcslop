@@ -5,6 +5,9 @@
 # Prints one line per benchmark in seconds and fails when a result differs
 # from bench/ubuntu/expected. scripts/make-bench-cpu-state makes the state.
 # Usage: scripts/bench-cpu [STATE_DIR]
+# BENCH_PROFILE=DIR profiles the run, writes profile.txt, status.txt and the
+# hottest blocks (for scripts/jit-blocks) there
+# and prints the instructions that most often left translated code.
 # VM_BIN picks the emulator binary, UBUNTU_ISO the CD the state was made with; extra flags go in BENCH_FLAGS.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,10 +17,12 @@ tmp=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "${TMPDIR:-/tmp}")
 serial=${tmp%/}/bench-$$.serial
 : >"$serial"
 trap '"$root/scripts/vm" stop "$name" >/dev/null 2>&1 || true; rm -f "$serial"' EXIT
+[ -n "${BENCH_PROFILE:-}" ] && export PCSLOP_JIT_PROFILE=1
 # shellcheck disable=SC2086
 VM_TIMEOUT=900 "$root/scripts/vm" start "$name" --load "$state" --cdrom "${UBUNTU_ISO:-/Volumes/SSD/ISOs/ubuntu-8.04.4-desktop-i386.iso}" \
 	--ram 512 --no-net --serial "$serial" ${BENCH_FLAGS:-} >/dev/null
 sleep 2
+[ -n "${BENCH_PROFILE:-}" ] && "$root/scripts/vm" ctl "$name" "profile on" >/dev/null
 args=("serial mkdir -p /tmp/bench && cd /tmp/bench && base64 -d <<'EOF' | tar -xzf - && cd /")
 while read -r l; do args+=("serial $l"); done < <(COPYFILE_DISABLE=1 tar -C "$root/bench/ubuntu" -cf - --format ustar bench.sh loop.py objs.py | gzip -9 | base64 -b 76)
 "$root/scripts/vm" ctl "$name" "${args[@]}" "serial EOF" "serial bash /tmp/bench/bench.sh" >/dev/null
@@ -25,6 +30,13 @@ for _ in $(seq 600); do
 	grep -aq "BENCH done" "$serial" && break
 	sleep 1
 done
+if [ -n "${BENCH_PROFILE:-}" ]; then
+	mkdir -p "$BENCH_PROFILE"
+	"$root/scripts/vm" ctl "$name" profile >"$BENCH_PROFILE/profile.txt"
+	"$root/scripts/vm" ctl "$name" "profile blocks $BENCH_PROFILE 60" >/dev/null
+	"$root/scripts/vm" status "$name" >"$BENCH_PROFILE/status.txt"
+	sed -n '/^interpreter exits by opcode/,/^by site/{/^by site/!p;}' "$BENCH_PROFILE/profile.txt" | head -n 16
+fi
 if grep -aqE "Segmentation fault|Illegal instruction|Aborted|Bus error" "$serial"; then
 	echo "a benchmark crashed in the guest:" >&2
 	grep -aE "Segmentation fault|Illegal instruction|Aborted|Bus error" "$serial" >&2

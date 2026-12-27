@@ -10,6 +10,12 @@ use a64::Asm;
 use super::{Compiled, Emit, FpMode, X87Loop, flags, x87};
 use crate::runtime::Entries;
 
+/// Whether tier 2 handles the instruction at `eip`.
+#[cfg(test)]
+pub fn takes_first(eip: u32, isa: x86::isa::Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, user: bool, x87: Option<(u16, u8)>) -> bool {
+    front::build(eip, isa, byte, user, x87, false).or_else(|| front::build(eip, isa, byte, user, None, true)).is_some()
+}
+
 /// The region starting at `eip` compiled for `block_va`, or None when tier 2
 /// does not handle its first instruction or runs out of registers. Its code
 /// ends where the tier-1 translation of the same entry must follow, which
@@ -69,6 +75,7 @@ pub fn compile_region(
         smp: rt.smp,
         seg: None,
         mseg: None,
+        linear: false,
     };
     if std::env::var_os("PCSLOP_TIER2_DUMP").is_some() {
         eprintln!("{f}");

@@ -1890,3 +1890,43 @@ fn only_a_core_duo_with_xd_has_efer() {
     mc.cpu.regs[EAX] = nxe as u64;
     assert!(mc.run(&[0x0f, 0x30]).is_err());
 }
+
+#[test]
+fn a_wide_operand_at_the_end_of_a_16_bit_address_range_does_not_wrap() {
+    let mut mc = Machine::new();
+    mc.put(0xfffc, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    mc.cpu.regs[3] = 0xfffc;
+    // movq mm0, [bx]
+    mc.run(&[0x67, 0x0f, 0x6f, 0x07]).unwrap();
+    assert_eq!(mc.cpu.fpu.regs[0].mant, 0x0807_0605_0403_0201);
+    // cmpxchg8b [bx]
+    mc.run(&[0x67, 0x0f, 0xc7, 0x0f]).unwrap();
+    assert_eq!((mc.cpu.regs[0], mc.cpu.regs[2]), (0x0403_0201, 0x0807_0605));
+}
+
+#[test]
+fn pop_ss_steps_the_stack_pointer_by_the_old_stack_size() {
+    use crate::cpu::{ESP, SS};
+    const GDT: u32 = 0x3000;
+    let mut mc = Machine::new();
+    mc.put(GDT + 0x10, &[0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0]);
+    mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT as u64, limit: 0x17 };
+    mc.cpu.segs[SS].attr &= !attr::DB;
+    mc.cpu.regs[ESP] = 0x2_fffc;
+    mc.put(0xfffc, &0x10u32.to_le_bytes());
+    mc.run(&[0x17]).unwrap();
+    assert!(mc.cpu.segs[SS].big());
+    assert_eq!(mc.cpu.regs[ESP], 0x2_0000);
+}
+
+#[test]
+fn a_32_bit_enter_on_a_16_bit_stack_takes_all_of_esp_as_the_frame() {
+    use crate::cpu::{EBP, ESP, SS};
+    let mut mc = Machine::new();
+    mc.cpu.segs[SS].attr &= !attr::DB;
+    mc.cpu.regs[ESP] = 0x2_8000;
+    mc.cpu.regs[EBP] = 0x1234_5678;
+    mc.run(&[0xc8, 8, 0, 1]).unwrap();
+    assert_eq!((mc.cpu.regs[EBP], mc.cpu.regs[ESP]), (0x2_7ffc, 0x2_7ff0));
+    assert_eq!((mc.get_u32(0x7ffc), mc.get_u32(0x7ff8)), (0x1234_5678, 0x2_7ffc));
+}

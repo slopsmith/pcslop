@@ -237,7 +237,25 @@ pub fn log2_fast(x: f64) -> bool {
 pub fn log2(x: f64) -> f64 {
     let bits = x.to_bits() + (1.0f64.to_bits() - SQRT_HALF_HI);
     let y = ((bits >> 52) as i64 - 1023) as f64;
-    let f = f64::from_bits((bits & ((1 << 52) - 1)) + SQRT_HALF_HI) - 1.0;
+    log2_near_one(y, f64::from_bits((bits & ((1 << 52) - 1)) + SQRT_HALF_HI) - 1.0)
+}
+
+/// sqrt(2) - 1 and 1 - sqrt(1/2): what FYL2XP1 takes above and below zero.
+pub const LOG2P1_MAX: [u64; 2] = [0x3fda_8279_99fc_ef34, 0x3fd2_bec3_3301_8866];
+
+/// True when `log2p1` handles `x`: zero, or normal and in FYL2XP1's range.
+pub fn log2p1_fast(x: f64) -> bool {
+    let abs = x.to_bits() << 1 >> 1;
+    abs == 0 || (abs >> 52 != 0 && abs <= LOG2P1_MAX[x.is_sign_negative() as usize])
+}
+
+/// log2(1 + x), which needs no reduction in this range.
+pub fn log2p1(x: f64) -> f64 {
+    if x == 0.0 { x } else { log2_near_one(0.0, x) }
+}
+
+/// `y` + log2(1 + `f`).
+fn log2_near_one(y: f64, f: f64) -> f64 {
     let hfsq = 0.5 * f * f;
     let s = f / (2.0 + f);
     let z = s * s;
@@ -301,6 +319,23 @@ mod tests {
             assert!(ulps(got, want) <= 2, "2^{x:e} - 1: {got:e} vs {want:e}");
         }
         assert_eq!((exp2m1(1.0), exp2m1(-1.0)), (1.0, -0.5));
+    }
+
+    #[test]
+    fn log2p1_matches_libm_to_a_few_ulps() {
+        let log2_e = std::f64::consts::LOG2_E;
+        for i in 1..200_000u32 {
+            let x = (i as f64 / 200_000.0 - 0.41) * 0.7;
+            if !log2p1_fast(x) {
+                continue;
+            }
+            for x in [x, x * 2f64.powi(-20), x * 2f64.powi(-60)] {
+                assert!(ulps(log2p1(x), x.ln_1p() * log2_e) <= 3, "log2p1 {x:e}: {:e} vs {:e}", log2p1(x), x.ln_1p() * log2_e);
+            }
+        }
+        assert!(log2p1(-0.0).is_sign_negative());
+        assert!(log2p1_fast(2f64.sqrt() - 1.0) && log2p1_fast(0.5f64.sqrt() - 1.0));
+        assert!(!log2p1_fast(0.42) && !log2p1_fast(-0.3) && !log2p1_fast(f64::NAN));
     }
 
     #[test]

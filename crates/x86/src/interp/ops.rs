@@ -36,6 +36,11 @@ fn divide_128(n: u128, divisor: u64, signed: bool) -> Option<(u64, u64)> {
     }
 }
 
+/// Whether a LOCK prefix on `insn` raises #UD.
+pub fn bad_lock(insn: &Insn) -> bool {
+    insn.lock && !(lockable(insn.op, insn.ext()) && insn.mem.is_some())
+}
+
 impl<B: Bus> Ctx<'_, B> {
     pub fn set_arith(&mut self, f: u32) {
         self.cpu.eflags = (self.cpu.eflags & !flags::ARITH) | (f & flags::ARITH);
@@ -126,6 +131,13 @@ impl<B: Bus> Ctx<'_, B> {
     /// address size.
     pub(super) fn off_add(&self, off: u64, n: u32) -> u64 {
         off.wrapping_add(n as u64) & self.addr_mask()
+    }
+
+    /// The address `n` bytes into an operand at `off`, which runs past the end
+    /// of a 16-bit address range instead of wrapping.
+    pub(super) fn wide_add(&self, off: u64, n: u32) -> u64 {
+        let v = off.wrapping_add(n as u64);
+        if self.cpu.code64() { v } else { v & 0xffff_ffff }
     }
 
     pub(super) fn require_mem(&self) -> Res<(usize, u64)> {
@@ -241,7 +253,7 @@ impl<B: Bus> Ctx<'_, B> {
         };
         self.insn = insn;
         self.cpu.eip = self.eip_add(eip, insn.len as u32);
-        if insn.lock && !(lockable(insn.op, insn.ext()) && insn.mem.is_some()) {
+        if bad_lock(&insn) {
             return ud();
         }
         if insn.lock || matches!(insn.op, 0x86 | 0x87) && insn.mem.is_some() {
@@ -305,8 +317,14 @@ impl<B: Bus> Ctx<'_, B> {
             0x07 | 0x17 | 0x1f => {
                 let seg = (op >> 3) as usize;
                 let sel = self.peek(0, 2)? as u16;
+                let mask = self.stack_mask();
+                let sp = self.sp().wrapping_add(self.near_sz() as u64);
                 self.load_seg(seg, sel)?;
-                self.set_sp(self.sp().wrapping_add(self.near_sz() as u64));
+                // POP SS moves the stack pointer as the old stack does.
+                match mask {
+                    0xffff => self.cpu.set_reg16(4, sp as u16),
+                    _ => self.cpu.regs[4] = sp & mask,
+                }
             }
             0x27 | 0x2f => self.daa_das(op == 0x2f),
             0x37 | 0x3f => self.aaa_aas(op == 0x3f),
@@ -894,7 +912,7 @@ impl<B: Bus> Ctx<'_, B> {
         let result = (|| -> Res<()> {
             let bp = self.get_reg(EBP, sz);
             self.push(bp, sz)?;
-            let frame = self.sp();
+            let frame = self.cpu.regs[4];
             if level > 0 {
                 let mut bp = self.cpu.regs[EBP] & self.stack_mask();
                 for _ in 1..level {
@@ -906,7 +924,7 @@ impl<B: Bus> Ctx<'_, B> {
             }
             let new_sp = self.sp().wrapping_sub(size as u64) & self.stack_mask();
             if size > 0 {
-                self.seg_check(SS, new_sp, 1, Access::Write)?;
+                self.probe_write(Loc::Mem(SS, new_sp), 1)?;
             }
             self.set_reg(EBP, sz, frame);
             self.set_sp(new_sp);
@@ -1334,7 +1352,7 @@ impl<B: Bus> Ctx<'_, B> {
                 if insn.op64 && self.seg_check(seg, off, 16, Access::Write)? & 15 != 0 {
                     return gp(0);
                 }
-                let upper = self.off_add(off, sz);
+                let upper = self.wide_add(off, sz);
                 self.probe_write(Loc::Mem(seg, off), sz)?;
                 self.probe_write(Loc::Mem(seg, upper), sz)?;
                 let lo = self.read_seg(seg, off, sz)?;

@@ -5,9 +5,9 @@
 //! interpreter, which raises the right fault.
 
 use a64::{Label, Logic, Reg, Shift, Size, Width, ZR, sysreg};
-use x86::decode::{Insn, MemOperand, NO_REG};
+use x86::decode::{Insn, MemOperand, NO_REG, Rep};
 
-use super::{Emit, Step, T_A, T_ADDR, T_B, T_C, T_D, T_E};
+use super::{Emit, Ow, SegKind, Step, T_A, T_ADDR, T_B, T_C, T_D, T_E};
 use crate::layout;
 use crate::runtime::{STATE, guest_reg};
 use crate::state;
@@ -74,10 +74,7 @@ impl Emit {
     }
 
     /// POP to a segment register (07, 1F, 0F A1, 0F A9).
-    pub(super) fn pop_seg(&mut self, insn: &Insn, eip: u32, seg: usize) -> bool {
-        if !insn.op32 {
-            return false;
-        }
+    pub(super) fn pop_seg(&mut self, eip: u32, seg: usize) {
         let (slow, done) = (self.a.label(), self.a.label());
         let esp = guest_reg(4);
         self.a.mov(Size::W, T_ADDR, esp);
@@ -86,7 +83,6 @@ impl Emit {
         self.a.add_imm(Size::W, esp, esp, 4);
         self.cold_exit(slow, eip);
         self.a.bind(done);
-        true
     }
 
     /// MOV Sreg, r/m16 (8E) for ES, DS, FS and GS.
@@ -111,11 +107,11 @@ impl Emit {
         true
     }
 
-    /// Loads `seg` with the selector in T_A or branches to `slow`: ES and DS keep
+    /// Loads `seg` with the selector in T_A or branches to `slow`: ES, SS and DS keep
     /// their selector; FS and GS take a present, accessed GDT data descriptor.
-    fn load_seg(&mut self, seg: usize, slow: Label) {
-        if matches!(seg, ES | DS) {
-            let at = if seg == ES { state::ES_SEL } else { state::DS_SEL };
+    pub(super) fn load_seg(&mut self, seg: usize, slow: Label) {
+        if !matches!(seg, FS | GS) {
+            let at = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_SEL][seg];
             self.a.ldr(Width::W, T_B, STATE, at as i32);
             self.a.eor(Size::W, T_B, T_B, T_A);
             self.a.cbnz(Size::W, T_B, slow);
@@ -405,6 +401,8 @@ impl Emit {
         if self.user || !insn.op32 {
             return Step::Unsupported;
         }
+        // x2 to x4 below are where x87 code keeps its state.
+        self.x87_leave();
         let (slow, outer) = (self.a.label(), self.a.label());
         let esp = guest_reg(4);
         let (new_esp, ss, base) = (Reg(2), Reg(3), Reg(4));
@@ -508,9 +506,53 @@ impl Emit {
         self.a.str(Width::W, T_A, STATE, state::LDTR_SEL as i32);
         self.a.movz(Size::W, T_B, 1, 0);
         self.a.str(Width::W, T_B, STATE, state::LDTR_NULLED as i32);
+        self.a.str(Width::W, ZR, STATE, state::LDT_LIMIT as i32);
         self.cold_exit(slow, eip);
         self.a.bind(done);
         true
+    }
+
+    /// SLDT, STR, VERR, VERW, SGDT, SIDT, SMSW, INVD and WBINVD.
+    pub(super) fn system_insn(&mut self, insn: &Insn, eip: u32) -> Option<Step> {
+        if insn.rep != Rep::None {
+            return None;
+        }
+        let reg = insn.reg();
+        let protected = self.seg.is_none_or(|s| s.kind == SegKind::Pm);
+        match (insn.op, reg) {
+            (0x100, 0 | 1) if protected => self.store_selector(insn, if reg == 0 { state::LDTR_SEL } else { state::TR_SEL }),
+            (0x100, 4 | 5) if protected => self.descriptor_check(insn, eip)?,
+            (0x101, 0 | 1) => {
+                let m = insn.mem?;
+                let (limit, base) = if reg == 0 { (state::GDT_LIMIT, state::GDT_BASE) } else { (state::IDT_LIMIT, state::IDT_BASE) };
+                self.ea(insn, &m);
+                self.a.ldr(Width::W, T_A, STATE, limit as i32);
+                self.store(Width::H, T_A);
+                self.ea(insn, &MemOperand { disp: m.disp.wrapping_add(2), ..m });
+                self.a.ldr(Width::W, T_A, STATE, base as i32);
+                if !insn.op32 {
+                    self.and_imm32(T_A, T_A, 0xff_ffff);
+                }
+                self.store(Width::W, T_A);
+            }
+            (0x101, 4) => self.store_selector(insn, state::CR0),
+            (0x108 | 0x109, _) if !self.user => {}
+            _ => return None,
+        }
+        Some(Step::Next)
+    }
+
+    /// Stores the state's word `at` into the `rm` operand: 16 bits in memory,
+    /// the operand size in a register.
+    fn store_selector(&mut self, insn: &Insn, at: usize) {
+        self.a.ldr(Width::W, T_A, STATE, at as i32);
+        match insn.mem {
+            Some(m) => {
+                self.ea(insn, &m);
+                self.store(Width::H, T_A);
+            }
+            None => self.write_gpr(if insn.op32 { Ow::D } else { Ow::H }, insn.rm(), T_A),
+        }
     }
 
     fn and_imm32(&mut self, rd: Reg, rn: Reg, imm: u64) {
