@@ -466,7 +466,7 @@ impl<'a> BlockLower<'a> {
                     return (same && bits & NZCV_BITS != 0 && bits & CF == 0).then_some(v);
                 }
                 op if op.is_flags() => return None,
-                Op::Cond(..) | Op::Bin(_, _, _, Some(_)) => return None,
+                Op::Cond(..) | Op::Select { .. } | Op::Bin(_, _, _, Some(_)) => return None,
                 _ => {}
             }
         }
@@ -482,7 +482,25 @@ impl<'a> BlockLower<'a> {
             Op::Bin(op, a, b, c) => self.bin(v, op, a, b, c)?,
             Op::Flags { .. } => self.flags(v),
             Op::IncDecFlags { .. } => self.inc_dec_flags(v),
-            Op::ShiftFlags { op, a, n, r, bits, .. } => self.shift_flags(op, a, n, r, bits),
+            Op::ShiftFlags { op, a, n, r, shift, bits, .. } => self.shift_flags(op, a, n, r, shift, bits),
+            Op::ShiftVarFlags { .. } => self.shift_var_flags(v),
+            Op::RotateFlags { left, r, bits, .. } => {
+                if bits & (CF | OF) != 0 {
+                    let rr = self.get(r, SCRATCH);
+                    let e = &mut self.e.a;
+                    let (cf, other) = if left { (0, 31) } else { (31, 30) };
+                    e.ubfx(Size::W, SCRATCH2, rr, cf, 1);
+                    e.ubfx(Size::W, SCRATCH, rr, other, 1);
+                    e.eor(Size::W, SCRATCH, SCRATCH, SCRATCH2);
+                    self.set_cf_of();
+                }
+            }
+            Op::Select { cc, t, f, .. } => {
+                let x = self.get(t, SCRATCH);
+                let y = self.get(f, SCRATCH2);
+                let d = self.alloc(v)?;
+                self.e.a.csel(Size::W, d, x, y, x86_cond(cc as u16).expect("the front end leaves parity conditions out"));
+            }
             Op::Cond(cc, _) => {
                 if self.fused_cond != Some(v) {
                     let d = self.alloc(v)?;
@@ -813,7 +831,7 @@ impl<'a> BlockLower<'a> {
         let imm_ok = match op {
             Alu::Add | Alu::Sub => imm.is_some_and(|k| k < 4096 || (k & 0xfff == 0 && k >> 12 < 4096)),
             Alu::And | Alu::Or | Alu::Xor => imm.is_some_and(|k| a64::encode_bitmask(k as u64, Size::W).is_some()),
-            Alu::Shl | Alu::Shr | Alu::Sar => imm.is_some(),
+            Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror => imm.is_some(),
             _ => false,
         };
         let y = if imm_ok { SCRATCH2 } else { self.get(b, SCRATCH2) };
@@ -847,11 +865,12 @@ impl<'a> BlockLower<'a> {
                     e.cfinv();
                 }
             }
-            Alu::Shl | Alu::Shr | Alu::Sar if imm.is_some() => {
+            Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror if imm.is_some() => {
                 let k = imm.unwrap() & 31;
                 match op {
                     Alu::Shl => e.lsl_imm(Size::W, d, x, k),
                     Alu::Shr => e.lsr_imm(Size::W, d, x, k),
+                    Alu::Ror => e.ror_imm(Size::W, d, x, k),
                     _ => e.asr_imm(Size::W, d, x, k),
                 }
             }
@@ -897,6 +916,7 @@ impl<'a> BlockLower<'a> {
                     Alu::Shl => e.lslv(Size::W, d, x, y),
                     Alu::Shr => e.lsrv(Size::W, d, x, y),
                     Alu::Sar => e.asrv(Size::W, d, x, y),
+                    Alu::Ror => e.rorv(Size::W, d, x, y),
                     Alu::Mul => e.mul(Size::W, d, x, y),
                     Alu::SMulHi | Alu::UMulHi => {
                         if op == Alu::SMulHi {
@@ -1069,27 +1089,27 @@ impl<'a> BlockLower<'a> {
     }
 
     /// CF is the last bit shifted out; OF is SHL's CF ^ SF, SHR's old sign, SAR's 0.
-    fn shift_flags(&mut self, op: Alu, a: Val, n: u8, r: Val, bits: u8) {
+    fn shift_flags(&mut self, op: Alu, a: Val, n: u8, r: Val, shift: u8, bits: u8) {
+        let top = 31 - shift as u32;
         if bits & (ZF | SF) != 0 && bits & (CF | OF) == 0 {
-            let rr = self.get(r, SCRATCH);
-            self.e.a.tst(Size::W, rr, rr);
+            self.test_result(r, shift);
         } else if bits & NZCV_BITS != 0 {
             let n = n as u32;
-            let rr = self.get(r, SCRATCH);
-            self.e.a.tst(Size::W, rr, rr);
+            self.test_result(r, shift);
             match op {
                 Alu::Shl => {
-                    self.e.a.lsr_imm(Size::W, SCRATCH, rr, 31);
+                    let rr = self.get(r, SCRATCH);
+                    self.e.a.ubfx(Size::W, SCRATCH, rr, top, 1);
                     let x = self.get(a, SCRATCH2);
                     let e = &mut self.e.a;
-                    e.ubfx(Size::W, SCRATCH2, x, 32 - n, 1);
+                    e.ubfx(Size::W, SCRATCH2, x, top + 1 - n, 1);
                     e.eor(Size::W, SCRATCH, SCRATCH, SCRATCH2);
                 }
                 Alu::Shr => {
                     let x = self.get(a, SCRATCH);
                     let e = &mut self.e.a;
                     e.ubfx(Size::W, SCRATCH2, x, n - 1, 1);
-                    e.lsr_imm(Size::W, SCRATCH, x, 31);
+                    e.ubfx(Size::W, SCRATCH, x, top, 1);
                 }
                 _ => {
                     let x = self.get(a, SCRATCH);
@@ -1098,15 +1118,74 @@ impl<'a> BlockLower<'a> {
                     e.mov(Size::W, SCRATCH, Reg(31));
                 }
             }
-            let e = &mut self.e.a;
-            let ok = e.logic_imm(Logic::Eor, Size::W, SCRATCH2, SCRATCH2, 1);
-            assert!(ok, "eor with 1 must encode");
-            e.logic_shift(Logic::Orr, false, Size::W, SCRATCH, SCRATCH, SCRATCH2, Shift::Lsl, 1);
-            e.rmif(SCRATCH, 0, 0b0011);
+            self.set_cf_of();
         }
         if bits & PF != 0 {
             self.parity_of(r);
         }
+    }
+
+    /// Sets NZ from the low `32 - shift` bits of `r`; C and V change.
+    fn test_result(&mut self, r: Val, shift: u8) {
+        let rr = self.get(r, SCRATCH);
+        if shift > 0 {
+            self.e.a.adds_shift(Size::W, ZR, ZR, rr, Shift::Lsl, shift as u32);
+        } else {
+            self.e.a.tst(Size::W, rr, rr);
+        }
+    }
+
+    /// Takes CF from SCRATCH2 and OF from SCRATCH, both 0 or 1.
+    fn set_cf_of(&mut self) {
+        let e = &mut self.e.a;
+        let ok = e.logic_imm(Logic::Eor, Size::W, SCRATCH2, SCRATCH2, 1);
+        assert!(ok, "eor with 1 must encode");
+        e.logic_shift(Logic::Orr, false, Size::W, SCRATCH, SCRATCH, SCRATCH2, Shift::Lsl, 1);
+        e.rmif(SCRATCH, 0, 0b0011);
+    }
+
+    fn shift_var_flags(&mut self, v: Val) {
+        let Op::ShiftVarFlags { op, a, n, r, bits, .. } = self.op(v) else { unreachable!("not a shift by CL") };
+        if bits & !AF == 0 {
+            return;
+        }
+        let (count, keep) = (Reg(15), self.e.a.label());
+        let nr = self.get(n, SCRATCH);
+        let ok = self.e.a.logic_imm(Logic::And, Size::W, count, nr, 31);
+        assert!(ok, "and with 31 must encode");
+        self.e.a.cbz(Size::W, count, keep);
+        if bits & NZCV_BITS != 0 {
+            self.test_result(r, 0);
+        }
+        if bits & (CF | OF) != 0 {
+            if op == Alu::Shl {
+                let rr = self.get(r, SCRATCH);
+                self.e.a.lsr_imm(Size::W, SCRATCH, rr, 31);
+                let x = self.get(a, SCRATCH2);
+                let e = &mut self.e.a;
+                e.sub(Size::W, count, ZR, count);
+                e.lsrv(Size::W, SCRATCH2, x, count);
+                e.and_imm1(SCRATCH2);
+                e.eor(Size::W, SCRATCH, SCRATCH, SCRATCH2);
+            } else {
+                let x = self.get(a, SCRATCH);
+                let e = &mut self.e.a;
+                e.sub_imm(Size::W, count, count, 1);
+                if op == Alu::Shr {
+                    e.lsrv(Size::W, SCRATCH2, x, count);
+                    e.lsr_imm(Size::W, SCRATCH, x, 31);
+                } else {
+                    e.asrv(Size::W, SCRATCH2, x, count);
+                    e.mov(Size::W, SCRATCH, ZR);
+                }
+                e.and_imm1(SCRATCH2);
+            }
+            self.set_cf_of();
+        }
+        if bits & PF != 0 {
+            self.parity_of(r);
+        }
+        self.e.a.bind(keep);
     }
 
     /// Sets `d` to 1 when x86 condition `cc` holds for the flags in tier 1's form.

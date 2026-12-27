@@ -416,9 +416,9 @@ impl Builder<'_> {
                 let v = self.k(insn.imm & 0xff, eip);
                 self.set_reg((op & 7) as usize, 1, v, eip);
             }
-            0xb8..=0xbf if insn.op32 => {
+            0xb8..=0xbf => {
                 let v = self.k(insn.imm, eip);
-                self.set_reg((op & 7) as usize, 4, v, eip);
+                self.set_reg((op & 7) as usize, size(false), v, eip);
             }
             0xc6 | 0xc7 => {
                 if insn.reg() != 0 {
@@ -431,10 +431,7 @@ impl Builder<'_> {
             }
             0x8d if insn.op32 => {
                 let m = insn.mem?;
-                if insn.seg_override.is_some() {
-                    return None;
-                }
-                let a = self.ea(insn, &m, eip)?;
+                let a = self.ea(&Insn { seg_override: None, ..*insn }, &m, eip)?;
                 self.set_reg(insn.reg(), 4, a, eip);
             }
             0x40..=0x4f => {
@@ -495,18 +492,57 @@ impl Builder<'_> {
                 self.cur[0] = lo;
                 self.cur[2] = hi;
             }
-            0xc1 | 0xd1 if insn.op32 && matches!(insn.reg(), 4..=7) => {
+            0xc0 | 0xc1 | 0xd0 | 0xd1 if matches!(insn.reg(), 4..=7) => {
+                let s = size(op & 1 == 0);
+                let n = if op >= 0xd0 { 1 } else { insn.imm & 31 };
+                if n >= 8 * s as u32 {
+                    return None;
+                }
+                let loc = self.rm(insn, eip)?;
+                if n != 0 {
+                    let mut a = self.read_rm(loc, s, eip);
+                    let alu = [Alu::Shl, Alu::Shr, Alu::Shl, Alu::Sar][insn.reg() - 4];
+                    if alu == Alu::Sar && s < 4 {
+                        a = self.push(Op::Extract { v: a, lsb: 0, width: 8 * s, signed: true }, eip);
+                    }
+                    let k = self.k(n, eip);
+                    let r = self.push(Op::Bin(alu, a, k, None), eip);
+                    self.write_rm(loc, s, r, eip);
+                    let old = self.cur[FLAGS];
+                    self.cur[FLAGS] = self.push(Op::ShiftFlags { op: alu, a, n: n as u8, r, old, shift: 32 - 8 * s, bits: ALL }, eip);
+                }
+            }
+            0xc1 | 0xd1 if insn.op32 && insn.reg() < 2 => {
                 let n = if op == 0xd1 { 1 } else { insn.imm & 31 };
                 let loc = self.rm(insn, eip)?;
                 if n != 0 {
+                    let left = insn.reg() == 0;
                     let a = self.read_rm(loc, 4, eip);
-                    let alu = [Alu::Shl, Alu::Shr, Alu::Shl, Alu::Sar][insn.reg() - 4];
-                    let k = self.k(n, eip);
-                    let r = self.push(Op::Bin(alu, a, k, None), eip);
+                    let k = self.k(if left { 32 - n } else { n }, eip);
+                    let r = self.push(Op::Bin(Alu::Ror, a, k, None), eip);
                     self.write_rm(loc, 4, r, eip);
-                    self.cur[FLAGS] = self.push(Op::ShiftFlags { op: alu, a, n: n as u8, r, old: self.cur[FLAGS], bits: ALL }, eip);
+                    self.cur[FLAGS] = self.push(Op::RotateFlags { left, r, old: self.cur[FLAGS], bits: ALL }, eip);
                 }
             }
+            0xd3 if insn.op32 && matches!(insn.reg(), 4..=7) => {
+                let loc = self.rm(insn, eip)?;
+                let a = self.read_rm(loc, 4, eip);
+                let alu = [Alu::Shl, Alu::Shr, Alu::Shl, Alu::Sar][insn.reg() - 4];
+                let n = self.cur[1];
+                let r = self.push(Op::Bin(alu, a, n, None), eip);
+                self.write_rm(loc, 4, r, eip);
+                self.cur[FLAGS] = self.push(Op::ShiftVarFlags { op: alu, a, n, r, old: self.cur[FLAGS], bits: ALL }, eip);
+            }
+            0x140..=0x14f if insn.op32 && (op >> 1) & 7 != 5 => {
+                let flags = self.cur[FLAGS];
+                let loc = self.rm(insn, eip)?;
+                let t = self.read_rm(loc, 4, eip);
+                let r = insn.reg();
+                self.cur[r] = self.push(Op::Select { cc: (op & 15) as u8, flags, t, f: self.cur[r] }, eip);
+            }
+            0x91..=0x97 if insn.op32 => self.cur.swap(0, (op & 7) as usize),
+            0x87 if insn.op32 && insn.mem.is_none() => self.cur.swap(insn.reg(), insn.rm()),
+            0x98 if insn.op32 => self.cur[0] = self.push(Op::Extract { v: self.cur[0], lsb: 0, width: 16, signed: true }, eip),
             0xf6 if insn.reg() == 0 => {
                 let loc = self.rm(insn, eip)?;
                 let a = self.read_rm(loc, 1, eip);
@@ -540,6 +576,12 @@ impl Builder<'_> {
             0x99 if insn.op32 => {
                 let sh = self.k(31, eip);
                 self.cur[2] = self.push(Op::Bin(Alu::Sar, self.cur[0], sh, None), eip);
+            }
+            0xf7 if !insn.op32 && insn.reg() == 0 => {
+                let loc = self.rm(insn, eip)?;
+                let a = self.read_rm(loc, 2, eip);
+                let b = self.k(insn.imm & 0xffff, eip);
+                self.alu(Alu::And, a, b, 2, |_, _| {}, eip)?;
             }
             0xf7 if insn.op32 && matches!(insn.reg(), 0 | 2 | 3) => {
                 let loc = self.rm(insn, eip)?;

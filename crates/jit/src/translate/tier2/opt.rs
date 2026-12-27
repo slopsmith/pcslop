@@ -189,7 +189,7 @@ fn simplify(f: &mut Func) {
             };
             let same = match op {
                 Op::Bin(Alu::And | Alu::Or, x, y, None) if x == y => Some(x),
-                Op::Bin(Alu::Add | Alu::Sub | Alu::Or | Alu::Xor | Alu::Shl | Alu::Shr | Alu::Sar, x, y, None) if konst(y) == Some(0) => Some(x),
+                Op::Bin(Alu::Add | Alu::Sub | Alu::Or | Alu::Xor | Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror, x, y, None) if konst(y) == Some(0) => Some(x),
                 Op::Bin(Alu::Add | Alu::Or | Alu::Xor, x, y, None) if konst(x) == Some(0) => Some(y),
                 Op::Bin(Alu::And, x, y, None) if konst(y) == Some(u32::MAX) => Some(x),
                 Op::Extract { v: x, lsb: 0, width, signed } if zbits(f, x, 4) <= width - signed as u8 => Some(x),
@@ -271,6 +271,7 @@ pub fn eval(op: Alu, x: u32, y: u32) -> Option<u32> {
         Alu::Shl => x << (y & 31),
         Alu::Shr => x >> (y & 31),
         Alu::Sar => ((x as i32) >> (y & 31)) as u32,
+        Alu::Ror => x.rotate_right(y & 31),
         Alu::Mul => x.wrapping_mul(y),
         Alu::SMulHi => ((x as i32 as i64 * y as i32 as i64) >> 32) as u32,
         Alu::UMulHi => ((x as u64 * y as u64) >> 32) as u32,
@@ -302,7 +303,9 @@ fn demand_flags(f: &mut Func) {
             }
             for &v in blk.insts.iter().rev() {
                 let add: Vec<(Val, u8)> = match f.op(v) {
-                    Op::Cond(cc, fl) => vec![(fl, cond_reads(cc))],
+                    Op::Cond(cc, fl) | Op::Select { cc, flags: fl, .. } => vec![(fl, cond_reads(cc))],
+                    Op::ShiftVarFlags { old, .. } => vec![(old, want[v as usize])],
+                    Op::RotateFlags { old, .. } => vec![(old, want[v as usize] & !(CF | OF))],
                     Op::Bin(_, _, _, Some(c)) => vec![(c, CF)],
                     Op::Flags { c: Some(c), .. } if want[v as usize] != 0 => vec![(c, CF)],
                     Op::IncDecFlags { old, .. } if want[v as usize] & CF != 0 => vec![(old, CF)],
@@ -332,7 +335,12 @@ fn demand_flags(f: &mut Func) {
         }
     }
     for (v, inst) in f.insts.iter_mut().enumerate() {
-        if let Op::Flags { bits, .. } | Op::IncDecFlags { bits, .. } | Op::ShiftFlags { bits, .. } = &mut inst.op {
+        if let Op::Flags { bits, .. }
+        | Op::IncDecFlags { bits, .. }
+        | Op::ShiftFlags { bits, .. }
+        | Op::ShiftVarFlags { bits, .. }
+        | Op::RotateFlags { bits, .. } = &mut inst.op
+        {
             *bits = want[v];
         }
     }

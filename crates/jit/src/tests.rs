@@ -263,14 +263,14 @@ fn an_addition_done_early_leaves_the_carry_to_an_adc_in_tier_2() {
 fn random_repeated_compares_match_the_interpreter_in_tier_2() {
     fn test() {
         let mut rng = Rng(0xc0_4a2e);
-        for round in 0..400 {
+        for round in 0..600 {
             let mut code = Vec::new();
             for _ in 0..60 {
                 let (a, b) = (1 + rng.below(3) as u8, 1 + rng.below(3) as u8);
                 let cc = rng.below(16) as u8;
                 // EAX, ESI and EDI take results; ECX, EDX and EBX seldom change.
                 let to = [0, 6, 7][rng.below(3) as usize];
-                match rng.below(14) {
+                match rng.below(19) {
                     0 | 1 => code.extend([0x39, modrm_rr(a, b)]),
                     2 => code.extend([0x38, modrm_rr(a, b)]),
                     3 | 4 => code.extend([0x80, modrm_rr(7, a), 9]),
@@ -282,6 +282,11 @@ fn random_repeated_compares_match_the_interpreter_in_tier_2() {
                     10 => code.extend([0x0f, 0x40 + cc, modrm_rr(to, a)]),
                     11 => code.extend([[0x11, 0x19][rng.below(2) as usize], modrm_rr(a, to)]),
                     12 => code.extend([0x0f, 0x90 + cc, 0x45, rng.below(32) as u8]),
+                    13 => code.extend([0x89, modrm_rr(a, to), 0xd3, modrm_rr([4, 5, 7][rng.below(3) as usize], to)]),
+                    14 => code.extend([0x89, modrm_rr(a, to), 0xc1, modrm_rr(rng.below(2) as u8, to), rng.below(33) as u8]),
+                    15 => code.extend([0x66, 0xc1, modrm_rr([4, 5, 7][rng.below(3) as usize], to), rng.below(18) as u8]),
+                    16 => code.extend([0xc0, modrm_rr([4, 5, 7][rng.below(3) as usize], rng.below(8) as u8), rng.below(10) as u8]),
+                    17 => code.extend([0x8d, modrm_rr(to, 4) & 0x3f, b << 3 | a, 0x11 + 8 * rng.below(2) as u8, modrm_rr(a, 7), 0x01, modrm_rr(b, a)]),
                     _ => code.extend([0x0f, 0x90 + cc, modrm_rr(0, rng.below(8) as u8)]),
                 }
             }

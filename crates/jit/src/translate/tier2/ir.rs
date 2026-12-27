@@ -23,6 +23,8 @@ pub enum Alu {
     Shl,
     Shr,
     Sar,
+    /// Rotates right.
+    Ror,
     /// The low half of a 32x32 product.
     Mul,
     /// The high half of a signed or unsigned product. As a `Flags` op: the
@@ -91,18 +93,44 @@ pub enum Op {
         shift: u8,
         bits: u8,
     },
-    /// Flags of a 32-bit SHL, SHR or SAR of `a` by `n` (1 to 31) giving `r`:
-    /// AF stays as in `old`.
+    /// Flags of a SHL, SHR or SAR of `a` by `n` (1 to its width minus 1)
+    /// giving `r`: AF stays as in `old`. Narrow operands take the low
+    /// `32 - shift` bits.
     ShiftFlags {
         op: Alu,
         a: Val,
         n: u8,
         r: Val,
         old: Val,
+        shift: u8,
+        bits: u8,
+    },
+    /// Flags of a 32-bit shift by the low five bits of `n`: all stay as in
+    /// `old` when those are 0.
+    ShiftVarFlags {
+        op: Alu,
+        a: Val,
+        n: Val,
+        r: Val,
+        old: Val,
+        bits: u8,
+    },
+    /// Flags of a 32-bit ROL or ROR giving `r`: only CF and OF change.
+    RotateFlags {
+        left: bool,
+        r: Val,
+        old: Val,
         bits: u8,
     },
     /// 1 when x86 condition `cc` (the low nibble of a Jcc) holds for the flags.
     Cond(u8, Val),
+    /// `t` when x86 condition `cc` holds for `flags`, else `f`.
+    Select {
+        cc: u8,
+        flags: Val,
+        t: Val,
+        f: Val,
+    },
     /// `v` with bits `lsb..lsb + width` sign- or zero-extended.
     Extract {
         v: Val,
@@ -193,7 +221,10 @@ impl Op {
             Op::Bin(_, a, b, c) => [Some(a), Some(b), c].into_iter().flatten().collect(),
             Op::Flags { a, b, c, r, .. } => [Some(a), Some(b), c, Some(r)].into_iter().flatten().collect(),
             Op::IncDecFlags { a, r, old, .. } | Op::ShiftFlags { a, r, old, .. } => vec![a, r, old],
+            Op::ShiftVarFlags { a, n, r, old, .. } => vec![a, n, r, old],
+            Op::RotateFlags { r, old, .. } => vec![r, old],
             Op::Cond(_, f) => vec![f],
+            Op::Select { flags, t, f, .. } => vec![flags, t, f],
             Op::Extract { v, .. } => vec![v],
             Op::Insert { dst, src, .. } => vec![dst, src],
             Op::Load { addr, .. } => vec![addr],
@@ -253,6 +284,24 @@ impl Op {
                     v.push(old);
                 }
             }
+            Op::ShiftVarFlags { a, n, r, old, bits, .. } if bits != 0 => {
+                v.extend([n, old]);
+                if bits & (CF | OF) != 0 {
+                    v.push(a);
+                }
+                if bits & !AF != 0 {
+                    v.push(r);
+                }
+            }
+            Op::ShiftVarFlags { .. } => {}
+            Op::RotateFlags { r, old, bits, .. } => {
+                if bits & (CF | OF) != 0 {
+                    v.push(r);
+                }
+                if bits & !(CF | OF) != 0 {
+                    v.push(old);
+                }
+            }
             _ => return self.args(),
         }
         v
@@ -282,7 +331,22 @@ impl Op {
                 *r = f(*r);
                 *old = f(*old);
             }
+            Op::ShiftVarFlags { a, n, r, old, .. } => {
+                *a = f(*a);
+                *n = f(*n);
+                *r = f(*r);
+                *old = f(*old);
+            }
+            Op::RotateFlags { r, old, .. } => {
+                *r = f(*r);
+                *old = f(*old);
+            }
             Op::Cond(_, fl) => *fl = f(*fl),
+            Op::Select { flags, t, f: e, .. } => {
+                *flags = f(*flags);
+                *t = f(*t);
+                *e = f(*e);
+            }
             Op::Extract { v, .. } => *v = f(*v),
             Op::Insert { dst, src, .. } => {
                 *dst = f(*dst);
@@ -326,7 +390,10 @@ impl Op {
     }
 
     pub fn is_flags(&self) -> bool {
-        matches!(self, Op::Flags { .. } | Op::IncDecFlags { .. } | Op::ShiftFlags { .. } | Op::FComi { .. })
+        matches!(
+            self,
+            Op::Flags { .. } | Op::IncDecFlags { .. } | Op::ShiftFlags { .. } | Op::ShiftVarFlags { .. } | Op::RotateFlags { .. } | Op::FComi { .. }
+        )
     }
 }
 
