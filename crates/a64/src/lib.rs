@@ -184,10 +184,11 @@ pub fn encode_bitmask(imm: u64, size: Size) -> Option<u32> {
     let emask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
     let elem = imm & emask;
     let ones = elem.count_ones();
-    let rot = (0..esize).find(|&r| {
-        let rotated = ((elem >> r) | (elem << ((esize - r) % esize))) & emask;
-        rotated == (1u64 << ones) - 1
-    })?;
+    let rot = if elem & 1 == 0 { elem.trailing_zeros() } else { (esize - (elem << (64 - esize)).leading_ones()) % esize };
+    let rotated = ((elem >> rot) | (elem << ((esize - rot) % esize))) & emask;
+    if rotated != (1u64 << ones) - 1 {
+        return None;
+    }
     let immr = (esize - rot) % esize;
     let n = (esize == 64) as u32;
     let imms = ((!(esize * 2 - 1)) & 0x3f) | (ones - 1);
@@ -211,14 +212,45 @@ pub struct Hidden {
     pub tmp: Reg,
 }
 
-#[derive(Default)]
+type Labels = Vec<Option<usize>>;
+type Fixups = Vec<(usize, Label, Fix)>;
+
+thread_local! {
+    /// Empty buffers of earlier assemblers.
+    static SPARE: std::cell::Cell<(Vec<u32>, Labels, Fixups)> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// Gives finished code back, for the thread's next assembler to use its buffer.
+pub fn recycle(mut code: Vec<u32>) {
+    code.clear();
+    let (_, labels, fixups) = SPARE.take();
+    SPARE.set((code, labels, fixups));
+}
+
 pub struct Asm {
     pub code: Vec<u32>,
-    labels: Vec<Option<usize>>,
-    fixups: Vec<(usize, Label, Fix)>,
+    labels: Labels,
+    fixups: Fixups,
     hidden: Option<Hidden>,
     /// PAN is clear, so hidden memory takes any load and store.
     open: bool,
+}
+
+impl Default for Asm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Asm {
+    fn drop(&mut self) {
+        self.code.clear();
+        self.labels.clear();
+        self.fixups.clear();
+        let (code, ..) = SPARE.take();
+        let code = if self.code.capacity() == 0 { code } else { std::mem::take(&mut self.code) };
+        SPARE.set((code, std::mem::take(&mut self.labels), std::mem::take(&mut self.fixups)));
+    }
 }
 
 fn reg(r: Reg) -> u32 {
@@ -228,12 +260,16 @@ fn reg(r: Reg) -> u32 {
 
 impl Asm {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_hidden(None)
     }
 
     /// An assembler for code that runs with PAN set and `hidden` memory.
     pub fn with_hidden(hidden: Option<Hidden>) -> Self {
-        Asm { code: Vec::with_capacity(512), labels: Vec::with_capacity(32), fixups: Vec::with_capacity(32), hidden, open: false }
+        let (mut code, mut labels, mut fixups) = SPARE.take();
+        code.reserve(512);
+        labels.reserve(32);
+        fixups.reserve(32);
+        Asm { code, labels, fixups, hidden, open: false }
     }
 
     pub fn emit(&mut self, word: u32) {
@@ -311,7 +347,7 @@ impl Asm {
                 }
             }
         }
-        self.code
+        std::mem::take(&mut self.code)
     }
 
     fn addsub_imm(&mut self, sz: Size, op: u32, s: u32, rd: Reg, rn: Reg, imm: u32) {
