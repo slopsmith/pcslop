@@ -24,7 +24,7 @@ use crate::storage::Drives;
 use crate::uart::{self, Uart};
 use crate::usb_host::UsbHost;
 use crate::interrupts::Signals;
-use crate::{BoardModel, Config, acpi, apic, boards, nic, nonvolatile, pic, pm, roms};
+use crate::{BoardModel, Config, acpi, apic, boards, nic, nonvolatile, pic, pm, roms, voodoo};
 
 /// The PCI identity of the AC'97 function; drivers pick it by ID.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -107,6 +107,8 @@ pub struct Board {
     cdrom: Option<String>,
     /// The network chip soldered to the board, in the first place for cards.
     lan: Option<Handle<nic::Card>>,
+    voodoo: Option<Handle<voodoo::Card>>,
+    monitor: voodoo::Monitor,
 }
 
 /// Realtek's prefix, for a built-in network chip that no machine file sets up.
@@ -160,7 +162,7 @@ impl Board {
 
     pub(crate) fn assemble(model: BoardModel, devices: Devices, core: Core, parts: Parts, slots: Slots, seabios: Option<SeaBios>) -> Board {
         let rom_sha256 = roms::sha256(&core.rom);
-        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None, lan: None };
+        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None, lan: None, voodoo: None, monitor: Default::default() };
         if let Some(at) = b.parts.drives.cdrom {
             b.devices.get_mut(at.ide).ide.attach_cdrom(at.channel, at.slot, None);
         }
@@ -321,7 +323,19 @@ impl Board {
 
     /// Sends pictures the Radeon's thread finishes to `f`; see `radeon::Card::set_presenter`.
     pub fn set_frame_sink(&mut self, f: radeon::Presenter) {
+        let f = self.monitor.main_card_only(f);
         self.devices.get_mut(self.parts.display).set_presenter(f);
+    }
+
+    /// Sends pictures the Voodoo 2's thread finishes to `f`. `wake` gets
+    /// this board's thread to call `tick` soon.
+    pub fn set_voodoo_sink(&mut self, wake: Box<dyn Fn() + Send>, f: radeon::Presenter) {
+        if let Some(h) = self.voodoo {
+            let card = self.devices.get_mut(h);
+            card.chip.set_wake(wake);
+            card.chip.set_presenter(f);
+            self.monitor.pushed = true;
+        }
     }
 
     /// The sound card's state, for debugging.
@@ -333,11 +347,32 @@ impl Board {
         self.devices.get(self.parts.display).describe()
     }
 
+    pub fn describe_voodoo(&self) -> Option<String> {
+        self.voodoo.map(|h| self.devices.get(h).chip.describe())
+    }
+
+    /// Plugs a 3dfx Voodoo 2 into a PCI slot, counted from 0, with the main
+    /// display card's picture passing through it to the monitor. Call it
+    /// before the guest starts, so the firmware sees the card.
+    pub fn attach_voodoo(&mut self, slot: usize) -> Result<(), String> {
+        let at = self.free_slot(slot)?;
+        self.voodoo = Some(self.devices.add_pci(&mut self.core, at, voodoo::config_space(), voodoo::Card::new));
+        self.remap();
+        Ok(())
+    }
+
+    fn free_slot(&self, slot: usize) -> Result<Bdf, String> {
+        let slots = self.slots.pci;
+        let at = *slots.get(slot).ok_or_else(|| format!("the {} has {} PCI slots", self.model.spec().name, slots.len()))?;
+        if self.core.pci.functions().iter().any(|f| f.at == at) {
+            return Err(format!("PCI slot {} is taken", slot + 1));
+        }
+        Ok(at)
+    }
+
     /// Plugs a network card into a PCI slot, counted from 0, cabled to
     /// `backend`. Call it before the guest starts, so the firmware sees the card.
     pub fn attach_nic(&mut self, slot: usize, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
-        let slots = self.slots.pci;
-        let at = *slots.get(slot).ok_or_else(|| format!("the {} has {} PCI slots", self.model.spec().name, slots.len()))?;
         if let Some(h) = self.lan.filter(|_| slot == 0) {
             if model != nic::Model::Rtl8139 {
                 return Err(format!("the {}'s own network chip is an RTL8139", self.model.spec().name));
@@ -346,9 +381,7 @@ impl Board {
             self.parts.nics.push(h);
             return Ok(());
         }
-        if self.core.pci.functions().iter().any(|f| f.at == at) {
-            return Err(format!("PCI slot {} is taken", slot + 1));
-        }
+        let at = self.free_slot(slot)?;
         let card = nic::Nic::new(model, mac, backend);
         let h = self.devices.add_pci(&mut self.core, at, nic::Nic::config_space(model), |f| nic::Card::new(card, f));
         self.parts.nics.push(h);
@@ -652,20 +685,38 @@ impl Board {
         self.devices.get(self.parts.usb).tablet_in_use()
     }
 
-    /// Draws the display into `out` as 0x00RRGGBB pixels.
+    /// Draws what the monitor shows into `out` as 0x00RRGGBB pixels.
     pub fn render(&mut self, out: &mut Vec<u32>) -> Option<(u32, u32)> {
+        if let Some(h) = self.voodoo
+            && let Some(size) = self.devices.get(h).render(out)
+        {
+            return Some(size);
+        }
         self.devices.get_mut(self.parts.display).render(out)
     }
 
     /// The picture for the display's regular refresh, if it may have changed
     /// and the display can provide it without the guest waiting for the GPU.
     pub fn render_live(&mut self, out: &mut Vec<u32>) -> Option<(u32, u32)> {
+        if let Some(h) = self.voodoo {
+            match self.monitor.follow(&self.devices.get(h).chip, out) {
+                voodoo::View::MainCard => {}
+                voodoo::View::BackToMainCard => return self.render(out),
+                voodoo::View::Voodoo(picture) => return picture,
+            }
+        }
         self.devices.get_mut(self.parts.display).render_live(out)
     }
 
     /// The display's linear framebuffer: its guest physical base, host memory
-    /// and size, while the guest has it decoded.
+    /// and size, while the guest has it decoded. While the Voodoo 2 has the
+    /// monitor, it is the memory of that card's command FIFO.
     pub fn framebuffer(&mut self) -> Option<(u32, *mut u8, usize)> {
+        if let Some(card) = self.voodoo.map(|h| self.devices.get(h)).filter(|c| c.chip.showing())
+            && let Some(window) = card.fifo_window(&self.core.pci)
+        {
+            return Some(window);
+        }
         self.devices.get_mut(self.parts.display).framebuffer(&self.core.pci)
     }
 

@@ -187,9 +187,10 @@ enum Card {
     Radeon(RadeonChip),
     Sound(SoundCard),
     Nic(pc::nic::Model),
+    Voodoo2,
 }
 
-const CARDS: [(&str, &str, Card); 8] = [
+const CARDS: [(&str, &str, Card); 9] = [
     ("stdvga", "Standard VGA", Card::StdVga),
     ("radeon-9700-pro", "ATI Radeon 9700 Pro", Card::Radeon(RadeonChip::R300)),
     ("radeon-x1600", "ATI Radeon X1600", Card::Radeon(RadeonChip::Rv530)),
@@ -198,6 +199,7 @@ const CARDS: [(&str, &str, Card); 8] = [
     ("hda-ich7", "Intel ICH7 HD Audio", Card::Sound(SoundCard::Hda)),
     ("rtl8139", "Realtek RTL8139", Card::Nic(pc::nic::Model::Rtl8139)),
     ("ne2k-pci", "NE2000 PCI (Realtek RTL8029)", Card::Nic(pc::nic::Model::Ne2kPci)),
+    ("voodoo2", "3dfx Voodoo 2", Card::Voodoo2),
 ];
 
 impl Card {
@@ -208,6 +210,7 @@ impl Card {
             Card::Radeon(RadeonChip::Rv530) => matches!(slot, SlotKind::PciExpress | SlotKind::BuiltInX1600),
             Card::Sound(_) => slot == SlotKind::Sound,
             Card::Nic(model) => slot == SlotKind::Pci || slot == SlotKind::Lan && model == pc::nic::Model::Rtl8139,
+            Card::Voodoo2 => slot == SlotKind::Pci,
         }
     }
 }
@@ -316,6 +319,8 @@ pub struct Machine {
     pub boot_menu: bool,
     pub radeon: Option<RadeonChip>,
     pub sound: Option<SoundCard>,
+    /// The Voodoo 2's place in [`Spec::nic_slots`].
+    pub voodoo2: Option<usize>,
     /// Each network card with its place in [`Spec::nic_slots`].
     pub nics: Vec<(usize, NicSpec)>,
     pub disks: [Option<String>; 2],
@@ -456,6 +461,16 @@ fn unplug(root: &mut Value, gone: impl Fn(Card) -> bool) {
     }
 }
 
+fn in_use(root: &Value, slot: &str) -> bool {
+    root.pointer(&format!("/hardware/slots/{slot}")).is_some()
+}
+
+/// The slot that has `card`.
+fn find_card(root: &Value, card: Card) -> Option<&str> {
+    let slots = root.pointer("/hardware/slots")?.as_object()?;
+    slots.iter().find(|(_, c)| c.get("card").and_then(Value::as_str) == Some(card_id(card))).map(|(slot, _)| slot.as_str())
+}
+
 /// The machine file that `source`, or else the default machine, becomes with
 /// the options in `cli`. A snapshot brings its amount of RAM along.
 pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -> Result<Value, String> {
@@ -527,13 +542,18 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         if cards.len() < cli.nic.len() && cli.nic.len() > 1 {
             return Err("--nic none goes alone".into());
         }
-        let slots: Vec<_> = board.nic_slots().collect();
+        let slots: Vec<_> = board.nic_slots().filter(|s| !in_use(r, s.id)).collect();
         if cards.len() > slots.len() {
             return Err(format!("at most {} network cards fit", slots.len()));
         }
         for (slot, card) in slots.iter().zip(cards) {
             set(r, &format!("hardware.slots.{}", slot.id), card)?;
         }
+    }
+    if cli.voodoo2 && find_card(r, Card::Voodoo2).is_none() {
+        let free = board.slots.iter().rev().find(|s| s.kind == SlotKind::Pci && !in_use(r, s.id));
+        let slot = free.ok_or_else(|| format!("the {} has no free PCI slot for a Voodoo 2", board.name))?;
+        set(r, &format!("hardware.slots.{}", slot.id), json!({ "card": card_id(Card::Voodoo2) }))?;
     }
     let disks = [("primary-master", "disk", &cli.hda), ("primary-slave", "disk", &cli.hdb), ("secondary-master", "cdrom", &cli.cdrom)];
     for (bay, kind, image) in disks.into_iter().chain([("floppy-a", "floppy", &cli.fda), ("floppy-b", "floppy", &cli.fdb)]) {
@@ -670,6 +690,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
     let mut display = None;
     let mut sound = None;
     let mut nics = Vec::new();
+    let mut voodoo2 = None;
     for (id, c) in &hw.slots {
         let key = format!("hardware.slots.{id}");
         let slot = spec
@@ -693,6 +714,11 @@ pub fn build(value: &Value) -> Result<Machine, String> {
                 }
             }
             Card::Sound(s) => sound = Some(s),
+            Card::Voodoo2 => {
+                if voodoo2.replace(spec.nic_slot(id).unwrap_or_default()).is_some() {
+                    return Err(format!("{key}: only one Voodoo 2 works at a time"));
+                }
+            }
             Card::Nic(model) => {
                 let at = spec.nic_slot(id).unwrap_or_default();
                 nics.push((at, nic(model, at, c).map_err(|e| format!("{key}: {e}"))?));
@@ -764,6 +790,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
             _ => None,
         },
         sound,
+        voodoo2,
         nics,
         disks: [hda, hdb],
         cdrom_drive: cdrom.is_some(),
@@ -957,7 +984,7 @@ mod tests {
         for (change, key) in [
             ("hardware.colour=red", "hardware.colour"),
             ("hardware.slots.pci9.card=rtl8139", "hardware.slots.pci9"),
-            ("hardware.slots.pci1.card=voodoo2", "hardware.slots.pci1.card"),
+            ("hardware.slots.pci1.card=voodoo9", "hardware.slots.pci1.card"),
             ("hardware.slots.pci1.card=radeon-9700-pro", "hardware.slots.pci1.card"),
             ("hardware.slots.video.card=stdvga", "hardware.slots.video"),
             ("hardware.slots.agp=null", "hardware.slots"),
@@ -1011,6 +1038,19 @@ mod tests {
         assert_eq!(vaio.unwrap().nics.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [0, 1]);
         assert!(with(None, &["--board", "rx360ds", "--nic", "user,model=ne2k_pci"]).is_err(), "its own network chip is an RTL8139");
         assert!(with(None, &["--board", "rx360ds", "--ram", "768"]).is_err());
+    }
+
+    #[test]
+    fn a_voodoo_2_shares_the_pci_slots_with_the_network_cards() {
+        let places = |m: Result<Machine, String>| m.map(|m| (m.voodoo2, m.nics.iter().map(|n| n.0).collect::<Vec<_>>())).unwrap();
+        assert_eq!(places(with(None, &["--board", "p3bf", "--voodoo2"])), (Some(5), vec![0]));
+        let source = file(XP);
+        let in_first = ["--set", "hardware.slots.pci1.card=voodoo2"];
+        assert_eq!(places(with(Some(&source), &in_first)), (Some(0), vec![2]));
+        let both = Source { folder: "/".into(), value: describe(Some(&source), &cli(&in_first), None).unwrap() };
+        assert_eq!(places(with(Some(&both), &["--voodoo2", "--nic", "user", "--nic", "user"])), (Some(0), vec![1, 2]));
+        assert!(with(Some(&both), &["--set", "hardware.slots.pci2.card=voodoo2"]).is_err(), "SLI is not emulated");
+        assert!(with(None, &["--board", "imac41", "--voodoo2"]).is_err());
     }
 
     #[test]

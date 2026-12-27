@@ -16,5 +16,6 @@ radeon = { path = "../radeon" }
 net = { path = "../net" }
 usb = { path = "../usb" }
 vga = { path = "../vga" }
+voodoo = { path = "../voodoo" }
 x86 = { path = "../x86" }
 sha2 = "0.10"

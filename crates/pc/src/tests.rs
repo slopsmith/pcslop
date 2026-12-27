@@ -1240,3 +1240,60 @@ fn usb_legacy_support_turns_the_controllers_interrupt_into_an_smi() {
     assert_eq!(interrupts(&mut b), (0, true));
     assert!(b.take_smi());
 }
+
+const VOODOO: u32 = 0xe000_0000;
+
+/// A board whose guest has mapped a Voodoo 2 and may write its init registers.
+fn voodoo_board() -> Board {
+    let mut b = board();
+    b.attach_voodoo(1).unwrap();
+    let device = 0x8000_0000 | (b.core.pci.functions().last().unwrap().at.dev as u32) << 11;
+    for (off, v) in [(0x10, VOODOO), (0x04, 2), (0x40, 1)] {
+        b.io_write(0xcf8, 4, device | off);
+        b.io_write(0xcfc, 4, v);
+    }
+    b
+}
+
+/// Has the Voodoo take the monitor at 640x480, or give it back.
+fn drive_monitor(b: &mut Board, on: bool) {
+    b.write32(VOODOO + 0x20c, 480 << 16 | 639);
+    b.write32(VOODOO + 0x210, 0x1c10 | on as u32);
+}
+
+#[test]
+fn the_voodoo_2_takes_the_monitor_from_the_main_card_and_gives_it_back() {
+    let mut b = voodoo_board();
+    let mut out = Vec::new();
+    b.io_write(0x3c0, 1, 0x20);
+    for (index, v) in [(1, 800), (2, 600), (3, 32), (4, 0x41)] {
+        b.io_write(0x1ce, 2, index);
+        b.io_write(0x1cf, 2, v);
+    }
+    assert_eq!(b.render(&mut out), Some((800, 600)));
+    drive_monitor(&mut b, true);
+    assert_eq!(b.render(&mut out), Some((640, 480)));
+    b.render_live(&mut out);
+    drive_monitor(&mut b, false);
+    assert_eq!(b.render_live(&mut out), Some((800, 600)), "the main card's picture must return although it did not change");
+}
+
+#[test]
+fn a_snapshot_keeps_the_voodoo_2_on_the_monitor() {
+    let mut b = voodoo_board();
+    drive_monitor(&mut b, true);
+    let mut w = snapshot::Writer::new();
+    b.save_devices(&mut w);
+    let mut restored = board();
+    restored.attach_voodoo(1).unwrap();
+    restored.load_devices(&mut snapshot::Reader::new(&w.buf)).unwrap();
+    assert_eq!(restored.render(&mut Vec::new()), Some((640, 480)));
+}
+
+#[test]
+fn a_taken_pci_slot_refuses_the_voodoo_2() {
+    let mut b = board();
+    b.attach_nic(1, nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(net::Unplugged)).unwrap();
+    assert!(b.attach_voodoo(1).is_err());
+    assert!(b.attach_voodoo(2).is_ok());
+}

@@ -467,6 +467,19 @@ fn prioritize_cpu_thread() {
 #[cfg(not(target_os = "macos"))]
 fn prioritize_cpu_thread() {}
 
+/// Puts each picture on the screen.
+fn show_frames(shared: Arc<Shared>) -> pc::Presenter {
+    Box::new(move |pixels, w, h| {
+        let mut f = shared.frame.lock().unwrap();
+        std::mem::swap(&mut f.pixels, pixels);
+        f.width = w;
+        f.height = h;
+        f.seq += 1;
+        drop(f);
+        shared.wake();
+    })
+}
+
 fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: Arc<Shared>) -> ExitCode {
     let mut board = match Board::new(board_cfg) {
         Ok(b) => b,
@@ -612,16 +625,22 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                 k.kick();
             }
         }));
-        let sink = shared.clone();
-        board.set_frame_sink(Box::new(move |pixels, w, h| {
-            let mut f = sink.frame.lock().unwrap();
-            std::mem::swap(&mut f.pixels, pixels);
-            f.width = w;
-            f.height = h;
-            f.seq += 1;
-            drop(f);
-            sink.wake();
-        }));
+        board.set_frame_sink(show_frames(shared.clone()));
+    }
+    if let Some(slot) = args.machine.voodoo2 {
+        if let Err(e) = board.attach_voodoo(slot) {
+            eprintln!("cannot plug in the Voodoo 2: {e}");
+            return ExitCode::FAILURE;
+        }
+        let emu = std::thread::current();
+        let kicker = jit.as_ref().map(|j| j.kicker());
+        let wake = Box::new(move || {
+            emu.unpark();
+            if let Some(k) = &kicker {
+                k.kick();
+            }
+        });
+        board.set_voodoo_sink(wake, show_frames(shared.clone()));
     }
     for (slot, spec) in &args.machine.nics {
         let backend = match start_net(spec) {
@@ -925,6 +944,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             }
                             if let Some(g) = board.describe_gpu() {
                                 out += &format!("\n{g}");
+                            }
+                            if let Some(v) = board.describe_voodoo() {
+                                out += &format!("\nvoodoo2: {v}");
                             }
                             if let Some(l) = board.lapic() {
                                 let (a, b) = (l.stats, last_apic);

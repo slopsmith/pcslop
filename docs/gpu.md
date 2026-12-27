@@ -2,7 +2,7 @@
 
 Plan for 2D and 3D acceleration. Built so far: the 440BX board with AGP, the card's PCI function, the real video BIOS's POST, VGA and VBE modes, DDC with our EDID, the primary CRTC with its cursor, the command processor, the 2D engine, and the 3D engine drawing with Metal or on the CPU (see [3D engine](#3d-engine)). Run it with `--gpu radeon --vga-rom ROM`, and add `--gpu-trace PATH` to log every register access.
 
-A second card, the [Radeon X1600](#radeon-x1600-rv530), shares most of the code. The sections before it are about the 9700 Pro.
+A second card, the [Radeon X1600](#radeon-x1600-rv530), shares most of the code. The sections before it are about the 9700 Pro. A [3dfx Voodoo 2](#3dfx-voodoo-2) can sit next to any of the display cards.
 
 ## Target: ATI Radeon 9700 Pro (R300)
 
@@ -315,6 +315,25 @@ On the [iMac4,1](architecture.md#apple-imac41) the chip is built in, and Apple's
 - **Mac OS X 10.5.7** draws its installer with Quartz Extreme through ATIRadeonX1000. The driver knows the chip by the device ID in PLL register 34h and polls `WAIT_UNTIL` for idle engines. It copies each frame to the screen as one point sprite of the screen's size, with stuffed texture coordinates.
 
 Missing: everything the 3D engine lacks on the 9700, except the R5xx opcodes; the second CRTC does not drive a second monitor; the DVI and TV outputs report nothing connected.
+
+## 3dfx Voodoo 2
+
+`--voodoo2` puts a 3D-only card with 12 MB (a 4 MB frame buffer and two texture units with 4 MB each) into the last free PCI slot of any board that has one. Drivers find it as `121a:0002`. It has no ROM and no VGA. The chip is `crates/voodoo`, and `crates/pc/src/voodoo.rs` is the card around it.
+
+- **Pass-through:** a real card sits in the monitor cable. When the guest turns the pass-through off, `Monitor` sends the Voodoo's frames to `Shared.frame` instead of the display card's, so the window, VNC and screenshots all follow, with the new resolution.
+- **Drawing** (`raster.rs`, `texture.rs`): on the CPU with the chip's own integer arithmetic. A thread (`engine.rs`) takes the commands, and a pool splits large triangles by lines. There is no Metal backend: the CPU draws hundreds of frames a second in games of the time.
+- **Command FIFO window** (`window.rs`): Glide writes everything into the command FIFO's address range, and a VM exit for each word would allow only about 24,000 triangles a second. So while the Voodoo has the monitor, that range is plain memory for the guest. An unwritten word holds a marker value. The drawing thread takes words up to the next marker and puts markers back. A real word with the marker's value is recognised because the words after it are there, or because the guest waits.
+- **Status reads** answer from atomics and never wait for drawing.
+
+Tested:
+
+- **Ubuntu 8.04.4** on the P3B-F: `sstfb` finds the chip and its ICS5342 DAC, sets 640x480 and shows a console. Scrolling is slow, because each read of the linear frame buffer is an exit.
+- **DOS** on the P3B-F: the Glide 2 test programs, with 3dfx's Glide 2.56, at up to 800x600.
+- **Windows XP** on the AOpen i945GTm-VHL, with 3dfx's NT 4 driver: Glide 2 tests and the SiN demo, which draws with 3dfx's MiniGL, at 60 frames a second with vsync.
+
+Not tested: Windows 98, and Direct3D, for which 3dfx has only a Windows 9x driver.
+
+Missing: SLI, the planar YUV command packet, the horizontal and vertical doubling of low resolutions, and fast access to the linear frame buffer and texture memory outside the command FIFO.
 
 ## Open questions
 

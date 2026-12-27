@@ -40,7 +40,7 @@ The nForce network controller is missing.
 
 Most boards take the same few cards, so new ones reach more machines than another board does. In order:
 
-1. **3dfx Voodoo 2:** Glide games on the P3B-F, the BP6 and every other board with PCI slots. A 3D-only card whose picture replaces the main card's.
+1. **3dfx Voodoo 2 (done):** Glide games on the P3B-F, the BP6 and every other board with PCI slots. A 3D-only card whose picture replaces the main card's. See [gpu.md](gpu.md#3dfx-voodoo-2). Direct3D on Windows 98 is untested.
 2. **Sound Blaster Live! (PCI):** real sound for the P3B-F and the BP6, which have only the PC speaker. A Sound Blaster AWE64 for DOS games comes after ISA slots.
 3. **GeForce 3 or 4:** a second GPU family, about as much work as the Radeon 9700 Pro was.
 

@@ -96,6 +96,11 @@ pub struct Cli {
         PossibleValue::new("x1600").help("ATI Radeon X1600 for PCI Express"),
     ]))]
     pub gpu: Option<String>,
+    /// Add a 3dfx Voodoo 2 for 3D games, in the last free PCI slot
+    ///
+    /// The display card's picture passes through it until a game takes the screen.
+    #[arg(long, help_heading = "Display")]
+    pub voodoo2: bool,
     /// Where the Radeon's 3D engine draws [default: metal]
     ///
     /// PCSLOP_R3D sets the default.
