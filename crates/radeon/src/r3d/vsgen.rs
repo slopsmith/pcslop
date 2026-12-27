@@ -396,6 +396,22 @@ static float fixedv(uint raw, uint n, bool sgn, bool norm) {
 }
 "#;
 
+/// The vertices of the strip triangle that ends with vertex `i`, wound like
+/// the first one, with the `provoking`th in strip order in that place.
+pub(crate) fn strip_triangle(i: usize, provoking: usize) -> [usize; 3] {
+    match (i % 2, provoking) {
+        (0, _) => [i - 2, i - 1, i],
+        (_, 0) => [i - 2, i, i - 1],
+        (_, 1) => [i, i - 1, i - 2],
+        _ => [i - 1, i - 2, i],
+    }
+}
+
+/// The vertex of a triangle whose values flat shading takes, from GA_COLOR_CONTROL.
+pub(crate) fn provoking_vertex(colour_control: u32) -> usize {
+    ((colour_control >> 16) & 3).min(2) as usize
+}
+
 /// Triangles of primitive type `prim` over `n` vertices, as positions in
 /// the vertex sequence, in the order the CPU path sets them up but rotated
 /// so that vertex `provoking` of each comes first, where Metal takes flat
@@ -409,7 +425,10 @@ pub(crate) fn triangles(prim: u32, n: usize, provoking: usize) -> Vec<u32> {
     match prim {
         4 => (0..n / 3).for_each(|i| tri(3 * i, 3 * i + 1, 3 * i + 2)),
         5 | 15 => (2..n).for_each(|i| tri(0, i - 1, i)),
-        6 => (2..n).for_each(|i| if i % 2 == 0 { tri(i - 2, i - 1, i) } else { tri(i - 1, i - 2, i) }),
+        6 => (2..n).for_each(|i| {
+            let [a, b, c] = strip_triangle(i, provoking);
+            tri(a, b, c)
+        }),
         13 => (0..n / 4).for_each(|i| {
             tri(4 * i, 4 * i + 1, 4 * i + 2);
             tri(4 * i, 4 * i + 2, 4 * i + 3);

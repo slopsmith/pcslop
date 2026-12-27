@@ -1625,6 +1625,30 @@ mod against_metal {
         }
     }
 
+    /// The first-vertex and last-vertex conventions of OpenGL's
+    /// ARB_provoking_vertex, which Mesa's r300 driver gets from the card
+    /// for strips without a workaround.
+    #[test]
+    fn flat_strips_take_each_triangles_first_or_last_vertex_in_strip_order() {
+        let c = |i: u32| [i as f32 * 51.0 / 255.0, 0.0, 0.0, 1.0];
+        let strip = [v(0.0, 0.0, c(1)), v(32.0, 0.0, c(2)), v(0.0, 32.0, c(3)), v(32.0, 32.0, c(4))];
+        for (provoking, want) in [(0, [1, 2]), (1, [2, 3]), (2, [3, 4]), (3, [3, 4])] {
+            same(
+                |g| {
+                    g.w(GA_COLOR_CONTROL, provoking << 16 | 0xaaa5);
+                    g.draw(6, &strip);
+                },
+                0,
+                0,
+            );
+            let mut g = Gpu::new();
+            g.w(GA_COLOR_CONTROL, provoking << 16 | 0xaaa5);
+            g.draw(6, &strip);
+            let shown = [g.px(4, 4), g.px(28, 28)].map(|p| (p >> 16 & 0xff) / 51);
+            assert_eq!(shown, want, "provoking vertex {provoking}");
+        }
+    }
+
     #[test]
     fn flat_shading_matches() {
         let strip: Vec<[f32; 8]> = (0..10)

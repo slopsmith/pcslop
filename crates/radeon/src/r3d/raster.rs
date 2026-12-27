@@ -447,11 +447,7 @@ impl Raster {
     }
 
     fn flat_shade(&self, attrs: &mut [[f32; ATTRS]; 3], counts: &[u32; TEX_SETS]) {
-        let provoking = match (self.colour_control >> 16) & 3 {
-            0 => 0,
-            1 => 1,
-            _ => 2,
-        };
+        let provoking = super::vsgen::provoking_vertex(self.colour_control);
         for c in 0..4 {
             for (part, range) in [(0, 0..3), (1, 3..4)] {
                 let mode = (self.colour_control >> (4 * c + 2 * part)) & 3;

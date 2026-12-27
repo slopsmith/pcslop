@@ -1135,7 +1135,7 @@ impl Radeon {
                 (ids, vsgen::Fetch::Arrays(sizes))
             }
         };
-        let provoking = ((colour_control >> 16) & 3).min(2) as usize;
+        let provoking = vsgen::provoking_vertex(colour_control);
         job.indices = vsgen::triangles(prim, ids.len(), provoking).into_iter().map(|k| ids[k as usize]).collect();
         let bypass = self.reg(VAP_CNTL_STATUS) & PVS_BYPASS != 0;
         let program = self.vertex_program();
@@ -1310,7 +1310,13 @@ impl Radeon {
             }
             4 => (0..n / 3).for_each(|i| tri(&mut r, vram, 3 * i, 3 * i + 1, 3 * i + 2)),
             5 | 15 => (2..n).for_each(|i| tri(&mut r, vram, 0, i - 1, i)),
-            6 => (2..n).for_each(|i| if i % 2 == 0 { tri(&mut r, vram, i - 2, i - 1, i) } else { tri(&mut r, vram, i - 1, i - 2, i) }),
+            6 => {
+                let provoking = vsgen::provoking_vertex(r.colour_control);
+                (2..n).for_each(|i| {
+                    let [a, b, c] = vsgen::strip_triangle(i, provoking);
+                    tri(&mut r, vram, a, b, c);
+                });
+            }
             13 => (0..n / 4).for_each(|i| {
                 tri(&mut r, vram, 4 * i, 4 * i + 1, 4 * i + 2);
                 tri(&mut r, vram, 4 * i, 4 * i + 2, 4 * i + 3);
