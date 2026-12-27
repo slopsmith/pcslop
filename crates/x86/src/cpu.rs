@@ -229,6 +229,21 @@ impl Tlb {
     }
 }
 
+/// The memory line that MONITOR told the CPU to watch.
+#[derive(Clone, Copy, Debug, Default, snapshot::Snap)]
+pub struct Monitor {
+    pub(crate) line: u32,
+    /// What the line held at MONITOR. A write that leaves it as it was goes unnoticed.
+    pub(crate) seen: [u32; 16],
+    polls: u32,
+}
+
+impl Monitor {
+    pub(crate) fn new(line: u32, seen: [u32; 16]) -> Monitor {
+        Monitor { line, seen, polls: 0 }
+    }
+}
+
 #[derive(Clone, Debug)]
 #[repr(C)]
 #[derive(snapshot::Snap)]
@@ -263,6 +278,8 @@ pub struct Cpu {
     /// Revision of the microcode update firmware or the OS loaded, 0 for none.
     pub microcode: u32,
     pub halted: bool,
+    /// Set from MONITOR until the CPU wakes up from MWAIT or executes HLT.
+    pub monitor: Option<Monitor>,
     pub interrupt_shadow: bool,
     pub fpu: crate::fpu::Fpu,
     pub xmm: [u128; 8],
@@ -325,6 +342,7 @@ impl Cpu {
             pat: crate::cpuid::PAT_RESET,
             msrs: crate::msr::Msrs::default(),
             halted: false,
+            monitor: None,
             interrupt_shadow: false,
             fpu: crate::fpu::Fpu::default(),
             xmm: [0; 8],
@@ -339,6 +357,16 @@ impl Cpu {
         };
         cpu.reset();
         cpu
+    }
+
+    /// How long a halted CPU may sleep before `step` has to see whether
+    /// another CPU wrote the line that it monitors. Longer and longer, so that
+    /// a quick answer is noticed quickly and an idle CPU costs little.
+    pub fn monitor_wait(&mut self) -> std::time::Duration {
+        const STEPS: u32 = 8;
+        let Some(m) = &mut self.monitor else { return std::time::Duration::MAX };
+        m.polls += 1;
+        std::time::Duration::from_micros(10 << (m.polls / STEPS).min(5))
     }
 
     /// Puts the CPU in its power-on state (Intel SDM vol. 3, table 10-1).
@@ -366,6 +394,7 @@ impl Cpu {
         self.microcode = 0;
         self.write_tsc(0);
         self.halted = false;
+        self.monitor = None;
         self.interrupt_shadow = false;
         self.tlb.flush();
         self.fpu = crate::fpu::Fpu::default();

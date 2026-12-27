@@ -1,8 +1,8 @@
-use super::mem::{Loc, mask, sext, sign};
+use super::mem::{Access, Loc, mask, sext, sign};
 use super::string::StrOp;
 use super::{Ctx, Exception, Res, Source, Trap, alu, gp, ud, vector};
 use crate::bus::Bus;
-use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, SS, cr0, cr4, flags};
+use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, Monitor, SS, cr0, cr4, flags};
 use crate::cpuid::Model;
 use crate::msr;
 use crate::decode::{DecodeError, decode};
@@ -604,6 +604,7 @@ impl<B: Bus> Ctx<'_, B> {
                 let sz = self.bsz();
                 let port = if op < 0xec { insn.imm as u16 } else { self.cpu.reg16(EDX) };
                 self.check_io(port, sz)?;
+                self.port_access = crate::smm::io_misc_info(1 | (((op < 0xec) as u32) << 3), port, sz);
                 let v = self.bus.io_read(port, sz as u8);
                 self.set_reg(EAX, sz, v);
             }
@@ -611,6 +612,7 @@ impl<B: Bus> Ctx<'_, B> {
                 let sz = self.bsz();
                 let port = if op < 0xee { insn.imm as u16 } else { self.cpu.reg16(EDX) };
                 self.check_io(port, sz)?;
+                self.port_access = crate::smm::io_misc_info((op < 0xee) as u32 * 8, port, sz);
                 let v = self.get_reg(EAX, sz);
                 self.bus.io_write(port, sz as u8, v);
             }
@@ -632,6 +634,7 @@ impl<B: Bus> Ctx<'_, B> {
             0xf4 => {
                 self.require_cpl0()?;
                 self.cpu.halted = true;
+                self.cpu.monitor = None;
             }
             0xf5 => self.cpu.eflags ^= flags::CF,
             0xf6 | 0xf7 => self.group3()?,
@@ -944,13 +947,20 @@ impl<B: Bus> Ctx<'_, B> {
                 }
             }
             0x01 => match insn.reg() {
-                1 if insn.modrm == 0xc8 && self.cpu.model == Model::Core2 => self.require_cpl0()?,
-                1 if insn.modrm == 0xc9 && self.cpu.model == Model::Core2 => {
+                1 if insn.modrm == 0xc8 && matches!(self.cpu.model, Model::Core2 | Model::CoreDuo) => {
                     self.require_cpl0()?;
-                    // Wakes on the next interrupt, or returns at once when interrupts are off:
-                    // the SDM lets MWAIT return early, and nothing here watches the monitored line.
-                    if self.cpu.eflags & flags::IF != 0 {
-                        self.cpu.halted = true;
+                    let off = if insn.addr32 { self.cpu.regs[EAX] } else { self.cpu.regs[EAX] & 0xffff };
+                    let lin = self.seg_check(insn.seg_override.map_or(DS, |s| s as usize), off, 1, Access::Read)?;
+                    let line = self.translate(lin, Access::Read, false)? & !63;
+                    let seen = self.line(line);
+                    self.cpu.monitor = Some(Monitor::new(line, seen));
+                }
+                1 if insn.modrm == 0xc9 && matches!(self.cpu.model, Model::Core2 | Model::CoreDuo) => {
+                    self.require_cpl0()?;
+                    // MWAIT may return early, and does with interrupts off: ECX can ask for a wakeup by a masked one.
+                    self.cpu.halted = self.cpu.flag(flags::IF) && self.cpu.monitor.is_some() && !self.monitored_line_written();
+                    if !self.cpu.halted {
+                        self.cpu.monitor = None;
                     }
                 }
                 0 | 1 => {

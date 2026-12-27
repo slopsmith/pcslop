@@ -60,7 +60,7 @@ impl Machine {
         let end = CODE + code.len() as u32;
         while self.cpu.eip < end {
             let start = self.cpu.eip;
-            let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: start };
+            let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
             match ctx.exec() {
                 Ok(()) => {}
                 Err(Trap::Fault(e)) => {
@@ -76,7 +76,7 @@ impl Machine {
     /// Runs one instruction already in memory at `eip`, restoring EIP on a fault.
     fn run_at(&mut self, eip: u32) -> Result<(), Exception> {
         self.cpu.eip = eip;
-        let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: eip };
+        let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: eip, port_access: 0 };
         match ctx.exec() {
             Ok(()) => Ok(()),
             Err(Trap::Fault(e)) => {
@@ -338,7 +338,7 @@ fn fstenv_16bit_real_mode_stores_linear_ip() {
     mc.cpu.eip = 0x1000;
     for _ in 0..2 {
         let start = mc.cpu.eip;
-        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start };
+        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
         ctx.exec().unwrap();
     }
     let env = mc.get(0x4000, 14).to_vec();
@@ -756,6 +756,8 @@ fn cpuid_reports_pat() {
 #[test]
 fn core2_reports_sse3_ssse3_pae_and_one_core_without_long_mode() {
     use crate::cpuid::{Model, cpuid, ecx, edx};
+    let [sig, ebx, c, d] = cpuid(Model::CoreDuo, 1, 0);
+    assert_eq!((sig, ebx, c, d), (0x6e8, 2 << 16 | 8 << 8, 0xc189, 0xbfe9_f9ff), "APIC, VMX and XD aside, a T2600's");
     let [sig, ebx, c, d] = cpuid(Model::Core2, 1, 0);
     assert_eq!(sig, 0x6f6);
     assert_eq!((ebx >> 16) & 0xff, 1, "one logical processor");
@@ -894,7 +896,7 @@ fn double_fault_through_a_task_gate_switches_tasks_and_iret_returns() {
     assert_eq!(mc.get(GDT + 0x25, 1)[0] & 0xf, 0xb, "new TSS busy");
 
     mc.put(HANDLER, &[0xcf]);
-    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: HANDLER };
+    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: HANDLER, port_access: 0 };
     assert!(ctx.exec().is_ok());
     assert_eq!((mc.cpu.tr.selector, mc.cpu.eip, mc.cpu.regs[ESP]), (0x18, 0x1234, 0x8000));
     assert!(!mc.cpu.flag(flags::NT));
@@ -921,7 +923,7 @@ fn entering_protected_mode_from_a_cs_with_low_bits_set_runs_at_cpl0() {
     mc.cpu.eip = 0x100;
     for _ in 0..2 {
         let start = mc.cpu.eip;
-        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start };
+        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
         assert_eq!(ctx.exec().map_err(|_| ()), Ok(()), "HIMEM's #GP handler makes this jump");
     }
     assert_eq!((mc.cpu.segs[CS].selector, mc.cpu.eip, mc.cpu.cpl()), (0x08, 0x6000, 0));
@@ -963,7 +965,7 @@ fn ring3_machine_with_gates() -> Machine {
 
 fn step(mc: &mut Machine) -> Result<(), ()> {
     let start = mc.cpu.eip;
-    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start };
+    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
     ctx.exec().map_err(|_| ())
 }
 
@@ -1064,7 +1066,7 @@ fn get32(mc: &Machine, addr: u32) -> u32 {
 
 fn translate(mc: &mut Machine, lin: u32, write: bool, user: bool) -> Result<u32, Exception> {
     let acc = if write { super::mem::Access::Write } else { super::mem::Access::Read };
-    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0 };
+    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0, port_access: 0 };
     ctx.translate(lin, acc, user).map_err(|t| match t {
         Trap::Fault(e) => e,
         Trap::Unimplemented(w) => panic!("{w}"),
@@ -1511,7 +1513,7 @@ fn rsm_returns_to_the_interrupted_code_with_its_state() {
     mc.cpu.regs[ESP] = 0x9_0000;
     mc.cpu.eip = 0x1234;
     let (eflags, cr0, cr4, cs) = (mc.cpu.eflags, mc.cpu.cr0, mc.cpu.cr4, mc.cpu.segs[CS]);
-    crate::smm::enter(&mut mc.cpu, &mut mc.ram);
+    crate::smm::enter(&mut mc.cpu, &mut mc.ram, 0);
     assert!(mc.cpu.smm);
     assert_eq!((mc.cpu.segs[CS].base, mc.cpu.eip, mc.cpu.cr0 & cr0::PE), (mc.cpu.smbase, 0x8000, 0));
     mc.cpu.regs[EAX] = 0;
@@ -1524,9 +1526,47 @@ fn rsm_returns_to_the_interrupted_code_with_its_state() {
 }
 
 #[test]
+fn mwait_ends_when_another_cpu_writes_the_monitored_line() {
+    let mut mc = Machine::with_ssse3();
+    mc.cpu.eflags |= flags::IF;
+    mc.cpu.regs[0] = DATA + 8;
+    mc.run(&[0x0f, 0x01, 0xc8, 0x0f, 0x01, 0xc9]).unwrap();
+    let step = |mc: &mut Machine| crate::interp::step(&mut mc.cpu, &mut mc.ram);
+    assert_eq!(step(&mut mc), crate::interp::Exit::Halted);
+    mc.ram.write8(DATA + 64, 1);
+    assert_eq!(step(&mut mc), crate::interp::Exit::Halted);
+    mc.ram.write8(DATA + 63, 1);
+    mc.ram.write8(mc.cpu.eip, 0x90);
+    assert_eq!((step(&mut mc), mc.cpu.halted), (crate::interp::Exit::Continue, false));
+}
+
+#[test]
+fn mwait_does_not_sleep_through_a_write_that_came_before_it() {
+    let mut mc = Machine::with_ssse3();
+    mc.cpu.eflags |= flags::IF;
+    mc.cpu.regs[0] = DATA;
+    mc.run(&[0x0f, 0x01, 0xc8]).unwrap();
+    mc.ram.write32(DATA, 7);
+    mc.run(&[0x0f, 0x01, 0xc9]).unwrap();
+    assert!(!mc.cpu.halted);
+}
+
+#[test]
+fn a_core_duo_tells_the_handler_which_port_raised_the_smi() {
+    let mut mc = Machine::new();
+    mc.cpu.model = crate::cpuid::Model::CoreDuo;
+    mc.cpu.segs[crate::cpu::SS].base = 0x1234_0000;
+    crate::smm::enter(&mut mc.cpu, &mut mc.ram, crate::smm::io_misc_info(8, 0xb2, 1));
+    let save = crate::smm::SMBASE_RESET + 0xff00;
+    assert_eq!((mc.ram.read32(save - 4), mc.ram.read32(save + 0xa4)), (0x3_0007, 0x00b2_0083));
+    crate::smm::rsm(&mut mc.cpu, &mut mc.ram);
+    assert_eq!(mc.cpu.segs[crate::cpu::SS].base, 0x1234_0000);
+}
+
+#[test]
 fn a_handler_can_move_smram_by_less_than_32_kib() {
     let mut mc = Machine::new();
-    crate::smm::enter(&mut mc.cpu, &mut mc.ram);
+    crate::smm::enter(&mut mc.cpu, &mut mc.ram, 0);
     mc.ram.write32(mc.cpu.smbase + 0xfef8, 0x9_8200);
     crate::smm::rsm(&mut mc.cpu, &mut mc.ram);
     assert_eq!(mc.cpu.smbase, 0x9_8200, "threads of a Pentium 4 overlap their save areas like this");

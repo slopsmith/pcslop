@@ -4,7 +4,7 @@
 //! configuration registers.
 
 use crate::bus::{LegacyMemory, Routing};
-use crate::cpuid::Model;
+use crate::cpuid::{self, Model};
 
 const EBL_CR_POWERON: u32 = 0x2a;
 /// The core ratio to take up on the next reset, next to EBC_FREQUENCY_ID.
@@ -44,6 +44,35 @@ const P6: &[(u32, u32)] = &[
     (0x186, 0x187),
     (0x1e0, 0x1e0),
     (0x400, 0x413),
+];
+
+const PERF_STATUS: u32 = 0x198;
+const PERF_CTL: u32 = 0x199;
+const MISC_ENABLE: u32 = 0x1a0;
+const FSB_FREQ: u32 = 0xcd;
+/// Its name and address are from coreboot's cpu/intel/model_6ex.
+const PIC_SENS_CFG: u32 = 0x1aa;
+/// SDM volume 4, "MSRs in Intel Core Solo and Intel Core Duo Processors".
+const CORE_DUO: &[(u32, u32)] = &[
+    (EBL_CR_POWERON, EBL_CR_POWERON),
+    (0x3a, 0x3a),
+    (0x40, 0x47),
+    (0xaa, 0xaa),
+    (0xc1, 0xc2),
+    (0xe2, 0xe4),
+    (0xe7, 0xe8),
+    (0xee, 0xee),
+    (0x119, 0x119),
+    (0x11e, 0x11e),
+    (0x17a, 0x17a),
+    (0x186, 0x187),
+    (PERF_CTL, 0x19d),
+    (MISC_ENABLE, MISC_ENABLE),
+    (PIC_SENS_CFG, PIC_SENS_CFG),
+    (0x1c9, 0x1c9),
+    (0x345, 0x345),
+    (0x400, 0x417),
+    (0x600, 0x600),
 ];
 
 pub const EFER: u32 = 0xc000_0080;
@@ -87,6 +116,8 @@ fn reset_value(msr: u32) -> u64 {
             let at = (msr - NAME) as usize * 8;
             u64::from_le_bytes(K7_NAME[at..at + 8].try_into().unwrap())
         }
+        PERF_CTL => cpuid::CORE_DUO_FASTEST,
+        MISC_ENABLE => cpuid::CORE_DUO_MISC_ENABLE,
         _ => 0,
     }
 }
@@ -99,6 +130,7 @@ fn slot(model: Model, msr: u32) -> Option<usize> {
         Model::Pentium4Ht => PENTIUM4_HT,
         Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => P6,
         Model::Core2 => &[],
+        Model::CoreDuo => CORE_DUO,
         Model::Athlon | Model::AthlonXp => K7,
     };
     let mut at = 0;
@@ -138,6 +170,9 @@ impl Msrs {
         match msr {
             MTRR_CAP => Some(MTRR_CAP_VALUE),
             MCG_CAP => Some(model.mcg_cap()),
+            FSB_FREQ if model == Model::CoreDuo => Some(cpuid::CORE_DUO_FSB_FREQ),
+            PERF_STATUS if model == Model::CoreDuo => Some(cpuid::CORE_DUO_PERF_STATUS | self.stored(model, PERF_CTL)? & 0xffff),
+            EBL_CR_POWERON if model == Model::CoreDuo => Some(self.stored(model, msr)? | cpuid::CORE_DUO_EBL_CR_POWERON),
             _ => {
                 let v = self.stored(model, msr)?;
                 let v = if model.k7() && FIXED_MTRRS.contains(&msr) && !self.routing_shown(model) { v & !(RD_MEM | WR_MEM) } else { v };
@@ -210,7 +245,7 @@ mod tests {
 
     #[test]
     fn every_register_of_every_model_has_its_own_place() {
-        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::Pentium4Ht, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Celeron, Model::Core2, Model::Athlon, Model::AthlonXp] {
+        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::Pentium4Ht, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Celeron, Model::Core2, Model::CoreDuo, Model::Athlon, Model::AthlonXp] {
             let slots: Vec<usize> = (0..0x1000).chain(0xc000_0000..0xc000_1000).chain(0xc001_0000..0xc001_2000).filter_map(|m| slot(model, m)).collect();
             let mut unique = slots.clone();
             unique.sort_unstable();

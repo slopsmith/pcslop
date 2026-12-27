@@ -95,11 +95,13 @@ pub(crate) struct Ctx<'a, B: Bus> {
     pub insn: Insn,
     /// EIP of the instruction being executed.
     pub start_eip: u32,
+    /// What an SMI reports about this instruction's port access.
+    pub port_access: u32,
 }
 
 /// Executes one instruction, or delivers one pending interrupt.
 pub fn step<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Exit {
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
     ctx.step()
 }
 
@@ -112,7 +114,7 @@ pub fn translate<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, write: bool) -> R
 
 /// Like `translate`, also reporting whether the mapping is global.
 pub fn translate_global<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, write: bool) -> Result<(u32, bool), Exception> {
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
     let user = ctx.cpu.cpl() == 3;
     let acc = if write { mem::Access::Write } else { mem::Access::Read };
     match ctx.translate_full(lin, acc, user) {
@@ -124,13 +126,13 @@ pub fn translate_global<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, write: boo
 
 /// Loads data segment register `seg` with `sel` as MOV would, reading the descriptor.
 pub fn load_segment<B: Bus>(cpu: &mut Cpu, bus: &mut B, seg: usize, sel: u16) -> bool {
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
     ctx.load_seg(seg, sel).is_ok()
 }
 
 /// Delivers `e` as a fault raised by the instruction at `cpu.eip`.
 pub fn deliver_fault<B: Bus>(cpu: &mut Cpu, bus: &mut B, e: Exception) -> Exit {
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
     ctx.start_eip = ctx.cpu.eip;
     ctx.deliver(e, Source::Fault)
 }
@@ -138,7 +140,7 @@ pub fn deliver_fault<B: Bus>(cpu: &mut Cpu, bus: &mut B, e: Exception) -> Exit {
 impl<B: Bus> Ctx<'_, B> {
     fn step(&mut self) -> Exit {
         if !self.cpu.smm && self.bus.take_smi() {
-            crate::smm::enter(self.cpu, self.bus);
+            crate::smm::enter(self.cpu, self.bus, 0);
             return Exit::Continue;
         }
         if self.cpu.interrupt_shadow {
@@ -146,11 +148,16 @@ impl<B: Bus> Ctx<'_, B> {
         } else if self.cpu.flag(flags::IF) && self.bus.intr() {
             let vec = self.bus.inta();
             self.cpu.halted = false;
+            self.cpu.monitor = None;
             self.start_eip = self.cpu.eip;
             return self.deliver(Exception::new(vec), Source::External);
         }
         if self.cpu.halted {
-            return Exit::Halted;
+            if !self.monitored_line_written() {
+                return Exit::Halted;
+            }
+            self.cpu.halted = false;
+            self.cpu.monitor = None;
         }
 
         self.start_eip = self.cpu.eip;
@@ -169,7 +176,7 @@ impl<B: Bus> Ctx<'_, B> {
             Ok(()) => {
                 // Port writes raise SMIs, and firmware relies on the handler having run by the next instruction.
                 if !self.cpu.smm && self.bus.take_smi() {
-                    crate::smm::enter(self.cpu, self.bus);
+                    crate::smm::enter(self.cpu, self.bus, self.port_access);
                     return Exit::Continue;
                 }
                 if single_step {
@@ -187,6 +194,14 @@ impl<B: Bus> Ctx<'_, B> {
                 Exit::Unimplemented { eip: self.start_eip, what }
             }
         }
+    }
+
+    fn line(&mut self, at: u32) -> [u32; 16] {
+        std::array::from_fn(|i| self.bus.read32(at + 4 * i as u32))
+    }
+
+    fn monitored_line_written(&mut self) -> bool {
+        self.cpu.monitor.is_some_and(|m| self.line(m.line) != m.seen)
     }
 
     fn deliver(&mut self, e: Exception, source: Source) -> Exit {

@@ -1,5 +1,4 @@
-//! CPUID and model-specific registers of the CPU models the guest can see,
-//! each with a single core.
+//! CPUID and model-specific registers of the CPU models the guest can see.
 
 use crate::isa::Isa;
 
@@ -16,6 +15,9 @@ pub enum Model {
     /// Core 2 Duo E6700 "Conroe" (family 6, model 15, stepping 6) at 2.66 GHz,
     /// without long mode, XD, VMX or EIST.
     Core2,
+    /// Core Duo T2600 "Yonah" 2.16 GHz on a 667 MT/s bus (family 6, model 14, stepping 8), for Socket M,
+    /// without VMX and XD.
+    CoreDuo,
     /// Pentium II "Deschutes" 450 MHz on a 100 MHz bus (family 6, model 5, stepping 2).
     PentiumII,
     /// Pentium III "Coppermine" 1 GHz on a 100 MHz bus (family 6, model 8, stepping 6), for Slot 1.
@@ -36,6 +38,7 @@ impl Model {
             Model::Pentium4 | Model::Pentium4Fsb400 => 0x0000_0f27,
             Model::Pentium4Ht => 0x0000_0f29,
             Model::Core2 => 0x0000_06f6,
+            Model::CoreDuo => 0x0000_06e8,
             Model::PentiumII => 0x0000_0652,
             Model::Celeron => 0x0000_0665,
             Model::PentiumIII | Model::PentiumIIIFsb133 => 0x0000_0686,
@@ -50,6 +53,7 @@ impl Model {
             Model::Pentium4Fsb400 => 2.4e9,
             Model::Pentium4Ht => 3e9,
             Model::Core2 => CORE2_BUS_HZ * CORE2_RATIO as f64,
+            Model::CoreDuo => CORE_DUO_RATIO as f64 * 500e6 / 3.0,
             Model::PentiumII => 450e6,
             Model::Celeron => 1.6e9 / 3.0,
             Model::PentiumIII | Model::PentiumIIIFsb133 => 1e9,
@@ -60,7 +64,7 @@ impl Model {
 
     /// How many logical CPUs one of it has.
     pub fn threads(self) -> usize {
-        if self == Model::Pentium4Ht { 2 } else { 1 }
+        if matches!(self, Model::Pentium4Ht | Model::CoreDuo) { 2 } else { 1 }
     }
 
     /// Whether it is an AMD Athlon.
@@ -88,6 +92,7 @@ impl Model {
             Model::PentiumIII | Model::PentiumIIIFsb133 => P3,
             Model::Pentium4 | Model::Pentium4Fsb400 | Model::Pentium4Ht => P4,
             Model::Core2 => P4.or(Isa::Sse3).or(Isa::Ssse3),
+            Model::CoreDuo => P4.or(Isa::Sse3),
             Model::Athlon => K7,
             Model::AthlonXp => K7.or(Isa::Sse),
         }
@@ -116,6 +121,7 @@ impl Model {
             Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => 0x105,
             Model::Athlon | Model::AthlonXp => 0x104,
             Model::Pentium4Ht => 0x0c_0204,
+            Model::CoreDuo => 0x806,
             _ => 0,
         }
     }
@@ -126,7 +132,7 @@ impl Model {
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => base,
-            Model::Pentium4Ht | Model::Core2 | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp => base | cr4::MCE | cr4::PAE,
+            Model::Pentium4Ht | Model::Core2 | Model::CoreDuo | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp => base | cr4::MCE | cr4::PAE,
             Model::Celeron | Model::PentiumII | Model::Athlon => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
         }
     }
@@ -136,6 +142,7 @@ impl Model {
             Model::Pentium4 | Model::Pentium4Fsb400 => FEATURES_EDX,
             Model::Pentium4Ht => PENTIUM4_FEATURES_EDX,
             Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
+            Model::CoreDuo => PENTIUM4_FEATURES_EDX & !edx::PSE36,
             Model::Celeron | Model::PentiumII | Model::Athlon => P6_FEATURES_EDX,
             Model::AthlonXp => P6_FEATURES_EDX | edx::SSE,
             Model::PentiumIII | Model::PentiumIIIFsb133 => P6_FEATURES_EDX | edx::PSN | edx::SSE,
@@ -146,6 +153,7 @@ impl Model {
         match self {
             Model::Pentium4Ht => ecx::CNXT_ID | ecx::XTPR,
             Model::Core2 => ecx::SSE3 | ecx::MONITOR | ecx::SSSE3,
+            Model::CoreDuo => ecx::SSE3 | ecx::MONITOR | ecx::EST | ecx::TM2 | ecx::XTPR | ecx::PDCM,
             _ => 0,
         }
     }
@@ -154,11 +162,16 @@ impl Model {
 pub mod ecx {
     pub const SSE3: u32 = 1 << 0;
     pub const MONITOR: u32 = 1 << 3;
+    /// Clock ratio and voltage changes.
+    pub const EST: u32 = 1 << 7;
+    pub const TM2: u32 = 1 << 8;
     pub const SSSE3: u32 = 1 << 9;
     /// The L1 cache's context ID.
     pub const CNXT_ID: u32 = 1 << 10;
     /// xTPR messages can be turned off.
     pub const XTPR: u32 = 1 << 14;
+    /// IA32_PERF_CAPABILITIES exists.
+    pub const PDCM: u32 = 1 << 15;
 }
 
 pub mod edx {
@@ -255,11 +268,12 @@ const P6_FEATURES_EDX: u32 = edx::FPU
 
 impl Model {
     /// IA32_PLATFORM_ID: bits 52:50 say which socket the part is for, and so
-    /// which microcode updates it takes.
+    /// which microcode updates it takes. Bit 28 marks a mobile part.
     pub fn platform_id(self) -> u64 {
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 | Model::Pentium4Ht => 2 << 50,
             Model::PentiumIIIFsb133 => 4 << 50,
+            Model::CoreDuo => 5 << 50 | 1 << 28,
             _ => 0,
         }
     }
@@ -297,6 +311,24 @@ pub const CORE2_PERF_STATUS: u64 = CORE2_RATIO << 40 | CORE2_RATIO << 8;
 /// MSR_EBL_CR_POWERON (0x2A): bus ratio 10 in bits 26:22.
 pub const CORE2_EBL_CR_POWERON: u64 = CORE2_RATIO << 22;
 
+const CORE_DUO_RATIO: u64 = 13;
+
+/// MSR_FSB_FREQ (0xCD): 3 is a 166 MHz bus.
+pub const CORE_DUO_FSB_FREQ: u64 = 3;
+
+/// The clock ratio in bits 15:8 and the voltage in bits 7:0, as IA32_PERF_CTL takes them.
+pub const CORE_DUO_FASTEST: u64 = CORE_DUO_RATIO << 8 | 0x2b;
+const CORE_DUO_SLOWEST: u64 = 6 << 8 | 0x13;
+
+/// IA32_PERF_STATUS (0x198) without the current state: the fastest one in the upper half, the slowest one in bits 31:16.
+pub const CORE_DUO_PERF_STATUS: u64 = CORE_DUO_FASTEST << 32 | CORE_DUO_SLOWEST << 16;
+
+/// IA32_MISC_ENABLE of a Core Duo after a reset: fast strings, performance monitoring and no PEBS.
+pub const CORE_DUO_MISC_ENABLE: u64 = 1 | 1 << 7 | 1 << 12;
+
+/// MSR_EBL_CR_POWERON (0x2A): the bus ratio in bits 26:22.
+pub const CORE_DUO_EBL_CR_POWERON: u64 = CORE_DUO_RATIO << 22;
+
 /// What leaf 3 returns, the lower half of the processor serial number.
 const SERIAL_NUMBER: u64 = 0x0000_8086_0000_0686;
 
@@ -306,6 +338,7 @@ fn brand(model: Model) -> &'static [u8; 48] {
         Model::Pentium4Fsb400 => b"              Intel(R) Pentium(R) 4 CPU 2.40GHz\0",
         Model::Pentium4Ht => b"              Intel(R) Pentium(R) 4 CPU 3.00GHz\0",
         Model::Core2 => b"Intel(R) Core(TM)2 CPU          6700  @ 2.66GHz\0",
+        Model::CoreDuo => b"Genuine Intel(R) CPU           T2600  @ 2.16GHz\0",
         _ => unreachable!("a P6 has no brand string and a K7 keeps its own in MSRs"),
     }
 }
@@ -365,6 +398,27 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             // A thermal diode.
             0x8000_0007 if model == Model::AthlonXp => [0, 0, 0, 1],
             0x8000_0008 if model == Model::AthlonXp => [0x2022, 0, 0, 0],
+            _ => [0; 4],
+        },
+        Model::CoreDuo => match leaf {
+            0 => [0xa, vendor[0], vendor[1], vendor[2]],
+            1 => [model.signature(), 8 << 8 | (model.threads() as u32) << 16, model.features_ecx(), model.features_edx()],
+            2 => [0x02b3_b001, 0xf0, 0, 0x2c04_307d],
+            // L1d and L1i 32 KiB 8-way for each of the two cores, and one L2 of 2 MiB 8-way for both.
+            4 => match subleaf {
+                0 => [0x0400_0121, 0x01c0_003f, 0x3f, 1],
+                1 => [0x0400_0122, 0x01c0_003f, 0x3f, 1],
+                2 => [0x0400_4143, 0x01c0_003f, 0xfff, 1],
+                _ => [0; 4],
+            },
+            5 => [0x40, 0x40, 3, 0x2_2220],
+            // A digital thermal sensor.
+            6 => [1, 2, 1, 0],
+            0xa => [0x0728_0201, 0, 0, 0],
+            0x8000_0000 => [0x8000_0008, 0, 0, 0],
+            0x8000_0002..=0x8000_0004 => brand_regs(model, (leaf - 0x8000_0002) as usize),
+            0x8000_0006 => [0, 0, 0x0800_6040, 0],
+            0x8000_0008 => [0x2020, 0, 0, 0],
             _ => [0; 4],
         },
         Model::Core2 => match leaf {
