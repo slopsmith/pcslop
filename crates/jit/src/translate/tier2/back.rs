@@ -641,14 +641,13 @@ impl<'a> BlockLower<'a> {
                         // FRINTI rounds by FPCR, which x87_fpcr set from RC.
                         self.e.a.fp1(true, 15, FA, src);
                         self.e.a.fcvtzs(true, Size::X, Reg(15), FA);
-                        if dst == FSrc::I32 {
-                            self.e.a.sxtw(Reg(16), Reg(15));
-                        } else {
-                            self.e.a.sxth(Size::X, Reg(16), Reg(15));
-                        }
-                        self.e.a.sub(Size::X, Reg(16), Reg(16), Reg(15));
-                        self.e.a.cbz(Size::X, Reg(16), ok);
-                        self.e.a.mov_imm(Size::W, Reg(15), if dst == FSrc::I32 { 0x8000_0000 } else { 0x8000 });
+                        // From 2^31 or 2^15 up, and for NaNs: the integer indefinite.
+                        let (top, indefinite) = if dst == FSrc::I32 { (31, 0x8000_0000) } else { (15, 0x8000) };
+                        self.e.a.fmov_xd(Reg(16), FA);
+                        self.e.a.ubfx(Size::X, Reg(16), Reg(16), 52, 11);
+                        self.e.a.sub_imm(Size::W, Reg(16), Reg(16), 1023 + top);
+                        self.e.a.tbnz(Reg(16), 31, ok);
+                        self.e.a.mov_imm(Size::W, Reg(15), indefinite);
                         self.e.a.bind(ok);
                     }
                 }
@@ -706,18 +705,20 @@ impl<'a> BlockLower<'a> {
                 let x = s(a);
                 let sw = Reg(4);
                 let e = &mut self.e.a;
-                e.mov_imm(Size::W, SCRATCH, (1 << 8 | 1 << 9 | 1 << 10 | 1 << 14) as u64);
-                e.bic(Size::W, sw, sw, SCRATCH);
-                e.fcm(a64::Fcm::Eq, true, FA, x, y);
-                e.fmov_xd(SCRATCH, FA);
-                let ok = e.logic_imm(Logic::And, Size::W, SCRATCH, SCRATCH, 1);
-                assert!(ok, "and with 1 must encode");
-                e.logic_shift(Logic::Orr, false, Size::W, sw, sw, SCRATCH, a64::Shift::Lsl, 14);
-                e.fcm(a64::Fcm::Gt, true, FA, y, x);
-                e.fmov_xd(SCRATCH, FA);
-                let ok = e.logic_imm(Logic::And, Size::W, SCRATCH, SCRATCH, 1);
-                assert!(ok, "and with 1 must encode");
-                e.logic_shift(Logic::Orr, false, Size::W, sw, sw, SCRATCH, a64::Shift::Lsl, 8);
+                let (below, le) = (SCRATCH, SCRATCH2);
+                e.fcm(a64::Fcm::Ge, true, FA, x, y);
+                e.fmov_xd(below, FA);
+                e.mvn(Size::W, below, below);
+                e.fcm(a64::Fcm::Ge, true, FA, y, x);
+                e.fmov_xd(le, FA);
+                // C1 clears; C0 is below or unordered, C2 unordered, C3 equal or unordered.
+                let ok = e.logic_imm(Logic::And, Size::W, sw, sw, !(1u32 << 9) as u64);
+                assert!(ok, "all but one bit must encode");
+                e.bfi(Size::W, sw, below, 8, 1);
+                e.bic(Size::W, Reg(15), below, le);
+                e.bfi(Size::W, sw, Reg(15), 10, 1);
+                e.eor(Size::W, Reg(15), below, le);
+                e.bfi(Size::W, sw, Reg(15), 14, 1);
             }
             Op::FComi { a, b } => {
                 let e = &mut self.e.a;

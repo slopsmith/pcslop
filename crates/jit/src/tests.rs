@@ -514,6 +514,57 @@ fn integer_stores_of_nans_infinities_and_huge_values_match_the_interpreter() {
 }
 
 #[test]
+fn compares_and_integer_stores_of_nans_and_huge_values_match_the_interpreter_in_tier_2() {
+    TIER2.with(|t| t.set(true));
+    let mut code = Vec::new();
+    for (k, y) in [0x3000u32, 0x3008].into_iter().enumerate() {
+        let out = 0x3020 + 0x20 * k as u32;
+        mem_abs(&mut code, 0xdd, 0, 0x3000); // fld qword [0x3000]
+        mem_abs(&mut code, 0xdd, 0, 0x3008); // fld qword [0x3008]
+        code.extend([0xd8, 0xd1, 0xdf, 0xe0, 0x0f, 0xb7, 0xd8]); // fcom st1; fnstsw ax; movzx ebx, ax
+        mem_abs(&mut code, 0xdc, 2, y); // fcom qword [y]
+        code.extend([0xdf, 0xe0, 0x0f, 0xb7, 0xc8]); // fnstsw ax; movzx ecx, ax
+        mem_abs(&mut code, 0xdb, 2, out); // fist dword [out]
+        mem_abs(&mut code, 0xdf, 3, out + 4); // fistp word [out+4]
+        code.extend([0xdd, 0xd8]); // fstp st0
+        code.extend([0x89, 0x1d]); // mov [out+8], ebx
+        code.extend((out + 8).to_le_bytes());
+        code.extend([0x89, 0x0d]); // mov [out+12], ecx
+        code.extend((out + 12).to_le_bytes());
+    }
+    code.push(0xf4);
+    let values = [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30, -1e10, -2147483648.0, 2147483647.5, 40000.0, -32768.0, 0.0, 1.5];
+    for x in values {
+        for y in values {
+            let mut a = flat_cpu(0x1000, 0x8000);
+            let mut b = a.clone();
+            let mut bus_a = bus_with(0x1000, &code);
+            let mut bus_b = bus_with(0x1000, &code);
+            for bus in [&mut bus_a, &mut bus_b] {
+                let m = bus.ram.as_mut_slice();
+                m[0x3000..0x3008].copy_from_slice(&x.to_le_bytes());
+                m[0x3008..0x3010].copy_from_slice(&y.to_le_bytes());
+            }
+            run_interp(&mut a, &mut bus_a);
+            let stats = run_jit(&mut b, &mut bus_b);
+            assert!(stats.tier2_regions > 0, "the code never reached tier 2, so this tests nothing: {stats:?}");
+            for out in [0x3020, 0x3040] {
+                let at = |bus: &FlatBus| {
+                    let mut v: Vec<u8> = bus.ram.as_slice()[out..out + 16].to_vec();
+                    // Tier 2 leaves the exception bits and C1 out.
+                    for sw in [8, 12] {
+                        v[sw] = 0;
+                        v[sw + 1] &= !2;
+                    }
+                    v
+                };
+                assert_eq!(at(&bus_a), at(&bus_b), "stores and status words for {x} and {y}");
+            }
+        }
+    }
+}
+
+#[test]
 fn loads_of_nans_and_infinities_match_the_interpreter() {
     let pad = [0x42u8; 16]; // inc edx: more than an interpreter run takes after an exit
     let mut code = Vec::new();
