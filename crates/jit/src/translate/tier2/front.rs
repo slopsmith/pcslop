@@ -8,7 +8,7 @@ use a64::Width as AW;
 use x86::decode::{Insn, MemOperand, Rep};
 use x86::isa::Isa;
 
-use super::super::Emit;
+use super::super::{Emit, sse};
 use super::super::x87::{K, classify};
 use super::ir::*;
 use super::opt::ALL;
@@ -22,13 +22,15 @@ const MAX_BLOCK_INSNS: u32 = 64;
 /// The region starting at `entry`, or None when its first instruction is
 /// not one the front end handles.
 /// `x87` is the control word and the slots full (relative to TOP) as the
-/// region is entered, when x87 instructions may be compiled.
-pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, user: bool, x87: Option<(u16, u8)>) -> Option<Func> {
+/// region is entered, when x87 instructions may be compiled; `sse` allows
+/// SSE instructions instead.
+pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, user: bool, x87: Option<(u16, u8)>, sse: bool) -> Option<Func> {
     let page = entry & !0xfff;
     let mut f = Func::default();
     // Exceptions masked, as the region's entry checks.
     let x87 = x87.filter(|&(cw, _)| cw & 0x3f == 0x3f);
     f.x87 = x87.map(|(_, entry_full)| X87Info { entry_full, touched: 0, written: 0 });
+    f.sse = sse.then(SseInfo::default);
     let mut index: HashMap<u32, Blk> = HashMap::new();
     let mut work = vec![entry];
     let mut total = 0;
@@ -82,8 +84,8 @@ pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, user
                 Flow::Call(to) => {
                     n += 1;
                     total += 1;
-                    // A return cannot run the x87 entry checks.
-                    let inside = if x87.is_none() { sb.target(next, page, &mut index, &mut work) } else { None };
+                    // A return cannot run the x87 or SSE entry checks.
+                    let inside = if x87.is_none() && !sse { sb.target(next, page, &mut index, &mut work) } else { None };
                     break Term::Call { to, next, inside };
                 }
                 Flow::Ret(v) => {
@@ -319,7 +321,13 @@ impl Builder<'_> {
     }
 
     fn insn(&mut self, insn: &Insn, eip: u32, next: u32) -> Flow {
-        if insn.lock || insn.rep != Rep::None && !matches!(insn.op, 0x90 | 0xc3) {
+        if insn.lock {
+            return Flow::Unsupported;
+        }
+        if sse::is_sse(insn) {
+            return self.sse(insn, eip).map_or(Flow::Unsupported, |()| Flow::Next);
+        }
+        if insn.rep != Rep::None && !matches!(insn.op, 0x90 | 0xc3) {
             return Flow::Unsupported;
         }
         match self.insn_inner(insn, eip, next) {
@@ -678,6 +686,29 @@ impl Builder<'_> {
             _ => return None,
         }
         Some(Flow::Next)
+    }
+
+    fn sse(&mut self, insn: &Insn, eip: u32) -> Option<()> {
+        if insn.mem.is_some() && !insn.addr32 {
+            return None;
+        }
+        let uses = sse::uses(insn);
+        let info = self.f.sse.as_mut()?;
+        info.touched |= uses.touched;
+        info.written |= uses.written;
+        info.insns.push(*insn);
+        let i = info.insns.len() as u32 - 1;
+        let v = self.push(Op::Sse { i, flags: uses.flags }, eip);
+        if uses.guest {
+            self.f.snaps.insert(v, self.cur);
+        }
+        if let Some(r) = uses.gpr_written {
+            self.cur[r] = v;
+        }
+        if uses.flags {
+            self.cur[FLAGS] = v;
+        }
+        Some(())
     }
 
     fn slot(&self, i: u8) -> u8 {

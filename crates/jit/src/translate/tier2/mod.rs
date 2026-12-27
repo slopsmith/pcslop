@@ -27,12 +27,16 @@ pub fn compile_region(
     user: bool,
     x87: Option<(u16, u8)>,
 ) -> Option<Compiled> {
-    let mut f = front::build(eip, isa, byte, user, x87)?;
-    // The x87 entry checks only pay off when the entry block runs x87 code.
-    let entry_x87 = f.blocks[0].insts.iter().any(|&v| f.op(v).is_x87());
-    if f.x87.is_some() && !entry_x87 {
-        f = front::build(eip, isa, byte, user, None)?;
-    }
+    // The entry checks for x87 or SSE code only pay off when the entry block runs some.
+    let entry_runs = |f: &ir::Func, kind: fn(&ir::Op) -> bool| f.blocks[0].insts.iter().any(|&v| kind(&f.op(v)));
+    let x87_region = x87.and_then(|_| front::build(eip, isa, byte, user, x87, false)).filter(|f| entry_runs(f, ir::Op::is_x87));
+    let mut f = match x87_region {
+        Some(f) => f,
+        None => match front::build(eip, isa, byte, user, None, true)? {
+            f if entry_runs(&f, |op| matches!(op, ir::Op::Sse { .. })) => f,
+            _ => front::build(eip, isa, byte, user, None, false)?,
+        },
+    };
     opt::run(&mut f);
     let mut e = Emit {
         a: Asm::new(),

@@ -3435,6 +3435,89 @@ fn random_sse3_and_ssse3_programs_match_the_interpreter() {
     assert!(exits * 3 < insns, "{exits} interpreter exits for {insns} SSE instructions");
 }
 
+/// SSE among integer instructions, compares that decide branches, and short loops.
+fn random_sse_with_control_flow(rng: &mut Rng, out: &mut Vec<u8>) {
+    let some = |rng: &mut Rng| {
+        let mut body = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            if rng.below(3) == 0 {
+                random_insn(rng, &mut body);
+            } else {
+                random_sse(rng, &mut body);
+            }
+        }
+        body
+    };
+    let body = some(rng);
+    match rng.below(5) {
+        0 | 1 => {
+            if rng.below(2) == 0 {
+                sse_op(out, [0, 0x66][rng.below(2) as usize], 0x2e, rng.below(8) as u8, Some(rng.below(8) as u8), 0);
+            }
+            out.extend([0x70 + rng.below(16) as u8, body.len() as u8]);
+            out.extend(body);
+        }
+        2 => {
+            let counter = 0x3190u32.to_le_bytes();
+            out.extend([0xc7, 0x05]); // mov dword [counter], 1 to 4
+            out.extend(counter);
+            out.extend((1 + rng.below(4)).to_le_bytes());
+            let top = out.len();
+            out.extend(body);
+            out.extend([0xff, 0x0d]); // dec dword [counter]
+            out.extend(counter);
+            let back = top as i32 - (out.len() as i32 + 2);
+            out.extend([0x75, i8::try_from(back).unwrap() as u8]);
+        }
+        _ => out.extend(body),
+    }
+}
+
+#[test]
+fn random_sse_programs_with_control_flow_match_the_interpreter() {
+    fuzz_sse(0x55e4, 600, random_sse_with_control_flow);
+}
+
+#[test]
+fn random_sse_programs_with_control_flow_match_the_interpreter_in_tier_2() {
+    in_tier2(random_sse_programs_with_control_flow_match_the_interpreter);
+}
+
+#[test]
+fn abandoning_a_tier_2_region_restores_the_xmm_registers() {
+    TIER2.with(|t| t.set(true));
+    let mut code = Vec::new();
+    code.extend([0xe9, 0xfb, 0x0f, 0x00, 0x00]); // jmp to the next page
+    let start = 0x2000u32;
+    let mut region = Vec::new();
+    sse_op(&mut region, 0x66, 0x58, 0, Some(1), 0); // addpd xmm0, xmm1
+    sse_op(&mut region, 0xf2, 0x59, 2, Some(0), 0); // mulsd xmm2, xmm0
+    sse_op(&mut region, 0x66, 0x6e, 3, Some(0), 0); // movd xmm3, eax
+    let store = start + region.len() as u32;
+    region.extend([0xc6, 0x05]); // mov byte [the nop after it], 0x90
+    region.extend((store + 7).to_le_bytes());
+    region.extend([0x90, 0x90]);
+    sse_op(&mut region, 0x66, 0x58, 4, Some(2), 0); // addpd xmm4, xmm2
+    region.push(0xf4);
+    let mut a = flat_cpu(0x1000, 0x8000);
+    a.cr4 |= x86::cpu::cr4::OSFXSR;
+    a.regs[0] = 0x1234_5678;
+    for i in 0..8 {
+        a.xmm[i] = (1.5f64 + i as f64).to_bits() as u128 | ((2.25f64 * i as f64).to_bits() as u128) << 64;
+    }
+    let mut b = a.clone();
+    let (mut bus_a, mut bus_b) = (bus_with(0x1000, &code), bus_with(0x1000, &code));
+    for bus in [&mut bus_a, &mut bus_b] {
+        bus.ram.as_mut_slice()[start as usize..start as usize + region.len()].copy_from_slice(&region);
+    }
+    run_interp(&mut a, &mut bus_a);
+    let stats = run_jit(&mut b, &mut bus_b);
+    assert!(stats.tier2_regions > 0, "{stats:?}");
+    assert!(stats.smc_invalidations > 0, "the store did not hit the running block: {stats:?}");
+    assert_eq!(a.xmm, b.xmm);
+    assert_eq!(a.regs, b.regs);
+}
+
 #[test]
 fn mixed_x87_and_sse_keep_their_own_flags_and_rounding() {
     let mut rng = Rng(0x8787_55e2);

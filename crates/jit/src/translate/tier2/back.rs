@@ -13,8 +13,9 @@ use a64::{Cond, Label, Logic, Reg, Shift, Size, Width as AW};
 
 use a64::V;
 
+use super::super::sse::{is_arith, uses};
 use super::super::x87::{Snap, Stack, X87Block, cv};
-use super::super::{Emit, ICOUNT, x86_cond};
+use super::super::{Emit, FpMode, ICOUNT, XmmCache, x86_cond};
 use super::ir::*;
 use super::opt::{AF, CF, OF, PF, SF, ZF};
 use crate::runtime::{AF_AUX, PF_RESULT, STATE, guest_reg};
@@ -47,6 +48,9 @@ pub fn lower(e: &mut Emit, f: &Func, fallback: Label) -> Option<Lowered> {
     let mut insns = 0;
     if let Some(x) = f.x87 {
         x87_prologue(e, &x, fallback);
+    }
+    if let Some(s) = &f.sse {
+        sse_prologue(e, s, fallback);
     }
     let order = layout(f);
     for (i, &b) in order.iter().enumerate() {
@@ -113,6 +117,25 @@ fn x87_prologue(e: &mut Emit, x: &X87Info, fallback: Label) {
     });
 }
 
+/// Checks that SSE code may run and loads the XMM registers the region uses.
+fn sse_prologue(e: &mut Emit, s: &SseInfo, fallback: Label) {
+    e.enter_sse();
+    let arith = s.insns.iter().any(|i| is_arith(i.op));
+    e.a.ldr(AW::W, Reg(15), STATE, if arith { state::SSE_FP_OK } else { state::SSE_OK } as i32);
+    e.a.cbz(Size::W, Reg(15), fallback);
+    for n in (0..8).filter(|n| s.touched & 1 << n != 0) {
+        e.xreg(n);
+    }
+    sse_ready(e, s);
+}
+
+/// What tier 1's translator may assume anywhere in the region.
+fn sse_ready(e: &mut Emit, s: &SseInfo) {
+    e.fp_mode = FpMode::Sse;
+    e.sse_checked = 3;
+    e.xmm = XmmCache { cached: s.touched, dirty: s.written, ..XmmCache::default() };
+}
+
 struct BlockLower<'a> {
     e: &'a mut Emit,
     f: &'a Func,
@@ -167,7 +190,13 @@ impl<'a> BlockLower<'a> {
             last: HashMap::new(),
             temp_of: HashMap::new(),
             // x2..x4 hold TOP, TAGS and SW in regions with x87 code, as in tier 1.
-            free: TEMPS.iter().rev().filter(|&&n| f.x87.is_none() || !(2..=4).contains(&n)).map(|&n| Reg(n)).collect(),
+            // Tier 1's SSE code uses x9 to x15.
+            free: TEMPS
+                .iter()
+                .rev()
+                .filter(|&&n| (f.x87.is_none() || !(2..=4).contains(&n)) && (f.sse.is_none() || n < 9))
+                .map(|&n| Reg(n))
+                .collect(),
             home,
             fused_cond: None,
             fused_flags: HashMap::new(),
@@ -364,6 +393,9 @@ impl<'a> BlockLower<'a> {
     fn boundary(&mut self, eip: u32) {
         let at = self.e.a.pos() as u32;
         self.boundaries.push((at, eip));
+        if let Some(s) = &self.f.sse {
+            self.x87_snaps.push((at, Snap { dirty: 0, xmm: s.written, mm: 0, meta: false, note: (0, 0), stack: None }));
+        }
         if let Some((dirty, stack)) = self.x87_here() {
             self.x87_snaps.push((at, Snap { dirty, xmm: 0, mm: 0, meta: true, note: (0, 0), stack: Some(stack) }));
         }
@@ -434,18 +466,43 @@ impl<'a> BlockLower<'a> {
         }
     }
 
-    /// Puts `v` into guest register `r`'s home before instruction `i`.
-    fn commit(&mut self, r: usize, v: Val, i: usize) -> Option<()> {
+    /// Saves the value in guest register `r`'s home if anything from
+    /// instruction `i` on needs it.
+    fn vacate(&mut self, r: usize, i: usize) -> Option<()> {
         let old = self.home[r];
-        if old == v {
-            return Some(());
-        }
         let elsewhere = self.temp_of.contains_key(&old) || self.home.iter().enumerate().any(|(h, &x)| h != r && x == old);
         let needed = self.last.get(&old).is_some_and(|&l| l == END || l >= i);
         if needed && !elsewhere && self.konst(old).is_none() {
             let t = self.alloc_temp(old)?;
             self.e.a.mov(Size::W, t, guest_reg(r));
         }
+        Some(())
+    }
+
+    fn sse(&mut self, v: Val, i: u32) -> Option<()> {
+        let s = self.f.sse.as_ref()?;
+        let insn = s.insns[i as usize];
+        let written = uses(&insn).gpr_written;
+        if let Some(r) = written {
+            self.vacate(r, self.cur + 1)?;
+        }
+        let at = self.e.at;
+        let translated = self.e.sse(&insn, at);
+        let x = self.e.xmm;
+        assert!(translated && (x.cached & !s.touched) | (x.dirty & !s.written) == 0, "tier 2 misjudged SSE opcode {:#x}", insn.op);
+        sse_ready(self.e, s);
+        if let Some(r) = written {
+            self.home[r] = v;
+        }
+        Some(())
+    }
+
+    /// Puts `v` into guest register `r`'s home before instruction `i`.
+    fn commit(&mut self, r: usize, v: Val, i: usize) -> Option<()> {
+        if self.home[r] == v {
+            return Some(());
+        }
+        self.vacate(r, i)?;
         if let Some(c) = self.konst(v) {
             self.e.a.mov_imm(Size::W, guest_reg(r), c as u64);
         } else {
@@ -500,6 +557,7 @@ impl<'a> BlockLower<'a> {
         }
         match self.op(v) {
             Op::Const(_) | Op::Param(_) | Op::FsBase => {}
+            Op::Sse { i, .. } => self.sse(v, i)?,
             Op::Bin(op, a, b, c) => self.bin(v, op, a, b, c)?,
             Op::Flags { .. } => self.flags(v),
             Op::IncDecFlags { .. } => self.inc_dec_flags(v),

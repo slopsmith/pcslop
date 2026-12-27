@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use x86::decode::Insn;
+
 pub type Val = u32;
 pub type Blk = u32;
 
@@ -221,6 +223,12 @@ pub enum Op {
     },
     /// The status word.
     FSw,
+    /// `Func::sse`'s instruction `i`, emitted by tier 1's translator. The
+    /// value is the general register it writes, or with `flags` the x86 flags.
+    Sse {
+        i: u32,
+        flags: bool,
+    },
     /// TOP is now `d` slots from where it was at entry; `set` and `clear`
     /// are slots that became full or empty.
     FTop {
@@ -255,6 +263,7 @@ impl Op {
             | Op::FCom { .. }
             | Op::FComi { .. }
             | Op::FSw
+            | Op::Sse { .. }
             | Op::FTop { .. } => vec![],
         }
     }
@@ -385,7 +394,7 @@ impl Op {
     }
 
     pub fn has_effect(&self) -> bool {
-        matches!(self, Op::Store { .. } | Op::Load { .. } | Op::LoadTpr { .. } | Op::StoreTpr { .. }) || self.is_x87()
+        matches!(self, Op::Store { .. } | Op::Load { .. } | Op::LoadTpr { .. } | Op::StoreTpr { .. } | Op::Sse { .. }) || self.is_x87()
     }
 
     /// The x87 slots whose value the operation changes.
@@ -419,7 +428,7 @@ impl Op {
     pub fn is_flags(&self) -> bool {
         matches!(
             self,
-            Op::Flags { .. } | Op::IncDecFlags { .. } | Op::ShiftFlags { .. } | Op::ShiftVarFlags { .. } | Op::RotateFlags { .. } | Op::FComi { .. }
+            Op::Flags { .. } | Op::IncDecFlags { .. } | Op::ShiftFlags { .. } | Op::ShiftVarFlags { .. } | Op::RotateFlags { .. } | Op::FComi { .. } | Op::Sse { flags: true, .. }
         )
     }
 }
@@ -506,6 +515,16 @@ pub struct Func {
     /// instruction found them: what a fault there must leave in place.
     pub snaps: std::collections::HashMap<Val, [Val; PARAMS]>,
     pub x87: Option<X87Info>,
+    pub sse: Option<SseInfo>,
+}
+
+/// The SSE code of a region. XMM registers it touches stay in V0..V7 from
+/// its entry on.
+#[derive(Clone, Debug, Default)]
+pub struct SseInfo {
+    pub insns: Vec<Insn>,
+    pub touched: u8,
+    pub written: u8,
 }
 
 /// What a region with x87 code assumes and touches.
