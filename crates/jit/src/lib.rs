@@ -369,6 +369,8 @@ enum Ahead {
 }
 
 const INTERP_RUN_MAX: usize = 4096;
+/// Lists of a page's writable mappings this long are checked before they grow.
+const WRITERS_PRUNE_MIN: usize = 16;
 const INTERP_RUN_TAIL: usize = 12;
 const INTERP_RUN_SHORT: usize = 4;
 
@@ -1623,7 +1625,7 @@ impl Jit {
             }
         };
         if writable {
-            self.writable[r].entry(phys & !0xfff).or_default().push(lin & !0xfff);
+            self.note_writable(r, phys & !0xfff, lin & !0xfff);
         }
         if !global {
             self.track_nonglobal(r, leaf);
@@ -2448,6 +2450,20 @@ impl Jit {
         None
     }
 
+    /// Remembers that shadow table `r` maps `lin` writable to `phys`. A list
+    /// about to grow first loses the pages that have moved elsewhere.
+    fn note_writable(&mut self, r: usize, phys: u32, lin: u32) {
+        let list = self.writable[r].entry(phys).or_default();
+        if list.contains(&lin) {
+            return;
+        }
+        if list.len() == list.capacity() && list.len() >= WRITERS_PRUNE_MIN {
+            let (shadow, mem) = (&self.shadow[r], self.mem.as_slice());
+            list.retain(|&l| shadow.phys(mem, l) == Some(phys));
+        }
+        list.push(lin);
+    }
+
     /// Takes in the shadow fills the runtime did inside the VM since the last exit.
     fn take_fill_log(&mut self) {
         let n = std::mem::take(&mut self.state().fill_count) as usize;
@@ -2458,7 +2474,7 @@ impl Jit {
             let phys = phys_flags & !0xfff;
             let r = (phys_flags & state::fill::USER != 0) as usize;
             if phys_flags & state::fill::WRITABLE != 0 {
-                self.writable[r].entry(phys).or_default().push(lin & !0xfff);
+                self.note_writable(r, phys, lin & !0xfff);
             }
             self.stats.vm_fills += 1;
         }

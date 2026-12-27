@@ -1707,6 +1707,27 @@ fn paged_pae(cpu: &mut Cpu, bus: &mut FlatBus, big: bool) {
 }
 
 #[test]
+fn mapping_a_page_again_and_again_does_not_grow_its_list_of_writers() {
+    let mut code = vec![0xb8, 0, 0, 1, 0]; // mov eax, 0x10000
+    code.extend([0x43; 64]); // inc ebx, enough of them to go back into the VM
+    code.extend([0xa3, 0, 0x50, 0, 0]); // mov [0x5000], eax
+    code.extend([0x0f, 0x22, 0xd8]); // mov cr3, eax
+    code.extend([0x49, 0x75, 0xb5]); // dec ecx; jnz to the first inc
+    code.push(0xf4); // hlt
+    let mut cpu = flat_cpu(0x1000, 0x8000);
+    let mut bus = bus_with(0x1000, &code);
+    paged_pae(&mut cpu, &mut bus, false);
+    cpu.cr4 |= x86::cpu::cr4::PGE;
+    cpu.regs[1] = 200;
+    let check = |jit: &mut Jit| {
+        assert!(jit.stats.vm_fills + jit.stats.shadow_fills > 200, "the page was not mapped again: {:?}", jit.stats);
+        let longest = jit.writable.iter().flat_map(|w| w.values()).map(Vec::len).max();
+        assert_eq!(longest, Some(1), "memory use grows with every fill");
+    };
+    run_jit_with(&mut cpu, &mut bus, |_| {}, check);
+}
+
+#[test]
 fn pae_fills_in_the_vm_follow_every_level_and_2m_pages() {
     let code = [
         0xa1, 0x00, 0x30, 0x12, 0x40, // mov eax, [0x4012_3000]: PDPTE 1, PTE 0x123
