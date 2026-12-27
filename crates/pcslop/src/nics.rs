@@ -19,7 +19,7 @@ pub struct NicSpec {
     pub network: Network,
 }
 
-pub const USAGE: &str = "user[,hostfwd=...] | socket,mcast=ADDR:PORT[,localaddr=ADDR] | none, then [,model=rtl8139|ne2k_pci][,mac=XX:XX:XX:XX:XX:XX]";
+pub const USAGE: &str = "user[,hostfwd=...] | socket,mcast=ADDR:PORT[,localaddr=ADDR] | none, then [,model=rtl8139|ne2k_pci|yukon2][,mac=XX:XX:XX:XX:XX:XX]";
 
 /// Checks a `--nic` value.
 pub fn parse(spec: &str) -> Result<String, String> {
@@ -45,11 +45,12 @@ pub fn parse(spec: &str) -> Result<String, String> {
 }
 
 /// The card that a checked `--nic` value describes, as in a machine file.
-pub fn to_json(spec: &str) -> Option<Value> {
+/// It is `own` unless the value names a model.
+pub fn to_json(spec: &str, own: &str) -> Option<Value> {
     let kind = spec.split(',').next().filter(|k| *k != "none")?;
     let options = || spec.split(',').filter_map(|o| o.split_once('='));
     let option = |name| options().rfind(|o| o.0 == name).map(|o| o.1);
-    let mut card = json!({ "card": option("model").unwrap_or("rtl8139").replace('_', "-") });
+    let mut card = json!({ "card": option("model").unwrap_or(own).replace('_', "-") });
     if let Some(mac) = option("mac") {
         card["mac"] = mac.into();
     }
@@ -113,9 +114,9 @@ mod tests {
                 json!({ "card": "rtl8139", "network": { "type": "hub", "group": "230.0.0.1:1234", "localAddress": "10.0.0.1" } }),
             ),
         ] {
-            assert_eq!(to_json(&parse(spec).unwrap()), Some(card));
+            assert_eq!(to_json(&parse(spec).unwrap(), "rtl8139"), Some(card));
         }
-        assert_eq!(to_json("none"), None);
+        assert_eq!(to_json("none", "rtl8139"), None);
     }
 
     #[test]

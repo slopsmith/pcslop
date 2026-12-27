@@ -74,7 +74,7 @@ A slot holds `{ "card": ... }`:
 | `graphics` (`apple-imac41`) | `radeon-x1600`, which is built in |
 | `video` (virtual boards) | `stdvga` |
 | `sound` (virtual boards) | `ac97-ich`, `ac97-ich2`, `hda-ich7` |
-| `lan` (the network chip of the `sony-pcv-rx360ds`) | `rtl8139` |
+| `lan` (the built-in network chip) | `rtl8139` on the `sony-pcv-rx360ds`, `yukon2` on the `apple-imac41` |
 | `pci1`, `pci2`, ... | `rtl8139`, `ne2k-pci`, and one each of `voodoo2` and `sblive` |
 
 The Sound Blaster Live! (`sblive`) works beside the card in `sound` or the sound chip on the board, and the Mac plays both. `--sound sblive` puts it into the last free PCI slot, because network cards fill them from the first.

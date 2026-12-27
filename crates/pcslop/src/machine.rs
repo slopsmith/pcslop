@@ -194,7 +194,7 @@ enum Card {
     Live,
 }
 
-const CARDS: [(&str, &str, Card); 10] = [
+const CARDS: [(&str, &str, Card); 11] = [
     ("stdvga", "Standard VGA", Card::StdVga),
     ("radeon-9700-pro", "ATI Radeon 9700 Pro", Card::Radeon(RadeonChip::R300)),
     ("radeon-x1600", "ATI Radeon X1600", Card::Radeon(RadeonChip::Rv530)),
@@ -203,6 +203,7 @@ const CARDS: [(&str, &str, Card); 10] = [
     ("hda-ich7", "Intel ICH7 HD Audio", Card::Sound(SoundCard::Hda)),
     ("rtl8139", "Realtek RTL8139", Card::Nic(pc::nic::Model::Rtl8139)),
     ("ne2k-pci", "NE2000 PCI (Realtek RTL8029)", Card::Nic(pc::nic::Model::Ne2kPci)),
+    ("yukon2", "Marvell Yukon 88E8053", Card::Nic(pc::nic::Model::Yukon2)),
     ("voodoo2", "3dfx Voodoo 2", Card::Voodoo2),
     ("sblive", "Sound Blaster Live! Value", Card::Live),
 ];
@@ -214,7 +215,7 @@ impl Card {
             Card::Radeon(RadeonChip::R300) => slot == SlotKind::Agp,
             Card::Radeon(RadeonChip::Rv530) => matches!(slot, SlotKind::PciExpress | SlotKind::BuiltInX1600),
             Card::Sound(_) => slot == SlotKind::Sound,
-            Card::Nic(model) => slot == SlotKind::Pci || slot == SlotKind::Lan && model == pc::nic::Model::Rtl8139,
+            Card::Nic(model) => slot == SlotKind::Pci && model.is_pci_card() || slot == SlotKind::Lan(model),
             Card::Voodoo2 => slot == SlotKind::Pci,
             Card::Live => slot == SlotKind::Pci,
         }
@@ -223,6 +224,14 @@ impl Card {
 
 fn card_id(card: Card) -> &'static str {
     CARDS.iter().find(|c| c.2 == card).map_or("?", |c| c.0)
+}
+
+/// The network card that goes into a slot unless another one is asked for.
+fn usual_nic(slot: SlotKind) -> &'static str {
+    match slot {
+        SlotKind::Lan(own) => card_id(Card::Nic(own)),
+        _ => card_id(Card::Nic(pc::nic::Model::default())),
+    }
 }
 
 fn card_by_id(id: &str) -> Option<Card> {
@@ -449,7 +458,7 @@ fn defaults(board: &Spec, memory_mib: u32) -> Value {
         "drives": { "secondary-master": { "type": "cdrom" } },
     });
     if let Some(slot) = board.nic_slots().next() {
-        hardware["slots"][slot.id] = json!({ "card": "rtl8139", "network": { "type": "user" } });
+        hardware["slots"][slot.id] = json!({ "card": usual_nic(slot.kind), "network": { "type": "user" } });
     }
     if board.has(SlotKind::Sound) {
         hardware["slots"]["sound"] = json!({ "card": "ac97-ich" });
@@ -553,16 +562,18 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
     }
     if cli.no_net || !cli.nic.is_empty() {
         unplug(r, |c| matches!(c, Card::Nic(_)));
-        let cards: Vec<Value> = cli.nic.iter().filter_map(|n| nics::to_json(n)).collect();
-        if cards.len() < cli.nic.len() && cli.nic.len() > 1 {
+        let none = cli.nic.iter().any(|n| n == "none");
+        if none && cli.nic.len() > 1 {
             return Err("--nic none goes alone".into());
         }
         let slots: Vec<_> = board.nic_slots().filter(|s| !in_use(r, s.id)).collect();
-        if cards.len() > slots.len() {
+        if !none && cli.nic.len() > slots.len() {
             return Err(format!("at most {} network cards fit", slots.len()));
         }
-        for (slot, card) in slots.iter().zip(cards) {
-            set(r, &format!("hardware.slots.{}", slot.id), card)?;
+        for (slot, spec) in slots.iter().zip(&cli.nic) {
+            if let Some(card) = nics::to_json(spec, usual_nic(slot.kind)) {
+                set(r, &format!("hardware.slots.{}", slot.id), card)?;
+            }
         }
     }
     if cli.voodoo2 && find_card(r, Card::Voodoo2).is_none() {
@@ -1129,7 +1140,13 @@ mod tests {
         assert!(x1600.board == BoardModel::AopenI945GTmVhl && x1600.radeon == Some(RadeonChip::Rv530));
         assert!(with(None, &["--gpu", "x1600", "--board", "p4b"]).is_err());
         let imac = with(None, &["--board", "imac41"]).unwrap();
-        assert!(imac.radeon == Some(RadeonChip::Rv530) && imac.nics.is_empty());
+        assert!(imac.radeon == Some(RadeonChip::Rv530));
+        assert_eq!(imac.nics.iter().map(|(slot, n)| (*slot, n.model)).collect::<Vec<_>>(), [(0, pc::nic::Model::Yukon2)]);
+        let shared = with(None, &["--board", "imac41", "--nic", "socket,mcast=230.0.0.1:1234"]).unwrap();
+        assert_eq!(shared.nics[0].1.model, pc::nic::Model::Yukon2);
+        assert!(with(None, &["--board", "imac41", "--no-net"]).unwrap().nics.is_empty());
+        assert!(with(None, &["--board", "imac41", "--nic", "user,model=rtl8139"]).is_err());
+        assert!(with(None, &["--board", "bx", "--nic", "user,model=yukon2"]).is_err(), "it is not a card");
         assert!(with(None, &["--board", "imac41", "--gpu", "stdvga"]).is_err());
         assert!(with(None, &["--board", "imac41", "--fda"]).is_err());
         assert!(with(None, &["--set", "hardware.board.model=asus-p4b"]).unwrap().board == BoardModel::AsusP4b);
@@ -1156,6 +1173,8 @@ mod tests {
         assert_eq!((&p4b["drives"][0], &p4b["options"]), (&json!("floppy-a"), &json!(["usbKeyboard"])));
         let imac = &listed["boards"][10];
         assert_eq!((&imac["drives"], &imac["options"]), (&json!(["primary-master", "primary-slave", "secondary-master"]), &json!([])));
+        assert_eq!(imac["slots"][1]["cards"], json!(["yukon2"]));
+        assert!(!p4b["slots"].to_string().contains("yukon2"));
         assert_eq!((&p4b["ownSound"], &listed["boards"][7]["ownSound"]), (&json!(true), &json!(false)), "the BP6 has only the PC speaker");
         assert_eq!((&p4b["ownBIOS"], &p4b["hasBIOS"]), (&json!(true), &json!(false)));
     }

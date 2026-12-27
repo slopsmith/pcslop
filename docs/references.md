@@ -63,6 +63,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Chipset | coreboot `src/southbridge/nvidia/ck804` and `mcp55`, by the coreboot developers | GPL-2.0, facts only and no code: what the MCP51's relatives do |
 | Chipset | Linux 2.6.24 `drivers/i2c/busses/i2c-nforce2.c`, by Hans-Frieder Vogt, Thomas Leibold and Patrick Dreker | GPL-2.0+. The MCP51's SMBus controller |
 | USB | [OHCI 1.0a](https://www.usb.org/sites/default/files/documents/hcir1_0a.pdf) | The MCP51's USB 1.1 controller |
+| Network | Linux 2.6.24 `drivers/net/sky2.c`, by Stephen Hemminger | GPL-2.0, facts only and no code: what the driver expects of the iMac4,1's Marvell 88E8053, for which there is no public manual |
 | Chipset | Intel 82093AA I/O APIC (290566), MultiProcessor Spec 1.4 (242016) | |
 | Chipset | PCI Local Bus Spec 2.2 | PCI-SIG copyright; bitsavers copy, strictly local |
 | Legacy | 8259A PIC, 82C54 PIT, 8237A DMA, MC146818A RTC, PC16550D UART | MIT 6.828 / Stanford Pintos mirrors |
@@ -113,6 +114,7 @@ Not found as free, trustworthy copies: PCI BIOS Spec 2.1, PCI Local Bus 2.3, the
 | `crates/voodoo` | Pixel pipeline, texture units, register map, command FIFO, setup unit and frame buffer formats | MAME `src/devices/video/voodoo*.cpp`, by Aaron Giles | BSD-3-Clause (`LICENSE.mame`) |
 | `crates/voodoo` | The 2D engine, the DAC's timing and the clip and y-origin order | [86Box](https://github.com/86Box/86Box) `src/video/vid_voodoo*.c`, by Sarah Walker and others | GPL-2.0+ |
 | `crates/net/src/rtl8139.rs`, `crates/net/src/eeprom.rs` | RTL8139C+ registers, receive ring, transmit descriptors, C+ rings and offloads, 93C46 EEPROM; the multicast hash follows `net_crc32` in `net/net.c` | QEMU `hw/net/rtl8139.c`, Igor Kovalenko with Mark Malakanov, Juergen Lock, Frediano Ziglio, Benjamin Poirier and others | MIT |
+| `crates/net/src/yukon2.rs` | Register names, bits and list elements of the 88E8053, written anew from the header; no code copied | FreeBSD [`sys/dev/msk`](https://cgit.freebsd.org/src/tree/sys/dev/msk): `if_mskreg.h` by Marvell, Bill Paul and Nathan L. Binkert, `if_msk.c` also by Pyun YongHyeon | BSD (Marvell's and Bill Paul's), ISC |
 | `crates/net/src/slirp.rs` | Links libslirp (not copied) and declares the parts of `libslirp.h` it calls | [libslirp](https://gitlab.freedesktop.org/slirp/libslirp) | BSD-3-Clause |
 | `crates/jit/src/translate/sse.rs` | The PMOVMSKB bit gathering and the PMADDUBSW products | [sse2neon](https://github.com/DLTcollab/sse2neon) contributors | MIT |
 | `crates/x86/src/trig.rs` and its copy in translated code, `crates/jit/src/translate/x87.rs` | Kernels, reductions and coefficients of sin, cos, tan, atan, 2^x - 1 and log2 | fdlibm by Sun Microsystems, from [FreeBSD msun](https://cgit.freebsd.org/src/tree/lib/msun/src) | fdlibm licence (in the file) |

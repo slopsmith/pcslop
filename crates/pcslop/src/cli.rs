@@ -149,7 +149,8 @@ pub struct Cli {
     ///   socket,mcast=ADDR:PORT[,localaddr=ADDR]      a hub shared over multicast
     ///   none                                         no card
     ///
-    /// The first two also take ,model=rtl8139 (the default) or ,model=ne2k_pci, and ,mac=XX:XX:XX:XX:XX:XX.
+    /// The first two also take ,mac=XX:XX:XX:XX:XX:XX and ,model=rtl8139 (the default) or ,model=ne2k_pci.
+    /// A chip that is built into the board comes first and needs no model.
     #[arg(long, alias = "net", help_heading = "Network and serial ports", value_name = "TYPE[,OPTION...]", verbatim_doc_comment, value_parser = nics::parse)]
     pub nic: Vec<String>,
     /// Leave out the network card

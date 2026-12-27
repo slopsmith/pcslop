@@ -49,10 +49,15 @@ public struct BoardChooser: Sendable {
 
     private static func change(from old: HardwareConfig, to new: HardwareConfig, in catalog: HardwareCatalog) -> Change {
         var kept = new.slots.values.map(\.card)
-        let cards = old.slots.sorted { $0.key < $1.key }.map(\.value.card).filter { card in
+        var cards = old.slots.sorted { $0.key < $1.key }.map(\.value.card).filter { card in
             guard let i = kept.firstIndex(of: card) else { return true }
             kept.remove(at: i)
             return false
+        }
+        // The board's own chip that took over a network card's cable.
+        let networkCards = Set(catalog.boards.flatMap(\.slots).flatMap(\.networkCards))
+        for _ in kept.filter(networkCards.contains) {
+            if let i = cards.firstIndex(where: networkCards.contains) { cards.remove(at: i) }
         }
         let ports = old.serial.keys.filter { new.serial[$0] == nil }.sorted().map { $0.uppercased() }
         let drives = old.drives.keys.filter { new.drives[$0] == nil }.sorted().map { bay in

@@ -314,10 +314,15 @@ pub fn i440bx_agp_bridge() -> ConfigSpace {
 pub fn add_express_endpoint(c: &mut ConfigSpace, off: usize) {
     const ENDPOINT_V1: u16 = 0x0001;
     const GEN1_X16: u16 = 0x0101;
+    add_express_function(c, off, ENDPOINT_V1, GEN1_X16);
+}
+
+/// Adds the capability of a PCI Express function of the type in `flags`, whose link runs at the most it can.
+pub fn add_express_function(c: &mut ConfigSpace, off: usize, flags: u16, link: u16) {
     c.add_capability(off, CAP_PCI_EXPRESS);
-    c.set16(off + 2, ENDPOINT_V1);
-    c.set32(off + 0xc, GEN1_X16 as u32);
-    c.set16(off + 0x12, GEN1_X16);
+    c.set16(off + 2, flags);
+    c.set32(off + 0xc, link as u32);
+    c.set16(off + 0x12, link);
     c.lock(off, 0x14);
     c.set_mask32(off + 8, 0x0000_7fff);
     c.writable[off + 0x10] = 0xcb;

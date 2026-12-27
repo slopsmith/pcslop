@@ -1,8 +1,8 @@
 //! Apple iMac4,1 (early 2006): a Core Duo on an Intel 945GM and an ICH7-M,
 //! with a Radeon X1600 on the board. It runs Apple's 32-bit EFI, and an SMC
 //! looks after its fans and sensors. The hard disk is on Serial ATA, the
-//! optical drive on parallel ATA, and keyboard and mouse are on USB. The
-//! network chips, FireWire and the camera are left out.
+//! optical drive on parallel ATA, and keyboard and mouse are on USB. Ethernet
+//! is a Marvell Yukon 2. AirPort, FireWire and the camera are left out.
 
 use std::hash::{BuildHasher, RandomState};
 
@@ -22,7 +22,8 @@ use crate::ehci::Ehci;
 use crate::embedded_controller::EmbeddedController;
 use crate::interrupts::Interrupts;
 use crate::legacy::{SerialPorts, SystemTimer};
-use crate::pci::Bdf;
+use crate::nic;
+use crate::pci::{Bdf, ConfigSpace};
 use crate::pci_bus::PciBus;
 use crate::roms::Rom;
 use crate::rtc::Rtc;
@@ -41,7 +42,10 @@ pub(crate) const SPEC: Spec = Spec {
     cpus: &[Model::CoreDuo],
     sockets: 1,
     memory: MemorySlots::Dimms { count: 2, smallest: 256, largest: 1024 },
-    slots: &[boards::slot("graphics", "Built-in graphics", SlotKind::BuiltInX1600)],
+    slots: &[
+        boards::slot("graphics", "Built-in graphics", SlotKind::BuiltInX1600),
+        boards::slot("lan", "Built-in Ethernet", SlotKind::Lan(nic::Model::Yukon2)),
+    ],
     serial_ports: 0,
     onboard_sound: true,
 };
@@ -55,14 +59,21 @@ const GRAPHICS_BUS: u8 = 1;
 const FIRST_LINK: u8 = 2;
 const ROOT_PORTS: usize = 4;
 const PCI_BUS: u8 = 6;
+const ETHERNET: Bdf = Bdf::new(FIRST_LINK, 0, 0);
+/// Apple's prefix, for a machine that no cable is set up for.
+const ETHERNET_MAC: [u8; 6] = [0x00, 0x16, 0xcb, 0x36, 0x00, 0x01];
+const PORTS: [fn() -> ConfigSpace; ROOT_PORTS] = [ich7::port_1_in_use, ich7::PORTS[1], ich7::PORTS[2], ich7::PORTS[3]];
 
 const SLOTS: Slots = Slots { sound: Sound::OnboardHda { at: ich7::AUDIO, config: ich7::audio }, pci: &[] };
 
-/// The hub's own functions follow its registers instead.
+/// As the firmware's ACPI tables have it. The hub's own functions follow its
+/// registers instead, which do not route what comes in through a root port.
 fn pirq(at: Bdf, pin: u8) -> Option<usize> {
+    const LAST_LINK: u8 = FIRST_LINK + ROOT_PORTS as u8 - 1;
     let pin = pin as usize - 1;
     match at.bus {
         0 => Some(pin),
+        FIRST_LINK..=LAST_LINK => Some(((at.bus - FIRST_LINK + at.dev) as usize + pin) & 3),
         PCI_BUS => Some((at.dev as usize + pin) & 3),
         _ => None,
     }
@@ -127,7 +138,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         (EHCI, ich7::ehci),
         (AUDIO, ich7::audio),
     ];
-    reset.extend((FIRST_ROOT_PORT..).zip(ich7::PORTS.into_iter().take(ROOT_PORTS)));
+    reset.extend((FIRST_ROOT_PORT..).zip(PORTS));
     reset.extend((FIRST_UHCI..).zip(ich7::UHCI));
     d.add_pci(&mut core, ich7::on_hub(0), ich7::mobile_lpc(), |f| Lpc::new(&ICH7, f, reset));
     core.pci.add_bridge(i945::ROOT_PORT, i945::root_port(), GRAPHICS_BUS);
@@ -137,7 +148,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         assert_eq!(SATA, f);
         Ide::serial(f)
     });
-    for (n, config) in (0..).zip(&ich7::PORTS[..ROOT_PORTS]) {
+    for (n, config) in (0..).zip(PORTS) {
         core.pci.add_bridge(ich7::root_port(n), config(), FIRST_LINK + n);
     }
     d.add_pci(&mut core, ich7::on_hub(ich7::SMBUS), ich7::smbus(), |f| Smbus::new(f, chips(&cfg.memory)));
@@ -182,6 +193,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         watchdog: false,
     };
     let mut board = Board::assemble(BoardModel::AppleImac41, d, core, parts, SLOTS, None);
+    board.add_onboard_lan(ETHERNET, nic::Model::Yukon2, ETHERNET_MAC);
     add_platform_uuid(&mut board.core.rom, random_uuid());
     board.reset();
     Ok(board)

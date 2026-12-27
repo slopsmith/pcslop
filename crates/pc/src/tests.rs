@@ -1038,6 +1038,77 @@ fn the_imac_has_its_own_graphics_and_takes_an_smc_key() {
     assert!(Board::new(Config { gpu: Gpu::StdVga, ..imac_config() }).is_err());
 }
 
+/// An iMac whose Ethernet chip has its registers at 0x9000_0000 and ports at 0x3000.
+fn imac_with_ethernet() -> Board {
+    let mut b = Board::new(imac_config()).unwrap();
+    b.attach_nic(0, nic::Model::Yukon2, net::DEFAULT_MAC, Box::new(Silent)).unwrap();
+    imac_config_write(&mut b, 0, 0x1c, 0x18, 0x0002_0200);
+    for (reg, v) in [(0x10, 0x9000_0000), (0x14, 0), (0x18, 0x3000), (0x04, 0x07)] {
+        imac_config_write(&mut b, 2, 0, reg, v);
+    }
+    b
+}
+
+fn imac_config_write(b: &mut Board, bus: u32, dev: u32, reg: u32, v: u32) {
+    b.io_write(0xcf8, 4, 0x8000_0000 | bus << 16 | dev << 11 | reg);
+    b.io_write(0xcfc, 4, v);
+}
+
+fn imac_config_read(b: &mut Board, bus: u32, dev: u32, reg: u32) -> u32 {
+    b.io_write(0xcf8, 4, 0x8000_0000 | bus << 16 | dev << 11 | reg);
+    b.io_read(0xcfc, 4)
+}
+
+#[test]
+fn the_imac_has_an_ethernet_chip_behind_its_first_root_port() {
+    let mut b = Board::new(imac_config()).unwrap();
+    imac_config_write(&mut b, 0, 0x1c, 0x18, 0x0002_0200);
+    assert_eq!(imac_config_read(&mut b, 2, 0, 0), 0x4362_11ab);
+    assert_ne!(imac_config_read(&mut b, 0, 0x1c, 0x58) & 1 << 22, 0, "the port sees it");
+    assert!(b.nic_stats().is_empty(), "no cable");
+    assert!(b.attach_nic(0, nic::Model::Rtl8139, [2; 6], Box::new(Silent)).is_err());
+    b.attach_nic(0, nic::Model::Yukon2, [2; 6], Box::new(Silent)).unwrap();
+    assert!(b.attach_nic(1, nic::Model::Rtl8139, [2; 6], Box::new(Silent)).is_err());
+}
+
+#[test]
+fn the_ethernet_chip_answers_in_memory_and_through_its_ports() {
+    let mut b = imac_with_ethernet();
+    assert_eq!(b.read32(0x9000_0118) >> 24, 0xb6);
+    b.io_write(0x3000, 1, 2);
+    assert_eq!(b.io_read(0x309b, 1), 0xb6);
+}
+
+#[test]
+fn the_ethernet_chip_interrupts_on_pin_16_wherever_the_root_ports_do() {
+    const ROOT_COMPLEX: u32 = 0xfed1_c000;
+    const SOFTWARE_INTERRUPT: u32 = 1 << 7;
+    let mut b = imac_with_ethernet();
+    imac_config_write(&mut b, 0, 0x1f, 0xf0, ROOT_COMPLEX | 1);
+    b.write16(ROOT_COMPLEX + 0x3146, 0x3201);
+    b.write32(apic::DEFAULT_BASE + apic::reg::SVR, 0x1ff);
+    b.write32(ioapic::BASE, 0x10 + 2 * PIRQ_PIN as u32);
+    b.write32(ioapic::BASE + 0x10, 0xa000 | 0x42);
+    b.write32(0x9000_0004, 0b10);
+    b.write32(0x9000_000c, 1 << 25);
+    assert!(!b.intr());
+    b.write32(0x9000_0004, SOFTWARE_INTERRUPT);
+    assert!(b.intr());
+}
+
+#[test]
+fn the_ethernet_registers_reach_the_configuration_space_once_unlocked() {
+    const TEST_CONTROL: u32 = 0x9000_0158;
+    const POWER_REGISTER: u32 = 0x40;
+    let mut b = imac_with_ethernet();
+    assert_eq!(b.read32(0x9000_1c00), 0x4362_11ab);
+    b.write32(0x9000_1c00 + POWER_REGISTER, 0x1234);
+    assert_eq!(imac_config_read(&mut b, 2, 0, POWER_REGISTER), 0);
+    b.write32(TEST_CONTROL, 2);
+    b.write32(0x9000_1c00 + POWER_REGISTER, 0x1234);
+    assert_eq!(imac_config_read(&mut b, 2, 0, POWER_REGISTER), 0x1234);
+}
+
 #[test]
 fn each_new_imac_has_a_uuid_of_its_own() {
     let uuid = || {

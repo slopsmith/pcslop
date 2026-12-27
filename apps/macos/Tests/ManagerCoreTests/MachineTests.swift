@@ -101,7 +101,7 @@ struct HardwareCatalogTests {
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}],
                "serial": ["com1", "com2"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["usbKeyboard"], "ownBIOS": true, "ownSound": true, "ownSMC": false, "hasBIOS": true},
               {"id": "apple-imac41", "name": "Apple iMac4,1", "cpus": ["core-duo"], "sockets": 1, "memory": {"slots": 2, "modules": [256, 512, 1024]},
-               "slots": [{"id": "graphics", "name": "Built-in graphics", "cards": ["radeon-x1600"]}],
+               "slots": [{"id": "graphics", "name": "Built-in graphics", "cards": ["radeon-x1600"]}, {"id": "lan", "name": "Built-in Ethernet", "cards": ["yukon2"]}],
                "serial": [], "drives": ["primary-master", "primary-slave", "secondary-master"], "options": [], "ownBIOS": true, "ownSound": true, "ownSMC": true, "hasBIOS": true}],
              "cpus": [], "cards": [{"id": "stdvga", "name": "Standard VGA"}, {"id": "sblive", "name": "Sound Blaster Live! Value"}, {"id": "voodoo2", "name": "3dfx Voodoo 2"}, {"id": "radeon-9700-pro", "name": "ATI Radeon 9700 Pro", "hasBIOS": false},
                        {"id": "radeon-x1600", "name": "ATI Radeon X1600", "hasBIOS": true}], "drives": []}
@@ -228,7 +228,7 @@ struct HardwareCatalogTests {
         config.hardware.usb = ["keyboard"]
         config.move(to: try #require(Self.catalog.board("apple-imac41")))
         #expect(config.hardware.drives["floppy-a"] == nil && config.hardware.usb == nil, "an iMac takes neither")
-        #expect(config.hardware.slots == ["graphics": SlotCard(card: CardID.x1600)])
+        #expect(config.hardware.slots == ["graphics": SlotCard(card: CardID.x1600), "lan": SlotCard(card: CardID.yukon2, network: NetworkConfig())])
         config.move(to: try #require(Self.catalog.board("asus-p4b")))
         #expect(config.displayCard == CardID.stdvga)
     }

@@ -16,6 +16,7 @@ use crate::flash::{self, Flash};
 use crate::i8042::I8042;
 use crate::interrupts::Interrupts;
 use crate::legacy::{Floppies, SerialPorts, SystemTimer};
+use crate::nic;
 use crate::pci::Bdf;
 use crate::pci_bus::PciBus;
 use crate::roms::Rom;
@@ -37,7 +38,7 @@ pub(crate) const SPEC: Spec = Spec {
     memory: MemorySlots::Dimms { count: 2, smallest: 64, largest: 256 },
     slots: &[
         boards::slot("agp", "AGP", SlotKind::Agp),
-        boards::slot("lan", "Built-in LAN", SlotKind::Lan),
+        boards::slot("lan", "Built-in LAN", SlotKind::Lan(nic::Model::Rtl8139)),
         boards::slot("pci1", "PCI 1", SlotKind::Pci),
         boards::slot("pci2", "PCI 2", SlotKind::Pci),
         boards::slot("pci3", "PCI 3", SlotKind::Pci),
@@ -58,6 +59,8 @@ const SLOTS: Slots = Slots {
 
 /// The BIOS stops bus mastering here before it switches the board off.
 const LAN: u8 = 14;
+/// Realtek's prefix, for a machine that no cable is set up for.
+const LAN_MAC: [u8; 6] = [0x00, 0xe0, 0x4c, 0x36, 0x00, 0x01];
 
 const fn slot(dev: u8) -> Bdf {
     Bdf::new(PCI_BUS, dev, 0)
@@ -136,7 +139,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     };
     let mut board = Board::assemble(BoardModel::SonyPcvRx360ds, d, core, parts, SLOTS, None);
     board.add_ac97(None, Box::new(ac97::NullOut))?;
-    board.add_onboard_lan()?;
+    board.add_onboard_lan(SLOTS.pci[0], nic::Model::Rtl8139, LAN_MAC);
     board.reset();
     Ok(board)
 }

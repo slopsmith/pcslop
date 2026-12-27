@@ -30,7 +30,21 @@ struct BoardChooserTests {
         var (config, boards) = (full, BoardChooser(full))
         try move(&config, &boards, to: "apple-imac41")
         try move(&config, &boards, to: "sony-pcv-rx360ds")
-        #expect(config.networkSlots == ["pci1"], "the iMac has no network slots, but the Sony has")
+        #expect(config.hardware.slots["pci1"]?.card == CardID.rtl8139 && config.networkSlots.count == 2)
+    }
+
+    @Test func theCableOfACardThatDoesNotFitGoesToTheBoardsOwnChipAndBack() throws {
+        var config = MachineConfig()
+        config.hardware.board.model = BoardID.bx
+        config.hardware.slots["pci1"]?.mac = "52:54:00:00:00:07"
+        let cable = config.hardware.slots["pci1"]?.network
+        var boards = BoardChooser(config)
+        try move(&config, &boards, to: "apple-imac41")
+        #expect(config.hardware.slots["lan"] == SlotCard(card: CardID.yukon2, mac: "52:54:00:00:00:07", network: cable))
+        #expect(boards.change?.dropped.contains(CardID.rtl8139) == false)
+        config.hardware.memory = [512]
+        try move(&config, &boards, to: "asus-p4b")
+        #expect(config.hardware.slots["pci1"] == SlotCard(card: CardID.rtl8139, mac: "52:54:00:00:00:07", network: cable))
     }
 
     @Test func aDiskChosenOnAnotherBoardComesAlong() throws {

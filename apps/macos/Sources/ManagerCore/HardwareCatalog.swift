@@ -18,6 +18,10 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         public var id: String
         public var name: String
         public var cards: [String]
+
+        public var networkCards: [String] {
+            HardwareCatalog.isNetworkSlot(id) ? cards.filter { !HardwareCatalog.otherCards.contains($0) } : []
+        }
     }
 
     public struct Memory: Sendable, Hashable, Decodable {
@@ -137,6 +141,14 @@ extension MachineConfig {
         }
     }
 
+    // Gives the cable of a network card that does not fit on the board to another one that does.
+    private mutating func connectOwnChip(like card: SlotCard, on board: HardwareCatalog.Board) {
+        let free = board.networkSlots.first { hardware.slots[$0.id] == nil && !$0.networkCards.isEmpty }
+        guard let free, let own = free.networkCards.first, !free.cards.contains(card.card) else { return }
+        guard free.id == "lan" || !board.networkSlots.contains(where: { hardware.slots[$0.id] != nil }) else { return }
+        hardware.slots[free.id] = SlotCard(card: own, mac: card.mac, network: card.network)
+    }
+
     // Puts the machine's parts on another board, without those that do not fit there.
     public mutating func move(to board: HardwareCatalog.Board) {
         let display = displayCard
@@ -158,7 +170,7 @@ extension MachineConfig {
         }
         for (slot, card) in cards where hardware.slots[slot] == nil {
             let free = board.networkSlots.first { hardware.slots[$0.id] == nil && $0.cards.contains(card.card) }
-            if let free { hardware.slots[free.id] = card }
+            if let free { hardware.slots[free.id] = card } else { connectOwnChip(like: card, on: board) }
         }
         for card in others where slot(of: card) == nil {
             if freeSlot(for: card, on: board) == nil { makeRoom(for: card, on: board) }

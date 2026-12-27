@@ -459,9 +459,10 @@ struct MachineSettings: View {
             ForEach(machine.config.networkSlots, id: \.self) { networkCard($0) }
             Section {
                 Button("Add Network Card", systemImage: "plus") {
-                    guard let slot = freeSlots.first?.id else { return }
+                    guard let free = freeSlots.first, let card = free.networkCards.first else { return }
+                    let slot = free.id
                     let kind: NetworkKind = machine.config.networkSlots.isEmpty ? .user : .hub
-                    machine.config.hardware.slots[slot] = SlotCard(card: CardID.rtl8139, network: NetworkConfig(kind: kind))
+                    machine.config.hardware.slots[slot] = SlotCard(card: card, network: NetworkConfig(kind: kind))
                     forwards[slot] = ""
                 }
                 .disabled(freeSlots.isEmpty)
@@ -497,7 +498,7 @@ struct MachineSettings: View {
                 }
             }
             Picker("Model", selection: card.card) {
-                ForEach((here?.cards ?? []).filter { !HardwareCatalog.otherCards.contains($0) }, id: \.self) { Text(catalog.cardName($0)).tag($0) }
+                ForEach(here?.networkCards ?? [], id: \.self) { Text(catalog.cardName($0)).tag($0) }
             }
             Picker("Connected to", selection: Binding(
                 get: { card.wrappedValue.network?.kind },

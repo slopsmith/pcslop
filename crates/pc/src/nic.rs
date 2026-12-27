@@ -1,5 +1,6 @@
 //! The network cards a board can carry, behind one interface.
 
+use net::yukon2::CONFIG_WINDOW;
 use snapshot::{Reader, Result, Snap, Writer};
 
 use crate::core::{Core, NoDma, RamDma};
@@ -13,13 +14,21 @@ pub enum Model {
     Rtl8139,
     /// QEMU's name for the RTL8029, an NE2000 on PCI.
     Ne2kPci,
+    /// The Marvell 88E8053, which is only ever built in.
+    Yukon2,
 }
 
 impl Model {
+    /// Whether it comes as a card for a PCI slot.
+    pub fn is_pci_card(self) -> bool {
+        self != Model::Yukon2
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Model::Rtl8139 => "rtl8139",
             Model::Ne2kPci => "ne2k_pci",
+            Model::Yukon2 => "yukon2",
         }
     }
 
@@ -27,7 +36,8 @@ impl Model {
         match s {
             "rtl8139" => Ok(Model::Rtl8139),
             "ne2k_pci" => Ok(Model::Ne2kPci),
-            _ => Err(format!("unknown network card {s:?}; expected rtl8139 or ne2k_pci")),
+            "yukon2" => Ok(Model::Yukon2),
+            _ => Err(format!("unknown network card {s:?}; expected rtl8139, ne2k_pci or yukon2")),
         }
     }
 }
@@ -35,6 +45,7 @@ impl Model {
 pub enum Nic {
     Rtl8139(Box<net::Rtl8139>),
     Ne2000(net::Ne2000),
+    Yukon2(Box<net::Yukon2>),
 }
 
 impl Nic {
@@ -42,6 +53,7 @@ impl Nic {
         match model {
             Model::Rtl8139 => Nic::Rtl8139(Box::new(net::Rtl8139::new(mac, backend))),
             Model::Ne2kPci => Nic::Ne2000(net::Ne2000::new(mac, backend)),
+            Model::Yukon2 => Nic::Yukon2(Box::new(net::Yukon2::new(mac, backend))),
         }
     }
 
@@ -66,6 +78,7 @@ impl Nic {
                 c.data[pci::INTERRUPT_PIN] = 1;
                 c
             }
+            Model::Yukon2 => yukon2_config(),
         }
     }
 
@@ -73,20 +86,23 @@ impl Nic {
         match self {
             Nic::Rtl8139(_) => Model::Rtl8139,
             Nic::Ne2000(_) => Model::Ne2kPci,
+            Nic::Yukon2(_) => Model::Yukon2,
         }
     }
 
-    pub fn read(&mut self, off: u8, size: u8, now: u64) -> u32 {
+    pub fn read(&mut self, off: u16, size: u8, now: u64) -> u32 {
         match self {
-            Nic::Rtl8139(n) => n.read(off, size, now),
-            Nic::Ne2000(n) => n.read(off, size, now),
+            Nic::Rtl8139(n) => n.read(off as u8, size, now),
+            Nic::Ne2000(n) => n.read(off as u8, size, now),
+            Nic::Yukon2(n) => n.read(off, size, now),
         }
     }
 
-    pub fn write(&mut self, off: u8, size: u8, v: u32, now: u64, dma: &mut dyn net::DmaMemory) {
+    pub fn write(&mut self, off: u16, size: u8, v: u32, now: u64, dma: &mut dyn net::DmaMemory) {
         match self {
-            Nic::Rtl8139(n) => n.write(off, size, v, now, dma),
-            Nic::Ne2000(n) => n.write(off, size, v, now),
+            Nic::Rtl8139(n) => n.write(off as u8, size, v, now, dma),
+            Nic::Ne2000(n) => n.write(off as u8, size, v, now),
+            Nic::Yukon2(n) => n.write(off, size, v, now, dma),
         }
     }
 
@@ -94,6 +110,7 @@ impl Nic {
         match self {
             Nic::Rtl8139(n) => n.poll(now, dma),
             Nic::Ne2000(n) => n.poll(now),
+            Nic::Yukon2(n) => n.poll(now, dma),
         }
     }
 
@@ -101,6 +118,7 @@ impl Nic {
         match self {
             Nic::Rtl8139(n) => n.irq(),
             Nic::Ne2000(n) => n.irq(),
+            Nic::Yukon2(n) => n.irq(),
         }
     }
 
@@ -108,6 +126,7 @@ impl Nic {
         match self {
             Nic::Rtl8139(n) => n.reset(),
             Nic::Ne2000(n) => n.reset(),
+            Nic::Yukon2(n) => n.reset(),
         }
     }
 
@@ -115,6 +134,7 @@ impl Nic {
         match self {
             Nic::Rtl8139(n) => n.next_event_ns(),
             Nic::Ne2000(n) => n.next_event_ns(),
+            Nic::Yukon2(n) => n.next_event_ns(),
         }
     }
 
@@ -122,6 +142,7 @@ impl Nic {
         match self {
             Nic::Rtl8139(n) => n.set_backend(backend),
             Nic::Ne2000(n) => n.set_backend(backend),
+            Nic::Yukon2(n) => n.set_backend(backend),
         }
     }
 
@@ -129,11 +150,47 @@ impl Nic {
         match self {
             Nic::Rtl8139(n) => n.stats,
             Nic::Ne2000(n) => n.stats,
+            Nic::Yukon2(n) => n.stats,
         }
     }
 }
 
-/// A network card in a PCI slot.
+/// The 88E8053's function: 16 KiB of registers in a 64-bit BAR, a window to
+/// them in I/O space, and capabilities where the chip has them.
+fn yukon2_config() -> ConfigSpace {
+    use net::yukon2 as y;
+    const LEGACY_ENDPOINT_V1: u16 = 0x0011;
+    const GEN1_X1: u16 = 0x0011;
+    let mut c = ConfigSpace::new(y::PCI_VENDOR, y::PCI_DEVICE, y::PCI_CLASS_CODE, y::PCI_REVISION, 0);
+    c.set16(pci::SUBSYSTEM, y::PCI_VENDOR);
+    c.set16(pci::SUBSYSTEM + 2, y::PCI_SUBSYSTEM);
+    c.add_bar(0, pci::BarKind::Mem, y::REGS_SIZE);
+    c.data[0x10] |= BAR_64BIT;
+    c.set_mask32(0x14, u32::MAX);
+    c.add_bar(2, pci::BarKind::Io, y::IO_SIZE);
+    c.data[pci::INTERRUPT_PIN] = 1;
+    c.writable[0x0c] = 0xff;
+    pci::add_express_function(&mut c, 0xe0, LEGACY_ENDPOINT_V1, GEN1_X1);
+    c.add_msi(0x5c);
+    let pm = c.add_capability(0x48, pci::CAP_PM);
+    c.set16(pm + 2, 0xfe02);
+    c.lock(pm, 8);
+    c.writable[pm + 4] = 0x03;
+    c.writable[pm + 5] = 0x01;
+    c
+}
+
+const BAR_64BIT: u8 = 0x04;
+
+/// `PCSLOP_NIC_TRACE` logs the Yukon 2's registers as the guest reads and writes them.
+fn trace_register(what: &str, off: u16, size: u8, v: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("PCSLOP_NIC_TRACE").is_some_and(|v| !v.is_empty())) {
+        eprintln!("nic: {what} {off:04x}.{size} {v:x}");
+    }
+}
+
+/// A network card on the PCI bus.
 pub(crate) struct Card {
     pub nic: Nic,
     function: usize,
@@ -144,7 +201,28 @@ impl Card {
         Card { nic, function }
     }
 
-    fn write(&mut self, off: u8, size: u8, v: u32, core: &mut Core) {
+    fn read(&mut self, off: u16, size: u8, core: &mut Core) -> u32 {
+        let Nic::Yukon2(n) = &mut self.nic else { return self.nic.read(off, size, core.now_ns()) };
+        let before = n.irq();
+        let v = match off.checked_sub(CONFIG_WINDOW.start) {
+            Some(at) if CONFIG_WINDOW.contains(&off) => core.pci.read_config(self.function, at as usize, size as usize),
+            _ => n.read(off, size, core.now_ns()),
+        };
+        core.irq.pci_changed |= n.irq() != before;
+        trace_register("read", off, size, v);
+        v
+    }
+
+    fn write(&mut self, off: u16, size: u8, v: u32, core: &mut Core) {
+        if let Nic::Yukon2(n) = &self.nic {
+            trace_register("write", off, size, v);
+            if CONFIG_WINDOW.contains(&off) {
+                if n.config_writable() {
+                    core.pci.write_config(self.function, (off - CONFIG_WINDOW.start) as usize, size as usize, v);
+                }
+                return;
+            }
+        }
         let now = core.now_ns();
         if core.pci.cfg(self.function).bus_master() {
             self.nic.write(off, size, v, now, &mut RamDma(&mut core.mem));
@@ -152,6 +230,14 @@ impl Card {
             self.nic.write(off, size, v, now, &mut NoDma);
         }
         core.irq.pci_changed = true;
+    }
+
+    /// The register that offset `off` of the I/O BAR reaches.
+    fn io_register(&self, off: u16) -> u16 {
+        match &self.nic {
+            Nic::Yukon2(n) => n.io_register(off),
+            _ => off,
+        }
     }
 }
 
@@ -161,27 +247,37 @@ impl Device for Card {
     }
 
     fn claims(&self, pci: &PciBus, c: &mut Claims) {
-        c.io_bar(pci, self.function, 0);
-        if let Nic::Rtl8139(_) = self.nic {
-            c.mem_bar(pci, self.function, 1);
+        match self.nic {
+            Nic::Rtl8139(_) => {
+                c.io_bar(pci, self.function, 0);
+                c.mem_bar(pci, self.function, 1);
+            }
+            Nic::Ne2000(_) => c.io_bar(pci, self.function, 0),
+            Nic::Yukon2(_) => {
+                c.io_bar(pci, self.function, 2);
+                let above_4g = pci.cfg(self.function).read(0x14, 4) != 0;
+                if !above_4g {
+                    c.mem_bar(pci, self.function, 0);
+                }
+            }
         }
     }
 
     fn io_read(&mut self, at: Io, core: &mut Core) -> Option<u32> {
-        Some(self.nic.read(at.off as u8, at.size, core.now_ns()))
+        Some(self.read(self.io_register(at.off), at.size, core))
     }
 
     fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
-        self.write(at.off as u8, at.size, v, core);
+        self.write(self.io_register(at.off), at.size, v, core);
         true
     }
 
     fn mmio_read(&mut self, at: Mmio, core: &mut Core) -> u32 {
-        self.nic.read(at.off as u8, at.size, core.now_ns())
+        self.read(at.off as u16, at.size, core)
     }
 
     fn mmio_write(&mut self, at: Mmio, v: u32, core: &mut Core) {
-        self.write(at.off as u8, at.size, v, core);
+        self.write(at.off as u16, at.size, v, core);
     }
 
     fn intx(&self) -> bool {
@@ -212,6 +308,7 @@ impl Device for Card {
         match self.nic {
             Nic::Rtl8139(_) => net::Rtl8139::SCHEMA,
             Nic::Ne2000(_) => net::Ne2000::SCHEMA,
+            Nic::Yukon2(_) => net::Yukon2::SCHEMA,
         }
     }
 
@@ -219,6 +316,7 @@ impl Device for Card {
         match &self.nic {
             Nic::Rtl8139(n) => w.put(n.as_ref()),
             Nic::Ne2000(n) => w.put(n),
+            Nic::Yukon2(n) => w.put(n.as_ref()),
         }
     }
 
@@ -226,6 +324,7 @@ impl Device for Card {
         match &mut self.nic {
             Nic::Rtl8139(n) => r.get(n.as_mut()),
             Nic::Ne2000(n) => r.get(n),
+            Nic::Yukon2(n) => r.get(n.as_mut()),
         }
     }
 }

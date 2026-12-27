@@ -113,8 +113,6 @@ pub struct Board {
     live: Option<Handle<Audio>>,
 }
 
-/// Realtek's prefix, for a built-in network chip that no machine file sets up.
-const ONBOARD_MAC: [u8; 6] = [0x00, 0xe0, 0x4c, 0x36, 0x00, 0x01];
 const CONFIG_ADDRESS: u16 = 0xcf8;
 const RESET_CONTROL: u16 = 0xcf9;
 const CONFIG_DATA: u16 = 0xcfc;
@@ -390,26 +388,34 @@ impl Board {
     /// `backend`. Call it before the guest starts, so the firmware sees the card.
     pub fn attach_nic(&mut self, slot: usize, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
         if let Some(h) = self.lan.filter(|_| slot == 0) {
-            if model != nic::Model::Rtl8139 {
-                return Err(format!("the {}'s own network chip is an RTL8139", self.model.spec().name));
+            let card = self.devices.get_mut(h);
+            if model != card.nic.model() {
+                return Err(format!("the {}'s own network chip is the {}", self.model.spec().name, card.nic.model().name()));
             }
-            self.devices.get_mut(h).nic = nic::Nic::new(model, mac, backend);
+            card.nic = nic::Nic::new(model, mac, backend);
             self.parts.nics.push(h);
             return Ok(());
         }
+        if !model.is_pci_card() {
+            return Err(format!("the {} is not a PCI card", model.name()));
+        }
         let at = self.free_slot(slot)?;
-        let card = nic::Nic::new(model, mac, backend);
-        let h = self.devices.add_pci(&mut self.core, at, nic::Nic::config_space(model), |f| nic::Card::new(card, f));
+        let h = self.add_nic(at, nic::Nic::new(model, mac, backend));
         self.parts.nics.push(h);
-        self.remap();
         Ok(())
     }
 
-    /// Solders an RTL8139 to the first place for cards, with no cable in it.
-    pub(crate) fn add_onboard_lan(&mut self) -> Result<(), String> {
-        self.attach_nic(0, nic::Model::Rtl8139, ONBOARD_MAC, Box::new(net::Unplugged))?;
-        self.lan = self.parts.nics.pop();
-        Ok(())
+    fn add_nic(&mut self, at: Bdf, nic: nic::Nic) -> Handle<nic::Card> {
+        let config = nic::Nic::config_space(nic.model());
+        let h = self.devices.add_pci(&mut self.core, at, config, |f| nic::Card::new(nic, f));
+        self.remap();
+        h
+    }
+
+    /// Solders a network chip to the board, with no cable in it. It takes
+    /// the first place for network cards.
+    pub(crate) fn add_onboard_lan(&mut self, at: Bdf, model: nic::Model, mac: [u8; 6]) {
+        self.lan = Some(self.add_nic(at, nic::Nic::new(model, mac, Box::new(net::Unplugged))));
     }
 
     /// Register and frame counts of each network card.

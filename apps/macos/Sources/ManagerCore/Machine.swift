@@ -48,6 +48,7 @@ public enum CardID {
     public static let radeon = "radeon-9700-pro"
     public static let x1600 = "radeon-x1600"
     public static let rtl8139 = "rtl8139"
+    public static let yukon2 = "yukon2"
     public static let ne2k = "ne2k-pci"
     public static let voodoo2 = "voodoo2"
     public static let sblive = "sblive"

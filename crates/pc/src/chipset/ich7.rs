@@ -178,6 +178,18 @@ pub(crate) const PORTS: [fn() -> ConfigSpace; ROOT_PORTS] = [
     || port(0x27e2, 2),
 ];
 
+/// Root port 1 with a chip on its link.
+pub(crate) fn port_1_in_use() -> ConfigSpace {
+    const LINK_UP_GEN1_X1: u16 = 0x3011;
+    const PRESENT: u8 = 1 << 6;
+    let mut c = PORTS[0]();
+    let e = 0x40;
+    c.set16(e + 0x12, LINK_UP_GEN1_X1);
+    c.data[e + 0x1a] = PRESENT;
+    c.lock(e + 0x1a, 1);
+    c
+}
+
 fn port(device: u16, pin: u8) -> ConfigSpace {
     let mut c = pci::express_bridge(device, REVISION);
     c.data[0x0e] = 0x81;

@@ -7,6 +7,7 @@ pub mod rtl8139;
 #[cfg(slirp)]
 pub mod slirp;
 pub mod user;
+pub mod yukon2;
 
 #[cfg(not(slirp))]
 use libc as _;
@@ -14,6 +15,7 @@ use libc as _;
 pub use eeprom::Eeprom93c46;
 pub use ne2000::Ne2000;
 pub use rtl8139::Rtl8139;
+pub use yukon2::Yukon2;
 
 /// Guest physical memory as a bus-mastering card sees it.
 pub trait DmaMemory {
@@ -27,6 +29,10 @@ pub trait Backend: Send {
     fn send(&mut self, frame: &[u8]);
     /// The next frame for the guest, if one is waiting.
     fn recv(&mut self) -> Option<Vec<u8>>;
+    /// Whether there is a cable, for the cards that can tell.
+    fn connected(&self) -> bool {
+        true
+    }
 }
 
 /// No cable: frames from the guest go nowhere and none arrive.
@@ -36,6 +42,9 @@ impl Backend for Unplugged {
     fn send(&mut self, _frame: &[u8]) {}
     fn recv(&mut self) -> Option<Vec<u8>> {
         None
+    }
+    fn connected(&self) -> bool {
+        false
     }
 }
 

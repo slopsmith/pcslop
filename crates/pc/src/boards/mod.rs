@@ -4,6 +4,7 @@
 use crate::battery::Power;
 use crate::board::Board;
 use crate::display::Gpu;
+use crate::nic;
 use crate::roms::Rom;
 use crate::smc;
 
@@ -102,7 +103,7 @@ pub enum SlotKind {
     BuiltInX1600,
     Pci,
     /// A network chip built into the board, whose cable is all there is to choose.
-    Lan,
+    Lan(nic::Model),
     /// The virtual boards' own places for a VGA and a sound card.
     Video,
     Sound,
@@ -221,7 +222,7 @@ impl Spec {
 
     /// The places for network cards, in the order that [`Board::attach_nic`] counts.
     pub fn nic_slots(&self) -> impl Iterator<Item = &Slot> {
-        self.slots.iter().filter(|s| matches!(s.kind, SlotKind::Pci | SlotKind::Lan))
+        self.slots.iter().filter(|s| matches!(s.kind, SlotKind::Pci | SlotKind::Lan(_)))
     }
 
     /// Where the slot `id` comes in [`Spec::nic_slots`].

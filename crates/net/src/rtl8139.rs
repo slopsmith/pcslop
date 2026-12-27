@@ -249,7 +249,7 @@ fn be16(b: &[u8], at: usize) -> u16 {
 
 /// The Internet checksum of `data`, stored little-endian like QEMU's
 /// `ip_checksum`, which puts the bytes in network order.
-fn ip_checksum(data: &[u8]) -> [u8; 2] {
+pub(crate) fn ip_checksum(data: &[u8]) -> [u8; 2] {
     let mut sum: u32 = data.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32).sum();
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
