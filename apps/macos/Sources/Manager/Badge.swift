@@ -228,8 +228,10 @@ extension MachineConfig {
     }
 
     func soundSummary(_ board: HardwareCatalog.Board?, _ catalog: HardwareCatalog) -> String {
-        let card = hardware.slots["sound"].map { catalog.cardName($0.card) }
-        let name = card ?? (board?.ownSound == true ? "On the board" : "PC speaker only")
+        let first = hardware.slots["sound"].map { catalog.cardName($0.card) } ?? (board?.ownSound == true ? "On the board" : nil)
+        let live = slot(of: CardID.sblive).map { _ in catalog.cardName(CardID.sblive) }
+        let cards = [first, live].compactMap { $0 }
+        let name = cards.isEmpty ? "PC speaker only" : cards.joined(separator: " and ")
         return host.audio == .silent ? "\(name), silent" : name
     }
 

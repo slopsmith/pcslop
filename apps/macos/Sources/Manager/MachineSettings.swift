@@ -427,6 +427,8 @@ struct MachineSettings: View {
                 .disabled(freeSlots.isEmpty)
             } footer: {
                 Text(
+                    freeSlots.isEmpty && machine.config.slot(of: CardID.sblive) != nil
+                        ? "No PCI slot is free. The sound card on the Sound page uses one." :
                     machine.config.networkSlots.isEmpty
                         ? "The machine has no network card."
                         : "User mode reaches the internet through this Mac. A hub joins every machine, here or elsewhere on this network, that uses the same group, as an Ethernet hub would; give each one its own MAC address. QEMU's -nic socket,mcast= joins it too."
@@ -455,7 +457,7 @@ struct MachineSettings: View {
                 }
             }
             Picker("Model", selection: card.card) {
-                ForEach(here?.cards ?? [], id: \.self) { Text(catalog.cardName($0)).tag($0) }
+                ForEach((here?.cards ?? []).filter { !HardwareCatalog.otherCards.contains($0) }, id: \.self) { Text(catalog.cardName($0)).tag($0) }
             }
             Picker("Connected to", selection: Binding(
                 get: { card.wrappedValue.network?.kind },
@@ -573,7 +575,7 @@ struct MachineSettings: View {
         }
     }
 
-    private var sound: some View {
+    @ViewBuilder private var sound: some View {
         Section {
             if let cards = board?.soundCards, !cards.isEmpty {
                 Picker("Sound card", selection: Binding(
@@ -583,14 +585,44 @@ struct MachineSettings: View {
                     Text("None").tag("")
                     ForEach(cards, id: \.self) { Text(catalog.cardName($0)).tag($0) }
                 }
-            } else {
-                LabeledContent("Sound card", value: board?.ownSound == true ? "On the board" : "None, only the PC speaker")
+            } else if board?.ownSound == true {
+                LabeledContent("Sound card", value: "On the board")
+            } else if machine.config.slot(of: CardID.sblive) == nil {
+                LabeledContent("Sound card", value: "None, only the PC speaker")
             }
             Toggle("Play through this Mac", isOn: Binding(
                 get: { machine.config.host.audio != .silent }, set: { machine.config.host.audio = $0 ? nil : .silent }))
         } footer: {
             if board?.soundCards.isEmpty == false {
                 Text("HD Audio is an ICH7 controller with the SigmaTel codec of the first Intel Macs, for guests without AC'97 drivers. Mac OS X's AC'97 driver needs the ICH2.")
+            }
+        }
+        soundBlaster
+    }
+
+    @ViewBuilder private var soundBlaster: some View {
+        if let board, board.slot(for: CardID.sblive) != nil {
+            let slot = machine.config.slot(of: CardID.sblive)
+            let full = slot == nil && machine.config.freeSlot(for: CardID.sblive, on: board) == nil
+            Section {
+                Toggle(catalog.cardName(CardID.sblive), isOn: Binding(
+                    get: { machine.config.slot(of: CardID.sblive) != nil },
+                    set: { if $0 { machine.config.plug(CardID.sblive, on: board) } else { machine.config.unplug(CardID.sblive) } }))
+                    .disabled(full)
+                if let slot {
+                    Picker("Slot", selection: Binding(get: { slot }, set: { move(slot, to: $0) })) {
+                        ForEach(board.slots.filter {
+                            $0.id == slot || machine.config.hardware.slots[$0.id] == nil && $0.cards.contains(CardID.sblive)
+                        }) {
+                            Text($0.name).tag($0.id)
+                        }
+                    }
+                }
+            } footer: {
+                Text(
+                    full
+                        ? "Every PCI slot is in use. Remove a network card on the Network page to make room."
+                        : "A PCI card beside any sound on the board. Windows XP and Linux have a driver for it; Windows 98 needs Creative's.")
             }
         }
     }

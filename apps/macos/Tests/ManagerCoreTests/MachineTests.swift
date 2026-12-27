@@ -90,19 +90,19 @@ struct HardwareCatalogTests {
               {"id": "virtual-i440bx", "name": "virtual 440BX", "cpus": ["pentium4", "core2"], "sockets": 8, "memory": {"slots": 1},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["radeon-9700-pro"]}, {"id": "video", "name": "Video", "cards": ["stdvga"]},
                          {"id": "sound", "name": "Sound", "cards": ["ac97-ich", "hda-ich7"]},
-                         {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}, {"id": "pci8", "name": "PCI 8", "cards": ["rtl8139", "ne2k-pci"]}],
+                         {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "sblive"]}, {"id": "pci8", "name": "PCI 8", "cards": ["rtl8139", "ne2k-pci", "sblive"]}],
                "serial": ["com1", "com2", "com3", "com4"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["ide", "hpet", "smc", "battery", "boot", "usbKeyboard"], "ownBIOS": false, "ownSound": false, "ownSMC": false, "hasBIOS": true},
               {"id": "asus-p4b", "name": "ASUS P4B", "cpus": ["pentium4-400"], "sockets": 1, "memory": {"slots": 3, "modules": [64, 128, 256, 512]},
-               "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
+               "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "sblive"]}],
                "serial": ["com1", "com2"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["usbKeyboard"], "ownBIOS": true, "ownSound": true, "ownSMC": false, "hasBIOS": false},
               {"id": "sony-pcv-rx360ds", "name": "Sony VAIO", "cpus": ["pentium3-133"], "sockets": 1, "memory": {"slots": 2, "modules": [64, 128, 256]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga"]}, {"id": "lan", "name": "Built-in LAN", "cards": ["rtl8139"]},
-                         {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
+                         {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "sblive"]}],
                "serial": ["com1", "com2"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["usbKeyboard"], "ownBIOS": true, "ownSound": true, "ownSMC": false, "hasBIOS": true},
               {"id": "apple-imac41", "name": "Apple iMac4,1", "cpus": ["core-duo"], "sockets": 1, "memory": {"slots": 2, "modules": [256, 512, 1024]},
                "slots": [{"id": "graphics", "name": "Built-in graphics", "cards": ["radeon-x1600"]}],
                "serial": [], "drives": ["primary-master", "primary-slave", "secondary-master"], "options": [], "ownBIOS": true, "ownSound": true, "ownSMC": true, "hasBIOS": true}],
-             "cpus": [], "cards": [{"id": "stdvga", "name": "Standard VGA"}, {"id": "radeon-9700-pro", "name": "ATI Radeon 9700 Pro", "hasBIOS": false},
+             "cpus": [], "cards": [{"id": "stdvga", "name": "Standard VGA"}, {"id": "sblive", "name": "Sound Blaster Live! Value"}, {"id": "radeon-9700-pro", "name": "ATI Radeon 9700 Pro", "hasBIOS": false},
                        {"id": "radeon-x1600", "name": "ATI Radeon X1600", "hasBIOS": true}], "drives": []}
             """.utf8))
 
@@ -134,6 +134,47 @@ struct HardwareCatalogTests {
         #expect(config.hasRadeon && config.hardware.slots["video"] == nil)
         #expect(config.hardware.slots["sound"]?.card == "ac97-ich")
         #expect(config.hardware.board.battery == .host)
+    }
+
+    @Test func aSoundBlasterTakesTheLastFreeSlotAndIsNoNetworkCard() throws {
+        let bx = try #require(Self.catalog.board("virtual-i440bx"))
+        var config = MachineConfig()
+        config.hardware.slots["pci1"] = SlotCard(card: CardID.rtl8139)
+        let before = config.hardware.slots
+        config.plug(CardID.sblive, on: bx)
+        #expect(config.slot(of: CardID.sblive) == "pci8" && config.networkSlots == ["pci1"])
+        #expect(config.hardware.slots["sound"] == before["sound"], "the card is beside the board's sound")
+        config.unplug(CardID.sblive)
+        #expect(config.hardware.slots == before)
+    }
+
+    @Test func aSoundBlasterDoesNotReplaceANetworkCard() throws {
+        let p4b = try #require(Self.catalog.board("asus-p4b"))
+        var config = MachineConfig()
+        config.hardware.slots = ["pci1": SlotCard(card: CardID.ne2k)]
+        config.plug(CardID.sblive, on: p4b)
+        #expect(config.slot(of: CardID.sblive) == nil && config.networkSlots == ["pci1"])
+    }
+
+    @Test(arguments: [
+        ("asus-p4b", ["pci8": CardID.sblive], ["pci1": CardID.sblive]),
+        ("asus-p4b", ["pci1": CardID.ne2k, "pci8": CardID.sblive], ["pci1": CardID.ne2k]),
+        ("sony-pcv-rx360ds", ["pci1": CardID.rtl8139, "pci8": CardID.sblive], ["lan": CardID.rtl8139, "pci1": CardID.sblive]),
+        ("apple-imac41", ["pci8": CardID.sblive], [:]),
+    ])
+    func aSoundBlasterMovesToTheNextBoardWhereASlotIsLeft(board: String, before: [String: String], after: [String: String]) throws {
+        var config = MachineConfig()
+        config.hardware.slots = before.mapValues { SlotCard(card: $0) }
+        config.move(to: try #require(Self.catalog.board(board)))
+        #expect(config.hardware.slots.mapValues(\.card).filter { HardwareCatalog.isNetworkSlot($0.key) } == after)
+    }
+
+    @Test func aVirtualBoardAddsNoSoundCardToASoundBlaster() throws {
+        var config = MachineConfig()
+        config.hardware.board.model = "asus-p4b"
+        config.hardware.slots = ["pci1": SlotCard(card: CardID.sblive)]
+        config.move(to: try #require(Self.catalog.board("virtual-i440bx")))
+        #expect(config.hardware.slots["sound"] == nil && config.slot(of: CardID.sblive) == "pci1")
     }
 
     @Test func networkCardsMoveToASlotThatTheNextBoardHas() throws {

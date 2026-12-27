@@ -65,6 +65,9 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
     public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [])
     public static let displayCards = [CardID.stdvga, CardID.radeon, CardID.x1600]
 
+    // Cards that share the PCI slots with the network cards.
+    public static let otherCards = [CardID.sblive]
+
     // "lan" is the network chip on the board.
     static func isNetworkSlot(_ id: String) -> Bool { id == "lan" || id.hasPrefix("pci") }
 
@@ -105,6 +108,34 @@ extension MachineConfig {
         hardware.slots[slot] = SlotCard(card: card)
     }
 
+    public func slot(of card: String) -> String? { hardware.slots.first { $0.value.card == card }?.key }
+
+    // The slot that the card would go into: the last free one, because network cards fill them from the first.
+    public func freeSlot(for card: String, on board: HardwareCatalog.Board) -> String? {
+        board.slots.last { hardware.slots[$0.id] == nil && $0.cards.contains(card) }?.id
+    }
+
+    public mutating func plug(_ card: String, on board: HardwareCatalog.Board) {
+        guard slot(of: card) == nil, let slot = freeSlot(for: card, on: board) else { return }
+        hardware.slots[slot] = SlotCard(card: card)
+    }
+
+    public mutating func unplug(_ card: String) {
+        hardware.slots = hardware.slots.filter { $0.value.card != card }
+    }
+
+    // Moves a network card out of the card's way, such as to the board's own network chip.
+    private mutating func makeRoom(for card: String, on board: HardwareCatalog.Board) {
+        for slot in board.slots where slot.cards.contains(card) {
+            guard let other = hardware.slots[slot.id],
+                let free = board.networkSlots.first(where: { hardware.slots[$0.id] == nil && $0.cards.contains(other.card) })
+            else { continue }
+            hardware.slots[free.id] = other
+            hardware.slots[slot.id] = nil
+            return
+        }
+    }
+
     // Puts the machine's parts on another board, without those that do not fit there.
     public mutating func move(to board: HardwareCatalog.Board) {
         let display = displayCard
@@ -119,6 +150,7 @@ extension MachineConfig {
         let cpus = min(cpuCount, board.sockets)
         if let cpu = hardware.cpu?.model, !board.cpus.contains(cpu) { hardware.cpu = board.cpus.first.map { CPUConfig(model: $0) } }
         hardware.cpu?.count = cpus > 1 ? cpus : nil
+        let others = HardwareCatalog.otherCards.filter { slot(of: $0) != nil }
         let cards = networkSlots.compactMap { id in hardware.slots[id].map { (id, $0) } }
         hardware.slots = hardware.slots.filter { slot, card in
             board.networkSlots.contains { $0.id == slot && $0.cards.contains(card.card) }
@@ -127,8 +159,12 @@ extension MachineConfig {
             let free = board.networkSlots.first { hardware.slots[$0.id] == nil && $0.cards.contains(card.card) }
             if let free { hardware.slots[free.id] = card }
         }
+        for card in others where slot(of: card) == nil {
+            if freeSlot(for: card, on: board) == nil { makeRoom(for: card, on: board) }
+            plug(card, on: board)
+        }
         setDisplay(board.slot(for: display) == nil ? board.defaultDisplay : display, on: board)
-        if let card = sound?.card ?? board.soundCards.first, board.soundCards.contains(card) {
+        if let card = sound?.card ?? (others.contains(CardID.sblive) ? nil : board.soundCards.first), board.soundCards.contains(card) {
             hardware.slots["sound"] = SlotCard(card: card)
         }
         hardware.serial = hardware.serial.filter { board.serial.contains($0.key) }
