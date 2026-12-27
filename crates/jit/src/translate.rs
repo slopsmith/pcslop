@@ -3618,7 +3618,8 @@ fn compile_pass(
         e.check_bytes_in_page(start, &bytes, stale);
         e.a.b(body);
         e.a.bind(stale);
-        e.x87 = x87::X87Block::default();
+        // The check runs before the block has loaded any register.
+        (e.x87, e.xmm) = Default::default();
         e.exit_with(eip, reason::STALE);
     }
     let mut code = e.a.try_finish()?;

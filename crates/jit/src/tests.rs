@@ -1917,6 +1917,29 @@ fn code_rewritten_every_iteration_matches_the_interpreter() {
 }
 
 #[test]
+fn a_stale_self_checking_block_keeps_the_mmx_registers() {
+    let code = [
+        0xb9, 0x40, 0, 0, 0, // mov ecx, 64
+        0x88, 0x0d, 0x0c, 0x10, 0, 0, // loop: mov [0x100c], cl (imm of the next mov)
+        0xb8, 0, 0, 0, 0, // mov eax, imm32
+        0x0f, 0x6e, 0xd0, // movd mm2, eax
+        0x0f, 0xfe, 0xc2, // paddd mm0, mm2
+        0xeb, 0x00, // jmp next
+        0x0f, 0x77, // emms
+        0xd9, 0xe8, // fld1, which leaves mm0 alone
+        0xeb, 0x00, // jmp next
+        0xd8, 0xc0, // fadd st0, st0
+        0xdd, 0xd8, // fstp st0
+        0x49, // dec ecx
+        0x75, 0xe0, // jnz loop
+        0x0f, 0x7e, 0xc0, // movd eax, mm0
+        0xf4,
+    ];
+    let stats = compare(&code, |_| {});
+    assert!(stats.stale_blocks > 0, "the page should have switched to self-checking blocks: {stats:?}");
+}
+
+#[test]
 fn rewritten_x87_code_leaves_its_self_checking_block_cleanly() {
     let code = [
         0xb9, 0x40, 0, 0, 0, // mov ecx, 64
