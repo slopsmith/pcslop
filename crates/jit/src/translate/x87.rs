@@ -197,10 +197,21 @@ pub(super) enum K {
         pop: bool,
     },
     Xch(usize),
-    /// FFREE: tags ST(i) empty.
-    Free(usize),
+    /// FFREE, or FFREEP: tags ST(i) empty.
+    Free {
+        i: usize,
+        pop: bool,
+    },
     /// FPREM: the remainder of ST(0) / ST(1), truncating.
     Prem,
+    /// FPREM1: the remainder of ST(0) / ST(1), rounding the quotient to nearest.
+    Prem1,
+    /// FXTRACT: ST(0)'s exponent, then its significand pushed.
+    Xtract,
+    /// FNOP, FNENI, FNDISI and FNSETPM.
+    Nop,
+    /// FDECSTP and FINCSTP: how far TOP moves, mod 8.
+    Step(u8),
     Chs,
     Abs,
     LdConst {
@@ -251,6 +262,8 @@ pub(super) enum K {
     Exp2m1,
     /// FYL2X: ST(1) * log2(ST(0)), popping.
     Log2,
+    /// FYL2XP1: ST(1) * log2(ST(0) + 1), popping.
+    Log2p1,
     /// FSCALE: ST(0) * 2^trunc(ST(1)).
     Scale,
     Rndint,
@@ -278,8 +291,10 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
             (4, 2 | 3) => K::ComMem { src: Src::F64, pop: reg == 3 },
             (0, _) => K::ArithMem { reg, src: Src::F32 },
             (4, _) => K::ArithMem { reg, src: Src::F64 },
-            (2, r) if r != 2 && r != 3 => K::ArithMem { reg, src: Src::I32 },
-            (6, r) if r != 2 && r != 3 => K::ArithMem { reg, src: Src::I16 },
+            (2, 2 | 3) => K::ComMem { src: Src::I32, pop: reg == 3 },
+            (6, 2 | 3) => K::ComMem { src: Src::I16, pop: reg == 3 },
+            (2, _) => K::ArithMem { reg, src: Src::I32 },
+            (6, _) => K::ArithMem { reg, src: Src::I16 },
             (1, 0) => K::LdMem(Src::F32),
             (5, 0) => K::LdMem(Src::F64),
             (3, 0) => K::Ild(Width::W),
@@ -302,20 +317,26 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
         });
     }
     Some(match (op, modrm) {
-        (0, 0xd0..=0xdf) => K::Com { i, pops: (reg == 3) as u32 },
+        (0 | 4, 0xd0..=0xdf) => K::Com { i, pops: (reg == 3) as u32 },
         (0, _) => K::Arith { reg, i, dst: 0, pop: false },
         (4, 0xc0..=0xcf | 0xe0..=0xff) => K::Arith { reg, i, dst: i, pop: false },
         (6, 0xc0..=0xcf | 0xe0..=0xff) => K::Arith { reg, i, dst: i, pop: true },
+        (6, 0xd0..=0xd7) => K::Com { i, pops: 1 },
         (6, 0xd9) => K::Com { i: 1, pops: 2 },
         (5, 0xe0..=0xe7) => K::Com { i, pops: 0 },
         (5, 0xe8..=0xef) => K::Com { i, pops: 1 },
         (2, 0xe9) => K::Com { i: 1, pops: 2 },
         (1, 0xc0..=0xc7) => K::LdReg(i),
-        (1, 0xc8..=0xcf) => K::Xch(i),
-        (5, 0xc0..=0xc7) => K::Free(i),
+        (1 | 5 | 7, 0xc8..=0xcf) => K::Xch(i),
+        (5 | 7, 0xc0..=0xc7) => K::Free { i, pop: op == 7 },
+        (1, 0xd0) | (3, 0xe0 | 0xe1 | 0xe4) => K::Nop,
+        (1, 0xf6) => K::Step(7),
+        (1, 0xf7) => K::Step(1),
+        (1, 0xf4) => K::Xtract,
+        (1, 0xf5) => K::Prem1,
         (1, 0xf8) => K::Prem,
         (5, 0xd0..=0xd7) => K::StReg { i, pop: false },
-        (5, 0xd8..=0xdf) => K::StReg { i, pop: true },
+        (1 | 5, 0xd8..=0xdf) | (7, 0xd0..=0xdf) => K::StReg { i, pop: true },
         (1, 0xe0) => K::Chs,
         (1, 0xe1) => K::Abs,
         (1, 0xe4) => K::Tst,
@@ -337,6 +358,7 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
         (1, 0xf3) => K::Atan,
         (1, 0xf0) => K::Exp2m1,
         (1, 0xf1) => K::Log2,
+        (1, 0xf9) => K::Log2p1,
         (1, 0xfd) => K::Scale,
         (1, 0xfc) => K::Rndint,
         (3, 0xe8..=0xf7) => K::Comi { i, pop: false },
@@ -346,25 +368,33 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
     })
 }
 
+/// The bytes of memory an x87 instruction accesses, and whether it writes them.
+fn mem_access(insn: &Insn) -> (u32, bool) {
+    let (op, reg) = (insn.op & 7, insn.reg());
+    let n = match (op, reg) {
+        (3, 5 | 7) => 10,
+        (1, 5 | 7) | (5, 7) | (6, _) | (7, 0..=3) => 2,
+        (4 | 5, _) | (7, _) => 8,
+        _ => 4,
+    };
+    (n, op & 1 != 0 && !matches!((op, reg), (_, 0) | (1 | 3 | 7, 5)))
+}
+
 impl Emit {
     /// Translates an x87 instruction (D8..DF); false when it is left to the interpreter.
     pub(super) fn x87(&mut self, insn: &Insn, eip: u32) -> bool {
         let Some(k) = classify(insn) else { return false };
-        if insn.mem.is_some() && (!insn.addr32 || matches!(insn.seg_override, Some(4 | 5))) {
-            return false;
-        }
-        let control = matches!(k, K::StswAx | K::StswMem | K::StcwMem | K::Ldcw | K::Clex);
+        let control = matches!(k, K::StswAx | K::StswMem | K::StcwMem | K::Ldcw | K::Clex) || (matches!(k, K::Nop) && insn.op & 7 == 3);
         let bail = self.a.label();
         let done = self.a.label();
         let mut seg = None;
         if let Some(m) = insn.mem {
-            if !self.ea(insn, &m) {
-                return false;
-            }
+            let (size, write) = mem_access(insn);
+            self.mem_ea(insn, &m, size, write);
             seg = Some(insn.seg_override.unwrap_or(m.default_seg));
         }
         self.x87_enter(bail);
-        if matches!(k, K::Arith { .. } | K::ArithMem { .. } | K::Sqrt | K::Trig(_) | K::Atan | K::Exp2m1 | K::Log2 | K::Prem | K::StMem { double: false, .. }) {
+        if matches!(k, K::Arith { .. } | K::ArithMem { .. } | K::Sqrt | K::Trig(_) | K::Atan | K::Exp2m1 | K::Log2 | K::Log2p1 | K::Prem | K::Prem1 | K::StMem { double: false, .. }) {
             self.x87_fpcr();
         }
         let before = self.x87;
@@ -604,7 +634,7 @@ impl Emit {
                     self.fpop();
                 }
             }
-            K::Prem => {
+            K::Prem | K::Prem1 => {
                 self.x87_need(0, true, bail);
                 self.x87_need(1, true, bail);
                 let a = self.st_val(0, bail);
@@ -615,7 +645,7 @@ impl Emit {
                 self.a.cbz(Size::X, T_A, bail);
                 // n = trunc(a / b), below 2^52 so that a - n * b is exact.
                 self.a.fp2(true, 1, FR, a, b);
-                self.a.fp1(true, 11, FR, FR);
+                self.a.fp1(true, if matches!(k, K::Prem) { 11 } else { 8 }, FR, FR);
                 self.a.fmov_xd(T_A, FR);
                 self.a.ubfx(Size::X, T_B, T_A, 52, 11);
                 self.a.sub_imm(Size::W, T_B, T_B, 1023 + 52);
@@ -625,9 +655,22 @@ impl Emit {
                 self.a.fmov_xd(T_A, FS);
                 self.a.lsl_imm(Size::X, T_B, T_A, 1);
                 self.a.cbz(Size::X, T_B, zero);
-                self.a.fmov_xd(T_C, a);
-                self.a.eor(Size::X, T_C, T_C, T_A);
-                self.a.tbnz(T_C, 63, bail);
+                self.a.ubfx(Size::X, T_C, T_A, 52, 11);
+                self.a.cbz(Size::X, T_C, bail);
+                if matches!(k, K::Prem) {
+                    self.a.fmov_xd(T_C, a);
+                    self.a.eor(Size::X, T_C, T_C, T_A);
+                    self.a.tbnz(T_C, 63, bail);
+                } else {
+                    // So does one of half of b or more, or a tie.
+                    self.a.fp2(true, 2, FA, FS, FS);
+                    self.a.fmov_xd(T_C, FA);
+                    self.a.ubfx(Size::X, T_C, T_C, 0, 63);
+                    self.a.fmov_xd(T_B, b);
+                    self.a.ubfx(Size::X, T_B, T_B, 0, 63);
+                    self.a.sub(Size::X, T_C, T_C, T_B);
+                    self.a.tbz(T_C, 63, bail);
+                }
                 self.a.b(done);
                 self.a.bind(zero);
                 self.a.fmov_xd(T_C, a);
@@ -647,11 +690,38 @@ impl Emit {
                 }
                 self.fset(0, FS);
             }
-            K::Free(i) => {
+            K::Free { i, pop } => {
                 let bit = 1u8 << self.slot(i);
                 self.set_tag(i, false);
                 self.x87.full &= !bit;
                 self.x87.empty |= bit;
+                if pop {
+                    self.fpop();
+                }
+            }
+            K::Nop => {}
+            K::Step(n) => {
+                self.clear_c1();
+                self.a.ubfx(Size::W, P, SW, 11, 3);
+                self.a.add_imm(Size::W, P, P, n as u32);
+                self.a.bfi(Size::W, SW, P, 11, 3);
+                self.x87.d = (self.x87.d + n) & 7;
+            }
+            K::Xtract => {
+                self.x87_need(0, true, bail);
+                self.x87_need(7, false, bail);
+                let a = self.st_val(0, bail);
+                self.a.fmov_xd(T_A, a);
+                self.a.ubfx(Size::X, T_B, T_A, 52, 11);
+                self.a.cbz(Size::X, T_B, bail);
+                self.a.sub_imm(Size::W, T_B, T_B, 1023);
+                self.a.scvtf(true, Size::W, FR, T_B);
+                self.a.movz(Size::X, T_B, 0x3ff, 0);
+                self.a.bfi(Size::X, T_A, T_B, 52, 11);
+                self.a.fmov_dx(FS, T_A);
+                self.clear_c1();
+                self.fset(0, FR);
+                self.fpush_val(FS);
             }
             K::Xch(i) => {
                 self.x87_need(0, true, bail);
@@ -836,13 +906,13 @@ impl Emit {
                 self.exp2m1(x, bail);
                 self.fset(0, FR);
             }
-            K::Log2 => {
+            K::Log2 | K::Log2p1 => {
                 self.x87_need(0, true, bail);
                 self.x87_need(1, true, bail);
                 self.check_rc_nearest(bail);
                 let x = self.st_rounded(0, bail);
                 let y = self.st_rounded(1, bail);
-                self.log2(x, bail);
+                if matches!(k, K::Log2) { self.log2(x, bail) } else { self.log2p1(x, bail) }
                 self.a.fp1(true, 0, FB, FR);
                 self.a.fp2(true, 0, FR, y, FB);
                 self.check_result(FR, Some((FB, Some(y))), bail);
@@ -1032,7 +1102,32 @@ impl Emit {
         self.a.fmov_dx(FB, T_A);
         self.fconst(E2, 1.0f64.to_bits());
         self.a.fp2(true, 3, FB, FB, E2);
+        self.log2_near_one();
+    }
 
+    /// FR = `x86::trig::log2p1(x)`.
+    fn log2p1(&mut self, x: V, bail: Label) {
+        let (zero, done, positive) = (self.a.label(), self.a.label(), self.a.label());
+        self.a.fmov_xd(T_A, x);
+        self.a.ubfx(Size::X, T_B, T_A, 0, 63);
+        self.a.cbz(Size::X, T_B, zero);
+        self.a.mov_imm(Size::X, T_C, trig::LOG2P1_MAX[0]);
+        self.a.tbz(T_A, 63, positive);
+        self.a.mov_imm(Size::X, T_C, trig::LOG2P1_MAX[1]);
+        self.a.bind(positive);
+        self.a.sub(Size::X, T_C, T_C, T_B);
+        self.a.tbnz(T_C, 63, bail);
+        self.a.fp1(true, 0, FB, x);
+        self.a.fmov_dx(FA, ZR);
+        self.log2_near_one();
+        self.a.b(done);
+        self.a.bind(zero);
+        self.a.fp1(true, 0, FR, x);
+        self.a.bind(done);
+    }
+
+    /// FR = FA + log2(1 + FB), as `x86::trig` computes it.
+    fn log2_near_one(&mut self) {
         self.fconst(E2, 0.5f64.to_bits());
         self.a.fp2(true, 0, W0, E2, FB);
         self.a.fp2(true, 0, W0, W0, FB);
@@ -2124,7 +2219,13 @@ impl Emit {
         self.x87.meta = true;
         self.x87.note = (eip, 1 << 31 | fop);
         if let Some(seg) = seg {
-            self.a.str(Width::W, T_ADDR, STATE, state::FDP as i32);
+            if self.seg.is_some() || seg >= 4 {
+                self.a.ldr(Width::W, U, STATE, state::seg_base(seg as usize) as i32);
+                self.a.sub(Size::W, U, T_ADDR, U);
+                self.a.str(Width::W, U, STATE, state::FDP as i32);
+            } else {
+                self.a.str(Width::W, T_ADDR, STATE, state::FDP as i32);
+            }
             if self.x87.fds != 0x100 | seg as u32 {
                 self.x87.fds = 0x100 | seg as u32;
                 self.a.movz(Size::W, U, self.x87.fds, 0);
@@ -2196,6 +2297,7 @@ impl Emit {
     /// FLD of a quiet NaN or infinity, whose raw bits are in T_A: pushes
     /// it in the 80-bit form, uncached, and ends the block after it.
     fn fld_special(&mut self, at: Label, src: Src, bail: Label, insn: &Insn, eip: u32, seg: Option<u8>) {
+        self.linear = true;
         self.a.bind(at);
         let (frac, quiet, shift, sign) = if src == Src::F32 { (23, 22, 40, 31) } else { (52, 51, 11, 63) };
         self.a.ubfx(Size::X, M, T_A, 0, frac);
@@ -2240,6 +2342,7 @@ impl Emit {
     /// FST m32 of a quiet NaN or infinity in M and S, which stores without
     /// exceptions; ends the block after it, leaving ST(0) uncached.
     fn fst_special(&mut self, at: Label, pop: bool, bail: Label, insn: &Insn, eip: u32, seg: Option<u8>) {
+        self.linear = true;
         self.a.bind(at);
         let inf = self.a.label();
         self.a.tbz(M, 63, bail);
@@ -2448,16 +2551,11 @@ impl Emit {
     /// that changes FCW or MXCSR's control bits or leaves an x87 exception pending.
     pub(super) fn fxsave_fxrstor(&mut self, insn: &Insn, eip: u32) -> bool {
         let Some(m) = insn.mem else { return false };
-        if self.seg.is_some() || insn.opsize_prefix {
-            return false;
-        }
         self.x87_state_flush();
         self.x87 = X87Block::default();
         self.leave_x87_fp();
         self.xmm_flush();
-        if !self.ea(insn, &m) {
-            return false;
-        }
+        self.mem_ea(insn, &m, 512, insn.reg() == 0);
         let slow = self.a.label();
         self.a.ldr(Width::W, T_B, STATE, state::SSE_OK as i32);
         self.a.cbz(Size::W, T_B, slow);

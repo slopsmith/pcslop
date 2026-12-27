@@ -40,7 +40,7 @@ const CHAIN_TMP: Reg = Reg(16);
 /// The AArch64 link register: a guest CALL's `bl` leaves its return path here.
 const RA: Reg = Reg(30);
 /// The linear address of a segmented access, and a scratch register for its
-/// check. Segmented blocks have no x87 code, whose registers these are.
+/// check. x87 code only keeps values in these within an instruction.
 const T_LIN: Reg = Reg(8);
 const T_LIM: Reg = Reg(7);
 
@@ -530,6 +530,7 @@ impl Emit {
             let sse = (self.fp_mode, self.sse_checked, self.mmx_known);
             (self.fp_mode, self.sse_checked, self.mmx_known) = (FpMode::Unknown, 0, None);
             self.fold = None;
+            self.linear = false;
             f(self);
             self.x87 = saved;
             self.xmm = saved_xmm;
@@ -1503,6 +1504,9 @@ impl Emit {
         let op32 = insn.op32;
         if x86::interp::tracing_exec(eip) {
             return Step::Unsupported;
+        }
+        if self.seg.is_some() && seg::loads_segment(insn) {
+            self.x87_leave();
         }
         if let Some(step) = self.narrow_insn(insn, eip) {
             return step;
