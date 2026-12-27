@@ -366,8 +366,8 @@ impl PowerManagement {
         }
     }
 
-    fn smi_called_for(&mut self, now: u64) -> bool {
-        let legacy = !self.pm.acpi_mode() && self.pm.enabled_events(now) & SMI_EVENTS != 0;
+    fn smi_called_for(&mut self, count: u64) -> bool {
+        let legacy = !self.pm.acpi_mode() && self.pm.enabled_events(count) & SMI_EVENTS != 0;
         let general = self.reg16(reg::GP_STS) & self.reg16(reg::GP_SMI_EN) != 0;
         let global = self.reg16(reg::GLB_STS) & self.reg16(reg::GLB_EN) != 0;
         self.reg16(reg::GLB_CTL) & control::SMI_EN != 0 && (legacy || general || global)
@@ -381,7 +381,7 @@ impl PowerManagement {
             eprintln!(
                 "smm: SMI, status {:04x}, pm1 {:04x}, command {:02x}",
                 self.reg16(reg::GLB_STS),
-                self.pm.read(pm::reg::PM1_STS, 2, core.now_ns()),
+                self.pm.read(pm::reg::PM1_STS, 2, core.clock.pm_count()),
                 self.regs[(reg::SMI_CMD - EXTRA) as usize]
             );
         }
@@ -391,7 +391,7 @@ impl PowerManagement {
     fn drive_smi(&mut self, core: &mut Core) {
         let usb = if core.usb_smi != 0 { global::LEGACY_USB } else { 0 };
         self.set_reg16(reg::GLB_STS, self.reg16(reg::GLB_STS) | usb);
-        let level = self.smi_called_for(core.now_ns());
+        let level = self.smi_called_for(core.clock.pm_count());
         let ctl = self.reg16(reg::GLB_CTL);
         let held = ctl & control::SMI_LOCK != 0 && ctl & control::SMI_ACTIVE != 0;
         if level && !self.smi_level {
@@ -404,13 +404,13 @@ impl PowerManagement {
     }
 
     fn drive_sci(&mut self, core: &mut Core) {
-        core.irq.sci = self.sci(core.now_ns(), core);
+        core.irq.sci = self.sci(core.clock.pm_count(), core);
         core.irq.pci_changed = true;
     }
 
-    fn sci(&mut self, now: u64, core: &Core) -> bool {
+    fn sci(&mut self, count: u64, core: &Core) -> bool {
         let routed = core.pci.cfg(self.function).data[pm_config::INTERRUPT] & 0xf != 0;
-        routed && self.pm.acpi_mode() && self.pm.sci(now)
+        routed && self.pm.acpi_mode() && self.pm.sci(count)
     }
 
     fn route_sci(&self, core: &mut Core) {
@@ -435,7 +435,7 @@ impl Device for PowerManagement {
         if at.off >= EXTRA {
             return Some(bytes_le(at.size, |i| self.regs.get((at.off - EXTRA) as usize + i).copied().unwrap_or(0)));
         }
-        Some(self.pm.read(at.off, at.size, core.now_ns()))
+        Some(self.pm.read(at.off, at.size, core.clock.pm_count()))
     }
 
     fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
@@ -454,7 +454,7 @@ impl Device for PowerManagement {
                 self.set_reg16(reg::GLB_STS, self.reg16(reg::GLB_STS) | global::SOFTWARE_SMI);
             }
         } else {
-            self.pm.write(at.off, at.size, v, core.now_ns());
+            self.pm.write(at.off, at.size, v, core.clock.pm_count());
             if byte(pm::reg::PM1_CNT).is_some_and(|b| b & GBL_RLS != 0) {
                 self.set_reg16(reg::GLB_STS, self.reg16(reg::GLB_STS) | global::BIOS);
             }
@@ -470,8 +470,8 @@ impl Device for PowerManagement {
         true
     }
 
-    fn tick(&mut self, now: u64, core: &mut Core) {
-        core.irq.sci = self.sci(now, core);
+    fn tick(&mut self, _now: u64, core: &mut Core) {
+        core.irq.sci = self.sci(core.clock.pm_count(), core);
         self.drive_smi(core);
     }
 

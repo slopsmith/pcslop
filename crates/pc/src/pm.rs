@@ -132,25 +132,23 @@ impl Pm {
         *self = Pm::with_soft_off(self.soft_off);
     }
 
-    fn ticks(now_ns: u64) -> u64 {
-        (now_ns as u128 * PM_TIMER_HZ / 1_000_000_000) as u64
-    }
-
-    fn update_timer_status(&mut self, now_ns: u64) {
-        if Self::ticks(now_ns) >> 23 != self.tmr_epoch {
+    /// Sets TMR_STS once bit 23 of `count`, from `Clock::pm_count`, has
+    /// flipped. XP's clock jumps 4.7 s if this runs ahead of the timer.
+    fn update_timer_status(&mut self, count: u64) {
+        if count >> 23 != self.tmr_epoch {
             self.sts |= pm1::TMR;
         }
     }
 
     /// PM1 events that are both set and enabled.
-    pub fn enabled_events(&mut self, now_ns: u64) -> u16 {
-        self.update_timer_status(now_ns);
+    pub fn enabled_events(&mut self, count: u64) -> u16 {
+        self.update_timer_status(count);
         self.sts & self.en
     }
 
     /// Level of the SCI line.
-    pub fn sci(&mut self, now_ns: u64) -> bool {
-        let pm1 = self.enabled_events(now_ns) & (pm1::TMR | pm1::GBL | pm1::PWRBTN | pm1::RTC) != 0;
+    pub fn sci(&mut self, count: u64) -> bool {
+        let pm1 = self.enabled_events(count) & (pm1::TMR | pm1::GBL | pm1::PWRBTN | pm1::RTC) != 0;
         let gpe = (self.gpe_sts[0] & self.gpe_en[0]) | (self.gpe_sts[1] & self.gpe_en[1]) != 0;
         pm1 || gpe
     }
@@ -163,40 +161,40 @@ impl Pm {
         self.gpe_sts[bit as usize / 8] |= 1 << (bit % 8);
     }
 
-    pub fn read(&mut self, offset: u16, size: u8, now_ns: u64) -> u32 {
-        (0..size as u16).fold(0, |v, i| v | (self.read8(offset + i, now_ns) as u32) << (8 * i))
+    pub fn read(&mut self, offset: u16, size: u8, count: u64) -> u32 {
+        (0..size as u16).fold(0, |v, i| v | (self.read8(offset + i, count) as u32) << (8 * i))
     }
 
-    pub fn write(&mut self, offset: u16, size: u8, value: u32, now_ns: u64) {
+    pub fn write(&mut self, offset: u16, size: u8, value: u32, count: u64) {
         for i in 0..size as u16 {
-            self.write8(offset + i, (value >> (8 * i)) as u8, now_ns);
+            self.write8(offset + i, (value >> (8 * i)) as u8, count);
         }
     }
 
-    fn read8(&mut self, offset: u16, now_ns: u64) -> u8 {
+    fn read8(&mut self, offset: u16, count: u64) -> u8 {
         let byte = |v: u16, hi: bool| if hi { (v >> 8) as u8 } else { v as u8 };
         match offset {
             0..=1 => {
-                self.update_timer_status(now_ns);
+                self.update_timer_status(count);
                 byte(self.sts, offset == 1)
             }
             2..=3 => byte(self.en, offset == 3),
             4..=5 => byte(self.cnt, offset == 5),
-            8..=11 => ((Self::ticks(now_ns) & 0xff_ffff) >> (8 * (offset - 8))) as u8,
+            8..=11 => ((count & 0xff_ffff) >> (8 * (offset - 8))) as u8,
             0x0c..=0x0d => self.gpe_sts[(offset - 0x0c) as usize],
             0x0e..=0x0f => self.gpe_en[(offset - 0x0e) as usize],
             _ => 0,
         }
     }
 
-    fn write8(&mut self, offset: u16, v: u8, now_ns: u64) {
+    fn write8(&mut self, offset: u16, v: u8, count: u64) {
         let set_byte = |r: &mut u16, hi: bool| *r = if hi { (*r & 0xff) | (v as u16) << 8 } else { (*r & 0xff00) | v as u16 };
         match offset {
             0..=1 => {
-                self.update_timer_status(now_ns);
+                self.update_timer_status(count);
                 let clear = (v as u16) << (8 * offset);
                 if clear & self.sts & pm1::TMR != 0 {
-                    self.tmr_epoch = Self::ticks(now_ns) >> 23;
+                    self.tmr_epoch = count >> 23;
                 }
                 self.sts &= !clear;
             }
@@ -271,7 +269,7 @@ impl PowerManagement {
     }
 
     fn drive_sci(&mut self, core: &mut Core) {
-        core.irq.sci = self.pm.sci(core.now_ns());
+        core.irq.sci = self.pm.sci(core.clock.pm_count());
         core.irq.pci_changed = true;
     }
 }
@@ -294,7 +292,7 @@ impl Device for PowerManagement {
             PM_REGION if (reg::PM_TMR..reg::PM_TMR + 4).contains(&at.off) => {
                 Some(core.clock.pm_timer() >> (8 * (at.off - reg::PM_TMR)) & floating(at.size))
             }
-            PM_REGION => Some(self.pm.read(at.off, at.size, core.now_ns())),
+            PM_REGION => Some(self.pm.read(at.off, at.size, core.clock.pm_count())),
             SMBUS_REGION => Some(bytes_le(at.size, |i| self.pm.smbus_read(at.off + i as u16))),
             _ => None,
         }
@@ -303,7 +301,7 @@ impl Device for PowerManagement {
     fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
         match at.region {
             PM_REGION => {
-                self.pm.write(at.off, at.size, v, core.now_ns());
+                self.pm.write(at.off, at.size, v, core.clock.pm_count());
                 core.power_off_requested |= self.pm.power_off_requested;
                 self.drive_sci(core);
             }
@@ -329,8 +327,8 @@ impl Device for PowerManagement {
         true
     }
 
-    fn tick(&mut self, now: u64, core: &mut Core) {
-        core.irq.sci = self.pm.sci(now);
+    fn tick(&mut self, _now: u64, core: &mut Core) {
+        core.irq.sci = self.pm.sci(core.clock.pm_count());
     }
 
     // The DSDT turns this GPE into a notification.
@@ -364,33 +362,30 @@ impl Device for PowerManagement {
 mod tests {
     use super::*;
 
-    const SECOND: u64 = 1_000_000_000;
+    const HALF: u64 = 1 << 23;
 
     #[test]
-    fn pm_timer_counts_at_3_58_mhz_and_wraps_at_24_bits() {
+    fn pm_timer_wraps_at_24_bits() {
         let mut pm = Pm::default();
-        assert_eq!(pm.read(reg::PM_TMR, 4, SECOND), 3_579_545);
-        let wrap_ns = (1u64 << 24) * SECOND / 3_579_545 + 1;
-        assert!(pm.read(reg::PM_TMR, 4, wrap_ns) < 10);
+        assert_eq!(pm.read(reg::PM_TMR, 4, 3_579_545), 3_579_545);
+        assert_eq!(pm.read(reg::PM_TMR, 4, 2 * HALF + 5), 5);
     }
 
     #[test]
     fn timer_status_sets_when_bit_23_flips_and_clears_on_write() {
         let mut pm = Pm::default();
-        let half_wrap = (1u64 << 23) * SECOND / 3_579_545 + 1;
-        assert_eq!(pm.read(reg::PM1_STS, 2, 1000) as u16 & pm1::TMR, 0);
-        assert_ne!(pm.read(reg::PM1_STS, 2, half_wrap) as u16 & pm1::TMR, 0);
-        pm.write(reg::PM1_STS, 2, pm1::TMR as u32, half_wrap);
-        assert_eq!(pm.read(reg::PM1_STS, 2, half_wrap + 1000) as u16 & pm1::TMR, 0);
+        assert_eq!(pm.read(reg::PM1_STS, 2, HALF - 1) as u16 & pm1::TMR, 0);
+        assert_ne!(pm.read(reg::PM1_STS, 2, HALF) as u16 & pm1::TMR, 0);
+        pm.write(reg::PM1_STS, 2, pm1::TMR as u32, HALF);
+        assert_eq!(pm.read(reg::PM1_STS, 2, HALF + 1000) as u16 & pm1::TMR, 0);
     }
 
     #[test]
     fn timer_status_raises_sci_only_when_enabled() {
         let mut pm = Pm::default();
-        let half_wrap = (1u64 << 23) * SECOND / 3_579_545 + 1;
-        assert!(!pm.sci(half_wrap));
-        pm.write(reg::PM1_EN, 2, pm1::TMR as u32, half_wrap);
-        assert!(pm.sci(half_wrap));
+        assert!(!pm.sci(HALF));
+        pm.write(reg::PM1_EN, 2, pm1::TMR as u32, HALF);
+        assert!(pm.sci(HALF));
     }
 
     #[test]

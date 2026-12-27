@@ -315,13 +315,13 @@ impl Mcp51 {
         }
     }
 
-    fn sci(&mut self, now: u64) -> bool {
+    fn sci(&mut self, count: u64) -> bool {
         let general = self.reg32(PM_BLOCK, power::GPE_STATUS) & self.reg32(PM_BLOCK, power::GPE_ENABLE) != 0;
-        self.pm.acpi_mode() && (self.pm.sci(now) || general)
+        self.pm.acpi_mode() && (self.pm.sci(count) || general)
     }
 
     fn drive_sci(&mut self, core: &mut Core) {
-        core.irq.sci = self.sci(core.now_ns());
+        core.irq.sci = self.sci(core.clock.pm_count());
         core.irq.pci_changed = true;
     }
 
@@ -355,7 +355,7 @@ impl Device for Mcp51 {
         let v = match at.region {
             // Translated code reads the timer by the same formula, so the count never steps back between the two.
             PM_BLOCK if (pm::reg::PM_TMR..pm::reg::PM_TMR + 4).contains(&at.off) => core.clock.pm_timer() >> (8 * (at.off - pm::reg::PM_TMR)) & floating(at.size),
-            PM_BLOCK if at.off < pm::reg::GPE0_STS => self.pm.read(at.off, at.size, core.now_ns()),
+            PM_BLOCK if at.off < pm::reg::GPE0_STS => self.pm.read(at.off, at.size, core.clock.pm_count()),
             n @ 0..SMBUS_REGION => bytes_le(at.size, |i| self.blocks[n as usize].get(at.off as usize + i).copied().unwrap_or(0xff)),
             SMBUS_REGION..ISA_REGIONS => bytes_le(at.size, |i| self.smbus[(at.region - SMBUS_REGION) as usize].read(at.off as usize + i)),
             _ => return None,
@@ -372,7 +372,7 @@ impl Device for Mcp51 {
         let bytes = (0..at.size as usize).map(|i| (at.off as usize + i, (v >> (8 * i)) as u8));
         match at.region {
             PM_BLOCK if at.off < pm::reg::GPE0_STS => {
-                self.pm.write(at.off, at.size, v, core.now_ns());
+                self.pm.write(at.off, at.size, v, core.clock.pm_count());
                 core.power_off_requested |= self.pm.power_off_requested;
             }
             n @ 0..SMBUS_REGION => bytes.filter(|(off, _)| *off < BLOCK_LEN).for_each(|(off, v)| self.write_block(n, off, v)),
@@ -395,8 +395,8 @@ impl Device for Mcp51 {
         true
     }
 
-    fn tick(&mut self, now: u64, core: &mut Core) {
-        core.irq.sci = self.sci(now);
+    fn tick(&mut self, _now: u64, core: &mut Core) {
+        core.irq.sci = self.sci(core.clock.pm_count());
     }
 
     fn power_button(&mut self, core: &mut Core) {

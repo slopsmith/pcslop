@@ -320,12 +320,12 @@ impl PowerManagement {
 
     /// Power management events reach the SCI only once an ACPI OS took over;
     /// before that the firmware polls them.
-    fn sci(&mut self, now: u64) -> bool {
-        self.pm.sci(now) && self.pm.acpi_mode()
+    fn sci(&mut self, count: u64) -> bool {
+        self.pm.sci(count) && self.pm.acpi_mode()
     }
 
     fn drive_sci(&mut self, core: &mut Core) {
-        core.irq.sci = self.sci(core.now_ns());
+        core.irq.sci = self.sci(core.clock.pm_count());
         core.irq.pci_changed = true;
     }
 }
@@ -350,7 +350,7 @@ impl Device for PowerManagement {
                 self.follow_usb(core);
                 Some(bytes_le(at.size, |i| self.regs.get((at.off - EXTRA) as usize + i).copied().unwrap_or(0)))
             }
-            PM_REGION => Some(self.pm.read(at.off, at.size, core.now_ns())),
+            PM_REGION => Some(self.pm.read(at.off, at.size, core.clock.pm_count())),
             _ => None,
         }
     }
@@ -374,7 +374,7 @@ impl Device for PowerManagement {
         } else {
             v
         };
-        self.pm.write(at.off, at.size, v, core.now_ns());
+        self.pm.write(at.off, at.size, v, core.clock.pm_count());
         core.power_off_requested |= self.pm.power_off_requested;
         self.drive_sci(core);
         true
@@ -395,8 +395,8 @@ impl Device for PowerManagement {
         true
     }
 
-    fn tick(&mut self, now: u64, core: &mut Core) {
-        core.irq.sci = self.sci(now);
+    fn tick(&mut self, _now: u64, core: &mut Core) {
+        core.irq.sci = self.sci(core.clock.pm_count());
         self.follow_usb(core);
         if !core.in_smm() {
             for cause in [LEGACY_USB, LEGACY_USB2] {

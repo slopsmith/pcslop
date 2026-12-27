@@ -78,8 +78,8 @@ pub(crate) struct Clock {
     start: Instant,
     /// Board time at `start`, which a restored snapshot carries on from.
     base_ns: u64,
-    /// The host tick count when `start` was taken.
-    start_ticks: u64,
+    /// The host tick count just after `start` was taken.
+    pub start_ticks: u64,
     /// The same clock for device threads.
     pub shared: Arc<SharedClock>,
 }
@@ -112,9 +112,14 @@ impl Clock {
     }
 
     pub fn pm_timer(&self) -> u32 {
+        (self.pm_count() & 0xff_ffff) as u32
+    }
+
+    /// The PM timer's count before it wraps at 24 bits.
+    pub fn pm_count(&self) -> u64 {
         let (mul, add) = self.pm_timer_formula();
         let t = ((x86::cpu::host_ticks() as u128 * mul as u128) >> 64) as u64;
-        (t.wrapping_add(add) & 0xff_ffff) as u32
+        t.wrapping_add(add)
     }
 }
 

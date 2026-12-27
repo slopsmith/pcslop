@@ -115,6 +115,23 @@ fn the_pm_timer_reads_the_formula_translated_code_uses_at_3_58_mhz() {
 }
 
 #[test]
+fn the_pm_timer_has_flipped_bit_23_by_the_time_its_interrupt_comes() {
+    const HALF: u32 = 1 << 23;
+    let mut b = board();
+    enable_pm_io(&mut b);
+    let sts = acpi::PM_BASE + pm::reg::PM1_STS;
+    b.io_write(acpi::PM_BASE + pm::reg::PM1_EN, 2, pm::pm1::TMR.into());
+    b.core.clock.rebase((HALF as u128 * 1_000_000_000 / pm::PM_TIMER_HZ) as u64 - 1_000_000);
+    // As if the host had paused this thread between reading its two clocks.
+    b.core.clock.start_ticks += 10_000;
+    b.io_write(sts, 2, pm::pm1::TMR.into());
+    while !b.core.irq.sci {
+        b.tick();
+    }
+    assert_ne!(b.core.clock.pm_timer() & HALF, 0, "XP's performance counter jumps 4.7 s ahead");
+}
+
+#[test]
 fn a_battery_change_raises_the_sci_through_gpe0_and_shows_in_the_window() {
     let mut b = board();
     enable_pm_io(&mut b);
