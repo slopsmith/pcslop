@@ -697,6 +697,11 @@ impl Asm {
         self.emit(sz.sf() | op << 30 | 0x1a80_0000 | reg(rm) << 16 | (c as u32) << 12 | o2 << 10 | reg(rn) << 5 | reg(rd));
     }
 
+    /// FCSEL on doubles.
+    pub fn fcsel_d(&mut self, rd: V, rn: V, rm: V, c: Cond) {
+        self.emit(0x1e60_0c00 | (rm.0 as u32) << 16 | (c as u32) << 12 | (rn.0 as u32) << 5 | rd.0 as u32);
+    }
+
     pub fn csel(&mut self, sz: Size, rd: Reg, rn: Reg, rm: Reg, c: Cond) {
         self.csel_like(sz, 0, 0, rd, rn, rm, c)
     }

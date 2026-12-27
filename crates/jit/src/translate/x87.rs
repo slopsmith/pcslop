@@ -201,6 +201,11 @@ pub(super) enum K {
         i: usize,
         pop: bool,
     },
+    /// FCMOVcc from ST(i) on x86 condition `cc`.
+    Cmov {
+        cc: u16,
+        i: usize,
+    },
     Sqrt,
     Trig(TrigOp),
     /// FPATAN: ST(1) = atan2(ST(1), ST(0)), popping.
@@ -265,6 +270,7 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
         (1, 0xe1) => K::Abs,
         (1, 0xe4) => K::Tst,
         (1, 0xe5) => K::Xam,
+        (2 | 3, 0xc0..=0xdf) => K::Cmov { cc: [2, 4, 6, 10][reg & 3] | (op == 3) as u16, i },
         (3, 0xe2) => K::Clex,
         (1, 0xe8) => K::LdConst { mant: 1 << 63 },
         (1, 0xee) => K::LdConst { mant: 0 },
@@ -697,6 +703,15 @@ impl Emit {
                     self.fpop();
                 }
             }
+            K::Cmov { cc, i } => {
+                self.x87_need(0, true, bail);
+                self.x87_need(i, true, bail);
+                let src = self.st_val(i, bail);
+                let old = self.st_val(0, bail);
+                self.clear_c1();
+                self.fselect(FR, cc, src, old, U);
+                self.fset(0, FR);
+            }
             K::Sqrt => {
                 self.x87_need(0, true, bail);
                 let a = self.st_val(0, bail);
@@ -774,6 +789,21 @@ impl Emit {
             e.x87 = before;
             e.exit_interp(eip);
         });
+    }
+
+    /// `dst` gets `t` when x86 condition `cc` holds, else `f`; clobbers `tmp`.
+    pub(super) fn fselect(&mut self, dst: V, cc: u16, t: V, f: V, tmp: Reg) {
+        if let Some(c) = super::x86_cond(cc) {
+            return self.a.fcsel_d(dst, t, f, c);
+        }
+        let (other, done) = (self.a.label(), self.a.label());
+        self.parity_odd(tmp);
+        self.a.tbnz(tmp, 0, other);
+        self.a.fp1(true, 0, dst, if cc & 1 == 0 { t } else { f });
+        self.a.b(done);
+        self.a.bind(other);
+        self.a.fp1(true, 0, dst, if cc & 1 == 0 { f } else { t });
+        self.a.bind(done);
     }
 
     fn fconst(&mut self, v: V, bits: u64) {

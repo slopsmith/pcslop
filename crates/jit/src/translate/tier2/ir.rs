@@ -203,6 +203,13 @@ pub enum Op {
         a: u8,
         b: u8,
     },
+    /// Slot `dst` gets slot `src` when x86 condition `cc` holds for `flags`.
+    FSelect {
+        cc: u8,
+        flags: Val,
+        dst: u8,
+        src: u8,
+    },
     /// The status word.
     FSw,
     /// TOP is now `d` slots from where it was at entry; `set` and `clear`
@@ -223,7 +230,7 @@ impl Op {
             Op::IncDecFlags { a, r, old, .. } | Op::ShiftFlags { a, r, old, .. } => vec![a, r, old],
             Op::ShiftVarFlags { a, n, r, old, .. } => vec![a, n, r, old],
             Op::RotateFlags { r, old, .. } => vec![r, old],
-            Op::Cond(_, f) => vec![f],
+            Op::Cond(_, f) | Op::FSelect { flags: f, .. } => vec![f],
             Op::Select { flags, t, f, .. } => vec![flags, t, f],
             Op::Extract { v, .. } => vec![v],
             Op::Insert { dst, src, .. } => vec![dst, src],
@@ -341,7 +348,7 @@ impl Op {
                 *r = f(*r);
                 *old = f(*old);
             }
-            Op::Cond(_, fl) => *fl = f(*fl),
+            Op::Cond(_, fl) | Op::FSelect { flags: fl, .. } => *fl = f(*fl),
             Op::Select { flags, t, f: e, .. } => {
                 *flags = f(*flags);
                 *t = f(*t);
@@ -384,6 +391,7 @@ impl Op {
                 | Op::FXch { .. }
                 | Op::FCom { .. }
                 | Op::FComi { .. }
+                | Op::FSelect { .. }
                 | Op::FSw
                 | Op::FTop { .. }
         )

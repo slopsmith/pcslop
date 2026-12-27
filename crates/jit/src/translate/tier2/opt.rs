@@ -300,7 +300,7 @@ fn demand_flags(f: &mut Func) {
             }
             for &v in blk.insts.iter().rev() {
                 let add: Vec<(Val, u8)> = match f.op(v) {
-                    Op::Cond(cc, fl) | Op::Select { cc, flags: fl, .. } => vec![(fl, cond_reads(cc))],
+                    Op::Cond(cc, fl) | Op::Select { cc, flags: fl, .. } | Op::FSelect { cc, flags: fl, .. } => vec![(fl, cond_reads(cc))],
                     Op::ShiftVarFlags { old, .. } => vec![(old, want[v as usize])],
                     Op::RotateFlags { old, .. } => vec![(old, want[v as usize] & !(CF | OF))],
                     Op::Bin(_, _, _, Some(c)) => vec![(c, CF)],

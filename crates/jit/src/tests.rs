@@ -2648,7 +2648,9 @@ fn mem_abs(out: &mut Vec<u8>, op: u8, reg: u8, addr: u32) {
 fn random_x87(rng: &mut Rng, out: &mut Vec<u8>) {
     let i = rng.below(8) as u8;
     let k = rng.below(8);
-    match rng.below(29) {
+    match rng.below(31) {
+        30 => out.extend([0xd9, [0xf0, 0xf1, 0xfd][rng.below(3) as usize]]),
+        29 => out.extend([0x80, 0xf9, rng.below(4) as u8, [0xda, 0xdb][rng.below(2) as usize], 0xc0 | (rng.below(4) as u8) << 3 | i]),
         27 => out.extend([0xd9, 0xf3]),
         28 => out.extend([0xd9, [0xfe, 0xff, 0xf2, 0xfb][rng.below(4) as usize]]),
         24 => mem_abs(out, 0xdb, [5, 7][rng.below(2) as usize], 0x3540 + 10 * k),
@@ -2905,6 +2907,26 @@ fn fld_of_a_float_denormal_stays_translated_and_flags_de() {
 }
 
 #[test]
+fn fcmov_on_every_condition_runs_translated() {
+    let mut code = vec![0xd9, 0xe8, 0xd9, 0xee]; // fld1; fldz
+    for (k, op) in [0xda, 0xdb].into_iter().enumerate() {
+        for cc in 0..4u8 {
+            code.extend([0xd9, 0xc0]); // fld st0
+            code.extend([0x9e, op, 0xc2 | cc << 3]); // sahf; fcmovcc st0, st2
+            mem_abs(&mut code, 0xd9, 3, 0x3000 + 4 * (4 * k as u32 + cc as u32)); // fstp dword [...]
+        }
+    }
+    code.push(0xf4);
+    for test in [|| {}, || TIER2.with(|t| t.set(true))] {
+        test();
+        for ah in [0u32, 0x01, 0x04, 0x40, 0x45] {
+            let stats = compare(&code, |c| c.regs[0] = ah << 8);
+            assert!(stats.interp_exits <= 1, "FCMOVcc left translated code: {stats:?}");
+        }
+    }
+}
+
+#[test]
 fn random_x87_programs_match_the_interpreter() {
     let mut rng = Rng(0x87_87);
     let (mut exits, mut insns) = (0, 0);
@@ -2949,7 +2971,8 @@ fn random_tier2_x87(rng: &mut Rng, out: &mut Vec<u8>, depth: &mut u32) {
     let i = rng.below((*depth).max(1)) as u8;
     let push = *depth < 8;
     let pop = *depth > 1;
-    match rng.below(14) {
+    match rng.below(15) {
+        14 => out.extend([0x80, 0xf9, rng.below(4) as u8, [0xda, 0xdb][rng.below(2) as usize], 0xc0 | (rng.below(4) as u8) << 3 | i]),
         0 if push => {
             let (op, base) = [(0xdd, 0x3000), (0xd9, 0x3100), (0xdb, 0x3200)][rng.below(3) as usize];
             mem_abs(out, op, 0, base + if op == 0xdd { 8 * k } else { 4 * k });

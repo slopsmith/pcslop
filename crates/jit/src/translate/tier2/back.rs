@@ -467,7 +467,7 @@ impl<'a> BlockLower<'a> {
                     return (same && bits & NZCV_BITS != 0 && bits & CF == 0).then_some(v);
                 }
                 op if op.is_flags() => return None,
-                Op::Cond(..) | Op::Select { .. } | Op::Bin(_, _, _, Some(_)) => return None,
+                Op::Cond(..) | Op::Select { .. } | Op::FSelect { .. } | Op::Bin(_, _, _, Some(_)) => return None,
                 _ => {}
             }
         }
@@ -727,6 +727,7 @@ impl<'a> BlockLower<'a> {
                 e.movz(Size::W, PF_RESULT, 1, 0);
                 e.movz(Size::W, AF_AUX, 0, 0);
             }
+            Op::FSelect { cc, dst, src, .. } => self.e.fselect(s(dst), cc as u16, s(src), s(dst), SCRATCH),
             Op::FSw => {
                 let d = self.alloc(v)?;
                 self.e.a.mov(Size::W, d, Reg(4));

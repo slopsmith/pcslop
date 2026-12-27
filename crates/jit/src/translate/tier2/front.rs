@@ -878,6 +878,15 @@ impl Builder<'_> {
                     self.x87_pop(eip);
                 }
             }
+            K::Cmov { cc, i } => {
+                let i = i as u8;
+                if !self.full(0) || !self.full(i) {
+                    return None;
+                }
+                let (dst, src) = (self.slot(0), self.slot(i));
+                self.push(Op::FSelect { cc: cc as u8, flags: self.cur[FLAGS], dst, src }, eip);
+                self.touch(&[dst, src]);
+            }
             K::StswAx => {
                 let v = self.push(Op::FSw, eip);
                 self.set_reg(0, 2, v, eip);
