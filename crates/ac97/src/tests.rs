@@ -425,6 +425,24 @@ fn mic_in_records_mono_silence_at_its_sample_rate() {
 }
 
 #[test]
+fn nvidias_digital_output_runs_at_48_khz_without_a_sound() {
+    let mut r = Rig::new(&[(4800, BD_IOC)]);
+    r.nabm_write(NVIDIA_DIGITAL_OUT + bm::CR, 1, cr::RPBM as u32);
+    assert_eq!(r.a.nabm_read(NVIDIA_DIGITAL_OUT + bm::CR, 1), 0xff, "Intel's controller has no fourth bus master");
+    r.a = Ac97::nvidia(codec::Model::Alc850, Box::new(r.sink.clone()));
+    r.nabm_write(NVIDIA_DIGITAL_OUT + bm::BDBAR, 4, BDL);
+    r.nabm_write(NVIDIA_DIGITAL_OUT + bm::CR, 1, (cr::RPBM | cr::IOCE) as u32);
+    r.run();
+    r.now += 50_000_000;
+    r.run();
+    assert_eq!(r.a.nabm_read(NVIDIA_DIGITAL_OUT + bm::PICB, 2), 4800);
+    r.now += 50_000_000;
+    r.run();
+    assert_eq!(r.a.nabm_read(GLOB_STA, 4) & 0xf0, 1 << 4);
+    assert!(r.a.irq() && r.sink.take().is_empty());
+}
+
+#[test]
 fn glob_sta_reports_the_primary_codec_ready() {
     let mut r = Rig::new(&[]);
     assert_ne!(r.a.nabm_read(GLOB_STA, 4) & 1 << 8, 0);

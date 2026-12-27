@@ -8,7 +8,7 @@ use x86::bus::{Bus, LegacyMemory};
 use crate::address_map::AddressMap;
 use crate::audio::{self, Audio};
 use crate::battery::{self, PowerDevice};
-use crate::chipset::vt82c686;
+use crate::chipset::{mcp51, vt82c686};
 use crate::core::{Core, LEGACY_END, LEGACY_START};
 use crate::device::{Claim, Devices, Handle, Io, Mmio, bytes_le, floating};
 use crate::display::Display;
@@ -16,6 +16,7 @@ use crate::fdc::Geometry;
 use crate::i8042::I8042;
 use crate::legacy::{Floppies, SerialPorts, SystemTimer};
 use crate::pci::{self, Bdf, ConfigSpace};
+use crate::pci_bus::PciBus;
 use crate::pm::PowerManagement;
 use crate::rtc::Rtc;
 use crate::seabios::{self, BootDevice, SeaBios};
@@ -37,6 +38,8 @@ pub enum Ac97Model {
     Ich5,
     /// An ICH2 with a Crystal CS4299, whose subsystem IDs the firmware fills in.
     Ich2Cs4299,
+    /// The MCP51's (10de:026b) with a Realtek ALC850.
+    Mcp51,
     /// The VT82C686B's (1106:3058) with a VIA VT1612A.
     Via686,
 }
@@ -133,11 +136,12 @@ fn no_floppy_drive() -> std::io::Error {
 }
 
 /// `PCSLOP_PCI_TRACE` logs accesses to PCI configuration space.
-fn trace_config(what: &str, at: Option<Bdf>, off: usize, size: u8, v: u32) {
+fn trace_config(what: &str, pci: &PciBus, f: Option<usize>, off: usize, size: u8, v: u32) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("PCSLOP_PCI_TRACE").is_some_and(|v| !v.is_empty())) {
-        let at = at.map_or("nobody".into(), |a| format!("{:02x}:{:02x}.{}", a.bus, a.dev, a.func));
-        eprintln!("pci: {what} {at} {off:03x}.{size} {v:0width$x}", width = 2 * size as usize);
+        let at = Bdf::new((pci.addr >> 16) as u8, (pci.addr >> 11) as u8 & 0x1f, (pci.addr >> 8) as u8 & 7);
+        let nobody = if f.is_none() { "nobody at " } else { "" };
+        eprintln!("pci: {what} {nobody}{:02x}:{:02x}.{} {off:03x}.{size} {v:0width$x}", at.bus, at.dev, at.func, width = 2 * size as usize);
     }
 }
 
@@ -176,7 +180,7 @@ impl Board {
         for (addr, data) in lines.msis {
             self.core.irq.send_msi(addr, data);
         }
-        self.core.irq.set_pci_lines(lines.pirqs, lines.irqs);
+        self.core.irq.set_pci_lines(lines.pins, lines.irqs);
     }
 
     /// The PCI functions that hold their interrupt line.
@@ -203,6 +207,11 @@ impl Board {
             Ac97Model::Ich => ac97::PCI_DEVICE,
             Ac97Model::Ich2 | Ac97Model::Ich2Cs4299 => ac97::ICH2_PCI_DEVICE,
             Ac97Model::Ich5 => ac97::ICH5_PCI_DEVICE,
+            Ac97Model::Mcp51 => {
+                let card = audio::Card::Ac97(ac97::Ac97::nvidia(ac97::codec::Model::Alc850, out));
+                self.connect_sound(at, mcp51::audio(), card);
+                return Ok(());
+            }
             Ac97Model::Via686 => {
                 let card = audio::Card::Via(ac97::via::Via686::new(ac97::codec::Model::Vt1612a, out));
                 self.connect_sound(at, vt82c686::audio(), card);
@@ -978,7 +987,7 @@ impl Board {
     }
 
     fn function_write(&mut self, f: Option<usize>, off: usize, size: u8, v: u32) {
-        trace_config("write", f.map(|f| self.core.pci.functions()[f].at), off, size, v);
+        trace_config("write", &self.core.pci, f, off, size, v);
         if let Some(f) = f {
             self.core.pci.write_config(f, off, size as usize, v);
             if let Some(dev) = self.core.pci.owner(f) {
@@ -996,7 +1005,7 @@ impl Board {
 
     fn function_read(&self, f: Option<usize>, off: usize, size: u8) -> u32 {
         let v = f.map_or(floating(size), |f| self.core.pci.read_config(f, off, size as usize));
-        trace_config("read", f.map(|f| self.core.pci.functions()[f].at), off, size, v);
+        trace_config("read", &self.core.pci, f, off, size, v);
         v
     }
 

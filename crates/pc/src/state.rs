@@ -69,6 +69,7 @@ fn save_core(core: &Core, w: &mut Writer) {
         w.blob(&f.extended);
     }
     w.put(&core.irq.pci_irqs);
+    w.put(&core.irq.pci_pins);
     w.put(&core.irq.sci);
     w.put(&core.irq.pic);
     w.put(&core.irq.signals);
@@ -111,6 +112,7 @@ fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
         f.extended.copy_from_slice(extended);
     }
     r.get(&mut core.irq.pci_irqs)?;
+    r.get(&mut core.irq.pci_pins)?;
     r.get(&mut core.irq.sci)?;
     r.get(&mut core.irq.pic)?;
     r.get(&mut core.irq.signals)?;

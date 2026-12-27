@@ -13,14 +13,19 @@ const DMA: u8 = 1;
 const SYSTEM: u8 = 2;
 
 pub(crate) fn claims(c: &mut Claims) {
+    claims_from(0, c);
+}
+
+/// Claims the ports in regions from `first` on, for a chip with regions of its own.
+pub(crate) fn claims_from(first: u8, c: &mut Claims) {
     for base in [0x20, 0xa0, 0x4d0] {
-        c.ports(PIC, base..base + 2);
+        c.ports(first + PIC, base..base + 2);
     }
     for r in Dma::PORTS {
-        c.ports(DMA, r);
+        c.ports(first + DMA, r);
     }
-    c.ports(SYSTEM, POST..POST + 1);
-    c.ports(SYSTEM, PORT92..PORT92 + 1);
+    c.ports(first + SYSTEM, POST..POST + 1);
+    c.ports(first + SYSTEM, PORT92..PORT92 + 1);
 }
 
 pub(crate) fn read(at: Io, core: &mut Core) -> u8 {

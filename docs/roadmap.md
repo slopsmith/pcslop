@@ -26,16 +26,15 @@ See [architecture.md](architecture.md#apple-imac41). It brought:
 
 FireWire, Ethernet, AirPort and the camera are still missing: neither the firmware nor Mac OS X insists on them. The SMC key stays out of every repository.
 
-## 3. Gigabyte GA-K8N51GMF
+## 3. Gigabyte GA-K8N51GMF (done)
 
-Socket 754 with an nForce 410 and a GeForce 6100, Award BIOS F9 (512 KiB). A Radeon in the PCIe slot replaces the GeForce, which we do not emulate.
+Socket 754 with an nForce 410 and a GeForce 6100, Award BIOS F9 (512 KiB). A Radeon in the PCIe slot replaces the GeForce, which we do not emulate. See [architecture.md](architecture.md#gigabyte-ga-k8n51gmf). It brought:
 
-New work:
+- An AMD K8 with its built-in memory controller and HyperTransport. A Sempron without AMD64 keeps it within 32-bit
+- The nForce 410: IDE, SATA, SMBus, sound and power management
+- An OHCI controller
 
-- AMD K8 with its built-in memory controller and HyperTransport. A Sempron without AMD64 keeps it within 32-bit
-- nForce 410: IDE, SATA, network, SMBus, sound, power management
-
-NVIDIA never published documentation for this chipset. The sources are the BIOS itself, coreboot's code for the related CK804 and MCP55, and the Linux drivers. The biggest risk is the chipset setup during POST.
+The nForce network controller is missing.
 
 ## Later or on the side
 

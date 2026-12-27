@@ -55,6 +55,10 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Chipset | [coreboot 4.19](https://coreboot.org) `src/northbridge/intel/i945` and `src/southbridge/intel/i82801gx`, by the coreboot developers | GPL-2.0-only, so facts only and no code: the order of the 945's memory setup and registers that the datasheets leave out |
 | Chipset | Intel 82815 GMCH (290688) | The Sony VAIO PCV-RX360DS's host bridge |
 | Chipset | VIA VT8363 (KT133), VT8363A (KT133A) and VT82C686A datasheets | The A7V133's bridges. The 686B is close to the 686A |
+| Chipset | AMD [BIOS and Kernel Developer's Guide for the K8](https://ftp.icm.edu.pl/packages/NetBSD/misc/cegger/hw_manuals/amd/bkdg_k8_pub_26094.pdf) (26094, revision 3.30) | The GA-K8N51GMF's processor: northbridge functions, HyperTransport, MSRs |
+| Chipset | coreboot `src/southbridge/nvidia/ck804` and `mcp55`, by the coreboot developers | GPL-2.0, facts only and no code: what the MCP51's relatives do |
+| Chipset | Linux 2.6.24 `drivers/i2c/busses/i2c-nforce2.c`, by Hans-Frieder Vogt, Thomas Leibold and Patrick Dreker | GPL-2.0+. The MCP51's SMBus controller |
+| USB | [OHCI 1.0a](https://www.usb.org/sites/default/files/documents/hcir1_0a.pdf) | The MCP51's USB 1.1 controller |
 | Chipset | Intel 82093AA I/O APIC (290566), MultiProcessor Spec 1.4 (242016) | |
 | Chipset | PCI Local Bus Spec 2.2 | PCI-SIG copyright; bitsavers copy, strictly local |
 | Legacy | 8259A PIC, 82C54 PIT, 8237A DMA, MC146818A RTC, PC16550D UART | MIT 6.828 / Stanford Pintos mirrors |
@@ -71,6 +75,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | GPU | ATI R3xx databook (`ati-r300/r3xx_databook.pdf`) | Shared privately; no public source found yet, so it stays local |
 | GPU | Radeon 9700 Pro video BIOS (`ati-r300/ATI.9700NP.128.Infineon.021216.rom`) | ATI's copyrighted firmware, COMBIOS, PCI ID `1002:4E44`. Never committed or shipped |
 | GPU | Radeon X1600 video BIOSes: Sapphire X1600 Pro (`references/bios/sapphire-x1600-pro/`) and the iMac4,1's (`references/bios/apple-imac41/video/`) | ATI's copyrighted firmware, ATOM BIOS, PCI IDs `1002:71C2` and `1002:71C5`. Never committed here or shipped |
+| GPU | Linux 2.6.24 `include/video/radeon.h`, by Ani Joshi, Benjamin Herrenschmidt and others | GPL-2.0. The name of `DP_SRC_ENDIAN`, which AMD's guides leave out |
 | GPU | OpenGL `ARB_vertex_program`, `ARB_fragment_program` specs ([Khronos registry](https://registry.khronos.org/OpenGL/index_gl.php)) | The semantics R300's shader units were designed around |
 | Firmware | ASUS P3B-F BIOS 1008 beta 004 (`references/bios/1008.004.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ABIT BP6 BIOS RU (`references/bios/abit-bp6/BP6_RU.BIN`, from the bp6.com archive's `bp6ru.exe`) | ABIT's and Award's copyrighted firmware. Never committed here or shipped |
@@ -80,9 +85,11 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Firmware | Sony VAIO PCV-RX360DS BIOS 1004 (`references/bios/asus-cusl2-lv/lv1004.bin`, from Sony's `soa004xdbu.exe`) | Sony's, ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | AOpen i945GTm-VHL BIOS 1.05 (`references/bios/aopen-i945gtm-vhl/A15/IBA15.BIN`) | AOpen's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | Apple iMac4,1 EFI IM41.0055.B08 (`references/bios/apple-imac41/LOCKED_IM41_0055_08B.fd`, from Apple's iMac EFI Firmware Update 1.1) | Apple's and Insyde's copyrighted firmware. Never committed here or shipped |
+| Firmware | Gigabyte GA-K8N51GMF BIOS F9 (`references/bios/gigabyte-ga-k8n51gmf/n51gmf.f9`) | Gigabyte's and Award's copyrighted firmware. Never committed here or shipped |
 | Sound | Cirrus Logic CS4299 (DS319) | The VAIO's AC'97 codec |
 | Sound | VIA [VT1612A](https://bitsavers.mirrorservice.org/components/viaTechnologies/VT1612A_Stereo_AC97_Codec_with_SPDIF_200210.pdf), revision 1.0 | The A7V133's AC'97 codec. The controller is in the VT82C686A datasheet |
 | Sound | Linux 2.6.24 `sound/pci/via82xx.c` | GPL-2.0+. How a driver uses VIA's AC'97 controller |
+| Sound | Linux 2.6.24 `sound/pci/intel8x0.c`, by Jaroslav Kysela | GPL-2.0+. NVIDIA's S/PDIF bus master |
 | Host | Arm Architecture Reference Manual, A-profile (DDI 0487 M.d) | 129 MB |
 | General | [OSDev wiki](https://wiki.osdev.org/) | Pages on PIC, PIT, CMOS, PS/2, APIC, PCI, ATA, ATAPI, VGA |
 

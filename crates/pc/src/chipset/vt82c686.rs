@@ -15,7 +15,7 @@ use crate::chipset::piix4::ResetConfig;
 use crate::core::Core;
 use crate::device::{Claims, Device, Io, bytes_le, floating};
 use crate::pci::{BarKind, Bdf, CAP_PM, ConfigSpace, INTERRUPT_PIN};
-use crate::pci_bus::{PciBus, Wiring};
+use crate::pci_bus::{Inputs, PciBus, Wiring};
 use crate::pm::{self, Pm, pm1};
 use crate::usb_host::UsbHost;
 
@@ -55,7 +55,7 @@ pub(crate) fn wiring(router: usize, pirq: fn(Bdf, u8) -> Option<usize>) -> Wirin
         };
         (!matches!(irq, 0 | 2 | 8 | 13)).then_some(irq)
     }
-    Wiring { pirq, router, route }
+    Wiring { pirq, router, route, inputs: Inputs::Own }
 }
 
 /// The ISA bridge, 1106:0686.

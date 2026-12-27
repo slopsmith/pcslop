@@ -227,6 +227,19 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **Sound:** HD Audio with the Mac mini's STAC9221 in place of the board's Realtek ALC882.
 - **Not there:** SATA's combined mode and AHCI, the lock bit of SMRAM, and XD and VMX in the CPU.
 
+### Gigabyte GA-K8N51GMF
+
+`--board k8n51gmf` is a Socket 754 board with NVIDIA's GeForce 6100 (C51) and nForce 410 (MCP51), DDR memory and a 1.6 GHz Sempron 2800+ whose core has no AMD64, running Gigabyte's Award BIOS F9 unmodified. Hard disks are on Serial ATA and the CD-ROM drive is on the first of two parallel ATA channels. The VGA or a Radeon X1600 sits in the PCI Express x16 slot. The chipset's own graphics, its network controller and FireWire are left out. NVIDIA published no manual, so what the chipset does comes from the BIOS's code and ACPI tables, from dumps of real boards and from Linux's drivers.
+
+- **Processor** (`chipset/k8.rs`): a K8 brings its own northbridge, four PCI functions on device 18h with the HyperTransport links, the address map and the DRAM controller. Memory is in one piece from 0 on whatever the BIOS programs, except for the hole below 4 GB.
+- **HyperTransport** (`chipset/hypertransport.rs`): both NVIDIA chips are on one chain, and the BIOS moves them to other device numbers through their capabilities.
+- **Interrupts** (`chipset/mcp51.rs`): most functions have an interrupt link of their own. The links go to the 8259s or to the I/O APIC's pins 16 to 23. The PCI functions and the slots take the links that the ACPI tables name.
+- **System control ports** (`chipset/mcp51.rs`): four blocks of I/O ports hold power management, SMIs, general-purpose pins and NVIDIA's own switches. `PCSLOP_MCP_TRACE=1` logs them.
+- **USB** (`usb::ohci`, `ehci.rs`): an OHCI controller with eight ports, and an EHCI controller whose ports have nothing in them, so devices stay on the OHCI one.
+- **Disk channels** (`storage.rs`): NVIDIA's bus master registers for parallel ATA, and Serial ATA that behaves like it, with its status registers in a memory BAR.
+- **Sound** (`crates/ac97`): an Intel-like controller with a fourth bus master for S/PDIF, and a Realtek ALC850. The surround outputs are not mixed in.
+- **Tested:** Windows XP SP3 with the ACPI APIC HAL and the X1600, and Ubuntu 8.04, both with sound and turning themselves off.
+
 ### Apple iMac4,1
 
 `--board imac41` is the first Intel iMac (early 2006, 17-inch), here with the 2.16 GHz Core Duo that Apple offered in the larger one, a Mobile Intel 945 and a built-in [Radeon X1600](gpu.md#radeon-x1600-rv530). It runs Apple's own firmware, version IM41.0055.B08: 32-bit EFI with a PC BIOS module (CSM) for Windows. Hard disks are on Serial ATA and the CD-ROM drive is on parallel ATA. The keyboard and the pointer are USB devices, since there is no keyboard controller, no floppy controller and no serial port. FireWire, Ethernet, AirPort and the camera are left out.

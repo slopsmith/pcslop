@@ -96,12 +96,38 @@ const VT1612A_WRITABLE: &[(u8, u16)] = &[
     (0x5c, 0x003d),
 ];
 
+/// The same for the ALC850, by what AC'97 2.3 and Linux's driver have for its
+/// outputs. The surround, center and bass ones are not mixed in.
+const ALC850_WRITABLE: &[(u8, u16)] = &[
+    (reg::MASTER_VOLUME, 0x9f1f),
+    (reg::HEADPHONE_VOLUME, 0x9f1f),
+    (reg::MONO_VOLUME, 0x801f),
+    (0x0a, 0x801e),
+    (0x0c, 0x801f),
+    (0x0e, 0x805f),
+    (0x10, 0x9f1f),
+    (0x12, 0x9f1f),
+    (0x14, 0x9f1f),
+    (0x16, 0x9f1f),
+    (reg::PCM_OUT_VOLUME, 0x9f1f),
+    (reg::RECORD_SELECT, 0x0707),
+    (reg::RECORD_GAIN, 0x8f0f),
+    (0x20, 0x2380),
+    (0x36, 0x9f9f),
+    (0x38, 0x9f9f),
+    (0x64, 0x9f1f),
+    (0x66, 0x9f1f),
+    (0x6a, 0xffff),
+    (0x7a, 0xffff),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Model {
     #[default]
     Stac9700,
     Cs4299,
     Vt1612a,
+    Alc850,
 }
 
 impl Model {
@@ -143,6 +169,30 @@ impl Model {
                 (0x60, 0x0023),
                 (reg::VENDOR_ID1, 0x4352),
                 (reg::VENDOR_ID2, 0x5931),
+            ],
+            Model::Alc850 => &[
+                (reg::MASTER_VOLUME, MUTE),
+                (reg::HEADPHONE_VOLUME, MUTE),
+                (reg::MONO_VOLUME, MUTE),
+                (0x0a, MUTE),
+                (0x0c, 0x8008),
+                (0x0e, 0x8008),
+                (0x10, 0x8808),
+                (0x12, 0x8808),
+                (0x14, 0x8808),
+                (0x16, 0x8808),
+                (reg::PCM_OUT_VOLUME, 0x8808),
+                (reg::RECORD_GAIN, MUTE),
+                (reg::POWERDOWN, 0x000f),
+                (reg::EXT_AUDIO_ID, 0x0801),
+                (reg::FRONT_DAC_RATE, FIXED_RATE),
+                (reg::LR_ADC_RATE, FIXED_RATE),
+                (0x36, 0x8080),
+                (0x38, 0x8080),
+                (0x64, 0x8808),
+                (0x66, 0x8808),
+                (reg::VENDOR_ID1, 0x414c),
+                (reg::VENDOR_ID2, 0x4790),
             ],
             Model::Vt1612a => &[
                 (reg::RESET, 0x6d50),
@@ -222,6 +272,7 @@ impl Codec {
         match self.model {
             Model::Stac9700 => self.write_stac9700(r & !1, v),
             Model::Cs4299 => self.write_masked(r & !1, v, CS4299_WRITABLE, reg::HEADPHONE_VOLUME, cs4299_rate),
+            Model::Alc850 => self.write_masked(r & !1, v, ALC850_WRITABLE, reg::MASTER_VOLUME, |v| v.clamp(8000, FIXED_RATE)),
             Model::Vt1612a => self.write_masked(r & !1, v, VT1612A_WRITABLE, reg::MASTER_VOLUME, |v| v.clamp(8000, FIXED_RATE)),
         }
     }
@@ -288,7 +339,7 @@ impl Codec {
     pub fn mic_rate(&self) -> u32 {
         match self.model {
             Model::Stac9700 => self.read(reg::MIC_ADC_RATE) as u32,
-            Model::Cs4299 | Model::Vt1612a => FIXED_RATE as u32,
+            Model::Cs4299 | Model::Vt1612a | Model::Alc850 => FIXED_RATE as u32,
         }
     }
 
@@ -421,6 +472,12 @@ mod tests {
             c.write(reg::FRONT_DAC_RATE, asked);
             assert_eq!(c.dac_rate(), given);
         }
+    }
+
+    #[test]
+    fn an_alc850_identifies_itself() {
+        let c = Codec::new(Model::Alc850);
+        assert_eq!([reg::VENDOR_ID1, reg::VENDOR_ID2].map(|r| c.read(r)), [0x414c, 0x4790]);
     }
 
     #[test]

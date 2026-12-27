@@ -12,7 +12,7 @@ use crate::chipset::isa;
 use crate::core::Core;
 use crate::device::{Claims, Device, Io, bytes_le, floating};
 use crate::pci::{self, BarKind, Bdf, ConfigSpace};
-use crate::pci_bus::{PciBus, Wiring};
+use crate::pci_bus::{Inputs, PciBus, Wiring};
 use crate::pm::{self, Pm};
 use crate::smbus::{self, Chip, Chips, Transaction, protocol};
 use crate::usb_host::UsbHost;
@@ -27,7 +27,7 @@ pub(crate) fn wiring(router: usize, pirq: fn(Bdf, u8) -> Option<usize>) -> Wirin
     fn route(router: &ConfigSpace, pirq: usize) -> Option<u8> {
         pci::pirq_route(router.data[pci::PIRQRC + pirq])
     }
-    Wiring { pirq, router, route }
+    Wiring { pirq, router, route, inputs: Inputs::Own }
 }
 
 /// The ISA bridge, 8086:7110.

@@ -37,6 +37,11 @@ impl HardwareMonitor {
         HardwareMonitor::new(0x90, [0x5f, 0xc3, 0xba, 0xba])
     }
 
+    /// The same chip with a Sempron at 1.40 V, on a board that measures it in steps of 8 mV.
+    pub fn with_a_sempron() -> HardwareMonitor {
+        HardwareMonitor::new(0x90, [0xaf, 0xc3, 0xba, 0xba])
+    }
+
     /// With a Pentium III at 1.70 V. Its inputs 5 and 6 are -12 V and -5 V.
     pub fn w83627hf() -> HardwareMonitor {
         HardwareMonitor::new(0x21, [0x6a, 0xc3, 0x23, 0x36])

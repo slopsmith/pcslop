@@ -1350,8 +1350,6 @@ fn control_server(path: PathBuf, tx: Sender<Event>) {
     }
 }
 
-/// Runs one stdin or control-socket command and returns its answer, or None
-/// once the emulator has stopped.
 fn hex_arg(arg: Option<&str>) -> Option<u32> {
     u32::from_str_radix(arg?.trim_start_matches("0x"), 16).ok()
 }
@@ -1367,6 +1365,8 @@ fn address_space(cpu: &Cpu, arg: Option<&str>) -> Option<Cpu> {
     Some(c)
 }
 
+/// Runs one stdin or control-socket command and returns its answer, or None
+/// once the emulator has stopped.
 fn run_command(line: &str, tx: &Sender<Event>) -> Option<String> {
     let cmd = line.split_whitespace().next().unwrap_or("");
     let battery_query = cmd == "battery" && line.split_whitespace().nth(1).is_none();

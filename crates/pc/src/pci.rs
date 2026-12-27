@@ -10,11 +10,14 @@ pub struct ConfigSpace {
     /// Bits the guest clears by writing ones.
     #[snap(skip)]
     pub clear_on_one: [u8; 256],
+    /// Where the guest writes the subsystem IDs of a function whose usual registers for them are read-only.
+    #[snap(skip)]
+    pub subsystem_alias: Option<usize>,
 }
 
 impl ConfigSpace {
     pub fn new(vendor: u16, device: u16, class: u32, revision: u8, header_type: u8) -> Self {
-        let mut c = ConfigSpace { data: [0; 256], writable: [0; 256], clear_on_one: [0; 256] };
+        let mut c = ConfigSpace { data: [0; 256], writable: [0; 256], clear_on_one: [0; 256], subsystem_alias: None };
         c.set16(0x00, vendor);
         c.set16(0x02, device);
         c.data[0x08] = revision;
@@ -166,15 +169,20 @@ impl ConfigSpace {
             let byte = (v >> (8 * i)) as u8;
             self.data[o] = (self.data[o] & !m & !(byte & self.clear_on_one[o])) | (byte & m);
         }
+        if let Some(alias) = self.subsystem_alias {
+            self.data.copy_within(alias..alias + 4, SUBSYSTEM);
+        }
     }
 }
 
+pub const SUBSYSTEM: usize = 0x2c;
 const STATUS: usize = 0x06;
 const STATUS_CAP_LIST: u8 = 0x10;
 pub const CAP_PTR: usize = 0x34;
 pub const CAP_PM: u8 = 0x01;
 pub const CAP_AGP: u8 = 0x02;
 pub const CAP_MSI: u8 = 0x05;
+pub const CAP_HYPERTRANSPORT: u8 = 0x08;
 pub const CAP_VENDOR: u8 = 0x09;
 pub const CAP_DEBUG_PORT: u8 = 0x0a;
 pub const CAP_SUBSYSTEM: u8 = 0x0d;

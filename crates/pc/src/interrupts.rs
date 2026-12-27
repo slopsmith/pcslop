@@ -46,8 +46,9 @@ pub(crate) struct Interrupts {
     pub timers_replaced: bool,
     /// A device changed its PCI interrupt line, and the board has to look.
     pub pci_changed: bool,
-    /// ISA IRQs currently held high by PCI interrupt lines and the SCI.
+    /// Inputs of the 8259s and of the I/O APIC that PCI interrupt lines and the SCI hold high.
     pub pci_irqs: u16,
+    pub pci_pins: u32,
 }
 
 /// Hands `m` to the local APICs it is for, and notes in `wake` which got it.
@@ -84,6 +85,7 @@ impl Interrupts {
             timers_replaced: false,
             pci_changed: false,
             pci_irqs: 0,
+            pci_pins: 0,
         }
     }
 
@@ -196,11 +198,15 @@ impl Interrupts {
 
     /// Drives ISA interrupt line `irq` into the 8259s and the I/O APIC.
     pub fn set_irq(&mut self, irq: u8, level: bool) {
+        self.set_pic_irq(irq, level);
+        self.set_gsi(if irq == 0 { IRQ0_PIN } else { irq }, level);
+    }
+
+    fn set_pic_irq(&mut self, irq: u8, level: bool) {
         self.pic.set_irq(irq, level);
         if level && self.cpu != 0 {
             self.wake |= 1;
         }
-        self.set_gsi(if irq == 0 { IRQ0_PIN } else { irq }, level);
     }
 
     pub fn pulse_irq(&mut self, irq: u8) {
@@ -222,25 +228,18 @@ impl Interrupts {
         }
     }
 
-    /// Sets the level of the PCI interrupt lines: `pirqs` as the I/O APIC
-    /// sees them, and `irqs` as the chipset routes them to ISA IRQs. The SCI
-    /// shares those.
-    pub fn set_pci_lines(&mut self, pirqs: u8, irqs: u16) {
+    /// Sets which inputs of the I/O APIC (`pins`) and of the 8259s (`irqs`)
+    /// PCI interrupt lines hold high. The SCI shares them.
+    pub fn set_pci_lines(&mut self, pins: u32, irqs: u16) {
         let sci = (self.sci as u32) << self.sci_irq;
-        if !self.lapics.is_empty() {
-            let pins = (pirqs as u32) << PIRQ_PIN | sci;
-            for pin in PIRQ_PIN..PIRQ_PIN + 8 {
-                self.ioapic.set_irq(pin, pins & 1 << pin != 0);
-            }
-            self.service_ioapic();
+        let (pins, irqs) = (pins | sci, irqs | sci as u16);
+        let changed_pins = pins ^ std::mem::replace(&mut self.pci_pins, pins);
+        let changed_irqs = irqs ^ std::mem::replace(&mut self.pci_irqs, irqs);
+        for pin in (0..32).filter(|pin| changed_pins >> pin & 1 != 0) {
+            self.set_gsi(pin, pins >> pin & 1 != 0);
         }
-        let levels = irqs | sci as u16;
-        let changed = levels ^ self.pci_irqs;
-        self.pci_irqs = levels;
-        for irq in 0..16 {
-            if changed & 1 << irq != 0 {
-                self.set_irq(irq, levels & 1 << irq != 0);
-            }
+        for irq in (0..16).filter(|irq| changed_irqs >> irq & 1 != 0) {
+            self.set_pic_irq(irq, irqs >> irq & 1 != 0);
         }
     }
 

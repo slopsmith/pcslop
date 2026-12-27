@@ -1,6 +1,7 @@
 //! The PCI functions of a board, how their buses hang together and how
 //! their interrupt pins are wired.
 
+use crate::interrupts::PIRQ_PIN;
 use crate::pci::{Bdf, CAP_MSI, ConfigSpace, INTERRUPT_PIN, SECONDARY_BUS};
 
 const ENABLE: u32 = 0x8000_0000;
@@ -17,6 +18,8 @@ pub(crate) struct Function {
     has_msi: bool,
     /// The chipset hides the function's configuration space.
     pub hidden: bool,
+    /// Another chip answers at its device number for now.
+    pub covered: bool,
     /// The configuration space from 0x100 on, empty on a function that has none.
     pub extended: Vec<u8>,
     /// Whether the interrupt was raised when last looked at, for MSI's edges.
@@ -32,6 +35,15 @@ pub(crate) struct Wiring {
     pub router: usize,
     /// The ISA IRQ that function routes a PIRQ line to.
     pub route: fn(router: &ConfigSpace, pirq: usize) -> Option<u8>,
+    pub inputs: Inputs,
+}
+
+/// How PIRQ lines reach the I/O APIC.
+pub(crate) enum Inputs {
+    /// PIRQA to PIRQH have inputs of their own, besides those of the ISA IRQs they are routed to.
+    Own,
+    /// The routing registers pick one of the inputs above the ISA IRQs, or that of the ISA IRQ.
+    Routed(fn(router: &ConfigSpace, pirq: usize) -> Option<u8>),
 }
 
 pub(crate) struct PciBus {
@@ -52,7 +64,9 @@ pub(crate) struct PciBus {
 /// What the PCI interrupt pins ask for.
 #[derive(Default)]
 pub(crate) struct Lines {
-    pub pirqs: u8,
+    /// Inputs of the I/O APIC.
+    pub pins: u32,
+    /// Inputs of the 8259s.
     pub irqs: u16,
     pub msis: Vec<(u32, u16)>,
 }
@@ -64,7 +78,7 @@ impl PciBus {
 
     pub fn add(&mut self, at: Bdf, cfg: ConfigSpace, owner: Option<usize>) -> usize {
         let has_msi = cfg.capability(CAP_MSI).is_some();
-        self.functions.push(Function { at, after_reset: cfg.clone(), cfg, owner, has_msi, hidden: false, extended: Vec::new(), msi_raised: false });
+        self.functions.push(Function { at, after_reset: cfg.clone(), cfg, owner, has_msi, hidden: false, covered: false, extended: Vec::new(), msi_raised: false });
         self.functions.len() - 1
     }
 
@@ -123,7 +137,7 @@ impl PciBus {
             n => self.bridges.iter().find(|(_, f)| self.cfg(*f).data[SECONDARY_BUS] == n)?.0,
         };
         let at = Bdf::new(bus, (id >> 3) as u8 & 0x1f, id as u8 & 7);
-        self.functions.iter().position(|f| f.at == at && !f.hidden)
+        self.functions.iter().position(|f| f.at == at && !f.hidden && !f.covered)
     }
 
     /// The function and offset that the memory address `addr` leads to, if it is in the window.
@@ -215,10 +229,13 @@ impl PciBus {
             }
             let at = f.at;
             let pirq = self.pirq(at, pin);
-            lines.pirqs |= 1 << pirq;
-            if let Some(irq) = (self.wiring.route)(self.cfg(self.wiring.router), pirq) {
-                lines.irqs |= 1 << irq;
-            }
+            let router = self.cfg(self.wiring.router);
+            let irq = (self.wiring.route)(router, pirq).map_or(0, |irq| 1 << irq);
+            lines.irqs |= irq;
+            lines.pins |= match self.wiring.inputs {
+                Inputs::Own => 1 << (PIRQ_PIN as usize + pirq) | irq as u32,
+                Inputs::Routed(pin) => pin(router, pirq).map_or(irq as u32, |pin| 1 << pin),
+            };
         }
         lines
     }
@@ -242,6 +259,7 @@ mod tests {
             pirq: |at, pin| (at.bus == 0).then_some((at.dev + pin - 1) as usize % 4),
             router: ROUTER,
             route: |_, pirq| Some(8 + pirq as u8),
+            inputs: Inputs::Own,
         });
         b.add(Bdf::new(0, 0, 0), function(0), None);
         b.add_bridge(Bdf::new(0, 1, 0), function(0), 1);
@@ -262,7 +280,7 @@ mod tests {
             let mut b = bus();
             b.add(at, function(pin), Some(0));
             let lines = b.interrupt_lines(|_| true);
-            assert_eq!((lines.pirqs, lines.irqs), (1 << pirq, 0x100 << pirq), "{at:?} pin {pin}");
+            assert_eq!((lines.pins, lines.irqs), (0x1_0100 << pirq, 0x100 << pirq), "{at:?} pin {pin}");
         }
     }
 
@@ -272,7 +290,18 @@ mod tests {
         b.add_bridge(Bdf::new(0, 0x1c, 1), function(0), 3);
         b.add(Bdf::new(3, 0, 0), function(1), Some(0));
         b.routes = vec![(0x1c, 0x7065)];
-        assert_eq!(b.interrupt_lines(|_| true).pirqs, 1 << 6);
+        assert_eq!(b.interrupt_lines(|_| true).pins, 0x1_0100 << 6);
+    }
+
+    #[test]
+    fn a_routing_register_can_pick_the_io_apic_input() {
+        let mut b = bus();
+        b.wiring.inputs = Inputs::Routed(|_, pirq| (pirq == 3).then_some(23));
+        b.add(Bdf::new(0, 3, 0), function(1), Some(0));
+        assert_eq!(b.interrupt_lines(|_| true).pins, 1 << 23);
+        b.add(Bdf::new(0, 2, 0), function(1), Some(0));
+        let lines = b.interrupt_lines(|_| true);
+        assert_eq!((lines.pins, lines.irqs), (1 << 23 | 1 << 10, 1 << 11 | 1 << 10));
     }
 
     #[test]

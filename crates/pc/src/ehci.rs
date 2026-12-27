@@ -1,6 +1,6 @@
-//! The ICH5's USB 2.0 controller (EHCI 1.0; ICH5 datasheet 252516, chapter
-//! 13). Everything plugged in runs at full or low speed and stays with the
-//! UHCI companions, so its own ports read as empty and its schedules have
+//! A USB 2.0 controller (EHCI 1.0), as in the ICH5 (datasheet 252516, chapter
+//! 13) and NVIDIA's MCP51. Everything plugged in runs at full or low speed
+//! and stays with the companion controllers, so its own ports read as empty and its schedules have
 //! nothing to do.
 
 use snapshot::{Reader, Result, Snap, Writer};
@@ -14,9 +14,23 @@ const BAR_LEN: u32 = 0x400;
 /// The operational registers follow the capability registers.
 const OPERATIONAL: u32 = 0x20;
 const PORTS: usize = 8;
-/// CAPLENGTH and HCIVERSION; HCSPARAMS: 8 ports, 2 on each of 4 companions,
-/// debug port 1; HCCPARAMS: 64-bit, extended capabilities at 0x68.
-const CAPABILITIES: [u32; 3] = [0x0100_0000 | OPERATIONAL, 0x0010_4208, 0x0000_6871];
+/// CAPLENGTH and HCIVERSION.
+const VERSION: u32 = 0x0100_0000 | OPERATIONAL;
+
+/// What the capability registers say.
+pub(crate) struct Model {
+    /// HCSPARAMS: the ports and how they are spread over the companions.
+    structure: u32,
+    /// HCCPARAMS.
+    abilities: u32,
+    /// Offset of the legacy support capability in configuration space.
+    legacy: usize,
+}
+
+/// 8 ports, 2 on each of 4 companions, debug port 1. 64-bit addresses.
+pub(crate) const ICH: Model = Model { structure: 0x0010_4208, abilities: 0x0000_6871, legacy: 0x68 };
+/// 8 ports, all on one companion, debug port 1.
+pub(crate) const MCP51: Model = Model { structure: 0x0010_1808, abilities: 0x0000_a086, legacy: 0xa0 };
 
 mod op {
     pub const USBCMD: u32 = 0x00;
@@ -56,9 +70,8 @@ mod portsc {
 
 /// USB legacy support: firmware and the OS take turns to own the controller.
 mod legacy {
-    pub const CAP: usize = 0x68;
-    pub const OS_OWNS: usize = CAP + 3;
-    pub const CONTROL: usize = 0x6c;
+    pub const OS_OWNS: usize = 3;
+    pub const CONTROL: usize = 4;
     pub const STATUS: usize = CONTROL + 3;
     /// CONTROL and STATUS: the OS took or gave back the controller.
     pub const OWNERSHIP: u8 = 1 << 5;
@@ -86,18 +99,26 @@ pub(crate) fn config_space() -> ConfigSpace {
     c.writable[0x61] = 0x3f;
     c.set16(0x62, 0x01ff);
     c.writable[0x62..0x64].fill(0xff);
-    c.data[legacy::CAP] = 0x01;
-    c.writable[legacy::CAP + 2] = 0x01;
-    c.writable[legacy::OS_OWNS] = 0x01;
-    c.writable[legacy::CONTROL] = 0x3f;
-    c.writable[legacy::CONTROL + 1] = 0xe0;
-    c.clear_on_one[legacy::STATUS] = 0xe0;
+    add_legacy_support(&mut c, &ICH);
     c.writable[0x80] = 0x01;
     c
 }
 
+pub(crate) fn add_legacy_support(c: &mut ConfigSpace, model: &Model) {
+    let cap = model.legacy;
+    c.lock(cap, 8);
+    c.data[cap] = 0x01;
+    c.writable[cap + 2] = 0x01;
+    c.writable[cap + legacy::OS_OWNS] = 0x01;
+    c.writable[cap + legacy::CONTROL] = 0x3f;
+    c.writable[cap + legacy::CONTROL + 1] = 0xe0;
+    c.clear_on_one[cap + legacy::STATUS] = 0xe0;
+}
+
 #[derive(Snap)]
 pub(crate) struct Ehci {
+    #[snap(skip)]
+    model: &'static Model,
     #[snap(skip)]
     function: usize,
     cmd: u32,
@@ -118,7 +139,12 @@ pub(crate) struct Ehci {
 
 impl Ehci {
     pub fn new(function: usize) -> Ehci {
+        Ehci::with(&ICH, function)
+    }
+
+    pub fn with(model: &'static Model, function: usize) -> Ehci {
         Ehci {
+            model,
             function,
             cmd: cmd::DEFAULT,
             events: 0,
@@ -156,7 +182,7 @@ impl Ehci {
 
     fn write_command(&mut self, v: u32, now: u64) {
         if v & cmd::RESET != 0 {
-            *self = Ehci { os_owned: self.os_owned, ..Ehci::new(self.function) };
+            *self = Ehci { os_owned: self.os_owned, ..Ehci::with(self.model, self.function) };
             return;
         }
         let frame = self.frame_count(now) as u32 & ((1 << FRAME_INDEX_BITS) - 1);
@@ -172,7 +198,7 @@ impl Ehci {
 
     fn read(&self, off: u32, now: u64) -> u32 {
         let Some(off) = off.checked_sub(OPERATIONAL) else {
-            return CAPABILITIES.get(off as usize / 4).copied().unwrap_or(0);
+            return [VERSION, self.model.structure, self.model.abilities].get(off as usize / 4).copied().unwrap_or(0);
         };
         match off {
             op::USBCMD => self.cmd,
@@ -217,13 +243,14 @@ impl Ehci {
 
     /// Asks for an SMI when the OS takes the controller from the firmware or gives it back.
     fn follow_ownership(&mut self, core: &mut Core) {
+        let cap = self.model.legacy;
         let c = core.pci.cfg_mut(self.function);
-        let os_owned = c.data[legacy::OS_OWNS] & 1 != 0;
+        let os_owned = c.data[cap + legacy::OS_OWNS] & 1 != 0;
         if os_owned != self.os_owned {
             self.os_owned = os_owned;
-            c.data[legacy::STATUS] |= legacy::OWNERSHIP;
+            c.data[cap + legacy::STATUS] |= legacy::OWNERSHIP;
         }
-        let asks = c.data[legacy::STATUS] & legacy::OWNERSHIP != 0 && c.data[legacy::CONTROL + 1] & legacy::OWNERSHIP != 0;
+        let asks = c.data[cap + legacy::STATUS] & legacy::OWNERSHIP != 0 && c.data[cap + legacy::CONTROL + 1] & legacy::OWNERSHIP != 0;
         core.usb2_smi = asks;
     }
 }
@@ -271,7 +298,7 @@ impl Device for Ehci {
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        *self = Ehci::new(self.function);
+        *self = Ehci::with(self.model, self.function);
     }
 
     fn schema(&self) -> u64 {

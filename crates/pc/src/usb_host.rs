@@ -1,13 +1,14 @@
-//! A UHCI controller as a PCI function, with what is plugged into its ports.
+//! A UHCI or OHCI controller as a PCI function, with what is plugged into its ports.
 
 use snapshot::{Error, Reader, Result, Snap, Writer};
 
 use crate::core::{Core, RamDma};
-use crate::device::{Claims, Device, Io};
+use crate::device::{Claims, Device, Io, Mmio, floating};
 use crate::pci::ConfigSpace;
 use crate::pci_bus::PciBus;
 
-const BAR: usize = 4;
+const UHCI_BAR: usize = 4;
+const OHCI_BAR: usize = 0;
 const TABLET_PORT: usize = 0;
 const KEYBOARD_PORT: usize = 1;
 
@@ -21,8 +22,23 @@ mod legkey {
     pub const WRITABLE: u32 = 0x20bf;
 }
 
+enum Controller {
+    Uhci(usb::Uhci),
+    Ohci(usb::Ohci),
+}
+
+/// Runs the same code on either controller.
+macro_rules! either {
+    ($c:expr, $h:ident => $e:expr) => {
+        match $c {
+            Controller::Uhci($h) => $e,
+            Controller::Ohci($h) => $e,
+        }
+    };
+}
+
 pub(crate) struct UsbHost {
-    uhci: usb::Uhci,
+    controller: Controller,
     function: usize,
     /// The controller has the legacy support register.
     legacy_support: bool,
@@ -31,19 +47,54 @@ pub(crate) struct UsbHost {
 }
 
 impl UsbHost {
-    /// A controller with a tablet on its first port and, on request, a keyboard on its second.
+    /// A UHCI controller with a tablet on its first port and, on request, a keyboard on its second.
     pub fn new(function: usize, keyboard: bool) -> UsbHost {
-        let mut uhci = usb::Uhci::new();
-        uhci.attach(TABLET_PORT, Box::new(usb::Tablet::new()));
-        if keyboard {
-            uhci.attach(KEYBOARD_PORT, Box::new(usb::Keyboard::new()));
-        }
-        UsbHost { uhci, function, legacy_support: false, pirq: true }
+        UsbHost::with(Controller::Uhci(usb::Uhci::new()), function).plug_in(keyboard)
     }
 
-    /// A controller with nothing plugged in.
+    /// A UHCI controller with nothing plugged in.
     pub fn empty(function: usize) -> UsbHost {
-        UsbHost { uhci: usb::Uhci::new(), function, legacy_support: false, pirq: true }
+        UsbHost::with(Controller::Uhci(usb::Uhci::new()), function)
+    }
+
+    /// Like `new`, with an OHCI controller.
+    pub fn ohci(function: usize, keyboard: bool) -> UsbHost {
+        UsbHost::with(Controller::Ohci(usb::Ohci::new()), function).plug_in(keyboard)
+    }
+
+    fn with(controller: Controller, function: usize) -> UsbHost {
+        UsbHost { controller, function, legacy_support: false, pirq: true }
+    }
+
+    fn plug_in(mut self, keyboard: bool) -> UsbHost {
+        either!(&mut self.controller, c => {
+            c.attach(TABLET_PORT, Box::new(usb::Tablet::new()));
+            if keyboard {
+                c.attach(KEYBOARD_PORT, Box::new(usb::Keyboard::new()));
+            }
+        });
+        self
+    }
+
+    fn irq(&self) -> bool {
+        either!(&self.controller, c => c.irq())
+    }
+
+    fn running(&self) -> bool {
+        either!(&self.controller, c => c.running())
+    }
+
+    fn device<T: usb::UsbDevice>(&self, port: usize) -> Option<&T> {
+        either!(&self.controller, c => c.device(port))
+    }
+
+    fn device_mut<T: usb::UsbDevice>(&mut self, port: usize) -> Option<&mut T> {
+        either!(&mut self.controller, c => c.device_mut(port))
+    }
+
+    fn request_smi(&self, on: bool, core: &mut Core) {
+        let bit = 1 << self.function;
+        core.usb_smi = core.usb_smi & !bit | if on { bit } else { 0 };
     }
 
     pub fn with_legacy_support(mut self) -> UsbHost {
@@ -59,28 +110,26 @@ impl UsbHost {
     /// Sends the interrupt where the legacy support register says.
     fn route_irq(&mut self, core: &mut Core) {
         core.irq.pci_changed = true;
+        if let Controller::Ohci(c) = &self.controller {
+            return self.request_smi(c.smi(), core);
+        }
         if !self.legacy_support {
             return;
         }
-        let irq = self.uhci.irq();
+        let irq = self.irq();
         let c = core.pci.cfg_mut(self.function);
         let v = c.read(legkey::REG, 2);
         self.pirq = v & legkey::PIRQ_ENABLE != 0;
         c.set16(legkey::REG, (if irq { v | legkey::BY_USB } else { v & !legkey::BY_USB }) as u16);
-        let bit = 1 << self.function;
-        if irq && v & legkey::SMI_ENABLE != 0 {
-            core.usb_smi |= bit;
-        } else {
-            core.usb_smi &= !bit;
-        }
+        self.request_smi(irq && v & legkey::SMI_ENABLE != 0, core);
     }
 
     /// Presses or releases a key if the guest polls a USB keyboard.
     pub fn key(&mut self, code: u16, pressed: bool) -> bool {
-        if !self.uhci.running() {
+        if !self.running() {
             return false;
         }
-        match self.uhci.device_mut::<usb::Keyboard>(KEYBOARD_PORT).filter(|k| k.in_use()) {
+        match self.device_mut::<usb::Keyboard>(KEYBOARD_PORT).filter(|k| k.in_use()) {
             Some(k) => {
                 k.key(code, pressed);
                 true
@@ -90,13 +139,13 @@ impl UsbHost {
     }
 
     pub fn tablet(&mut self, x: u16, y: u16, buttons: u8, wheel: i32) {
-        if let Some(t) = self.uhci.device_mut::<usb::Tablet>(TABLET_PORT) {
+        if let Some(t) = self.device_mut::<usb::Tablet>(TABLET_PORT) {
             t.input(x, y, buttons, wheel);
         }
     }
 
     pub fn tablet_in_use(&self) -> bool {
-        self.uhci.running() && self.uhci.device::<usb::Tablet>(TABLET_PORT).is_some_and(|t| t.in_use())
+        self.running() && self.device::<usb::Tablet>(TABLET_PORT).is_some_and(|t| t.in_use())
     }
 }
 
@@ -119,25 +168,52 @@ fn load_plugged<T: Snap>(r: &mut Reader<'_>, dev: Option<&mut T>, what: &str) ->
 
 impl Device for UsbHost {
     fn name(&self) -> &'static str {
-        "UHCI"
+        match self.controller {
+            Controller::Uhci(_) => "UHCI",
+            Controller::Ohci(_) => "OHCI",
+        }
     }
 
     fn claims(&self, pci: &PciBus, c: &mut Claims) {
-        c.io_bar(pci, self.function, BAR);
+        match self.controller {
+            Controller::Uhci(_) => c.io_bar(pci, self.function, UHCI_BAR),
+            Controller::Ohci(_) => c.mem_bar(pci, self.function, OHCI_BAR),
+        }
     }
 
     fn io_read(&mut self, at: Io, _core: &mut Core) -> Option<u32> {
-        Some(self.uhci.read(at.off, at.size))
+        match &self.controller {
+            Controller::Uhci(c) => Some(c.read(at.off, at.size)),
+            Controller::Ohci(_) => None,
+        }
     }
 
     fn io_write(&mut self, at: Io, v: u32, core: &mut Core) -> bool {
-        self.uhci.write(at.off, at.size, v, core.now_ns());
+        if let Controller::Uhci(c) = &mut self.controller {
+            c.write(at.off, at.size, v, core.now_ns());
+        }
         self.route_irq(core);
         true
     }
 
+    fn mmio_read(&mut self, at: Mmio, core: &mut Core) -> u32 {
+        match &self.controller {
+            Controller::Uhci(_) => floating(at.size),
+            Controller::Ohci(c) => c.read(at.off & !3, core.now_ns()) >> (8 * (at.off & 3)) & floating(at.size),
+        }
+    }
+
+    fn mmio_write(&mut self, at: Mmio, v: u32, core: &mut Core) {
+        if let Controller::Ohci(c) = &mut self.controller
+            && at.size == 4
+        {
+            c.write(at.off, v, core.now_ns());
+        }
+        self.route_irq(core);
+    }
+
     fn intx(&self) -> bool {
-        self.pirq && self.uhci.irq()
+        self.pirq && self.irq()
     }
 
     fn config_written(&mut self, core: &mut Core) {
@@ -154,36 +230,41 @@ impl Device for UsbHost {
 
     fn tick(&mut self, now: u64, core: &mut Core) {
         if core.pci.cfg(self.function).bus_master() {
-            let irq = self.uhci.irq();
-            self.uhci.run(now, &mut RamDma(&mut core.mem));
-            if self.legacy_support && self.uhci.irq() != irq {
+            let irq = self.irq();
+            either!(&mut self.controller, c => c.run(now, &mut RamDma(&mut core.mem)));
+            let routed = self.legacy_support || matches!(self.controller, Controller::Ohci(_));
+            if routed && self.irq() != irq {
                 self.route_irq(core);
             }
         }
     }
 
     fn next_event_ns(&self, now: u64, _core: &Core) -> Option<u64> {
-        self.uhci.next_frame_ns().map(|t| t.saturating_sub(now))
+        either!(&self.controller, c => c.next_frame_ns()).map(|t| t.saturating_sub(now))
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        self.uhci.reset();
+        either!(&mut self.controller, c => c.reset());
         self.pirq = true;
     }
 
     fn schema(&self) -> u64 {
-        snapshot::mix(usb::Uhci::SCHEMA, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA])
+        let host = match self.controller {
+            Controller::Uhci(_) => usb::Uhci::SCHEMA,
+            Controller::Ohci(_) => usb::Ohci::SCHEMA,
+        };
+        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA])
     }
 
     fn save(&mut self, w: &mut Writer) {
-        w.put(&self.uhci);
-        save_plugged(w, self.uhci.device::<usb::Tablet>(TABLET_PORT));
-        save_plugged(w, self.uhci.device::<usb::Keyboard>(KEYBOARD_PORT));
+        either!(&self.controller, c => w.put(c));
+        save_plugged(w, self.device::<usb::Tablet>(TABLET_PORT));
+        save_plugged(w, self.device::<usb::Keyboard>(KEYBOARD_PORT));
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
-        r.get(&mut self.uhci)?;
-        load_plugged(r, self.uhci.device_mut::<usb::Tablet>(TABLET_PORT), "USB tablet")?;
-        load_plugged(r, self.uhci.device_mut::<usb::Keyboard>(KEYBOARD_PORT), "USB keyboard")
+        either!(&mut self.controller, c => r.get(c))?;
+        load_plugged(r, self.device_mut::<usb::Tablet>(TABLET_PORT), "USB tablet")?;
+        load_plugged(r, self.device_mut::<usb::Keyboard>(KEYBOARD_PORT), "USB keyboard")
     }
 }

@@ -16,6 +16,7 @@ mod asus_p3bf;
 mod asus_p4b;
 mod asus_p4p800;
 mod clock_gen;
+mod gigabyte_k8n51gmf;
 mod sony_pcv_rx360ds;
 mod virtual_i440;
 mod w83627thf;
@@ -86,6 +87,8 @@ pub enum BoardModel {
     AbitBp6,
     /// An AOpen i945GTm-VHL: Intel 945GT and ICH7-M DH, Socket M, running AOpen's own BIOS.
     AopenI945GTmVhl,
+    /// A Gigabyte GA-K8N51GMF: NVIDIA GeForce 6100 and nForce 410, Socket 754, running Gigabyte's own BIOS.
+    GigabyteK8n51Gmf,
     /// An Apple iMac4,1: Intel 945GM and ICH7-M with a Radeon X1600, Socket M, running Apple's own EFI.
     AppleImac41,
 }
@@ -223,7 +226,7 @@ impl Spec {
 }
 
 impl BoardModel {
-    pub const ALL: [BoardModel; 10] = [
+    pub const ALL: [BoardModel; 11] = [
         BoardModel::VirtualI440fx,
         BoardModel::VirtualI440bx,
         BoardModel::AsusP3bF,
@@ -233,6 +236,7 @@ impl BoardModel {
         BoardModel::SonyPcvRx360ds,
         BoardModel::AbitBp6,
         BoardModel::AopenI945GTmVhl,
+        BoardModel::GigabyteK8n51Gmf,
         BoardModel::AppleImac41,
     ];
 
@@ -247,6 +251,7 @@ impl BoardModel {
             BoardModel::SonyPcvRx360ds => &sony_pcv_rx360ds::SPEC,
             BoardModel::AbitBp6 => &abit_bp6::SPEC,
             BoardModel::AopenI945GTmVhl => &aopen_i945gtm_vhl::SPEC,
+            BoardModel::GigabyteK8n51Gmf => &gigabyte_k8n51gmf::SPEC,
             BoardModel::AppleImac41 => &apple_imac41::SPEC,
         }
     }
@@ -308,6 +313,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         BoardModel::SonyPcvRx360ds => sony_pcv_rx360ds::build(cfg),
         BoardModel::AbitBp6 => Ok(abit_bp6::build(cfg)),
         BoardModel::AopenI945GTmVhl => aopen_i945gtm_vhl::build(cfg),
+        BoardModel::GigabyteK8n51Gmf => gigabyte_k8n51gmf::build(cfg),
         BoardModel::AppleImac41 => apple_imac41::build(cfg),
     }
 }

@@ -30,6 +30,9 @@ pub const NAM_LEN: u16 = 256;
 /// Size of the bus master (NABM) I/O BAR, BAR 1.
 pub const NABM_LEN: u16 = 64;
 
+/// The same on NVIDIA's controllers, which have a fourth bus master for S/PDIF.
+pub const NVIDIA_NABM_LEN: u16 = 128;
+
 /// Status register bits.
 pub mod sr {
     pub const DCH: u16 = 1;
@@ -67,6 +70,8 @@ pub mod bm {
 pub const PCM_IN: u16 = 0x00;
 pub const PCM_OUT: u16 = 0x10;
 pub const MIC_IN: u16 = 0x20;
+/// NVIDIA's S/PDIF output, by Linux's intel8x0.c.
+pub const NVIDIA_DIGITAL_OUT: u16 = 0x70;
 pub const GLOB_CNT: u16 = 0x2c;
 pub const GLOB_STA: u16 = 0x30;
 pub const CAS: u16 = 0x34;
@@ -75,7 +80,7 @@ const GC_CR: u32 = 2;
 const GC_WR: u32 = 4;
 const GC_VALID: u32 = 0x3f;
 const GS_S0CR: u32 = 1 << 8;
-const GS_INT: [u32; 3] = [1 << 5, 1 << 6, 1 << 7];
+const GS_INT: [u32; 4] = [1 << 5, 1 << 6, 1 << 7, 1 << 4];
 const GS_WCLEAR: u32 = 1 << 15 | 1 << 11 | 1 << 10 | 1;
 const GS_WRITABLE: u32 = 1 << 17 | 1 << 16;
 
@@ -186,11 +191,17 @@ impl Channel {
     }
 }
 
+/// The channels without a connection to the host: the inputs get silence, and nothing is plugged into the S/PDIF output.
+const UNHEARD: [usize; 3] = [0, 2, DIGITAL_OUT];
+const DIGITAL_OUT: usize = 3;
+
 #[derive(snapshot::Snap)]
 pub struct Ac97 {
     pub codec: Codec,
-    /// PCM in, PCM out, mic in.
-    ch: [Channel; 3],
+    /// PCM in, PCM out, mic in and NVIDIA's S/PDIF output.
+    ch: [Channel; 4],
+    #[snap(skip)]
+    nvidia: bool,
     glob_cnt: u32,
     glob_sta: u32,
     cas: bool,
@@ -198,8 +209,8 @@ pub struct Ac97 {
     out: Box<dyn AudioOut>,
     /// Byte of a PCM out sample split across two buffers.
     carry: Vec<u8>,
-    /// Host time each input channel has been filled up to.
-    input_ns: [Option<u64>; 2],
+    /// Host time that each channel in `UNHEARD` has run up to.
+    unheard_ns: [Option<u64>; UNHEARD.len()],
     #[snap(skip)]
     pacer: sound::Pacer,
 }
@@ -208,15 +219,21 @@ impl Ac97 {
     pub fn new(codec: codec::Model, out: Box<dyn AudioOut>) -> Self {
         Ac97 {
             codec: Codec::new(codec),
-            ch: [Channel::new(), Channel::new(), Channel::new()],
+            ch: std::array::from_fn(|_| Channel::new()),
+            nvidia: false,
             glob_cnt: 0,
             glob_sta: 0,
             cas: false,
             out,
             carry: Vec::new(),
-            input_ns: [None; 2],
+            unheard_ns: [None; _],
             pacer: sound::Pacer::default(),
         }
+    }
+
+    /// NVIDIA's controller, with a fourth bus master.
+    pub fn nvidia(codec: codec::Model, out: Box<dyn AudioOut>) -> Self {
+        Ac97 { nvidia: true, ..Ac97::new(codec, out) }
     }
 
     /// Power-on reset. The codec is reset too: QEMU found that XP's driver
@@ -237,7 +254,7 @@ impl Ac97 {
     /// restore whose host clock has nothing to do with the last run's.
     pub fn resync(&mut self) {
         self.pacer.restart();
-        self.input_ns = [None; 2];
+        self.unheard_ns = [None; _];
     }
 
     /// The PCM out channel and codec state, for debugging.
@@ -283,8 +300,17 @@ impl Ac97 {
     }
 
     fn glob_sta(&self) -> u32 {
-        let ints = (0..3).filter(|&i| self.ch[i].irq()).fold(0, |a, i| a | GS_INT[i]);
+        let ints = (0..4).filter(|&i| self.ch[i].irq()).fold(0, |a, i| a | GS_INT[i]);
         self.glob_sta | GS_S0CR | ints
+    }
+
+    /// The channel with a register at `off`.
+    fn channel(&self, off: u16) -> Option<usize> {
+        match off {
+            0..GLOB_CNT => Some((off >> 4) as usize),
+            NVIDIA_DIGITAL_OUT..NVIDIA_NABM_LEN if self.nvidia => Some(DIGITAL_OUT),
+            _ => None,
+        }
     }
 
     fn nabm_byte(&mut self, off: u16) -> u8 {
@@ -292,8 +318,10 @@ impl Ac97 {
             GLOB_CNT..=0x2f => (self.glob_cnt >> (8 * (off - GLOB_CNT))) as u8,
             GLOB_STA..=0x33 => (self.glob_sta() >> (8 * (off - GLOB_STA))) as u8,
             CAS => std::mem::replace(&mut self.cas, true) as u8,
-            0..GLOB_CNT if off & 0xf < 12 => self.ch[(off >> 4) as usize].image()[(off & 0xf) as usize],
-            _ => 0xff,
+            _ => match self.channel(off) {
+                Some(c) if off & 0xf < 12 => self.ch[c].image()[(off & 0xf) as usize],
+                _ => 0xff,
+            },
         }
     }
 
@@ -302,8 +330,9 @@ impl Ac97 {
     }
 
     pub fn nabm_write(&mut self, off: u16, size: u8, v: u32, mem: &mut dyn DmaMemory) {
-        let c = &mut self.ch[(off >> 4).min(2) as usize];
-        let reg = if off < GLOB_CNT { off & 0xf } else { off };
+        let channel = self.channel(off);
+        let reg = if channel.is_some() { off & 0xf } else { off };
+        let c = &mut self.ch[channel.unwrap_or(0)];
         match (reg, size) {
             (bm::LVI, 1) => {
                 if c.cr & cr::RPBM != 0 && c.sr & sr::DCH != 0 {
@@ -324,8 +353,8 @@ impl Ac97 {
                         c.sr &= !sr::DCH;
                     }
                 }
-                if off >> 4 != 1 {
-                    self.input_ns[(off >> 5) as usize] = None;
+                if let Some(slot) = UNHEARD.iter().position(|&c| Some(c) == channel) {
+                    self.unheard_ns[slot] = None;
                 }
             }
             (bm::SR, 1 | 2) => c.sr &= !(v as u16 & SR_WCLEAR),
@@ -349,21 +378,29 @@ impl Ac97 {
     /// Runs the bus masters up to host time `now_ns`.
     pub fn run(&mut self, now_ns: u64, mem: &mut dyn DmaMemory) {
         self.run_output(now_ns, mem);
-        for (slot, i) in [(0, 0), (1, 2)] {
-            let rate = if i == 0 { self.codec.adc_rate() } else { self.codec.mic_rate() } as u64;
+        for (slot, i) in UNHEARD.into_iter().enumerate() {
+            let rate = match i {
+                0 => self.codec.adc_rate() as u64,
+                DIGITAL_OUT => 48_000,
+                _ => self.codec.mic_rate() as u64,
+            };
             if !self.ch[i].running() || rate == 0 {
-                self.input_ns[slot] = None;
+                self.unheard_ns[slot] = None;
                 continue;
             }
-            let since = *self.input_ns[slot].get_or_insert(now_ns);
+            let since = *self.unheard_ns[slot].get_or_insert(now_ns);
             let frames = now_ns.saturating_sub(since) * rate / 1_000_000_000;
             if frames == 0 {
                 continue;
             }
-            self.input_ns[slot] = Some(since + frames * 1_000_000_000 / rate);
-            let frame_bytes = if i == 0 { 4 } else { 2 };
+            self.unheard_ns[slot] = Some(since + frames * 1_000_000_000 / rate);
+            let frame_bytes = if i == 2 { 2 } else { 4 };
             let budget = (frames * frame_bytes).min(u32::MAX as u64) as u32;
-            self.ch[i].transfer(budget, mem, &mut |mem, addr, len| pcm::fill(mem, addr, len, 0));
+            self.ch[i].transfer(budget, mem, &mut |mem, addr, len| {
+                if i != DIGITAL_OUT {
+                    pcm::fill(mem, addr, len, 0)
+                }
+            });
         }
     }
 

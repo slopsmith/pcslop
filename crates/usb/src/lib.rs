@@ -1,14 +1,16 @@
-//! USB 1.1 for the PIIX3 board: the UHCI host controller (PCI 8086:7020)
-//! and the devices plugged into its root ports.
+//! USB 1.1: the UHCI (Intel and VIA) and OHCI (everyone else) host
+//! controllers, and the devices plugged into their root ports.
 
 mod control;
 mod keyboard;
+pub mod ohci;
 mod tablet;
 mod uhci;
 
 use std::any::Any;
 
 pub use keyboard::Keyboard;
+pub use ohci::Ohci;
 pub use tablet::{MAX_COORD, Tablet};
 pub use uhci::Uhci;
 
