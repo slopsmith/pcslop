@@ -665,3 +665,30 @@ fn a_task_switched_x87_unit_faults_before_anything_is_saved() {
     });
     assert_eq!(cpu.regs[3], 500);
 }
+
+#[test]
+fn saving_and_restoring_mxcsr_stays_in_translated_code() {
+    let code = [
+        0xb9, 0xe8, 0x03, 0, 0, // mov ecx, 1000
+        0x0f, 0xae, 0x14, 0x25, 0, 4, 2, 0, // 5: ldmxcsr [0x20400]
+        0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+        0x41, 0x0f, 0xae, 0x18, // stmxcsr [r8]
+        0x41, 0x03, 0x18, // add ebx, [r8]
+        0x0f, 0x09, // wbinvd
+        0xff, 0xc9, // dec ecx
+        0x75, 0xe8, // jnz 5
+        0x0f, 0xae, 0x14, 0x25, 4, 4, 2, 0, // ldmxcsr [0x20404]
+        0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+        0x41, 0x0f, 0xae, 0x18, // stmxcsr [r8]
+        0xf4, // hlt
+    ];
+    let (_, stats, ..) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        let m = bus.ram.as_mut_slice();
+        m[0x20400..0x20408].copy_from_slice(&[0x80, 0x1f, 0, 0, 0x80, 0x7f, 0, 0]);
+        cpu.regs[8] = HIGH + 0x20500;
+        (cpu.xmm[0], cpu.xmm[1]) = (0x3f80_0000, 0x3dcc_cccd);
+        (cpu, bus)
+    });
+    assert!(stats.interp_exits < 20, "{stats:?}");
+}

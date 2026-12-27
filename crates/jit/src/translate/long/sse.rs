@@ -6,8 +6,8 @@ use x86::decode::Insn;
 
 use super::super::simd_three;
 use super::super::sse::{F2, F3, NP, P66, prefix};
-use super::{AF_AUX, Emit, Mem, PF_RESULT, STATE, Step, T_A, T_B, T_C, T_D, flags, guest_reg};
-use crate::state::long;
+use super::{AF_AUX, Emit, Mem, PF_RESULT, STATE, Step, T_A, T_B, T_C, T_D, ZR, flags, guest_reg};
+use crate::state::{self, long};
 
 const XB: V = V(1);
 const XR: V = V(2);
@@ -60,6 +60,47 @@ impl Emit {
         XB
     }
 
+    /// Branches to `bail` unless SSE instructions may run, and arithmetic ones
+    /// with `arith`.
+    fn check_sse(&mut self, arith: bool, bail: Label) {
+        let need = if arith { 2 } else { 1 };
+        if self.sse_checked & need == 0 {
+            self.a.ldr(Width::W, T_A, STATE, if arith { long::SSE_FP_OK } else { long::SSE_OK } as i32);
+            self.a.cbz(Size::W, T_A, bail);
+            self.sse_checked |= if arith { 3 } else { 1 };
+        }
+    }
+
+    /// LDMXCSR that keeps the control bits, which FPCR and other state follow,
+    /// and STMXCSR.
+    pub(super) fn mxcsr(&mut self, insn: &Insn) -> Step {
+        let Some(m) = insn.mem else { return Step::Unsupported };
+        let Some(m) = self.ea(insn, &m) else { return Step::Unsupported };
+        let bail = self.bail();
+        self.check_sse(false, bail);
+        if insn.ext() == 2 {
+            self.load(Width::W, T_A, m);
+            self.a.ldr(Width::W, T_B, STATE, state::MXCSR as i32);
+            self.a.eor(Size::W, T_B, T_B, T_A);
+            self.a.lsr_imm(Size::W, T_B, T_B, 6);
+            self.a.cbnz(Size::W, T_B, bail);
+            self.a.str(Width::W, T_A, STATE, state::MXCSR as i32);
+            self.a.str(Width::W, ZR, STATE, state::FPSR as i32);
+            self.a.msr(a64::sysreg::FPSR, ZR);
+            return Step::Next;
+        }
+        self.a.mrs(T_A, a64::sysreg::FPSR);
+        self.a.ldr(Width::W, T_B, STATE, state::FPSR as i32);
+        self.a.orr(Size::W, T_A, T_A, T_B);
+        self.a.ldr(Width::W, T_B, STATE, state::MXCSR as i32);
+        for (bit, to) in [(0, 0), (1, 2), (2, 3), (3, 4), (4, 5)] {
+            self.a.ubfx(Size::W, T_C, T_A, bit, 1);
+            self.a.logic_shift(Logic::Orr, false, Size::W, T_B, T_B, T_C, Shift::Lsl, to);
+        }
+        self.store(Width::W, T_B, m);
+        Step::Next
+    }
+
     pub(super) fn sse(&mut self, insn: &Insn) -> Step {
         let pfx = prefix(insn);
         let (op, reg, rm) = (insn.op, insn.reg(), insn.rm());
@@ -74,12 +115,7 @@ impl Emit {
         };
         let bail = self.bail();
         let arith = super::super::sse::is_arith(op);
-        let need = if arith { 2 } else { 1 };
-        if self.sse_checked & need == 0 {
-            self.a.ldr(Width::W, T_A, STATE, if arith { long::SSE_FP_OK } else { long::SSE_OK } as i32);
-            self.a.cbz(Size::W, T_A, bail);
-            self.sse_checked |= if arith { 3 } else { 1 };
-        }
+        self.check_sse(arith, bail);
         let scalar_bytes = if double { 8 } else { 4 };
         let fp_bytes = if scalar { scalar_bytes } else { 16 };
         let wide = if insn.op64 { Size::X } else { Size::W };

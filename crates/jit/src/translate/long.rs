@@ -2461,6 +2461,8 @@ impl Emit {
                 self.a.cbz(Size::W, T_A, slow);
             }
             0x1ae if insn.mem.is_none() && matches!(insn.modrm, 0xe8 | 0xf0 | 0xf8) => self.a.dmb(0xb),
+            0x1ae if insn.rep == Rep::None && !insn.opsize_prefix && matches!(insn.ext(), 2 | 3) => return self.mxcsr(insn),
+            0x108 | 0x109 if !self.user => {}
             0x1b0 | 0x1b1 => {
                 let Some((a, at)) = self.read_rm(insn, w, false) else { return Step::Unsupported };
                 self.a.mov(Size::X, T_A, a);
