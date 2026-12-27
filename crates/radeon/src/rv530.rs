@@ -26,7 +26,9 @@ const GART_EN: u32 = 1 << 0;
 const GART_INVALIDATE: u32 = 1 << 8;
 const PCIE_TX_GART_BASE: usize = 0x13;
 const PCIE_TX_GART_START_LO: usize = 0x14;
+const PCIE_TX_GART_START_HI: usize = 0x15;
 const PCIE_TX_GART_END_LO: usize = 0x16;
+const PCIE_TX_GART_END_HI: usize = 0x17;
 const PCIE_TX_GART_ERROR: usize = 0x18;
 /// The low bits of a GART entry, whose upper bits are the page's address over 256.
 const PTE_FLAGS: u32 = 0xf;
@@ -98,7 +100,12 @@ impl Radeon {
 
     fn gart_range(&self) -> Option<std::ops::RangeInclusive<u32>> {
         let p = &self.indirect.pcie;
-        (p[PCIE_TX_GART_CNTL] & GART_EN != 0).then(|| p[PCIE_TX_GART_START_LO] & !0xfff..=p[PCIE_TX_GART_END_LO] | 0xfff)
+        if p[PCIE_TX_GART_CNTL] & GART_EN == 0 || p[PCIE_TX_GART_START_HI] != 0 {
+            return None;
+        }
+        // Vista's driver ends the range at 4 GiB, past the engines' 32-bit addresses.
+        let end = if p[PCIE_TX_GART_END_HI] != 0 { u32::MAX } else { p[PCIE_TX_GART_END_LO] | 0xfff };
+        Some(p[PCIE_TX_GART_START_LO] & !0xfff..=end)
     }
 
     /// The VRAM that holds the PCI Express GART's entries.

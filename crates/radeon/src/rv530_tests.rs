@@ -54,3 +54,18 @@ fn apples_driver_finds_the_chip_and_its_idle_engines() {
     assert_eq!(r.mmio_read(CLOCK_CNTL_DATA, 4), u16::from_le_bytes([r.config[2], r.config[3]]) as u32);
     assert_eq!(r.mmio_read(WAIT_UNTIL, 4), WAIT_2D_3D_IDLE);
 }
+
+#[test]
+fn a_gart_that_ends_at_4_gib_reaches_up_to_the_last_page() {
+    let mut r = card();
+    mc(&mut r, MC_FB_LOCATION, 0xcfff_c000);
+    pcie(&mut r, PCIE_TX_GART_BASE, 0xcff4_0000);
+    pcie(&mut r, PCIE_TX_GART_START_LO, 0xd000_0000);
+    pcie(&mut r, PCIE_TX_GART_END_LO, 0);
+    pcie(&mut r, PCIE_TX_GART_END_HI, 1);
+    pcie(&mut r, PCIE_TX_GART_CNTL, GART_EN);
+    r.vram_mut()[0x0fff_fffc..].copy_from_slice(&(0x0765_4000u32 >> 8 | 0xc).to_le_bytes());
+    assert_eq!(r.rv530_place(0xffff_f123), Place::Bus(0x0765_4123));
+    assert!(r.rv530_in_system(0xd000_0000));
+    assert_eq!(r.gart_table(), Some((0x0ff4_0000, 0x1000_0000)));
+}
