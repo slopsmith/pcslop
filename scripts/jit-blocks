@@ -7,8 +7,8 @@ count=${2:-1000}
 nix shell nixpkgs#nasm nixpkgs#llvm -c bash -s "$dir" "$count" <<'EOF'
 dir=$1
 count=$2
-grep -v '^#' "$dir/index.txt" | head -n "$count" | while read -r rank samples share eip phys user insns bytes; do
-	echo "=== #$rank  $samples samples ($share)  eip $eip  phys $phys  user $user  $insns x86 insns -> $bytes host bytes"
+grep -v '^#' "$dir/index.txt" | head -n "$count" | while read -r rank samples share eip phys user insns bytes entries tier; do
+	echo "=== #$rank  $samples samples ($share)  eip $eip  phys $phys  user $user  $insns x86 insns -> $bytes host bytes  tier $tier"
 	echo "--- x86"
 	ndisasm -b32 -o "0x$eip" "$dir/$rank.x86" | head -n "$insns"
 	echo "--- a64"

@@ -815,7 +815,7 @@ impl Jit {
         hot.sort_by_key(|h| std::cmp::Reverse(h.1));
         let total: u64 = if by_count { hot.iter().map(|h| h.1).sum() } else { self.pc_samples.values().sum() };
         let what = if by_count { "x86 instructions run" } else { "samples" };
-        let mut index = format!("# rank weight share eip phys user insns host_bytes entries (weight: {what}, of {total})\n");
+        let mut index = format!("# rank weight share eip phys user insns host_bytes entries tier (weight: {what}, of {total})\n");
         for (rank, (key, samples)) in hot.iter().take(n).enumerate() {
             let Some(b) = self.blocks.get(key) else { continue };
             if let Some((i, exits)) = &b.counters {
@@ -839,13 +839,16 @@ impl Jit {
                 }
             }
             std::fs::write(dir.join(format!("{rank:02}.hits")), hits)?;
+            let map: String = b.boundaries.iter().map(|(w, eip)| format!("{w} {eip:08x}\n")).collect();
+            std::fs::write(dir.join(format!("{rank:02}.map")), map)?;
             index += &format!(
-                "{rank:02} {samples} {:.1}% {first:08x} {phys:08x} {} {} {} {}\n",
+                "{rank:02} {samples} {:.1}% {first:08x} {phys:08x} {} {} {} {} {}\n",
                 *samples as f64 * 100.0 / total.max(1) as f64,
                 (key >> 32) & 1,
                 b.insns,
                 host.len(),
-                entries(b)
+                entries(b),
+                1 + b.tier2 as u8
             );
         }
         std::fs::write(dir.join("index.txt"), &index)?;
