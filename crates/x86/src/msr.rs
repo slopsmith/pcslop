@@ -9,6 +9,8 @@ use crate::cpuid::Model;
 const EBL_CR_POWERON: u32 = 0x2a;
 /// The core ratio to take up on the next reset, next to EBC_FREQUENCY_ID.
 const EBC_RATIO: u32 = 0x2d;
+/// EBC_SOFT_POWERON: which checks the bus interface makes.
+const EBC_SOFT_POWERON: u32 = 0x2b;
 const MTRR_CAP: u32 = 0xfe;
 /// Eight variable ranges, fixed ranges and write-combining.
 const MTRR_CAP_VALUE: u64 = 0x508;
@@ -22,6 +24,16 @@ const STRAPS: u64 = 0x0bcc_0000;
 /// First and last register of each block, by who has it.
 const EVERY_MODEL: &[(u32, u32)] = &[(0x200, 0x20f), (0x250, 0x250), (0x258, 0x259), (0x268, 0x26f), (0x2ff, 0x2ff)];
 const PENTIUM4: &[(u32, u32)] = &[(EBL_CR_POWERON, EBL_CR_POWERON), (EBC_RATIO, EBC_RATIO), (0x19a, 0x19d)];
+/// The four machine check banks with IA32_MCG_STATUS, the state they save, and IA32_DS_AREA.
+const PENTIUM4_HT: &[(u32, u32)] = &[
+    (EBL_CR_POWERON, EBC_SOFT_POWERON),
+    (EBC_RATIO, EBC_RATIO),
+    (0x19a, 0x19d),
+    (0x17a, 0x17a),
+    (0x180, 0x18b),
+    (0x400, 0x40f),
+    (0x600, 0x600),
+];
 const P6: &[(u32, u32)] = &[
     (EBL_CR_POWERON, EBL_CR_POWERON),
     (0x88, 0x8a),
@@ -84,6 +96,7 @@ const STORED: usize = 96;
 fn slot(model: Model, msr: u32) -> Option<usize> {
     let own = match model {
         Model::Pentium4 | Model::Pentium4Fsb400 => PENTIUM4,
+        Model::Pentium4Ht => PENTIUM4_HT,
         Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => P6,
         Model::Core2 => &[],
         Model::Athlon | Model::AthlonXp => K7,
@@ -197,7 +210,7 @@ mod tests {
 
     #[test]
     fn every_register_of_every_model_has_its_own_place() {
-        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Celeron, Model::Core2, Model::Athlon, Model::AthlonXp] {
+        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::Pentium4Ht, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Celeron, Model::Core2, Model::Athlon, Model::AthlonXp] {
             let slots: Vec<usize> = (0..0x1000).chain(0xc000_0000..0xc000_1000).chain(0xc001_0000..0xc001_2000).filter_map(|m| slot(model, m)).collect();
             let mut unique = slots.clone();
             unique.sort_unstable();

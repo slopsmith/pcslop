@@ -21,7 +21,7 @@ mod w83627thf;
 pub struct Config {
     pub board: BoardModel,
     pub cpu: x86::cpuid::Model,
-    /// How many of them. More than one needs `apic`.
+    /// How many logical CPUs, all the threads of each one. More than one needs `apic`.
     pub cpus: usize,
     /// The size of each memory module in MiB.
     pub memory: Vec<u32>,
@@ -243,7 +243,7 @@ fn check(cfg: &Config) -> Result<(), String> {
         return Err(format!("the Radeon is an AGP card, and the {name} has no AGP slot"));
     }
     spec.memory.check(&cfg.memory).map_err(|e| format!("the {name} {e}"))?;
-    if !(1..=spec.sockets).contains(&cfg.cpus) {
+    if !(1..=spec.sockets).contains(&(cfg.cpus / cfg.cpu.threads())) || !cfg.cpus.is_multiple_of(cfg.cpu.threads()) {
         return Err(format!("the {name} takes {}", spec.cpu_count()));
     }
     if cfg.cpus > 1 && !cfg.apic {

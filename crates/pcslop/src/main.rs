@@ -662,7 +662,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let code = 'run: loop {
         board.give_way();
         let mut outcome = None;
-        let irq_due = cpu.flag(x86::cpu::flags::IF) && x86::bus::Bus::intr(&mut board) || !cpu.smm && board.smi_due();
+        let irq_due = cpu.flag(x86::cpu::flags::IF) && x86::bus::Bus::intr(&mut board) || !cpu.smm && x86::bus::Bus::smi_due(&board);
         if let Some(j) = jit.as_mut()
             && jit::supported(&cpu)
             && !cpu.halted
@@ -706,6 +706,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             Some(Exit::Halted) => {
                 if !cpu.flag(x86::cpu::flags::IF) && board.halted_for_good() {
                     cpu.reset();
+                    others.reset(&mut board, &cpu);
                     continue;
                 }
                 let wait = board.next_event_ns().min(1_000_000);

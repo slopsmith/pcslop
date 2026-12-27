@@ -48,7 +48,7 @@ impl Machine {
 
 /// Identifies the layout of what the board's shared resources save. Each device adds its own schema.
 const CORE_SCHEMA: u64 = snapshot::mix(
-    snapshot::fnv(b"board core v3"),
+    snapshot::fnv(b"board core v4"),
     &[
         crate::pci::ConfigSpace::SCHEMA,
         crate::pic::Pic::SCHEMA,
@@ -79,6 +79,7 @@ fn save_core(core: &Core, w: &mut Writer) {
     w.put(&core.post_code);
     w.put(&core.smm);
     w.put(&core.smi);
+    w.put(&core.irq.smi);
     w.put(&core.usb_smi);
     w.put(&core.usb2_smi);
     if let Some(f) = &core.flash {
@@ -113,6 +114,7 @@ fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
     r.get(&mut core.post_code)?;
     r.get(&mut core.smm)?;
     r.get(&mut core.smi)?;
+    r.get(&mut core.irq.smi)?;
     r.get(&mut core.usb_smi)?;
     r.get(&mut core.usb2_smi)?;
     if let Some(f) = &mut core.flash {

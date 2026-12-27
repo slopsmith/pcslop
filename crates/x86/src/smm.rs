@@ -133,7 +133,7 @@ pub fn rsm<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
         cpu.segs[i] = get_seg(bus, s + seg_slot(i), sel);
     }
     if bus.read32(s + save::REVISION) & SMBASE_RELOCATION != 0 {
-        cpu.smbase = bus.read32(s + save::SMBASE) & !0x7fff;
+        cpu.smbase = bus.read32(s + save::SMBASE);
     }
     cpu.halted = bus.read16(s + save::AUTO_HALT) & 1 != 0;
     cpu.smm = false;

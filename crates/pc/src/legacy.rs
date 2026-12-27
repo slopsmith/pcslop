@@ -53,6 +53,12 @@ impl SystemTimer {
         SystemTimer { delay_port: Some(port), ..SystemTimer::default() }
     }
 
+    /// How long an access to `port` lasts for a CPU that shares the board with busy ones, which
+    /// must get to run meanwhile. A BIOS that starts one gives it time through these.
+    pub fn delay_until(&self, port: u16, now: u64) -> Option<u64> {
+        if self.delay_port == Some(port) { Some(now + DELAY_NS) } else { (port == 0x61).then(|| self.pit.port61_ready_ns()) }
+    }
+
     fn delay(&mut self, core: &Core) {
         let now = core.now_ns();
         if self.pit.speaker() != Line::Held(false) {

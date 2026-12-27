@@ -43,7 +43,7 @@ Design rule from these numbers: **anything hot must be handled inside the VM**. 
 
 ## CPU model
 
-- **Models** (`x86/src/cpuid.rs`): Pentium II, Pentium III, Pentium 4 (Northwood) and Core 2, each with one core and no Hyper-Threading. A model has its own CPUID, MSRs (`msr.rs`) and SIMD extensions (`isa.rs`): instructions it lacks raise #UD, and the JIT leaves them to the interpreter. XP needs at most PSE, `CMPXCHG8B`, `SYSENTER`, `FXSAVE`, and SSE/SSE2.
+- **Models** (`x86/src/cpuid.rs`): Pentium II, Pentium III, Pentium 4 (Northwood) and Core 2, each with one core. `pentium4-ht` has two threads, which the emulator runs as two CPUs (`Model::threads`). A model has its own CPUID, MSRs (`msr.rs`) and SIMD extensions (`isa.rs`): instructions it lacks raise #UD, and the JIT leaves them to the interpreter. XP needs at most PSE, `CMPXCHG8B`, `SYSENTER`, `FXSAVE`, and SSE/SSE2.
 - **Privilege mapping:** x86 CPL 3 runs at ARM EL0, and CPL 0 at EL1. The shadow PTE's AP bits then enforce the x86 U/S bit in hardware, and CR0.WP maps onto read-only AP. Changing CPL means switching exception level, which costs about 17 ns.
 - **Segmentation:** XP uses flat 4 GiB segments, except FS (the TEB in user mode, the KPCR in kernel mode). Flat code (32-bit protected mode at CPL 0 or 3, flat CS, SS, DS and ES) costs nothing, and FS gets a base add. Everything else Windows 98 runs is *segmented code*, translated through a general path (`translate/seg.rs`): real mode, V86 mode, 16-bit protected mode, and 32-bit protected mode with segment bases or limits, which is how Windows 98 runs Win32 code (DS, ES and SS on an expand-down segment above 64 KiB that catches null pointers). See "Segmented code" below.
 - **Flags:** arithmetic flags live in ARM NZCV wherever possible, using FlagM (`CFINV`, `RMIF`, `SETF8/16`) and storing the carry inverted for subtraction, as Rosetta 2 does. PF and AF come from a saved result and operands only when something reads them. Flag-liveness analysis inside a block removes dead flag work.
@@ -196,10 +196,11 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 
 ### ASUS P4P800
 
-`--board p4p800` is an Intel 865PE (82865PE MCH, ICH5) board with DDR memory, running ASUS's AMI BIOS 1019 unmodified. ICH5 is close enough to the P4B's ICH2 that `chipset/ich5.rs` only says where they differ. The 3Com network chip is left out and the Serial ATA ports are empty. There is no 800 MT/s CPU yet, because those have Hyper-Threading.
+`--board p4p800` is an Intel 865PE (82865PE MCH, ICH5) board with DDR memory, running ASUS's AMI BIOS 1019 unmodified. ICH5 is close enough to the P4B's ICH2 that `chipset/ich5.rs` only says where they differ. The 3Com network chip is left out and the Serial ATA ports are empty. `--cpu p4-ht` is a 3.0 GHz Pentium 4 with an 800 MT/s bus and Hyper-Threading.
 
 - **CPU-only reset** (`chipset/i865.rs`): the BIOS sets a bit in the MCH's hidden device 6 and halts. The chipset then resets the CPU, and only that, to give it new power-on settings.
 - **Bus speed** (`boards/asus_p4p800.rs`): the BIOS programs the clock generator, then halts until its watchdog resets the board. It compares the speed that the CPU asks for in three places, which have to agree: the MCH, the clock generator and the CPU's `EBC_FREQUENCY_ID` MSR.
+- **Hyper-Threading:** SMI# goes to both threads, except to one that waits for its STARTUP. The BIOS moves the second thread's SMBASE with an SMI that the thread sends itself, to 0x98200, so the save areas of the two overlap in one 64 KB segment. It starts the thread and gives it 1 ms, measured with port 0x61, before it looks whether the thread is done. Such delays therefore take real time while another CPU is busy (`CpuBus::wait_for_port`). The CPU-only reset takes both threads along, which keeps their time-stamp counters together.
 - **SMBus:** SPD EEPROMs that describe DDR333 modules. The BIOS reads the clock generator through ICH5's 32-byte block buffer.
 - **USB** (`ehci.rs`): four UHCI controllers and an EHCI controller whose ports have nothing in them, so devices stay on the UHCI ones.
 - **Refresh signal** (`pit.rs`): the BIOS halts if bit 4 of port 0x61 is not high and low for about the same number of reads. Reads of that port take 1 µs, as on the real bus, and the signal moves on by no more than that between two reads, so a pause of the emulator does not show.
@@ -266,7 +267,7 @@ These are the starting decisions for phase 3.
 
 ## Several CPUs
 
-`--cpus N` (`hardware.cpu.count`) gives the virtual boards up to eight CPUs. SeaBIOS starts them and describes them in the MP table, and the MADT and DSDT list them. The real boards have one socket each.
+`--cpus N` (`hardware.cpu.count`) gives the virtual boards up to eight CPUs. SeaBIOS starts them and describes them in the MP table, and the MADT and DSDT list them. The BP6 has two sockets, and a Hyper-Threading CPU on the P4P800 counts as two CPUs.
 
 - **A thread and a JIT for each.** CPU 0 runs in the emulation loop, which also looks after the devices. Every other CPU has a thread (`crates/pcslop/src/cpus.rs`) with its own `Jit`: vCPU, translated code, shadow page tables and CPU state, at its own place above 4 GiB. All of them are vCPUs of one VM (`jit::SharedVm`), so RAM is mapped once. Nothing is shared between code caches: a kernel function is translated once for each CPU that runs it.
 - **The board belongs to one CPU at a time.** A CPU holds the board from each VM exit to the next entry (`Bus::release` and `Bus::acquire`), in the order in which they asked. Guest memory accesses in translated code do not need it, so CPUs only wait for each other over devices, page faults and translation. `Board::select_cpu` picks whose local APIC answers.

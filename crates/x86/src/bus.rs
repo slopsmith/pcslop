@@ -116,6 +116,11 @@ pub trait Bus {
     /// An instruction took real time, which the devices may have to catch up with.
     fn time_passed(&mut self) {}
 
+    /// Whether an SMI waits for this CPU.
+    fn smi_due(&self) -> bool {
+        false
+    }
+
     /// Takes a pending SMI request.
     fn take_smi(&mut self) -> bool {
         false

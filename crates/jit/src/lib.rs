@@ -2265,7 +2265,7 @@ impl Jit {
                         continue;
                     }
                     self.mmio(bus, syndrome, ipa as u32)?;
-                    self.state().irq = bus.intr() as u32;
+                    self.note_requests(bus);
                     at_dispatch = false;
                 }
                 Exit::Exception { .. } if exit.ec() == Some(0x16) => {
@@ -2723,7 +2723,7 @@ impl Jit {
             }
         }
         self.vcpu.set_sys_reg(sysreg::ELR_EL1, elr + 4).expect("ELR write");
-        self.state().irq = bus.intr() as u32;
+        self.note_requests(bus);
         self.state().resume = resume::RETRY;
     }
 
@@ -2771,6 +2771,15 @@ impl Jit {
         self.vcpu.set_reg(reg::CPSR, 0x3c5)?;
         self.vcpu.set_reg(reg::PC, layout::va(self.entries.resume))?;
         Ok(Some(None))
+    }
+
+    /// Notes what a device access in the middle of a block raised. Firmware expects an SMI that it sends
+    /// itself through the local APIC to come at once, so the block may not chain to the next one.
+    fn note_requests<B: Bus>(&mut self, bus: &mut B) {
+        self.state().irq = bus.intr() as u32;
+        if bus.smi_due() {
+            self.state().pending = 1;
+        }
     }
 
     fn mmio<B: Bus>(&mut self, bus: &mut B, syndrome: u64, addr: u32) -> hvf::Result<()> {

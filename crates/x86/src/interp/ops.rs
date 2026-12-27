@@ -1321,7 +1321,7 @@ impl<B: Bus> Ctx<'_, B> {
             0x10 => self.cpu.read_tsc(),
             0x17 if !self.cpu.model.k7() => self.cpu.model.platform_id(),
             0x8b => (self.cpu.microcode as u64) << 32,
-            0x17a if self.cpu.model.netburst_or_later() => 0,
+            0x17a if self.cpu.model.netburst_or_later() && self.cpu.model != Model::Pentium4Ht => 0,
             0x2a if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_EBL_CR_POWERON,
             0xcd if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_FSB_FREQ,
             0x198 if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_PERF_STATUS,

@@ -199,8 +199,11 @@ pub(crate) struct Core {
     pub ranks: Option<Vec<Rank>>,
     /// The CPUs in system management mode, a bit for each.
     pub smm: u32,
-    /// The chipset wants CPU 0 to enter SMM.
+    /// The chipset pulls SMI#.
     pub smi: bool,
+    /// The CPUs that SMI# reaches, a bit for each. CPU 0 alone unless the board says otherwise: the ABIT BP6's
+    /// BIOS gives every CPU that takes one the same SMBASE, and so the same save area.
+    pub smi_cpus: u32,
     /// USB controllers that ask for an SMI, by function index.
     pub usb_smi: u32,
     /// The USB 2.0 controller asks for one.
@@ -257,6 +260,7 @@ impl Core {
             ranks: None,
             smm: 0,
             smi: false,
+            smi_cpus: 1,
             usb_smi: 0,
             usb2_smi: false,
             shadow: Default::default(),
@@ -382,17 +386,16 @@ impl Core {
         self.smm = self.smm & !(1 << self.irq.cpu) | (smm as u32) << self.irq.cpu;
     }
 
-    /// What the CPU's reset pin reaches outside the CPU's registers.
-    pub fn reset_cpu(&mut self) {
-        self.irq.reset_lapic();
-        self.set_smm(false);
+    /// What the CPUs' reset pin reaches outside their registers.
+    pub fn reset_cpus(&mut self) {
+        self.irq.reset_cpus();
+        self.smm = 0;
         self.smi = false;
         self.cpu_reset_armed = false;
     }
 
     pub fn reset(&mut self) {
-        self.reset_cpu();
-        self.smm = 0;
+        self.reset_cpus();
         self.a20 = A20::new();
         self.irq.reset();
         self.dma = Dma::new();

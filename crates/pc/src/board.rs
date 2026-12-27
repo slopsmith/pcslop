@@ -413,10 +413,10 @@ impl Board {
     }
 
     /// The CPU halted with interrupts off, which only a reset ends. Returns
-    /// whether the caller has to reset the CPU alone.
+    /// whether the caller has to reset the CPUs alone.
     pub fn halted_for_good(&mut self) -> bool {
         if self.core.cpu_reset_armed {
-            self.core.reset_cpu();
+            self.core.reset_cpus();
             return true;
         }
         if self.parts.watchdog {
@@ -448,15 +448,34 @@ impl Board {
     /// The CPUs besides the one being served that have to look at the board
     /// again, a bit for each, since the last call.
     pub fn take_wakes(&mut self) -> u32 {
+        self.spread_smi();
         let irq = &mut self.core.irq;
-        let smi = self.core.smi as u32;
-        (std::mem::take(&mut irq.wake) | smi) & !(1 << irq.cpu)
+        std::mem::take(&mut irq.wake) & !(1 << irq.cpu)
     }
 
-    /// Whether an SMI waits for the CPU being served. SMI# goes to CPU 0 alone: the ABIT BP6's
-    /// BIOS gives every CPU that takes one the same SMBASE, and so the same save area.
-    pub fn smi_due(&self) -> bool {
-        self.core.irq.cpu == 0 && self.core.smi
+    /// Notes whether the CPU being served runs code.
+    pub fn set_busy(&mut self, busy: bool) {
+        let irq = &mut self.core.irq;
+        let busy = busy || irq.starting(1 << irq.cpu);
+        irq.busy = irq.busy & !(1 << irq.cpu) | (busy as u32) << irq.cpu;
+    }
+
+    /// When an access to `port` that software uses as a delay ends, if other CPUs are busy.
+    pub fn delay_until(&self, port: u16) -> Option<u64> {
+        let irq = &self.core.irq;
+        let others = irq.busy & !(1 << irq.cpu) != 0;
+        others.then(|| self.devices.get(self.parts.timer).delay_until(port, self.core.now_ns())).flatten()
+    }
+
+    /// Whether another CPU was told to start and has not yet.
+    pub fn others_starting(&self) -> bool {
+        self.core.irq.starting(!(1 << self.core.irq.cpu))
+    }
+
+    fn spread_smi(&mut self) {
+        if std::mem::take(&mut self.core.smi) {
+            self.core.irq.raise_smi(self.core.smi_cpus);
+        }
     }
 
     /// Takes what others asked of the CPU being served.
@@ -998,10 +1017,15 @@ impl Bus for Board {
         if self.core.irq.cpu == 0 { self.tick() } else { self.tick_cpu() }
     }
 
+    fn smi_due(&self) -> bool {
+        let core = &self.core;
+        let pending = core.irq.smi | if core.smi { core.smi_cpus } else { 0 };
+        pending >> core.irq.cpu & 1 != 0
+    }
+
     fn take_smi(&mut self) -> bool {
-        let due = self.smi_due();
-        self.core.smi &= !due;
-        due
+        self.spread_smi();
+        self.core.irq.take_smi()
     }
 
     fn set_smm(&mut self, smm: bool) {

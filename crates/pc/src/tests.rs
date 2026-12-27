@@ -926,6 +926,18 @@ fn the_cpu_can_route_low_memory_itself() {
 }
 
 #[test]
+fn a_hyper_threading_cpu_on_the_p4p800_is_two_cpus() {
+    use x86::cpuid::Model;
+    let config = |cpus| Config { cpu: Model::Pentium4Ht, cpus, ..p4p800_config() };
+    assert!(Board::new(config(1)).is_err());
+    assert!(Board::new(config(4)).is_err());
+    let mut b = Board::new(config(2)).unwrap();
+    b.core.smi = true;
+    assert_eq!(b.take_wakes(), 0b10);
+    assert_eq!(b.core.irq.smi, 0b11, "SMI# reaches both threads");
+}
+
+#[test]
 fn the_p4p800_resets_only_the_cpu_when_the_firmware_arms_it() {
     let mut b = Board::new(p4p800_config()).unwrap();
     let config = |b: &mut Board, dev: u32, off: u32| b.io_write(0xcf8, 4, 0x8000_0000 | dev << 11 | off & 0xfc);

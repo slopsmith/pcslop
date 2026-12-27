@@ -57,6 +57,7 @@ pub mod lvt {
 pub mod mode {
     pub const FIXED: u8 = 0;
     pub const LOWEST: u8 = 1;
+    pub const SMI: u8 = 2;
     pub const NMI: u8 = 4;
     pub const INIT: u8 = 5;
     pub const STARTUP: u8 = 6;
@@ -65,6 +66,7 @@ pub mod mode {
 
 const SVR_ENABLE: u32 = 1 << 8;
 const ICR_ASSERT: u32 = 1 << 14;
+const ICR_LEVEL: u32 = 1 << 15;
 const ESR_SEND_ILLEGAL: u32 = 1 << 5;
 const ESR_RECEIVE_ILLEGAL: u32 = 1 << 6;
 
@@ -350,7 +352,7 @@ impl LocalApic {
             self.error(ESR_SEND_ILLEGAL);
         }
         // An INIT that takes the level away only sets arbitration IDs, which nothing here uses.
-        if m.mode == mode::INIT && lo & ICR_ASSERT == 0 {
+        if m.mode == mode::INIT && lo & (ICR_ASSERT | ICR_LEVEL) == ICR_LEVEL {
             return None;
         }
         let audience = match (lo >> 18) & 3 {

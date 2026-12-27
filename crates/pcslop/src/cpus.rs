@@ -7,7 +7,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{JoinHandle, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jit::{Jit, RunExit, SharedVm};
 use pc::Board;
@@ -17,6 +17,9 @@ use x86::interp::{Exit, step};
 
 /// How long a CPU that waits for others sleeps at most.
 const IDLE: Duration = Duration::from_millis(100);
+
+/// How long a CPU waits for one that it started at most.
+const START_LIMIT: Duration = Duration::from_millis(20);
 
 /// A lock that serves CPUs in the order they came, so that one which keeps
 /// taking it cannot starve the rest.
@@ -145,6 +148,29 @@ impl CpuBus {
         }
     }
 
+    /// Lets the others have the board while `port` holds this CPU up.
+    fn wait_for_port(&mut self, port: u16) {
+        if !self.smp {
+            return;
+        }
+        if let Some(end) = self.delay_until(port) {
+            let start = Instant::now();
+            let left = Duration::from_nanos(end.saturating_sub(self.now_ns()));
+            loop {
+                self.release();
+                while start.elapsed() < left {
+                    std::hint::spin_loop();
+                }
+                self.acquire();
+                // A thread of the Mac can take longer to wake up than firmware gives a CPU.
+                if !self.others_starting() || start.elapsed() > START_LIMIT {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// Orders this access after the ones before it as x86 does, which a
     /// Mac's threads do not do by themselves.
     #[inline]
@@ -201,11 +227,13 @@ impl Bus for CpuBus {
     }
 
     fn io_read(&mut self, port: u16, size: u8) -> u32 {
+        self.wait_for_port(port);
         Bus::io_read(&mut **self, port, size)
     }
 
     fn io_write(&mut self, port: u16, size: u8, value: u32) {
         self.touched = true;
+        self.wait_for_port(port);
         self.before_write();
         Bus::io_write(&mut **self, port, size, value)
     }
@@ -264,6 +292,10 @@ impl Bus for CpuBus {
 
     fn time_passed(&mut self) {
         Bus::time_passed(&mut **self)
+    }
+
+    fn smi_due(&self) -> bool {
+        Bus::smi_due(&**self)
     }
 
     fn take_smi(&mut self) -> bool {
@@ -492,6 +524,7 @@ fn run(shared: Arc<Shared>, n: usize) {
                 Some(IDLE)
             }
         };
+        bus.set_busy(idle.is_none());
         bus.release();
         drop(another);
         slot.instructions.store(interpreted + jit.as_mut().map_or(0, |j| j.instructions()), Ordering::Relaxed);
@@ -511,6 +544,8 @@ fn run_slice(a: &mut Another, jit: &mut Option<Jit>, bus: &mut CpuBus, interpret
     }
     if let Some(base) = signals.startup.filter(|_| a.waiting) {
         cpu.start_at(base);
+        // SMIs do not reach a CPU that waits for its STARTUP.
+        bus.take_smi();
         a.waiting = false;
     }
     if a.waiting {

@@ -4,11 +4,7 @@ What comes next for boards and graphics cards, in order. Finished boards are in 
 
 The main goal is the **iMac4,1** (early 2006). Its Core Duo is a 32-bit CPU, its chipset is a laptop version of a common PC one, and its Radeon X1600 is related to the Radeon 9700 Pro we already have. The steps before it bring in its parts one at a time, on a board with an ordinary BIOS.
 
-## 1. Pentium 4 with Hyper-Threading on the ASUS P4P800
-
-In progress: an 800 MT/s Pentium 4 whose two threads the BIOS starts by itself.
-
-## 2. A desktop board for the Core Duo
+## 1. A desktop board for the Core Duo
 
 | Board | Chipset | BIOS |
 | --- | --- | --- |
@@ -26,7 +22,7 @@ New work:
 
 The board's own Intel graphics stay off or are limited to VGA.
 
-## 3. Radeon X1600
+## 2. Radeon X1600
 
 The card goes into the PCIe slot of that board and is tested with Windows XP and Linux before any Mac needs it.
 
@@ -37,7 +33,7 @@ The card goes into the PCIe slot of that board and is tested with Windows XP and
 
 It should also give Leopard hardware acceleration: the 10.5 disc has an OpenGL driver for the 9700 only for PowerPC.
 
-## 4. iMac4,1
+## 3. iMac4,1
 
 Apple's iMac EFI Firmware Update 1.1 contains a complete 2 MiB flash image, `LOCKED_IM41_0055_08B.fd`, with a reset vector, ATI's EFI graphics driver and the video BIOS for the X1600 (`1002:71c5`).
 
@@ -50,7 +46,7 @@ New work:
 
 The SMC key stays out of every repository.
 
-## 5. Gigabyte GA-K8N51GMF
+## 4. Gigabyte GA-K8N51GMF
 
 Socket 754 with an nForce 410 and a GeForce 6100, Award BIOS F9 (512 KiB). A Radeon in the PCIe slot replaces the GeForce, which we do not emulate.
 

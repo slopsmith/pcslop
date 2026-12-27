@@ -29,6 +29,10 @@ pub(crate) struct Interrupts {
     pub cpu: usize,
     /// CPUs that have something new to look at, by number, but may be asleep or busy.
     pub wake: u32,
+    /// CPUs that run code or are about to.
+    pub busy: u32,
+    /// CPUs that an SMI waits for.
+    pub smi: u32,
     pub ioapic: IoApic,
     /// The board has an I/O APIC to go with the CPU's local one.
     ioapic_fitted: bool,
@@ -70,6 +74,8 @@ impl Interrupts {
             signals: vec![Signals::default(); cpus],
             cpu: 0,
             wake: 0,
+            busy: 1,
+            smi: 0,
             ioapic: IoApic::default(),
             ioapic_fitted: true,
             lapic_off: false,
@@ -105,17 +111,19 @@ impl Interrupts {
         self.lapics.get_mut(self.cpu)
     }
 
-    /// Resets the local APIC of the CPU the board is serving.
-    pub fn reset_lapic(&mut self) {
-        let (off, n) = (self.lapic_off, self.cpu);
-        if let Some(l) = self.lapic_mut() {
+    /// Does what the reset pin of the CPUs does here.
+    pub fn reset_cpus(&mut self) {
+        for (n, l) in self.lapics.iter_mut().enumerate() {
             let stats = std::mem::take(&mut l.stats);
             *l = LocalApic::new(n as u8);
             l.stats = stats;
-            if off {
+            if self.lapic_off {
                 l.set_msr(l.msr() & !apic::msr::ENABLE);
             }
         }
+        self.signals.fill(Signals::default());
+        self.busy = 1;
+        self.smi = 0;
     }
 
     pub fn reset(&mut self) {
@@ -135,7 +143,7 @@ impl Interrupts {
 
     /// Sends an IPI from the CPU the board is serving.
     fn send_ipi(&mut self, m: Message, audience: Audience) {
-        if audience == Audience::Destination && !matches!(m.mode, mode::INIT | mode::STARTUP) {
+        if audience == Audience::Destination && !matches!(m.mode, mode::SMI | mode::INIT | mode::STARTUP) {
             deliver(&mut self.lapics, &mut self.wake, m);
             return;
         }
@@ -150,17 +158,40 @@ impl Interrupts {
                 continue;
             }
             match m.mode {
+                mode::SMI => self.raise_smi(1 << n),
                 mode::INIT => {
                     l.reset_registers();
                     self.signals[n] = Signals { init: true, startup: None };
                 }
-                mode::STARTUP => self.signals[n].startup = Some((m.vector as u32) << 12),
+                mode::STARTUP => {
+                    self.signals[n].startup = Some((m.vector as u32) << 12);
+                    self.busy |= 1 << n;
+                }
                 _ => {
                     l.accept(Message { dest: 0xff, ..m });
                 }
             }
             self.wake |= 1 << n;
         }
+    }
+
+    /// Whether one of `cpus` has a STARTUP to take.
+    pub fn starting(&self, cpus: u32) -> bool {
+        self.signals.iter().enumerate().any(|(n, s)| cpus >> n & 1 != 0 && s.startup.is_some())
+    }
+
+    /// Pulls SMI# of the CPUs in `cpus`.
+    pub fn raise_smi(&mut self, cpus: u32) {
+        self.smi |= cpus;
+        self.wake |= cpus;
+        self.busy |= cpus;
+    }
+
+    /// Takes the SMI that waits for the CPU the board is serving.
+    pub fn take_smi(&mut self) -> bool {
+        let due = self.smi >> self.cpu & 1 != 0;
+        self.smi &= !(1 << self.cpu);
+        due
     }
 
     /// Drives ISA interrupt line `irq` into the 8259s and the I/O APIC.
@@ -336,6 +367,19 @@ mod tests {
     }
 
     #[test]
+    fn a_cpu_can_send_an_smi_to_itself_alone() {
+        let mut i = two();
+        i.cpu = 1;
+        apic(&mut i, reg::ICR_HI, 0x0100_0000);
+        apic(&mut i, reg::ICR_LO, 0x4200);
+        i.cpu = 0;
+        assert!(!i.take_smi());
+        i.cpu = 1;
+        assert!(i.take_smi());
+        assert!(!i.take_smi());
+    }
+
+    #[test]
     fn ipis_reach_the_cpus_they_name() {
         let mut i = two();
         apic(&mut i, reg::ICR_HI, 1 << 24);
@@ -359,6 +403,8 @@ mod tests {
         i.signals[1] = Signals::default();
         apic(&mut i, reg::ICR_LO, 3 << 18 | 1 << 15 | 0x500);
         assert_eq!(i.signals[1], Signals::default(), "a de-assert starts nothing");
+        apic(&mut i, reg::ICR_LO, 3 << 18 | 0x500);
+        assert!(i.signals[1].init, "the P4P800's BIOS leaves the level bit out of an edge");
         apic(&mut i, reg::ICR_LO, 3 << 18 | 0x69f);
         assert_eq!(i.signals[1].startup, Some(0x9_f000));
     }

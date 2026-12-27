@@ -1,5 +1,5 @@
 //! CPUID and model-specific registers of the CPU models the guest can see,
-//! each with a single core and thread.
+//! each with a single core.
 
 use crate::isa::Isa;
 
@@ -11,6 +11,8 @@ pub enum Model {
     /// Pentium 4 "Northwood" 2.4 GHz on a 400 MT/s bus (24 x 100 MHz), for
     /// boards like the Intel 845 ones that only run that bus.
     Pentium4Fsb400,
+    /// Pentium 4 "Northwood" 3.0C GHz on an 800 MT/s bus with Hyper-Threading (family 15, model 2, stepping 9).
+    Pentium4Ht,
     /// Core 2 Duo E6700 "Conroe" (family 6, model 15, stepping 6) at 2.66 GHz,
     /// without long mode, XD, VMX or EIST.
     Core2,
@@ -32,6 +34,7 @@ impl Model {
     pub fn signature(self) -> u32 {
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => 0x0000_0f27,
+            Model::Pentium4Ht => 0x0000_0f29,
             Model::Core2 => 0x0000_06f6,
             Model::PentiumII => 0x0000_0652,
             Model::Celeron => 0x0000_0665,
@@ -45,6 +48,7 @@ impl Model {
         match self {
             Model::Pentium4 => 2.8e9,
             Model::Pentium4Fsb400 => 2.4e9,
+            Model::Pentium4Ht => 3e9,
             Model::Core2 => CORE2_BUS_HZ * CORE2_RATIO as f64,
             Model::PentiumII => 450e6,
             Model::Celeron => 1.6e9 / 3.0,
@@ -54,6 +58,11 @@ impl Model {
         }
     }
 
+    /// How many logical CPUs one of it has.
+    pub fn threads(self) -> usize {
+        if self == Model::Pentium4Ht { 2 } else { 1 }
+    }
+
     /// Whether it is an AMD Athlon.
     pub fn k7(self) -> bool {
         matches!(self, Model::Athlon | Model::AthlonXp)
@@ -61,7 +70,7 @@ impl Model {
 
     /// Whether it is an Intel part from the Pentium 4 on.
     pub fn netburst_or_later(self) -> bool {
-        matches!(self, Model::Pentium4 | Model::Pentium4Fsb400 | Model::Core2)
+        matches!(self, Model::Pentium4 | Model::Pentium4Fsb400 | Model::Pentium4Ht | Model::Core2)
     }
 
     /// Whether it is an Intel family 6 part from before the Pentium 4.
@@ -77,7 +86,7 @@ impl Model {
         match self {
             Model::Celeron | Model::PentiumII => Isa::Mmx,
             Model::PentiumIII | Model::PentiumIIIFsb133 => P3,
-            Model::Pentium4 | Model::Pentium4Fsb400 => P4,
+            Model::Pentium4 | Model::Pentium4Fsb400 | Model::Pentium4Ht => P4,
             Model::Core2 => P4.or(Isa::Sse3).or(Isa::Ssse3),
             Model::Athlon => K7,
             Model::AthlonXp => K7.or(Isa::Sse),
@@ -100,11 +109,13 @@ impl Model {
         }
     }
 
-    /// IA32_MCG_CAP: the P6 has five machine check banks and MCG_CTL, the K7 four.
+    /// IA32_MCG_CAP: the P6 has five machine check banks and MCG_CTL, the K7 four. The Pentium 4 has four
+    /// without MCG_CTL, and twelve registers with its state at the check.
     pub fn mcg_cap(self) -> u64 {
         match self {
             Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 => 0x105,
             Model::Athlon | Model::AthlonXp => 0x104,
+            Model::Pentium4Ht => 0x0c_0204,
             _ => 0,
         }
     }
@@ -115,7 +126,7 @@ impl Model {
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => base,
-            Model::Core2 | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp => base | cr4::MCE | cr4::PAE,
+            Model::Pentium4Ht | Model::Core2 | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp => base | cr4::MCE | cr4::PAE,
             Model::Celeron | Model::PentiumII | Model::Athlon => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
         }
     }
@@ -123,6 +134,7 @@ impl Model {
     fn features_edx(self) -> u32 {
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => FEATURES_EDX,
+            Model::Pentium4Ht => PENTIUM4_FEATURES_EDX,
             Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
             Model::Celeron | Model::PentiumII | Model::Athlon => P6_FEATURES_EDX,
             Model::AthlonXp => P6_FEATURES_EDX | edx::SSE,
@@ -132,6 +144,7 @@ impl Model {
 
     fn features_ecx(self) -> u32 {
         match self {
+            Model::Pentium4Ht => ecx::CNXT_ID | ecx::XTPR,
             Model::Core2 => ecx::SSE3 | ecx::MONITOR | ecx::SSSE3,
             _ => 0,
         }
@@ -142,6 +155,10 @@ pub mod ecx {
     pub const SSE3: u32 = 1 << 0;
     pub const MONITOR: u32 = 1 << 3;
     pub const SSSE3: u32 = 1 << 9;
+    /// The L1 cache's context ID.
+    pub const CNXT_ID: u32 = 1 << 10;
+    /// xTPR messages can be turned off.
+    pub const XTPR: u32 = 1 << 14;
 }
 
 pub mod edx {
@@ -164,10 +181,20 @@ pub mod edx {
     pub const PSE36: u32 = 1 << 17;
     pub const PSN: u32 = 1 << 18;
     pub const CLFSH: u32 = 1 << 19;
+    /// The debug store.
+    pub const DS: u32 = 1 << 21;
+    /// Thermal monitor and clock modulation registers.
+    pub const ACPI: u32 = 1 << 22;
     pub const MMX: u32 = 1 << 23;
     pub const FXSR: u32 = 1 << 24;
     pub const SSE: u32 = 1 << 25;
     pub const SSE2: u32 = 1 << 26;
+    /// Self-snooping caches.
+    pub const SS: u32 = 1 << 27;
+    pub const HTT: u32 = 1 << 28;
+    /// The automatic thermal control circuit.
+    pub const TM: u32 = 1 << 29;
+    pub const PBE: u32 = 1 << 31;
 }
 
 /// Bits of leaf 0x80000001 EDX that only AMD has.
@@ -196,6 +223,17 @@ pub const FEATURES_EDX: u32 = edx::FPU
     | edx::SSE
     | edx::SSE2;
 
+const PENTIUM4_FEATURES_EDX: u32 = P6_FEATURES_EDX
+    | edx::CLFSH
+    | edx::DS
+    | edx::ACPI
+    | edx::SSE
+    | edx::SSE2
+    | edx::SS
+    | edx::HTT
+    | edx::TM
+    | edx::PBE;
+
 const P6_FEATURES_EDX: u32 = edx::FPU
     | edx::VME
     | edx::DE
@@ -220,20 +258,21 @@ impl Model {
     /// which microcode updates it takes.
     pub fn platform_id(self) -> u64 {
         match self {
-            Model::Pentium4Fsb400 => 2 << 50,
+            Model::Pentium4 | Model::Pentium4Fsb400 | Model::Pentium4Ht => 2 << 50,
             Model::PentiumIIIFsb133 => 4 << 50,
             _ => 0,
         }
     }
 
     /// MSR_EBC_FREQUENCY_ID (0x2C): the core ratio in bits 31:24 and the bus
-    /// in bits 18:16, 0 for 100 MHz and 1 for 133 MHz. XP's intelppm.sys
+    /// in bits 18:16, 0 for 100 MHz, 1 for 133 MHz and 2 for 200 MHz. XP's intelppm.sys
     /// reads it on every family 15 CPU, board firmware to pick the bus speed.
     /// Bit 20 says that the ratio is locked, by how ASUS's P4P800 BIOS treats it.
     pub fn ebc_frequency_id(self) -> u64 {
         const LOCKED: u64 = 1 << 20;
         match self {
             Model::Pentium4Fsb400 => 24 << 24 | LOCKED,
+            Model::Pentium4Ht => 15 << 24 | LOCKED | 2 << 16,
             _ => 21 << 24 | LOCKED | 1 << 16,
         }
     }
@@ -265,6 +304,7 @@ fn brand(model: Model) -> &'static [u8; 48] {
     match model {
         Model::Pentium4 => b"              Intel(R) Pentium(R) 4 CPU 2.80GHz\0",
         Model::Pentium4Fsb400 => b"              Intel(R) Pentium(R) 4 CPU 2.40GHz\0",
+        Model::Pentium4Ht => b"              Intel(R) Pentium(R) 4 CPU 3.00GHz\0",
         Model::Core2 => b"Intel(R) Core(TM)2 CPU          6700  @ 2.66GHz\0",
         _ => unreachable!("a P6 has no brand string and a K7 keeps its own in MSRs"),
     }
@@ -284,10 +324,10 @@ fn brand_regs(model: Model, part: usize) -> [u32; 4] {
 pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
     let vendor = [u32::from_le_bytes(*b"Genu"), u32::from_le_bytes(*b"ntel"), u32::from_le_bytes(*b"ineI")];
     match model {
-        Model::Pentium4 | Model::Pentium4Fsb400 => match leaf {
+        Model::Pentium4 | Model::Pentium4Fsb400 | Model::Pentium4Ht => match leaf {
             0 => [2, vendor[0], vendor[1], vendor[2]],
-            1 => [model.signature(), 8 << 8 | 1 << 16, model.features_ecx(), model.features_edx()],
-            2 => [0x665b_5001, 0, 0, 0x007a_7040],
+            1 => [model.signature(), 8 << 8 | (model.threads() as u32) << 16, model.features_ecx(), model.features_edx()],
+            2 => [0x665b_5001, 0, 0, 0x007b_7040],
             0x8000_0000 => [0x8000_0004, 0, 0, 0],
             0x8000_0002..=0x8000_0004 => brand_regs(model, (leaf - 0x8000_0002) as usize),
             0x4000_0000..=0x7fff_ffff => [0; 4],

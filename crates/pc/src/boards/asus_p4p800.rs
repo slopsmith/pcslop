@@ -33,7 +33,7 @@ pub(crate) const SPEC: Spec = Spec {
     name: "ASUS P4P800",
     chipset: "Intel 865PE",
     roms: &[Rom { name: "1019", len: 0x8_0000, sha256: "c49dbdefe4eb0756dc8d1d009362659e379af50432cc4a5551fbc0717d8ac552" }],
-    cpus: &[Model::Pentium4, Model::Pentium4Fsb400],
+    cpus: &[Model::Pentium4, Model::Pentium4Ht, Model::Pentium4Fsb400],
     sockets: 1,
     memory: MemorySlots::Dimms { count: 4, smallest: 128, largest: 512 },
     slots: &[
@@ -78,6 +78,8 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let interrupts = Interrupts::new(cfg.local_apics());
     let mut core = Core::new(ram_bytes, cfg.bios, interrupts, PciBus::new(ich2::wiring(LPC, pirq)));
     core.flash = Some(Flash::new(flash::SST_49LF004A));
+    // Both threads of a CPU share its SMI# pin.
+    core.smi_cpus = (1 << cfg.cpus) - 1;
     let mut d = Devices::default();
 
     // The MCH also resets the AGP bridge, and the LPC bridge the rest of its hub.
@@ -87,7 +89,11 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     const SATA: usize = 5;
     const SMBUS: usize = 6;
     const FIRST_UHCI: usize = 7;
-    let fsb = if cfg.cpu == Model::Pentium4Fsb400 { Fsb::Mt400 } else { Fsb::Mt533 };
+    let fsb = match cfg.cpu {
+        Model::Pentium4Fsb400 => Fsb::Mt400,
+        Model::Pentium4Ht => Fsb::Mt800,
+        _ => Fsb::Mt533,
+    };
     let (host, mch) = Mch::new(ram_bytes, fsb, AGP_BRIDGE);
     d.add_pci(&mut core, Bdf::new(0, 0, 0), host, mch);
     let mut reset: Vec<ich2::ResetConfig> =
@@ -179,6 +185,7 @@ impl ClockGen {
         let mut r = [0; CLOCK_GEN_BYTES];
         let speed = match fsb {
             Fsb::Mt400 => 0,
+            Fsb::Mt800 => 1,
             Fsb::Mt533 => 2,
         };
         (r[0], r[LATCHED]) = (speed, speed);

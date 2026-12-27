@@ -1524,6 +1524,15 @@ fn rsm_returns_to_the_interrupted_code_with_its_state() {
 }
 
 #[test]
+fn a_handler_can_move_smram_by_less_than_32_kib() {
+    let mut mc = Machine::new();
+    crate::smm::enter(&mut mc.cpu, &mut mc.ram);
+    mc.ram.write32(mc.cpu.smbase + 0xfef8, 0x9_8200);
+    crate::smm::rsm(&mut mc.cpu, &mut mc.ram);
+    assert_eq!(mc.cpu.smbase, 0x9_8200, "threads of a Pentium 4 overlap their save areas like this");
+}
+
+#[test]
 fn a_cpu_raises_ud_for_simd_instructions_from_after_its_time() {
     use crate::cpuid::Model::*;
     let runs = |model, code: &[u8]| {

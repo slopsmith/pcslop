@@ -26,6 +26,7 @@ const SHOW_OVERFLOW: u8 = 1 << 1;
 pub(crate) enum Fsb {
     Mt400 = 0,
     Mt533 = 1,
+    Mt800 = 2,
 }
 
 fn host_bridge(ram_bytes: u32, fsb: Fsb) -> ConfigSpace {
@@ -180,6 +181,6 @@ mod tests {
         assert_eq!((c.data[0x34], c.data[CAPREG], c.data[CAPREG + 1]), (0xe4, 0x09, 0xa0));
         assert_eq!(c.data[bx::ACAPID + 1], 0);
         assert_eq!(c.data[MCHCFG] & 3, 1);
-        assert_eq!(host_bridge(256 << 20, Fsb::Mt400).data[MCHCFG] & 3, 0);
+        assert_eq!([Fsb::Mt400, Fsb::Mt800].map(|f| host_bridge(256 << 20, f).data[MCHCFG] & 3), [0, 2]);
     }
 }
