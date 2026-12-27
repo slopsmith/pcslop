@@ -5191,8 +5191,8 @@ fn a_page_remapped_after_a_full_flush_without_invlpg_reads_the_new_page() {
 }
 
 #[test]
-fn sse3_ssse3_and_fisttp_decode_and_translate_or_go_to_the_interpreter() {
-    let translated: [&[u8]; 14] = [
+fn sse3_ssse3_and_fisttp_decode_and_translate() {
+    let translated: [&[u8]; 20] = [
         &[0xdb, 0x0d, 0x00, 0x30, 0, 0],
         &[0xdd, 0x0d, 0x00, 0x30, 0, 0],
         &[0xdf, 0x0d, 0x00, 0x30, 0, 0],
@@ -5207,8 +5207,6 @@ fn sse3_ssse3_and_fisttp_decode_and_translate_or_go_to_the_interpreter() {
         &[0x66, 0x0f, 0x38, 0x0a, 0xc1],
         &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x05],
         &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x15],
-    ];
-    let interpreted: [&[u8]; 6] = [
         &[0xf2, 0x0f, 0xd0, 0xc1],
         &[0x66, 0x0f, 0xd0, 0xc1],
         &[0x66, 0x0f, 0x38, 0x04, 0xc1],
@@ -5216,10 +5214,10 @@ fn sse3_ssse3_and_fisttp_decode_and_translate_or_go_to_the_interpreter() {
         &[0x0f, 0x38, 0x00, 0xc1],
         &[0x0f, 0x3a, 0x0f, 0xc1, 0x03],
     ];
-    for (bytes, jit) in translated.iter().map(|b| (b, true)).chain(interpreted.iter().map(|b| (b, false))) {
+    for bytes in translated {
         let insn = x86::decode::decode::<()>(true, |i| Ok(bytes[i as usize])).unwrap();
         assert_eq!(insn.len as usize, bytes.len(), "{bytes:x?}");
-        assert_eq!(translate::translatable(&insn, 0x1000, false, false, None), jit, "{bytes:x?}");
+        assert!(translate::translatable(&insn, 0x1000, false, false, None), "{bytes:x?}");
     }
 }
 

@@ -23,10 +23,15 @@ const SEL: [usize; 6] = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_
 /// 16-bit operands.
 pub(super) fn seg_shared(insn: &Insn) -> bool {
     let (op, reg, op32) = (insn.op, insn.reg(), insn.op32);
+    if super::sse::is_sse(insn) || super::sse::is_sse_mmx(insn) {
+        return true;
+    }
     if insn.rep != Rep::None {
         return false;
     }
     match op {
+        0x118..=0x11f | 0x10d | 0x1c3 | 0x1f7 => true,
+        0x160..=0x17f | 0x1c4 | 0x1c5 | 0x1d0..=0x1ff | 0x200..=0x2ff | 0x30f | 0x10f | 0x10e => true,
         0x00..=0x3f => op & 7 < 6,
         0x40..=0x4f | 0x80..=0x8d | 0x90 | 0x9e | 0x9f | 0xa0..=0xa3 | 0xa8 | 0xa9 | 0xb0..=0xbf => true,
         0x91..=0x99 => op32,

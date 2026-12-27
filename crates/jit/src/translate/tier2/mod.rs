@@ -75,6 +75,7 @@ pub fn compile_region(
         smp: rt.smp,
         seg: None,
         mseg: None,
+        linear: false,
     };
     if std::env::var_os("PCSLOP_TIER2_DUMP").is_some() {
         eprintln!("{f}");

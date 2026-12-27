@@ -197,6 +197,8 @@ struct Emit {
     seg: Option<Seg>,
     /// The segment register of the offset in T_ADDR, for segmented code.
     mseg: Option<usize>,
+    // T_ADDR already holds a checked linear address, in segmented code.
+    linear: bool,
     /// Address of the block's first execution counter, when counting.
     counters: Option<u64>,
     /// Targets of the exits counted after the entry counter, in counter order.
@@ -693,6 +695,7 @@ impl Emit {
     /// segmented code, the offset, which `load` and `store` check and relocate.
     fn ea(&mut self, insn: &Insn, m: &MemOperand) -> bool {
         self.fold = None;
+        self.linear = false;
         if self.seg.is_some() {
             self.mseg = Some(insn.seg(m));
             self.offset(m);
@@ -707,6 +710,22 @@ impl Emit {
         }
         self.add_flat_base(insn.seg_override.unwrap_or(3) as usize);
         true
+    }
+
+    /// The linear address of `m` into T_ADDR for an access of `size` bytes, which
+    /// segmented code checks here rather than in `load` and `store`.
+    fn mem_ea(&mut self, insn: &Insn, m: &MemOperand, size: u32, write: bool) {
+        self.ea(insn, m);
+        self.linearize(size, write);
+    }
+
+    /// Turns the offset in T_ADDR into a linear address, as `mem_ea` leaves it.
+    fn linearize(&mut self, size: u32, write: bool) {
+        if self.seg.is_some() {
+            self.seg_check(size, write);
+            self.a.mov(Size::W, T_ADDR, T_LIN);
+            self.linear = true;
+        }
     }
 
     /// Adds the base of `seg` to T_ADDR in flat code, where only FS and GS have one.
@@ -742,13 +761,20 @@ impl Emit {
     /// segment `mseg` into T_LIN, leaving for the interpreter, which raises the
     /// fault, when the segment's limit or type does not allow it. NZCV stays.
     fn seg_lin(&mut self, w: Width, write: bool) {
+        self.seg_check(
+            match w {
+                Width::B => 1,
+                Width::H => 2,
+                Width::W => 4,
+                Width::X => 8,
+            },
+            write,
+        );
+    }
+
+    /// `seg_lin` for `size` bytes.
+    fn seg_check(&mut self, size: u32, write: bool) {
         let seg = self.mseg.expect("a segmented access without a segment");
-        let size = match w {
-            Width::B => 1,
-            Width::H => 2,
-            Width::W => 4,
-            Width::X => 8,
-        };
         let lim = if write { state::SEG_WLIM } else { state::SEG_RLIM } + 8 * seg;
         let slow = self.a.label();
         self.a.add_imm(Size::X, T_LIN, T_ADDR, size);
@@ -764,7 +790,7 @@ impl Emit {
     }
 
     fn load(&mut self, w: Width, dst: Reg) {
-        if self.seg.is_some() {
+        if self.seg.is_some() && !self.linear {
             self.seg_lin(w, false);
             return self.a.ldr(w, dst, T_LIN, 0);
         }
@@ -776,7 +802,7 @@ impl Emit {
 
     /// A sign-extending 8- or 16-bit load into a W register.
     fn load_signed(&mut self, w: Width, dst: Reg) {
-        if self.seg.is_some() {
+        if self.seg.is_some() && !self.linear {
             self.seg_lin(w, false);
             return self.a.ldrs(w, Size::W, dst, T_LIN, 0);
         }
@@ -788,7 +814,7 @@ impl Emit {
 
     fn store(&mut self, w: Width, src: Reg) {
         self.stored = true;
-        if self.seg.is_some() {
+        if self.seg.is_some() && !self.linear {
             self.seg_lin(w, true);
             return self.a.str(w, src, T_LIN, 0);
         }
@@ -1471,6 +1497,7 @@ impl Emit {
     fn insn(&mut self, insn: &Insn, eip: u32) -> Step {
         self.fold = None;
         self.mseg = None;
+        self.linear = false;
         let next = eip.wrapping_add(insn.len as u32);
         let op = insn.op;
         let op32 = insn.op32;
@@ -1493,6 +1520,10 @@ impl Emit {
             if self.seg.is_some() && !seg_shared(insn) {
                 return Step::Unsupported;
             }
+        }
+        if sse::is_sse_mmx(insn) {
+            self.sse_mmx(insn, eip);
+            return Step::Next;
         }
         if sse::is_sse(insn) {
             return if self.sse(insn, eip) { Step::Next } else { Step::Unsupported };
@@ -2430,6 +2461,12 @@ impl Emit {
                 }
             }
             0x1ae if insn.mem.is_none() && insn.reg() >= 5 => self.a.dmb(0xb),
+            0x1ae if insn.reg() == 7 => {
+                // CLFLUSH faults like a one-byte read.
+                let Some(m) = insn.mem else { return Step::Unsupported };
+                self.ea(insn, &m);
+                self.load(Width::B, T_A);
+            }
             0x1ae if matches!(insn.reg(), 2 | 3) => {
                 let Some(m) = insn.mem else { return Step::Unsupported };
                 self.leave_x87_fp();
@@ -2479,33 +2516,22 @@ impl Emit {
                 }
             }
             0x9b => self.fwait(eip),
-            0x118 if insn.mem.is_some() && insn.reg() < 4 => {}
+            0x118..=0x11f => {}
             0x10d if insn.mem.is_some() => {}
-            0x11f => {}
-            0x160..=0x17f | 0x1d0..=0x1ff if !insn.opsize_prefix && insn.rep == Rep::None => {
-                if !self.mmx(insn, eip) {
+            0x1c3 if !insn.opsize_prefix && insn.rep == Rep::None => {
+                let Some(m) = insn.mem else { return Step::Unsupported };
+                self.ea(insn, &m);
+                self.store(Width::W, guest_reg(insn.reg()));
+            }
+            0x1f7 if insn.mem.is_none() && insn.rep == Rep::None => {
+                if !self.masked_store(insn, eip) {
                     return Step::Unsupported;
                 }
             }
-            0x12b if insn.rep == Rep::None => {
-                let Some(m) = insn.mem else { return Step::Unsupported };
-                if !self.ea(insn, &m) {
+            0x160..=0x17f | 0x1c4 | 0x1c5 | 0x1d0..=0x1ff | 0x200..=0x2ff | 0x30f if !insn.opsize_prefix && insn.rep == Rep::None => {
+                if !self.mmx(insn, eip) {
                     return Step::Unsupported;
                 }
-                let (slow, done) = (self.a.label(), self.a.label());
-                self.a.ldr(Width::W, T_B, STATE, state::SSE_OK as i32);
-                self.a.cbz(Size::W, T_B, slow);
-                let ok = self.a.logic_imm(a64::Logic::And, Size::W, T_B, T_ADDR, 15);
-                assert!(ok);
-                self.a.cbnz(Size::W, T_B, slow);
-                self.xsync(insn.reg());
-                let x = (state::XMM + 16 * insn.reg()) as i32;
-                self.a.ldr(Width::X, T_B, STATE, x);
-                self.a.ldr(Width::X, T_C, STATE, x + 8);
-                self.a.str(Width::X, T_B, T_ADDR, 0);
-                self.a.str(Width::X, T_C, T_ADDR, 8);
-                self.cold_exit(slow, eip);
-                self.a.bind(done);
             }
             _ => return Step::Unsupported,
         }
@@ -2795,9 +2821,7 @@ impl Emit {
     /// memory (64 bits, or the low 32 when `half`).
     fn mm_src(&mut self, insn: &Insn, tmp: V, half: bool) -> Option<V> {
         let Some(m) = insn.mem else { return Some(self.mreg(insn.rm())) };
-        if !self.ea(insn, &m) {
-            return None;
-        }
+        self.mem_ea(insn, &m, if half { 4 } else { 8 }, false);
         // Through a general register: SIMD loads from MMIO give the
         // host no syndrome to emulate them with.
         self.a.ldr(if half { Width::W } else { Width::X }, T_A, T_ADDR, 0);
@@ -2805,15 +2829,55 @@ impl Emit {
         Some(tmp)
     }
 
+    /// Leaves for the interpreter when an MMX instruction would fault, and
+    /// makes the registers' MMX halves current.
+    fn mmx_enter(&mut self, eip: u32) {
+        self.x87_leave();
+        if self.mmx_known.is_some() {
+            return;
+        }
+        self.mm_drop();
+        let (ok, slow) = (self.a.label(), self.a.label());
+        self.a.ldr(Width::W, T_B, STATE, state::MMX_OK as i32);
+        self.a.cbz(Size::W, T_B, slow);
+        self.a.ldr(Width::W, T_B, STATE, state::FP80_STALE as i32);
+        self.a.cbz(Size::W, T_B, ok);
+        let off = self.branch_offset(self.unstale_va);
+        self.a.bl_offset(off);
+        self.cold_exit(slow, eip);
+        self.a.bind(ok);
+        self.mmx_known = Some(0);
+    }
+
+    /// Notes that an MMX instruction ran and wrote register `written`.
+    fn mmx_wrote(&mut self, written: Option<usize>) {
+        let known = self.mmx_known.unwrap_or(0);
+        let bits = 1u16 << 8 | written.map_or(0, |n| 1u16 << n);
+        if bits & !known != 0 {
+            self.a.ldr(Width::W, T_B, STATE, state::MM_USED as i32);
+            self.a.mov_imm(Size::W, T_C, bits as u64);
+            self.a.orr(Size::W, T_B, T_B, T_C);
+            self.a.str(Width::W, T_B, STATE, state::MM_USED as i32);
+        }
+        let mut now = known | bits;
+        if written.is_some() && known & 1 << 15 == 0 {
+            self.a.str(Width::W, ZR, STATE, state::FP64_VALID as i32);
+            now |= 1 << 15;
+        }
+        self.mmx_known = Some(now);
+    }
+
     /// MMX instructions; at run time they leave faulting cases (CR0.EM/TS, a
     /// pending x87 exception) to the interpreter.
     fn mmx(&mut self, insn: &Insn, eip: u32) -> bool {
-        self.x87_leave();
         const VA: V = V(16);
         const VB: V = V(17);
         let (op, reg, rm) = (insn.op, insn.reg(), insn.rm());
         let three = simd_three;
         let supported = matches!(op, 0x16e | 0x17e | 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x1d4 | 0x1fb)
+            || matches!(op, 0x170 | 0x1c4 | 0x1d1..=0x1d3 | 0x1e1 | 0x1e2 | 0x1f1..=0x1f4 | 0x1f6 | 0x200..=0x20b | 0x21c..=0x21e | 0x30f)
+            || (matches!(op, 0x1c5 | 0x1d7) && insn.mem.is_none())
+            || (op == 0x1e7 && insn.mem.is_some())
             || three(op).is_some()
             || (op == 0x10f && three_d_now::assigned(insn))
             || matches!(op, 0x160..=0x163 | 0x167..=0x16b | 0x1e4 | 0x1e5 | 0x1f5)
@@ -2822,36 +2886,23 @@ impl Emit {
         if !supported {
             return false;
         }
-        let mut known = self.mmx_known.unwrap_or(0);
-        if self.mmx_known.is_none() {
-            self.mm_drop();
-            let (ok, slow) = (self.a.label(), self.a.label());
-            self.a.ldr(Width::W, T_B, STATE, state::MMX_OK as i32);
-            self.a.cbz(Size::W, T_B, slow);
-            self.a.ldr(Width::W, T_B, STATE, state::FP80_STALE as i32);
-            self.a.cbz(Size::W, T_B, ok);
-            let off = self.branch_offset(self.unstale_va);
-            self.a.bl_offset(off);
-            self.cold_exit(slow, eip);
-            self.a.bind(ok);
-        }
+        self.mmx_enter(eip);
         if op == 0x10f && three_d_now::uses_fpu(insn) {
+            let known = self.mmx_known.unwrap_or(0);
             if known & 1 << 14 == 0 {
                 let slow = self.a.label();
                 self.a.ldr(Width::W, T_B, STATE, state::AFP as i32);
                 self.a.cbz(Size::W, T_B, slow);
                 self.cold_exit(slow, eip);
-                known |= 1 << 14;
             }
             self.enter_three_d_now();
+            self.mmx_known = Some(known | 1 << 14);
         }
         let written = match op {
             0x16e => {
                 let src = match insn.mem {
                     Some(m) => {
-                        if !self.ea(insn, &m) {
-                            return false;
-                        }
+                        self.mem_ea(insn, &m, 4, false);
                         self.a.ldr(Width::W, T_A, T_ADDR, 0);
                         T_A
                     }
@@ -2865,9 +2916,7 @@ impl Emit {
                 let v = self.mreg(reg);
                 match insn.mem {
                     Some(m) => {
-                        if !self.ea(insn, &m) {
-                            return false;
-                        }
+                        self.mem_ea(insn, &m, 4, true);
                         self.a.fmov_ws(T_A, v);
                         self.store(Width::W, T_A);
                     }
@@ -2881,15 +2930,13 @@ impl Emit {
                 self.a.fp1(true, 0, d, v);
                 Some(reg)
             }
-            0x17f => {
+            0x17f | 0x1e7 => {
                 let v = self.mreg(reg);
                 match insn.mem {
                     Some(m) => {
-                        if !self.ea(insn, &m) {
-                            return false;
-                        }
+                        self.mem_ea(insn, &m, 8, true);
                         self.a.fmov_xd(T_A, v);
-                        self.a.str(Width::X, T_A, T_ADDR, 0);
+                        self.store(Width::X, T_A);
                         None
                     }
                     None => {
@@ -2898,6 +2945,67 @@ impl Emit {
                         Some(rm)
                     }
                 }
+            }
+            0x170 => {
+                let Some(b) = self.mm_src(insn, VB, false) else { return false };
+                self.a.fp1(true, 0, VB, b);
+                let d = self.mreg_written(reg);
+                for i in 0..4 {
+                    self.a.ins(1, d, i, VB, (insn.imm >> (2 * i)) & 3);
+                }
+                Some(reg)
+            }
+            0x1c4 => {
+                let src = match insn.mem {
+                    Some(m) => {
+                        self.mem_ea(insn, &m, 2, false);
+                        self.a.ldr(Width::H, T_A, T_ADDR, 0);
+                        T_A
+                    }
+                    None => guest_reg(rm),
+                };
+                let d = self.mreg(reg);
+                self.a.ins_h(d, insn.imm & 3, src);
+                self.mreg_written(reg);
+                Some(reg)
+            }
+            0x1c5 => {
+                let v = self.mreg(rm);
+                self.a.umov_h(guest_reg(reg), v, insn.imm & 3);
+                None
+            }
+            0x1d7 => {
+                let v = self.mreg(rm);
+                self.sign_bits(v, false, VA);
+                self.a.mov(Size::W, guest_reg(reg), T_A);
+                None
+            }
+            0x1d1..=0x1d3 | 0x1e1 | 0x1e2 | 0x1f1..=0x1f3 => {
+                let Some(count) = self.mm_src(insn, VB, false) else { return false };
+                let log = self.shift_counts(op, count, VB);
+                let d = self.mreg(reg);
+                self.a.vec3(log == 6, op & 0xf0 != 0xe0, log - 3, 0b01000, d, d, VB);
+                self.mreg_written(reg);
+                Some(reg)
+            }
+            0x200..=0x2ff | 0x30f => {
+                let Some(b) = self.mm_src(insn, VB, false) else { return false };
+                self.a.fp1(true, 0, sse::XB, b);
+                let d = self.mreg(reg);
+                self.a.fp1(true, 0, sse::XA, d);
+                if op == 0x30f {
+                    self.a.ins(3, sse::XB, 1, sse::XA, 0);
+                    self.a.vec3(true, true, 0, 0b00011, VA, VA, VA);
+                    match insn.imm & 0xff {
+                        n @ 0..=15 => self.a.ext(sse::XR, sse::XB, VA, n),
+                        _ => self.a.fp1(true, 0, sse::XR, VA),
+                    }
+                } else {
+                    self.ssse3(op, false);
+                }
+                self.a.fp1(true, 0, d, sse::XR);
+                self.mreg_written(reg);
+                Some(reg)
             }
             0x171..=0x173 => {
                 let (q, esize) = [(false, 16), (false, 32), (true, 64)][op as usize - 0x171];
@@ -2952,6 +3060,13 @@ impl Emit {
                         self.a.mull(true, 1, VA, d, b);
                         self.a.vec3(true, false, 2, 0b10111, d, VA, VA);
                     }
+                    0x1f4 => self.a.mull(false, 2, d, d, b),
+                    0x1f6 => {
+                        self.a.vec3(false, true, 0, 0b01110, d, d, b);
+                        for size in 0..3 {
+                            self.a.uaddlp(true, size, d, d);
+                        }
+                    }
                     _ => {
                         let (u, size, opcode) = three(op).expect("checked above");
                         self.a.vec3(false, u, size, opcode, d, d, b);
@@ -2961,19 +3076,7 @@ impl Emit {
                 Some(reg)
             }
         };
-        let bits = 1u16 << 8 | written.map_or(0, |n| 1u16 << n);
-        if bits & !known != 0 {
-            self.a.ldr(Width::W, T_B, STATE, state::MM_USED as i32);
-            self.a.mov_imm(Size::W, T_C, bits as u64);
-            self.a.orr(Size::W, T_B, T_B, T_C);
-            self.a.str(Width::W, T_B, STATE, state::MM_USED as i32);
-        }
-        let mut now = known | bits;
-        if written.is_some() && known & 1 << 15 == 0 {
-            self.a.str(Width::W, ZR, STATE, state::FP64_VALID as i32);
-            now |= 1 << 15;
-        }
-        self.mmx_known = Some(now);
+        self.mmx_wrote(written);
         true
     }
 
@@ -3180,6 +3283,7 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, smp: bool, seg: Option<Seg
         smp,
         seg,
         mseg: None,
+        linear: false,
     };
     !x86::interp::bad_lock(insn) && !matches!(e.insn(&without_idle_rep(*insn), pc), Step::Unsupported)
 }
@@ -3398,6 +3502,7 @@ fn compile_pass(
         smp: rt.smp,
         seg,
         mseg: None,
+        linear: false,
     };
     let superblock = chain;
     e.fold_ok = !self_check && seg.is_none();
@@ -3509,7 +3614,7 @@ fn compile_pass(
             let next = pc.wrapping_add(insn.len as u32);
             let same = e.a.label();
             let cont = e.a.label();
-            e.a.lsr_imm(Size::W, T_B, if seg.is_some() { T_LIN } else { T_ADDR }, 12);
+            e.a.lsr_imm(Size::W, T_B, if seg.is_some() && !e.linear { T_LIN } else { T_ADDR }, 12);
             e.a.mov_imm(Size::W, T_C, (page >> 12) as u64);
             e.a.eor(Size::W, T_B, T_B, T_C);
             e.a.cbz(Size::W, T_B, same);
