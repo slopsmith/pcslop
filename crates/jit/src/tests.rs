@@ -4225,8 +4225,10 @@ fn tpr_movs_with_absolute_addresses_match_the_apic() {
         0x01, 0xda, // add edx, ebx
         0xa1, 0x80, 0x00, 0xe0, 0xfe, // mov eax, [0xfee00080]
         0x01, 0xc2, // add edx, eax
+        0xc7, 0x05, 0x80, 0x00, 0xe0, 0xfe, 0x41, 0x01, 0x00, 0x00, // mov dword [0xfee00080], 0x141
+        0x03, 0x15, 0x80, 0x00, 0xe0, 0xfe, // add edx, [0xfee00080]
         0x49, // dec ecx
-        0x75, 0xe8, // jnz loop
+        0x75, 0xd8, // jnz loop
         0xb8, 0x20, 0x01, 0x00, 0x00, // mov eax, 0x120
         0xa3, 0x80, 0x00, 0xe0, 0xfe, // mov [0xfee00080], eax
         0x8b, 0x35, 0x80, 0x00, 0xe0, 0xfe, // mov esi, [0xfee00080]
@@ -4235,7 +4237,7 @@ fn tpr_movs_with_absolute_addresses_match_the_apic() {
     let (mut cpu, mut bus) = apic_setup(&code);
     let (stats, _) = run_apic(&mut cpu, &mut bus);
     let sum: u32 = (1..=1000u32).map(|i| i & 0xff).sum();
-    assert_eq!(cpu.regs[2], (2 * sum) as u64, "XP's IRQL would come back wrong");
+    assert_eq!(cpu.regs[2], (2 * sum + 1000 * 0x41) as u64, "XP's IRQL would come back wrong");
     assert_eq!(bus.tpr, 0x20, "only the low byte of a TPR write counts");
     assert_eq!(cpu.regs[6], 0x20);
     assert!(bus.host_tpr_accesses <= 1, "every IRQL change would cost a VM exit: {} host accesses, {stats:?}", bus.host_tpr_accesses);

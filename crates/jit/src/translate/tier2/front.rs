@@ -8,6 +8,7 @@ use a64::Width as AW;
 use x86::decode::{Insn, MemOperand, Rep};
 use x86::isa::Isa;
 
+use super::super::system::TprAccess;
 use super::super::{Emit, sse};
 use super::super::x87::{K, classify};
 use super::ir::*;
@@ -434,11 +435,16 @@ impl Builder<'_> {
                 let b = self.k(if s == 1 { insn.imm & 0xff } else { insn.imm }, eip);
                 self.alu(Alu::And, a, b, s, |_, _| {}, eip)?;
             }
-            0x89 | 0x8b | 0xa1 | 0xa3 if let Some((load, reg, disp)) = Emit::tpr_operand(insn, self.user) => {
+            0x89 | 0x8b | 0xa1 | 0xa3 | 0xc7 if let Some((access, disp)) = Emit::tpr_operand(insn, self.user) => {
                 let addr = self.k(disp, eip);
-                let v = self.push(if load { Op::LoadTpr { addr } } else { Op::StoreTpr { addr, val: self.cur[reg] } }, eip);
+                let access_op = match access {
+                    TprAccess::Load(_) => Op::LoadTpr { addr },
+                    TprAccess::Store(reg) => Op::StoreTpr { addr, val: self.cur[reg] },
+                    TprAccess::StoreImm(imm) => Op::StoreTpr { addr, val: self.k(imm, eip) },
+                };
+                let v = self.push(access_op, eip);
                 self.f.snaps.insert(v, self.cur);
-                if load {
+                if let TprAccess::Load(reg) = access {
                     self.cur[reg] = v;
                 }
             }

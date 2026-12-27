@@ -17,6 +17,16 @@ const DS: usize = 3;
 const FS: usize = 4;
 const GS: usize = 5;
 
+/// What a MOV that can access the APIC's TPR does.
+#[derive(Clone, Copy)]
+pub(super) enum TprAccess {
+    /// Loads this general register.
+    Load(usize),
+    /// Stores this general register.
+    Store(usize),
+    StoreImm(u32),
+}
+
 impl Emit {
     /// SYSENTER: CPL 0 at SYSENTER_EIP with the flat segments SYSENTER_CS implies.
     pub(super) fn sysenter(&mut self, eip: u32) -> Step {
@@ -274,17 +284,26 @@ impl Emit {
         true
     }
 
-    /// Whether `insn` is a CPL 0 MOV between a 32-bit register and a constant
-    /// address at page offset 0x80, which can be the APIC's TPR: if it loads,
-    /// the register and the address.
-    pub(super) fn tpr_operand(insn: &Insn, user: bool) -> Option<(bool, usize, u32)> {
-        let (load, reg, disp) = match (insn.op, insn.mem) {
-            (0x8b | 0x89, Some(m)) if m.base == NO_REG && m.index == NO_REG => (insn.op == 0x8b, insn.reg(), m.disp),
-            (0xa1 | 0xa3, _) => (insn.op == 0xa1, 0, insn.imm),
+    /// How `insn` accesses its address, and that address, if it is a CPL 0
+    /// 32-bit MOV with a constant address at page offset 0x80, which can be
+    /// the APIC's TPR.
+    pub(super) fn tpr_operand(insn: &Insn, user: bool) -> Option<(TprAccess, u32)> {
+        let (access, disp) = match (insn.op, insn.mem) {
+            (0x89 | 0x8b | 0xc7, Some(m)) if m.base == NO_REG && m.index == NO_REG => {
+                let access = match insn.op {
+                    0x8b => TprAccess::Load(insn.reg()),
+                    0x89 => TprAccess::Store(insn.reg()),
+                    _ if insn.reg() == 0 => TprAccess::StoreImm(insn.imm),
+                    _ => return None,
+                };
+                (access, m.disp)
+            }
+            (0xa1, _) => (TprAccess::Load(0), insn.imm),
+            (0xa3, _) => (TprAccess::Store(0), insn.imm),
             _ => return None,
         };
         let flat = matches!(insn.seg_override, None | Some(3));
-        (!user && insn.op32 && insn.addr32 && disp & 0xfff == 0x80 && flat).then_some((load, reg, disp))
+        (!user && insn.op32 && insn.addr32 && disp & 0xfff == 0x80 && flat).then_some((access, disp))
     }
 
     /// Checks for the APIC page at `disp` and then reads or writes
@@ -316,9 +335,16 @@ impl Emit {
     }
 
     pub(super) fn tpr_mov(&mut self, insn: &Insn) -> bool {
-        let Some((load, reg, disp)) = Self::tpr_operand(insn, self.user) else { return false };
+        let Some((access, disp)) = Self::tpr_operand(insn, self.user) else { return false };
         let (normal, done) = (self.a.label(), self.a.label());
-        let r = guest_reg(reg);
+        let load = matches!(access, TprAccess::Load(_));
+        let r = match access {
+            TprAccess::Load(reg) | TprAccess::Store(reg) => guest_reg(reg),
+            TprAccess::StoreImm(imm) => {
+                self.a.mov_imm(Size::W, T_C, imm.into());
+                T_C
+            }
+        };
         self.tpr_access(load, r, disp, [T_A, T_B], normal);
         self.a.b(done);
         self.a.bind(normal);
