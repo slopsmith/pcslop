@@ -128,7 +128,7 @@ fn signed_loads(f: &mut Func) {
             f.op(v).args().iter().for_each(|&a| uses[a as usize] += 1);
             f.snaps.get(&v).into_iter().flatten().for_each(|&a| uses[a as usize] += 1);
         }
-        b.outs.iter().for_each(|&a| uses[a as usize] += 1);
+        b.outs.iter().chain(&b.term.arg()).for_each(|&a| uses[a as usize] += 1);
     }
     let mut repl: Vec<Val> = (0..f.insts.len() as Val).collect();
     for b in 0..f.blocks.len() {
@@ -164,8 +164,8 @@ fn replace(f: &mut Func, repl: &[Val]) {
             f.insts[v as usize].op.map_args(|a| find(repl, a));
         }
         f.blocks[b].outs.iter_mut().for_each(|o| *o = find(repl, *o));
-        if let Term::Branch { cond, .. } = &mut f.blocks[b].term {
-            *cond = find(repl, *cond);
+        if let Some(v) = f.blocks[b].term.arg_mut() {
+            *v = find(repl, *v);
         }
     }
     f.snaps.values_mut().flatten().for_each(|s| *s = find(repl, *s));
@@ -290,10 +290,7 @@ fn demand_flags(f: &mut Func) {
         for b in (0..f.blocks.len()).rev() {
             let blk = &f.blocks[b];
             let out = blk.outs[FLAGS] as usize;
-            let mut need = match blk.term {
-                Term::Exit(_) => blk.exit_flags,
-                _ => 0,
-            };
+            let mut need = if blk.term.leaves() { blk.exit_flags } else { 0 };
             for s in f.succs(b as Blk) {
                 need |= want[f.blocks[s as usize].params[FLAGS] as usize];
             }
@@ -353,9 +350,7 @@ fn dce(f: &mut Func) {
     let mut stack: Vec<Val> = Vec::new();
     for b in &f.blocks {
         stack.extend(b.outs);
-        if let Term::Branch { cond, .. } = b.term {
-            stack.push(cond);
-        }
+        stack.extend(b.term.arg());
         for &v in &b.insts {
             if f.op(v).has_effect() {
                 stack.push(v);

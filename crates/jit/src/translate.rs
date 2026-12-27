@@ -121,6 +121,9 @@ pub struct Compiled {
     pub insns: usize,
     /// (ARM word index of a patchable `b`, target EIP on the same page).
     pub chains: Vec<(u32, u32)>,
+    /// Branches predicted returns land on (ARM word index, instruction word).
+    /// They go on in this code, so they must be patched out along with it.
+    pub returns: Vec<(u32, u32)>,
     /// The block contains a REP string instruction or RDTSC, which PCSLOP_JIT_VERIFY
     /// cannot replay to the same result.
     pub unverifiable: bool,
@@ -198,6 +201,8 @@ struct Emit {
     counters: Option<u64>,
     /// Targets of the exits counted after the entry counter, in counter order.
     exits: Vec<u32>,
+    /// See `Compiled::returns`.
+    returns: Vec<u32>,
     /// Other CPUs run at the same time, so LOCK has to be honoured.
     smp: bool,
     /// Rarely run code to emit after the block's hot path, with the code
@@ -342,7 +347,8 @@ impl Emit {
     }
 
     /// Ends a CALL returning to `next`, pushing the prediction `ret_predicted` checks.
-    fn call_predicted(&mut self, next: u32, jump: impl FnOnce(&mut Self)) {
+    /// `inside` is the code at `next` when it is part of this translation.
+    fn call_predicted(&mut self, next: u32, inside: Option<Label>, jump: impl FnOnce(&mut Self)) {
         if self.page.is_none() {
             return jump(self);
         }
@@ -350,7 +356,14 @@ impl Emit {
         self.flushed(|e| {
             let go = e.a.label();
             e.a.bl(go);
-            e.goto(next);
+            match inside {
+                Some(l) => {
+                    e.returns.push(e.a.pos() as u32);
+                    e.a.b(l);
+                    e.goto_dispatch(next);
+                }
+                None => e.goto(next),
+            }
             e.a.bind(go);
             let (top, slot, tag) = (T_B, T_D, T_E);
             e.a.ldr(Width::W, top, STATE, state::RS_TOP as i32);
@@ -1884,7 +1897,7 @@ impl Emit {
             0xe8 if op32 => {
                 self.a.mov_imm(Size::W, T_B, next as u64);
                 self.push(T_B);
-                self.call_predicted(next, |e| e.goto(next.wrapping_add(insn.imm)));
+                self.call_predicted(next, None, |e| e.goto(next.wrapping_add(insn.imm)));
                 return Step::End;
             }
             0xe9 | 0xeb if op32 => {
@@ -1956,7 +1969,7 @@ impl Emit {
                         self.a.mov_imm(Size::W, T_B, next as u64);
                         self.push(T_B);
                         self.a.mov(Size::W, r(0), T_C);
-                        self.call_predicted(next, |e| e.goto_indirect(r(0)));
+                        self.call_predicted(next, None, |e| e.goto_indirect(r(0)));
                     } else {
                         self.goto_indirect(T_C);
                     }
@@ -3178,6 +3191,7 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool 
         lp: X87Loop::default(),
         counters: None,
         exits: Vec::new(),
+        returns: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
         smp: false,
@@ -3374,6 +3388,7 @@ fn compile_pass(
         lp: X87Loop::default(),
         counters: None,
         exits: Vec::new(),
+        returns: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
         smp: rt.smp,
@@ -3577,6 +3592,6 @@ fn compile_pass(
     }
     let x87_loop = !e.lp.counts.is_empty();
     let compiled =
-        Compiled { code, boundaries, insns, chains: e.chains, unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
+        Compiled { code, boundaries, insns, chains: e.chains, returns: Vec::new(), unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
     (compiled, e.lp.seen)
 }

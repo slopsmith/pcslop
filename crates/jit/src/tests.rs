@@ -751,6 +751,128 @@ fn a_return_after_its_caller_was_rewritten_runs_the_new_code() {
 }
 
 #[test]
+fn a_caller_rewritten_and_put_back_during_the_call_goes_on_as_before() {
+    let mut code = vec![
+        0xb9, 0x05, 0, 0, 0, // mov ecx, 5
+        0xe8, 0xf6, 0x0f, 0, 0, // call 0x2000
+        0x05, 0x01, 0, 0, 0,    // add eax, 1
+        0x49, // dec ecx
+        0x75, 0xf3, // jnz 0x1005
+        0xf4, // hlt
+    ];
+    code.resize(0x1000, 0x90);
+    code.extend([
+        0x01, 0xc3, // add ebx, eax
+        0xf6, 0xc1, 0x01, // test cl, 1
+        0x74, 0x0e, // jz ret
+        0xc6, 0x05, 0x0b, 0x10, 0, 0, 0x02, // mov byte [0x100b], 2
+        0xc6, 0x05, 0x0b, 0x10, 0, 0, 0x01, // mov byte [0x100b], 1
+        0xc3, // ret
+    ]);
+    compare(&code, |_| {});
+}
+
+#[test]
+fn returns_into_rewritten_callers_match_the_interpreter_in_tier_2() {
+    in_tier2(a_return_after_its_caller_was_rewritten_runs_the_new_code);
+    in_tier2(a_caller_rewritten_and_put_back_during_the_call_goes_on_as_before);
+    in_tier2(returns_deeper_than_the_prediction_ring_or_to_a_changed_address);
+    in_tier2(calls_and_returns_with_x87_values_in_registers);
+}
+
+#[test]
+fn random_calls_match_the_interpreter() {
+    const FUNCS: u32 = 8;
+    const TABLE: u32 = 0x3800;
+    let mut rng = Rng(0xca11_0f0e);
+    let place = |i: u32| if i < 5 { 0x1200 + i * 0x2a0 } else { 0x2000 + (i - 5) * 0x2a0 };
+    for round in 0..150 {
+        let mut code = vec![0x90; 0x2000];
+        // Every function calls only later ones, so the program ends.
+        let body = |rng: &mut Rng, at: u32, next: u32, len: u32| {
+            let mut out: Vec<u8> = Vec::new();
+            for _ in 0..len {
+                if next < FUNCS && rng.below(4) == 0 {
+                    let to = next + rng.below(FUNCS - next);
+                    out.push(0x68);
+                    out.extend(rng.next().to_le_bytes());
+                    match rng.below(3) {
+                        0 => {
+                            out.extend([0xff, 0x15]);
+                            out.extend((TABLE + to * 4).to_le_bytes());
+                        }
+                        1 => {
+                            out.extend([0xbf, to as u8, 0, 0, 0, 0xff, 0x14, 0xbd]);
+                            out.extend(TABLE.to_le_bytes());
+                        }
+                        _ => {
+                            out.push(0xe8);
+                            out.extend(place(to).wrapping_sub(at + out.len() as u32 + 4).to_le_bytes());
+                        }
+                    }
+                } else {
+                    let mut one = Vec::new();
+                    random_insn(rng, &mut one);
+                    if rng.below(3) == 0 {
+                        out.extend([0x70 + rng.below(16) as u8, one.len() as u8]);
+                    }
+                    out.extend(one);
+                }
+            }
+            out
+        };
+        for i in 0..FUNCS {
+            let len = 1 + rng.below(9);
+            // A frame, as some random instructions move ESP.
+            let saved = (0x3a00 + i * 4).to_le_bytes();
+            let mut f = vec![0x89, 0x25];
+            f.extend(saved);
+            f.extend([0x83, 0xec, 0x40]);
+            f.extend(body(&mut rng, place(i) + f.len() as u32, i + 1, len));
+            f.extend([0x8b, 0x25]);
+            f.extend(saved);
+            // Each caller pushed one argument.
+            f.extend([0xc2, 4, 0]);
+            assert!(f.len() <= 0x2a0, "function {i} runs into the next one");
+            let at = (place(i) - 0x1000) as usize;
+            code[at..at + f.len()].copy_from_slice(&f);
+        }
+        let mut main = Vec::new();
+        for i in 0..FUNCS {
+            main.extend([0xc7, 0x05]);
+            main.extend((TABLE + i * 4).to_le_bytes());
+            main.extend(place(i).to_le_bytes());
+        }
+        main.extend([0xc7, 0x05, 0x00, 0x39, 0, 0, 3, 0, 0, 0]);
+        let top = main.len();
+        let calls = body(&mut rng, 0x1000 + top as u32, 0, 8);
+        main.extend(calls);
+        main.extend([0xff, 0x0d, 0x00, 0x39, 0, 0, 0x0f, 0x85]);
+        main.extend((top as u32).wrapping_sub(main.len() as u32 + 4).to_le_bytes());
+        main.push(0xf4);
+        assert!(main.len() <= 0x200, "the main program runs into the first function");
+        code[..main.len()].copy_from_slice(&main);
+        let regs: Vec<u32> = (0..8).map(|_| rng.next()).collect();
+        let run = || {
+            compare(&code, |c| {
+                for (i, v) in regs.iter().enumerate().filter(|(i, _)| *i != 4) {
+                    c.regs[i] = *v;
+                }
+                c.cr4 |= x86::cpu::cr4::OSFXSR;
+            })
+        };
+        if let Err(e) = std::panic::catch_unwind(run) {
+            panic!("round {round} differs: {:?}\nmain: {main:02x?}", e.downcast_ref::<String>());
+        }
+    }
+}
+
+#[test]
+fn random_calls_match_the_interpreter_in_tier_2() {
+    in_tier2(random_calls_match_the_interpreter);
+}
+
+#[test]
 fn x87_loops_keep_values_in_registers_and_check_the_stack_on_entry() {
     let mut code = vec![
         0xd9, 0xe8, // fld1

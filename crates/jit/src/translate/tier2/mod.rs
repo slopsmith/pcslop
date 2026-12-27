@@ -59,6 +59,7 @@ pub fn compile_region(
         lp: X87Loop::default(),
         counters: None,
         exits: Vec::new(),
+        returns: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
         smp: rt.smp,
@@ -73,11 +74,13 @@ pub fn compile_region(
     e.emit_cold();
     e.a.bind(fallback);
     let code = e.a.finish();
+    let returns = e.returns.iter().map(|&w| (w, code[w as usize])).collect();
     Some(Compiled {
         code,
         boundaries: lowered.boundaries,
         insns: lowered.insns,
         chains: e.chains,
+        returns,
         unverifiable: false,
         recent: false,
         interp_after: None,

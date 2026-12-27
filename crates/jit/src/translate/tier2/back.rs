@@ -76,7 +76,8 @@ fn layout(f: &Func) -> Vec<usize> {
                 Term::Jump(t) => vec![t],
                 Term::Branch { t, f: fb, .. } if back(t) && !back(fb) => vec![t, fb],
                 Term::Branch { t, f: fb, .. } => vec![fb, t],
-                Term::Exit(_) => vec![],
+                Term::Call { inside, .. } => inside.into_iter().collect(),
+                Term::Exit(_) | Term::Ret(_) | Term::Indirect(_) => vec![],
             };
             match likely.into_iter().find(|&t| !placed[t as usize]) {
                 Some(t) => b = t as usize,
@@ -225,7 +226,7 @@ impl<'a> BlockLower<'a> {
         let fits =
             |v: Val, d: i32| widths.get(&v).is_some_and(|ws| ws.iter().all(|&n| (-256..256).contains(&d) || (d >= 0 && d % n == 0 && d / n < 4096)));
         let escapes = |v: Val| {
-            blk.outs.contains(&v) || self.f.snaps.values().any(|s| s.contains(&v)) || matches!(blk.term, Term::Branch { cond, .. } if cond == v)
+            blk.outs.contains(&v) || self.f.snaps.values().any(|s| s.contains(&v)) || blk.term.arg() == Some(v)
         };
         for &v in &blk.insts {
             if let Op::Bin(Alu::Add, x, y, None) = self.op(v)
@@ -308,15 +309,15 @@ impl<'a> BlockLower<'a> {
                 }
             }
         }
-        if let Term::Branch { cond, .. } = blk.term {
-            self.last.insert(cond, END);
-            if let Some(&lastv) = blk.insts.last()
-                && lastv == cond
-                && x86_cond(self.cond_cc(cond) as u16).is_some()
-                && blk.insts.iter().filter(|&&v| self.op(v).args().contains(&cond)).count() == 0
-            {
-                self.fused_cond = Some(cond);
-            }
+        if let Some(v) = blk.term.arg() {
+            self.last.insert(v, END);
+        }
+        if let Term::Branch { cond, .. } = blk.term
+            && blk.insts.last() == Some(&cond)
+            && x86_cond(self.cond_cc(cond) as u16).is_some()
+            && !blk.insts.iter().any(|&v| self.op(v).args().contains(&cond))
+        {
+            self.fused_cond = Some(cond);
         }
     }
 
@@ -1259,6 +1260,25 @@ impl<'a> BlockLower<'a> {
         self.commit_outs()?;
         match self.blk().term.clone() {
             Term::Exit(eip) => self.e.goto(eip),
+            Term::Ret(v) => {
+                let eip = self.get(v, SCRATCH);
+                self.e.ret_predicted(eip);
+            }
+            Term::Indirect(v) => {
+                let eip = self.get(v, SCRATCH);
+                self.e.goto_indirect(eip);
+            }
+            Term::Call { to, next, inside } => {
+                let inside = inside.map(|b| self.labels[b as usize]);
+                match to {
+                    Target::Eip(t) => self.e.call_predicted(next, inside, |e| e.goto(t)),
+                    Target::Reg(v) => {
+                        let eip = self.get(v, SCRATCH);
+                        self.e.a.mov(Size::W, Reg(0), eip);
+                        self.e.call_predicted(next, inside, |e| e.goto_indirect(Reg(0)));
+                    }
+                }
+            }
             Term::Jump(t) => self.jump(t),
             Term::Branch { cond, t, f } => {
                 let cc = self.cond_cc(cond);

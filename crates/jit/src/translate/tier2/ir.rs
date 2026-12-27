@@ -415,6 +415,43 @@ pub enum Term {
     },
     /// Leaves the region for tier 1 at `eip`.
     Exit(u32),
+    /// A CALL whose return address `next` is pushed already. The return comes
+    /// back to `inside` when that is in the region.
+    Call {
+        to: Target,
+        next: u32,
+        inside: Option<Blk>,
+    },
+    /// A RET to the address in a value, or another indirect jump.
+    Ret(Val),
+    Indirect(Val),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Target {
+    Eip(u32),
+    Reg(Val),
+}
+
+impl Term {
+    /// The value the terminator itself reads.
+    pub fn arg(&self) -> Option<Val> {
+        match *self {
+            Term::Branch { cond: v, .. } | Term::Call { to: Target::Reg(v), .. } | Term::Ret(v) | Term::Indirect(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn arg_mut(&mut self) -> Option<&mut Val> {
+        match self {
+            Term::Branch { cond: v, .. } | Term::Call { to: Target::Reg(v), .. } | Term::Ret(v) | Term::Indirect(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn leaves(&self) -> bool {
+        !matches!(self, Term::Jump(_) | Term::Branch { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -430,7 +467,7 @@ pub struct Block {
     pub term: Term,
     /// x87 TOP relative to the entry's and the full slots, at the block's start.
     pub x87_in: (u8, u8),
-    /// For an exit, the flags the code at its EIP may read before writing.
+    /// Where the block leaves the region, the flags the code after it may read.
     pub exit_flags: u8,
 }
 
@@ -467,7 +504,8 @@ impl Func {
         match self.blocks[b as usize].term {
             Term::Jump(t) => vec![t],
             Term::Branch { t, f, .. } => vec![t, f],
-            Term::Exit(_) => vec![],
+            Term::Call { inside, .. } => inside.into_iter().collect(),
+            Term::Exit(_) | Term::Ret(_) | Term::Indirect(_) => vec![],
         }
     }
 }

@@ -72,6 +72,7 @@ struct BlockInfo {
     verified: u32,
     /// Chain sites as (code word, target EIP), all on the block's page.
     chains: Vec<(u32, u32)>,
+    returns: Vec<(u32, u32)>,
     /// The block's first execution counter (entries) and its exits' targets,
     /// whose counters follow.
     counters: Option<(usize, Vec<u32>)>,
@@ -1721,6 +1722,9 @@ impl Jit {
         if let Some(b) = &info {
             self.by_va.remove(&b.va);
             self.forget_dispatch(key_eip(key), b.va);
+            for &(word, _) in &b.returns {
+                self.patch_chain((b.va - layout::RUNTIME_VA) as usize + word as usize * 4, None);
+            }
         }
         self.clear_lookup(key);
         info
@@ -1898,6 +1902,7 @@ impl Jit {
             x87: compiled.x87,
             verified,
             chains: compiled.chains,
+            returns: compiled.returns,
             counters: counter_base.map(|n| (n, compiled.exits.clone())),
             tier2: tier2_done,
             x87_entry,
@@ -2112,6 +2117,9 @@ impl Jit {
                 }
             }
             self.chain_wanted.remove(&block_key(dead.page | (start & 0xfff), start, user));
+            for &(word, branch) in &b.returns {
+                self.mem.write_words(site_base + word as usize * 4, &[branch]);
+            }
             self.by_va.insert(b.va, key);
             self.insert_lookup(key, b.va);
             revived.push((key, b.va, b.chains.clone()));

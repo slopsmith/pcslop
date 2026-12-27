@@ -78,6 +78,23 @@ pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, x87:
                         }
                     };
                 }
+                Flow::Call(to) => {
+                    n += 1;
+                    total += 1;
+                    // A return cannot run the x87 entry checks.
+                    let inside = if x87.is_none() { sb.target(next, page, &mut index, &mut work) } else { None };
+                    break Term::Call { to, next, inside };
+                }
+                Flow::Ret(v) => {
+                    n += 1;
+                    total += 1;
+                    break Term::Ret(v);
+                }
+                Flow::Indirect(v) => {
+                    n += 1;
+                    total += 1;
+                    break Term::Indirect(v);
+                }
                 Flow::Unsupported => {
                     if why() {
                         eprintln!("tier2: region {eip:#x} stops at {pc:#x}, opcode {:#x} /{}", insn.op, insn.reg());
@@ -129,6 +146,9 @@ enum Flow {
     Jump(u32),
     /// A conditional branch to the target when the `Cond` value is 1.
     Branch(Val, u32),
+    Call(Target),
+    Ret(Val),
+    Indirect(Val),
     Unsupported,
 }
 
@@ -294,7 +314,7 @@ impl Builder<'_> {
     }
 
     fn insn(&mut self, insn: &Insn, eip: u32, next: u32) -> Flow {
-        if insn.lock || insn.rep != Rep::None {
+        if insn.lock || insn.rep != Rep::None && !matches!(insn.op, 0x90 | 0xc3) {
             return Flow::Unsupported;
         }
         match self.insn_inner(insn, eip, next) {
@@ -617,6 +637,28 @@ impl Builder<'_> {
             0xeb | 0xe9 if insn.op32 => {
                 let rel = if op == 0xeb { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
                 return Some(Flow::Jump(next.wrapping_add(rel)));
+            }
+            0xe8 if insn.op32 => {
+                let ret = self.k(next, eip);
+                self.push_val(ret, eip);
+                return Some(Flow::Call(Target::Eip(next.wrapping_add(insn.imm))));
+            }
+            0xff if insn.op32 && matches!(insn.reg(), 2 | 4) => {
+                let loc = self.rm(insn, eip)?;
+                let to = self.read_rm(loc, 4, eip);
+                if insn.reg() == 4 {
+                    return Some(Flow::Indirect(to));
+                }
+                let ret = self.k(next, eip);
+                self.push_val(ret, eip);
+                return Some(Flow::Call(Target::Reg(to)));
+            }
+            0xc2 | 0xc3 if insn.op32 => {
+                let esp = self.cur[4];
+                let to = self.load(4, esp, eip);
+                let release = self.k(4 + if op == 0xc2 { insn.imm & 0xffff } else { 0 }, eip);
+                self.cur[4] = self.push(Op::Bin(Alu::Add, esp, release, None), eip);
+                return Some(Flow::Ret(to));
             }
             _ => return None,
         }
