@@ -332,10 +332,14 @@ public struct HardwareConfig: Sendable, Hashable, Codable {
 }
 
 public struct HostConfig: Sendable, Hashable, Codable {
+    public static let jitCacheSizes = [64, 128, 256, 512]
+
     public var renderer: Renderer?
     public var captureMouse: CaptureMode?
     public var audio: HostAudio?
     public var jit: Bool?
+    /// MiB of translated code that each processor keeps, or nil for pcslop's own choice.
+    public var jitCache: Int?
     public var args: [String]?
 
     public init() {}

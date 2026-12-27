@@ -348,10 +348,19 @@ struct MachineSettings: View {
             Section {
                 Toggle("Run guest code with the JIT", isOn: Binding(
                     get: { machine.config.host.jit ?? true }, set: { machine.config.host.jit = $0 ? nil : false }))
+                Picker("Memory for translated code", selection: $machine.config.host.jitCache) {
+                    Text("Automatic").tag(Int?.none)
+                    ForEach(jitCacheSizes, id: \.self) { Text(MachineConfig.memory($0)).tag(Int?.some($0)) }
+                }
+                .disabled(machine.config.host.jit == false)
             } footer: {
-                Text("Without the JIT, pcslop interprets every instruction: much slower, but useful when chasing a bug.")
+                Text("Without the JIT, pcslop interprets every instruction: much slower, but useful when chasing a bug. Each processor of the guest keeps up to this much translated code. More helps large programs such as web browsers.")
             }
         }
+    }
+
+    private var jitCacheSizes: [Int] {
+        Set(HostConfig.jitCacheSizes + [machine.config.host.jitCache].compactMap { $0 }).sorted()
     }
 
     private func module(_ n: Int) -> Binding<Int> {

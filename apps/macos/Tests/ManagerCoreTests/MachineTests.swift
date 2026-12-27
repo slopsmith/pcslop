@@ -30,6 +30,7 @@ struct MachineTests {
         config.host.captureMouse = .auto
         config.host.audio = .silent
         config.host.jit = false
+        config.host.jitCache = 512
         config.host.args = ["--vnc", "5900"]
         let machine = Machine(
             name: "XP", os: .windowsXP, notes: "SP3", config: config, created: Date(timeIntervalSince1970: 1_700_000_000))
