@@ -55,6 +55,18 @@ pub mod fill {
     pub const USER: u32 = 8;
 }
 
+/// Offsets in an entry of `layout::FAULT_SITES`.
+pub mod site {
+    /// The faulting ARM instruction's offset in the runtime region, in words.
+    pub const WORD: i32 = 0;
+    /// Bits to add to the error code: a read-modify-write is a write to x86,
+    /// also when its load faults.
+    pub const ERROR: i32 = 4;
+    /// The x86 instruction's address.
+    pub const EIP: i32 = 8;
+    pub const BYTES: usize = 16;
+}
+
 /// How the runtime continues after a FAULT exit (`State::resume`).
 pub mod resume {
     /// Re-execute the faulting ARM instruction.
@@ -262,6 +274,12 @@ pub struct State {
     pub idt_limit: u32,
     /// Added to a `layout::CTX_TABLE` index to give the context's epoch.
     pub seg_gen: u32,
+    /// Whether the runtime may deliver page faults itself: with a TSS and an
+    /// IDT that have what it reads, and nobody who wants to see each fault.
+    pub pf_in_vm: u32,
+    pub tss_base: u32,
+    /// Page faults the runtime delivered.
+    pub pf_delivered: u64,
     /// The port whose data `port_data` holds, with the size of an access from
     /// bit 16 up, or 0. The next access takes the bytes at `port_at`.
     pub port_key: u32,
@@ -312,6 +330,8 @@ pub struct Long {
     pub iret_descs: [u64; 2],
     pub gdt: u64,
     pub xmm: [u128; 16],
+    pub idt: u64,
+    pub tss: u64,
 }
 
 pub mod long {
@@ -344,12 +364,16 @@ pub mod long {
     pub const IRET_DESCS: usize = AT + offset_of!(Long, iret_descs);
     pub const GDT: usize = AT + offset_of!(Long, gdt);
     pub const XMM: usize = AT + offset_of!(Long, xmm);
+    pub const IDT: usize = AT + offset_of!(Long, idt);
+    pub const TSS: usize = AT + offset_of!(Long, tss);
 }
 
 /// How CS and SS changed inside the VM.
 pub mod switched {
     pub const SYSCALL: u32 = 1;
     pub const IRETQ: u32 = 2;
+    /// A page fault from CPL 3, which leaves SS null.
+    pub const FAULT: u32 = 3;
 }
 
 pub const REGS: usize = offset_of!(State, regs);
@@ -418,6 +442,7 @@ pub const SYSENTER_CS: usize = offset_of!(State, sysenter_cs);
 pub const SYSENTER_ESP: usize = offset_of!(State, sysenter_esp);
 pub const SYSENTER_EIP: usize = offset_of!(State, sysenter_eip);
 pub const CR0: usize = offset_of!(State, cr0);
+pub const CR2: usize = offset_of!(State, cr2);
 pub const CR4: usize = offset_of!(State, cr4);
 pub const TTBR0: usize = offset_of!(State, ttbr0);
 pub const ROOTS: usize = offset_of!(State, roots);
@@ -454,6 +479,9 @@ pub const EKEY_MODE: usize = offset_of!(State, ekey_mode);
 pub const IDT_BASE: usize = offset_of!(State, idt_base);
 pub const IDT_LIMIT: usize = offset_of!(State, idt_limit);
 pub const SEG_GEN: usize = offset_of!(State, seg_gen);
+pub const PF_IN_VM: usize = offset_of!(State, pf_in_vm);
+pub const TSS_BASE: usize = offset_of!(State, tss_base);
+pub const PF_DELIVERED: usize = offset_of!(State, pf_delivered);
 pub const FSE: usize = offset_of!(State, fse);
 pub const FCW: usize = offset_of!(State, fcw);
 pub const FSW: usize = offset_of!(State, fsw);

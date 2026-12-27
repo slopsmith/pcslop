@@ -244,7 +244,7 @@ fn the_list_of_untranslated_instructions_is_up_to_date() {
                 if !cpu.model.isa().runs(need) {
                     cpu.model = Model::Sempron;
                 }
-                interp::raised_by(&mut cpu, &mut bus)
+                interp::raised_by(&mut cpu, &mut bus).map(|e| e.vector)
             };
             for (at, m) in modes.iter().enumerate() {
                 if m.seg.is_some_and(|s| s.code16) != code16 {

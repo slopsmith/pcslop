@@ -22,8 +22,9 @@ checking a claim from here. The translators are described in
   miss costs 5.7 us, of which the translator is 3.4 us.
 - **The translator can be made a third faster** without changing what it emits.
   A prototype takes 1.29 us a block instead of 2.00 us.
-- **Guest page faults leave the VM**, at about 1 us each: 22% of the time of
-  Linux process creation and 47% of the page fault test.
+- **Guest page faults left the VM**, at about 1 us each: 22% of the time of
+  Linux process creation and 47% of the page fault test. They stay in it since
+  proposal 3; the tables below are from before.
 
 ## Current results
 
@@ -240,15 +241,22 @@ bytes with a bitmap of the page. The prototype is `ozqovkqx`:
 
 ### 3. Guest page faults delivered inside the VM
 
-The EL1 handler already walks the guest's page table. For an ordinary interrupt
-gate it can write CR2, switch to the kernel stack, push the frame and enter the
-guest's handler.
+Done, see [architecture.md](architecture.md). Interleaved runs before and after,
+medians, on the busy Mac:
 
-- **Gain:** estimate from the samples: up to 40% of the page fault test, 20% of
-  Linux process creation and 5% of XP process creation.
-- **Cost:** medium, in hand-written assembly. **Risk:** medium: x87 state cached in
-  registers has to be written back first, and rare forms must still go to the host.
-- **Files:** `runtime.rs`, `runtime/long.rs`, `state.rs`.
+| | Before | After | |
+| --- | --- | --- | --- |
+| XP page fault test | 0.184 s | 0.103 s | -44% |
+| Ubuntu, `/bin/true` 1,500 times, addresses fixed | 1.06 s | 0.63 s | -41% |
+| 64-bit Linux, `/bin/true` 3,000 times | 2.09 s | 1.84 s | -12% |
+| XP process creation | 0.368 s | 0.348 s | -5%, about the noise |
+| XP file creation | 0.42 s | 0.42 s | equal |
+
+In these tests 99% of the page faults stay in the VM, and 91% over a whole Ubuntu
+boot. The rest are mostly the first one at each translated instruction, so code
+that is translated again for each process gains less: with addresses randomised,
+the Ubuntu test went from 6.8 s to 6.0 s for 1,000 processes, three runs between
+5.9 and 7.1 s. Accesses with x87, MMX or SSE state in registers leave, too.
 
 ### 4. The system instructions of 64-bit kernels
 
@@ -292,8 +300,7 @@ Expect 0 to 3% from all of these together.
 | Package | Proposals | Can start | Conflicts |
 | --- | --- | --- | --- |
 | A | 2 | now | `lib.rs` with `jit-warmup`, so land that first or agree on who changes the block tables |
-| B | 3 | now | none with A |
-| C | 4 | now | `runtime/long.rs` with B |
+| C | 4 | now | none with A |
 | D | 1 | after A | the same files as A |
 | E | 6, then 7 | any time | `translate/tier2` only, apart from `CBZ` |
 
@@ -304,7 +311,7 @@ Expect 0 to 3% from all of these together.
 | Close the holes in tier 1 and tier 2 | Done. Interpreter time is under 2% in all 32-bit tests outside boot and page faults. The priority register store above was the last large one found |
 | MMX and x87 values in registers across a region | Done, except for MMX in tier 2 |
 | Regions that follow calls, returns and indirect jumps | Done within a page. Going across pages is worth less than was thought, see `lolvqlmq` |
-| Guest page faults inside the VM | Valid, now proposal 3 |
+| Guest page faults inside the VM | Done, see proposal 3 |
 | Return ring pointer in a register | Valid but small: at most 2% measured |
 | Register allocation across blocks, loop-invariant code | Low value: better coverage and fewer instructions no longer show in the time |
 | Tier 2 on a background thread | Not needed at 5 ms in total and 0.4 ms at most |

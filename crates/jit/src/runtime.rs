@@ -3,6 +3,7 @@
 
 use a64::{Asm, Cond, Extend, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
 
+mod fault;
 pub mod long;
 
 use crate::layout::{self, Space};
@@ -181,8 +182,9 @@ fn shadow_leaf(a: &mut Asm, space: Space, lin: Reg, absent: Label) {
 }
 
 /// Fills a shadow leaf for the current fault from the x86 page tables; cases
-/// for the host branch to `fail`, with x0..x17 saved in `State::scratch`.
-fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
+/// for the host branch to `fail` and ones for the guest to `guest`, with
+/// x0..x17 saved in `State::scratch`.
+fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, smp: bool) {
     let (esr, far, flags, count, leaf, t6, t7, phys_va, ram) = (r(0), r(1), r(3), r(4), r(5), r(6), r(7), r(8), r(9));
     let (pde_va, pde, user, write, eff, pte_va, pte) = (r(10), r(11), r(12), r(13), r(2), r(15), r(16));
     let phys = r(14);
@@ -196,7 +198,8 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     a.b_cond(Cond::Ne, fail);
     logic(a, Logic::And, Size::W, t6, esr, 0x3f);
     let kind_ok = a.label();
-    a.cmp_imm(Size::W, t6, 0x07);
+    a.lsr_imm(Size::W, t7, t6, 2);
+    a.cmp_imm(Size::W, t7, 1); // no translation, at any level
     a.b_cond(Cond::Eq, kind_ok);
     a.cmp_imm(Size::W, t6, 0x0f);
     a.b_cond(Cond::Ne, fail);
@@ -210,20 +213,20 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     a.cmp_imm(Size::W, count, layout::FILL_LOG_ENTRIES as u32);
     a.b_cond(Cond::Hs, fail);
 
+    let (leaf_free, no_table) = (a.label(), a.label());
+    let was_valid = r(30);
     a.ldr(Width::X, leaf, STATE, state::SHADOW_ROOT as i32);
     for (shift, bits) in [(30, 2), (21, 9)] {
         a.ubfx(Size::X, t6, far, shift, bits);
         a.add_shift(Size::X, leaf, leaf, t6, Shift::Lsl, 3);
         a.ldr(Width::X, t7, leaf, 0);
-        a.tbz(t7, 0, fail);
+        a.tbz(t7, 0, no_table);
         logic(a, Logic::And, Size::X, t7, t7, layout::TABLE_OFFSET);
         a.mov_imm(Size::X, t6, space.runtime_va());
         a.add(Size::X, leaf, t7, t6);
     }
     a.ubfx(Size::X, t6, far, 12, 9);
     a.add_shift(Size::X, leaf, leaf, t6, Shift::Lsl, 3);
-    let leaf_free = a.label();
-    let was_valid = r(30);
     a.ldr(Width::X, t7, leaf, 0);
     a.ubfx(Size::X, was_valid, t7, 0, 1);
     a.tbz(t7, 0, leaf_free);
@@ -231,6 +234,10 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     a.cmp_imm(Size::W, t6, 0x07);
     a.b_cond(Cond::Eq, fail);
     a.tbz(t7, crate::shadow::LEAF_RO.trailing_zeros(), fail);
+    a.b(leaf_free);
+    // Only the host makes tables, but the guest may have to handle the fault first.
+    a.bind(no_table);
+    a.mov(Size::X, leaf, ZR);
     a.bind(leaf_free);
 
     a.mov_imm(Size::X, phys_va, space.phys_va());
@@ -248,7 +255,7 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     a.b_cond(Cond::Hs, fail);
     a.addsub_ext(Size::X, false, false, pde_va, phys_va, t6, Extend::Uxtw, 0);
     a.ldr(Width::W, pde, pde_va, 0);
-    a.tbz(pde, 0, fail);
+    a.tbz(pde, 0, guest.absent);
 
     let small = a.label();
     let big = a.label();
@@ -264,7 +271,7 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     a.b_cond(Cond::Hs, fail);
     a.addsub_ext(Size::X, false, false, pte_va, phys_va, t6, Extend::Uxtw, 0);
     a.ldr(Width::W, pte, pte_va, 0);
-    a.tbz(pte, 0, fail);
+    a.tbz(pte, 0, guest.absent);
     a.and(Size::W, eff, pde, pte);
     a.b(have_eff);
 
@@ -276,7 +283,7 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
         a.b_cond(Cond::Hs, fail);
         a.addsub_ext(Size::X, false, false, va, phys_va, t6, Extend::Uxtw, 0);
         a.ldr(Width::X, dst, va, 0);
-        a.tbz(dst, 0, fail);
+        a.tbz(dst, 0, guest.absent);
         a.ubfx(Size::X, t7, dst, 32, 31);
         a.cbnz(Size::X, t7, fail);
         let no_xd = a.label();
@@ -317,15 +324,16 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     let kernel = a.label();
     let perm_ok = a.label();
     a.cbz(Size::W, user, kernel);
-    a.tbz(eff, 2, fail);
+    a.tbz(eff, 2, guest.denied);
     a.cbz(Size::X, write, perm_ok);
-    a.tbz(eff, 1, fail);
+    a.tbz(eff, 1, guest.denied);
     a.b(perm_ok);
     a.bind(kernel);
     a.cbz(Size::X, write, perm_ok);
     a.tbz(flags, walk::WP.trailing_zeros(), perm_ok);
-    a.tbz(eff, 1, fail);
+    a.tbz(eff, 1, guest.denied);
     a.bind(perm_ok);
+    a.cbz(Size::X, leaf, fail);
 
     // Accessed (and Dirty on writes) go into the entry that maps the page, as on x86.
     let is_small = a.label();
@@ -781,9 +789,11 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
             let (slow, fill) = (a.label(), a.label());
             tpr_access(&mut a, fill);
             a.bind(fill);
-            try_fill(&mut a, space, slow, smp);
+            let guest = fault::Entry::new(&mut a);
+            try_fill(&mut a, space, slow, guest, smp);
             restore_scratch(&mut a);
             a.eret();
+            fault::deliver(&mut a, space, smp, guest, probe, dispatch, slow);
             a.bind(slow);
             a.mrs(r(2), sysreg::ELR_EL1);
             let other = a.label();

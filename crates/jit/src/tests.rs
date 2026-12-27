@@ -3,6 +3,7 @@ use super::*;
 
 mod coverage;
 mod forms;
+mod page_faults;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use x86::cpu::{Segment, attr, cr0};

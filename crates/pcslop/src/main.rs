@@ -998,7 +998,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                     r(a.blocks, b.blocks),
                                     r(a.smc_invalidations, b.smc_invalidations),
                                     r(a.flushes, b.flushes),
-                                    r(a.page_faults, b.page_faults),
+                                    r(a.page_faults + a.vm_page_faults, b.page_faults + b.vm_page_faults),
                                 );
                                 last_stats = a;
                                 out += &format!(

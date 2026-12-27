@@ -2,6 +2,10 @@
 //! instructions with the interpreter; these are about how blocks connect.
 
 use super::*;
+
+#[path = "long_page_faults.rs"]
+mod page_faults;
+
 use x86::cpu::{cr4, flags};
 use x86::msr;
 

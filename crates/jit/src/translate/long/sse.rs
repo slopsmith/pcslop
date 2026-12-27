@@ -321,16 +321,12 @@ impl Emit {
             }
             (0x15b, _) => {
                 let s = self.vsrc(insn, m, 16, true, bail);
-                self.a.fcvtzs_4s(XR, s);
-                self.a.mov_imm(Size::W, T_A, 0x7fff_ffff);
-                self.a.dup_4s(XT, T_A);
-                self.a.vec3(true, true, 2, 0b10001, XT, XR, XT);
-                self.a.fcm_v(Fcm::Eq, false, XB, s, s);
-                self.a.not_v(XB, XB);
-                self.a.vec3(true, false, 2, 0b00011, XT, XT, XB);
-                self.a.movz(Size::W, T_A, 0x8000, 1);
-                self.a.dup_4s(XB, T_A);
-                self.a.vec3(true, true, 2, 0b00011, XR, XB, XT);
+                self.round_int32(false, pfx == F3, s);
+                self.vmov(d, XR);
+            }
+            (0x1e6, P66 | F2) => {
+                let s = self.vsrc(insn, m, 16, true, bail);
+                self.round_int32(true, pfx == P66, s);
                 self.vmov(d, XR);
             }
             (0x1e6, _) => {
@@ -373,6 +369,16 @@ impl Emit {
                 self.a.fp1(double, 16 + (op == 0x12d) as u32 + 2 * insn.op64 as u32, XR, s);
                 self.a.fcvtzs(double, wide, guest_reg(reg), XR);
             }
+            (0x15a, NP) => {
+                let s = self.vsrc(insn, m, 8, false, bail);
+                // FCVTL
+                self.a.vec2(false, false, 1, 0b10111, d, s);
+            }
+            (0x15a, P66) => {
+                let s = self.vsrc(insn, m, 16, true, bail);
+                // FCVTN
+                self.a.vec2(false, false, 1, 0b10110, d, s);
+            }
             (0x15a, _) => {
                 let s = self.vsrc(insn, m, scalar_bytes, false, bail);
                 self.a.fp1(pfx == F2, if pfx == F3 { 5 } else { 4 }, XR, s);
@@ -381,6 +387,18 @@ impl Emit {
             _ => return Step::Unsupported,
         }
         Step::Next
+    }
+
+    /// XR = the lanes of `s` as 32-bit integers, the most negative one for what
+    /// does not fit.
+    fn round_int32(&mut self, double: bool, truncate: bool, s: V) {
+        // FRINT32Z and FRINT32X
+        self.a.vec2(true, !truncate, double as u32, 0b11110, XR, s);
+        // FCVTZS
+        self.a.vec2(true, false, 2 | double as u32, 0b11011, XR, XR);
+        if double {
+            self.a.narrow(Narrow::Xtn, 2, XR, XR);
+        }
     }
 
     /// `d` = the low 64 bits of `s`, zero-extended.
