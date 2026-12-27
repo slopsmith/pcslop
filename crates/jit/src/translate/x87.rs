@@ -1542,7 +1542,7 @@ impl Emit {
         self.a.tbnz(U, 8, bail);
         self.a.ldr(Width::W, SW, STATE, state::FSW as i32);
         self.a.ubfx(Size::W, TOP, SW, 11, 3);
-        // SW bit 16, never stored as part of FSW, notes FCW's 24-bit precision.
+        // SW bit 16 notes FCW's 24-bit precision. `State::fsw` may keep it, so only its low half is FSW.
         self.a.ldr(Width::W, U, STATE, state::FCW as i32);
         self.a.ubfx(Size::W, U, U, 8, 2);
         self.a.sub_imm(Size::W, U, U, 1);
@@ -2581,7 +2581,7 @@ impl Emit {
         self.stored = true;
         let (r3, r4) = (Reg(3), Reg(4));
         self.a.ldr(Width::W, T_A, STATE, state::FCW as i32);
-        self.a.ldr(Width::W, T_B, STATE, state::FSW as i32);
+        self.a.ldr(Width::H, T_B, STATE, state::FSW as i32);
         self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 16);
         self.a.ldr(Width::W, T_B, STATE, state::FTAGS as i32);
         self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 32);
