@@ -5,7 +5,7 @@ use crate::bus::Bus;
 use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, Monitor, SS, attr, cr0, cr4, flags};
 use crate::cpuid::Model;
 use crate::msr;
-use crate::decode::{CodeSize, DecodeError, Insn, Rep, decode_as};
+use crate::decode::{CodeSize, DecodeError, Insn, MAX_LEN, Rep, decode_as, decode_window};
 use crate::isa::Isa;
 
 /// IA32_DEBUGCTL bits a family 15 CPU has: LBR, BTF, TR, BTS, BTINT, BTS_OFF_OS, BTS_OFF_USR.
@@ -217,7 +217,7 @@ impl<B: Bus> Ctx<'_, B> {
         let in_limit = limit.checked_sub(eip)?;
         let lin = self.seg_check(CS, eip, 1, Access::Fetch).ok()?;
         let in_page = 0xfff - (lin & 0xfff);
-        let avail = in_limit.min(in_page).saturating_add(1).min(crate::decode::MAX_LEN as u64);
+        let avail = in_limit.min(in_page).saturating_add(1).min(MAX_LEN as u64);
         let phys = self.translate(lin, Access::Fetch, self.cpu.cpl() == 3).ok()?;
         Some((phys, avail as u32))
     }
@@ -234,8 +234,9 @@ impl<B: Bus> Ctx<'_, B> {
         let insn = match self.code_window(eip) {
             Some((phys, avail)) => {
                 let bus = &mut *self.bus;
-                let fast = match bus.code_bytes(phys) {
-                    Some(b) => decode_as(size, |i| if i < avail { Ok((b >> (8 * i)) as u8) } else { Err(()) }),
+                let window = if avail as usize == MAX_LEN { bus.code_bytes(phys) } else { None };
+                let fast = match window {
+                    Some(w) => decode_window(size, w).ok_or(DecodeError::TooLong),
                     None => decode_as(size, |i| if i < avail { Ok(bus.read8(phys + i)) } else { Err(()) }),
                 };
                 match fast {

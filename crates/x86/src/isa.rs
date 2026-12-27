@@ -38,7 +38,12 @@ impl Isa {
 
 /// The extensions that have `insn`, any one of which is enough. `Isa::Mmx`
 /// stands for everything older than SSE, too.
+#[inline]
 pub fn needs(insn: &Insn) -> Isa {
+    if insn.op < 0x100 { Isa::Mmx } else { needs_of_two_bytes(insn) }
+}
+
+fn needs_of_two_bytes(insn: &Insn) -> Isa {
     let prefixed = insn.opsize_prefix || insn.rep != Rep::None;
     // A 66 or F2 prefix selects double precision.
     let double = match insn.rep {
