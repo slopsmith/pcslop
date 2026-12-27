@@ -11,6 +11,10 @@ const IOREGSEL: u32 = 0x00;
 const IOWIN: u32 = 0x10;
 /// Version 0x11, highest redirection entry 23.
 const VERSION: u32 = 0x0017_0011;
+/// How often a level-triggered input is sent again right after its EOI while
+/// it never goes low. Later ones wait for `STORM_PAUSE_NS`.
+const STORM_REPEATS: u32 = 100;
+const STORM_PAUSE_NS: u64 = 100_000;
 
 pub mod redir {
     pub const REMOTE_IRR: u64 = 1 << 14;
@@ -30,11 +34,19 @@ pub struct IoApic {
     levels: u32,
     /// Edges seen on unmasked edge-triggered inputs, not yet delivered.
     edges: u32,
+    /// EOIs of each input since it was last low.
+    #[snap(skip)]
+    repeats: [u32; PINS],
+    /// Inputs that wait until `resume_at`.
+    #[snap(skip)]
+    paused: u32,
+    #[snap(skip)]
+    resume_at: u64,
 }
 
 impl Default for IoApic {
     fn default() -> Self {
-        IoApic { id: 0, select: 0, redir: [redir::MASKED; PINS], levels: 0, edges: 0 }
+        IoApic { id: 0, select: 0, redir: [redir::MASKED; PINS], levels: 0, edges: 0, repeats: [0; PINS], paused: 0, resume_at: 0 }
     }
 }
 
@@ -51,6 +63,7 @@ impl IoApic {
             self.levels |= bit;
         } else {
             self.levels &= !bit;
+            self.repeats[pin as usize] = 0;
         }
     }
 
@@ -69,7 +82,7 @@ impl IoApic {
                 continue;
             }
             let level = e & redir::LEVEL != 0;
-            let ready = if level { self.levels & bit != 0 && e & redir::REMOTE_IRR == 0 } else { self.edges & bit != 0 };
+            let ready = if level { self.levels & !self.paused & bit != 0 && e & redir::REMOTE_IRR == 0 } else { self.edges & bit != 0 };
             if !ready {
                 continue;
             }
@@ -85,12 +98,39 @@ impl IoApic {
     }
 
     /// A local APIC ended level-triggered `vector`.
-    pub fn eoi(&mut self, vector: u8) {
-        for e in &mut self.redir {
-            if *e & redir::LEVEL != 0 && *e as u8 == vector {
-                *e &= !redir::REMOTE_IRR;
+    ///
+    /// A real I/O APIC takes a moment to send an input that is still high
+    /// again, and the guest runs on meanwhile. Mac OS X's PIIX ATA driver
+    /// needs that: it can unmask its interrupt before the thread that clears
+    /// it has run. QEMU's `ioapic_eoi_broadcast` slows such storms down too.
+    pub fn eoi(&mut self, vector: u8, now: u64) {
+        for (pin, e) in self.redir.iter_mut().enumerate() {
+            if *e & redir::LEVEL == 0 || *e as u8 != vector {
+                continue;
+            }
+            *e &= !redir::REMOTE_IRR;
+            if self.levels & 1 << pin != 0 {
+                self.repeats[pin] = self.repeats[pin].saturating_add(1);
+                if self.repeats[pin] > STORM_REPEATS {
+                    self.paused |= 1 << pin;
+                    self.resume_at = now + STORM_PAUSE_NS;
+                }
             }
         }
+    }
+
+    /// Lets paused inputs through once their pause is over. Returns whether it did.
+    pub fn poll(&mut self, now: u64) -> bool {
+        let over = self.paused != 0 && now >= self.resume_at;
+        if over {
+            self.paused = 0;
+        }
+        over
+    }
+
+    /// Nanoseconds from `now` until `poll` has something to do.
+    pub fn next_event_ns(&self, now: u64) -> Option<u64> {
+        (self.paused != 0).then(|| self.resume_at.saturating_sub(now))
     }
 
     pub fn read(&self, offset: u32) -> u32 {
@@ -198,15 +238,38 @@ mod tests {
         io.write(IOREGSEL, 0x10 + 22);
         assert_ne!(io.read(IOWIN) & 1 << 14, 0, "remote IRR set");
         assert!(collect(&mut io).is_empty());
-        io.eoi(0x41);
+        io.eoi(0x41, 0);
         let m = collect(&mut io);
         assert_eq!(m.len(), 1);
         assert!(m[0].level);
         io.set_irq(11, false);
-        io.eoi(0x41);
+        io.eoi(0x41, 0);
         assert!(collect(&mut io).is_empty());
         io.write(IOREGSEL, 0x10 + 22);
         assert_eq!(io.read(IOWIN) & 1 << 14, 0);
+    }
+
+    #[test]
+    fn an_input_that_stays_high_leaves_the_guest_time_between_interrupts() {
+        let mut io = IoApic::default();
+        program(&mut io, 18, 0x8000 | 0x91, 0);
+        io.set_irq(18, true);
+        for _ in 0..STORM_REPEATS {
+            assert_eq!(collect(&mut io).len(), 1);
+            io.eoi(0x91, 0);
+        }
+        assert_eq!(collect(&mut io).len(), 1);
+        io.eoi(0x91, 500);
+        assert!(collect(&mut io).is_empty(), "the guest never gets to run between two interrupts");
+        assert_eq!(io.next_event_ns(500), Some(STORM_PAUSE_NS), "nothing wakes the CPU when the pause ends");
+        assert!(!io.poll(499 + STORM_PAUSE_NS));
+        assert!(io.poll(500 + STORM_PAUSE_NS));
+        assert_eq!(collect(&mut io).len(), 1, "the interrupt is lost after the pause");
+
+        io.set_irq(18, false);
+        io.set_irq(18, true);
+        io.eoi(0x91, 0);
+        assert_eq!(collect(&mut io).len(), 1, "a device that lowered its line is still slowed down");
     }
 
     #[test]

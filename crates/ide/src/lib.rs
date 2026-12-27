@@ -125,6 +125,11 @@ impl Ide {
         Ok(())
     }
 
+    /// The channels that wait for the guest or for a transfer.
+    pub fn describe(&self) -> String {
+        self.ch.iter().enumerate().filter_map(|(c, ch)| Some(format!(" ch{c} {}", ch.describe()?))).collect()
+    }
+
     /// Data port accesses and bytes moved by DMA since power-on.
     pub fn transfer_counts(&self) -> (u64, u64) {
         (self.pio_accesses, self.ch.iter().map(|c| c.dma_bytes).sum())

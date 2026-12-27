@@ -426,12 +426,13 @@ impl Board {
     /// being served. The first one also looks after the devices.
     pub fn next_event_ns(&self) -> u64 {
         let now = self.now_ns();
-        let lapic = self.core.irq.lapic().and_then(|l| l.next_event_ns(now));
-        if self.core.irq.cpu != 0 {
-            return lapic.unwrap_or(u64::MAX);
+        let irq = &self.core.irq;
+        let apics = irq.lapic().and_then(|l| l.next_event_ns(now)).into_iter().chain(irq.ioapic.next_event_ns(now));
+        if irq.cpu != 0 {
+            return apics.min().unwrap_or(u64::MAX);
         }
         let devices = self.devices.iter().filter_map(|d| d.next_event_ns(now, &self.core));
-        devices.chain(lapic).fold(MAX_WAIT_NS, u64::min)
+        devices.chain(apics).fold(MAX_WAIT_NS, u64::min)
     }
 
     /// Whether the guest has asked for a reset, which the caller then does.
@@ -555,6 +556,12 @@ impl Board {
     /// Guest accesses to the AGP aperture that the board translated itself.
     pub fn aperture_accesses(&self) -> u64 {
         self.core.aperture_accesses
+    }
+
+    /// Every disk channel that waits for the guest or for a transfer.
+    pub fn describe_disks(&self) -> String {
+        let controllers = self.parts.drives.controllers.iter().enumerate();
+        controllers.map(|(i, &c)| (i, self.devices.get(c).ide.describe())).filter(|(_, s)| !s.is_empty()).map(|(i, s)| format!(" ide{i}{s}")).collect()
     }
 
     /// The disks' data port accesses and DMA bytes.

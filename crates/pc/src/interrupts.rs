@@ -250,10 +250,13 @@ impl Interrupts {
         deliver(&mut self.lapics, &mut self.wake, m);
     }
 
-    /// Raises the interrupts of every local APIC timer that ran out.
+    /// Raises the interrupts of every local APIC timer that ran out, and those the I/O APIC held back.
     pub fn poll_timers(&mut self, now: u64) {
         for (n, l) in self.lapics.iter_mut().enumerate() {
             self.wake |= (l.poll(now) as u32) << n;
+        }
+        if self.ioapic.poll(now) {
+            self.service_ioapic();
         }
     }
 
@@ -284,9 +287,10 @@ impl Interrupts {
         let Some(l) = self.lapics.get_mut(self.cpu) else { return false };
         let aligned = size == 4 && addr & 3 == 0;
         if l.claims(addr) {
-            match aligned.then(|| l.write(addr - l.base(), v, now())).flatten() {
+            let now = now();
+            match aligned.then(|| l.write(addr - l.base(), v, now)).flatten() {
                 Some(Effect::Eoi(vector)) => {
-                    self.ioapic.eoi(vector);
+                    self.ioapic.eoi(vector, now);
                     self.service_ioapic();
                 }
                 Some(Effect::Ipi(m, audience)) => self.send_ipi(m, audience),

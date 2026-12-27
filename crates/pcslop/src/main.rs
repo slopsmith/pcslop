@@ -959,9 +959,10 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 last_aperture = board.aperture_accesses();
                                 let ide = board.disk_transfer_counts();
                                 out += &format!(
-                                    "\nide/s: data port accesses {:.0} DMA KiB {:.0}",
+                                    "\nide/s: data port accesses {:.0} DMA KiB {:.0}{}",
                                     (ide.0 - last_ide.0) as f64 / span,
                                     (ide.1 - last_ide.1) as f64 / span / 1024.0,
+                                    board.describe_disks()
                                 );
                                 last_ide = ide;
                                 out += &format!("\n{}\n{:?}", j.debug_state(), j.stats);

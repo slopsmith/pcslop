@@ -460,6 +460,20 @@ impl Channel {
         !self.dev[0].present() && !self.dev[1].present()
     }
 
+    /// The interrupt and transfer state, unless the channel is idle.
+    pub fn describe(&self) -> Option<String> {
+        let d = &self.dev[self.sel];
+        let queued = self.dma.is_some();
+        let running = self.pending.is_some();
+        (self.line || queued || running || d.status & (ST_BSY | ST_DRQ) != 0).then(|| {
+            let (command, status) = (self.bm_read(0), self.bm_read(2));
+            format!(
+                "irq {} device {} status {:02x} control {:02x} bm {command:02x}/{status:02x} dma queued {queued} running {running}",
+                self.line, self.sel, d.status, self.devctl
+            )
+        })
+    }
+
     pub fn irq(&self) -> bool {
         self.line
     }
