@@ -339,8 +339,6 @@ pub fn load_eflags(a: &mut Asm, v: Reg) {
 /// the dispatcher's tags and FS or GS current. Clobbers x1 and x2.
 fn switch_cpl(a: &mut Asm, user: bool, how: u32) {
     let (t, u) = (r(1), r(2));
-    a.movz(Size::W, t, how, 0);
-    a.str(Width::W, t, STATE, long::SWITCHED as i32);
     if how == switched::SYSCALL {
         for (i, at) in [state::CS_SEL, state::SS_SEL].into_iter().enumerate() {
             a.ldr(Width::W, t, STATE, (long::SYS_SELS + 8 * user as usize + 4 * i) as i32);
@@ -349,6 +347,10 @@ fn switch_cpl(a: &mut Asm, user: bool, how: u32) {
     }
     a.movz(Size::W, t, user as u32, 0);
     a.str(Width::W, t, STATE, state::USER as i32);
+    // The host may stop the VM at any point here, and then takes in the
+    // segments that go with `user`.
+    a.movz(Size::W, t, how, 0);
+    a.str(Width::W, t, STATE, long::SWITCHED as i32);
     for (at, bit) in [(long::TAG_V, TAG_USER), (long::TAG_G, TAG_USER), (long::KEY_MODE, KEY_USER)] {
         a.ldr(Width::X, t, STATE, at as i32);
         logic(a, Logic::Eor, Size::X, t, t, bit);
