@@ -868,7 +868,7 @@ impl<B: Bus> Ctx<'_, B> {
         let result = (|| -> Res<()> {
             let bp = self.get_reg(EBP, sz);
             self.push(bp, sz)?;
-            let frame = self.sp();
+            let frame = self.cpu.regs[4];
             if level > 0 {
                 let mut bp = if self.stack32() { self.cpu.regs[EBP] } else { self.cpu.regs[EBP] & 0xffff };
                 for _ in 1..level {
@@ -884,7 +884,7 @@ impl<B: Bus> Ctx<'_, B> {
             let new_sp = self.sp().wrapping_sub(size);
             let probe = if self.stack32() { new_sp } else { new_sp & 0xffff };
             if size > 0 {
-                self.seg_check(SS, probe, 1, super::mem::Access::Write)?;
+                self.probe_write(Loc::Mem(SS, probe), 1)?;
             }
             self.set_reg(EBP, sz, frame);
             self.set_sp(new_sp);

@@ -1918,3 +1918,15 @@ fn pop_ss_steps_the_stack_pointer_by_the_old_stack_size() {
     assert!(mc.cpu.segs[SS].big());
     assert_eq!(mc.cpu.regs[ESP], 0x2_0000);
 }
+
+#[test]
+fn a_32_bit_enter_on_a_16_bit_stack_takes_all_of_esp_as_the_frame() {
+    use crate::cpu::{EBP, ESP, SS};
+    let mut mc = Machine::new();
+    mc.cpu.segs[SS].attr &= !attr::DB;
+    mc.cpu.regs[ESP] = 0x2_8000;
+    mc.cpu.regs[EBP] = 0x1234_5678;
+    mc.run(&[0xc8, 8, 0, 1]).unwrap();
+    assert_eq!((mc.cpu.regs[EBP], mc.cpu.regs[ESP]), (0x2_7ffc, 0x2_7ff0));
+    assert_eq!((mc.get_u32(0x7ffc), mc.get_u32(0x7ff8)), (0x1234_5678, 0x2_7ffc));
+}

@@ -157,6 +157,9 @@ fn randomise(cpu: &mut Cpu, mem: &mut [u8], rng: &mut Rng) {
     if cpu.regs[4] < 0x40 {
         cpu.regs[4] += 0x1000;
     }
+    if !cpu.segs[SS].big() && rng.below(2) == 0 {
+        cpu.regs[4] |= rng.next() << 16;
+    }
     let keep = cpu.eflags & (x86::cpu::flags::VM | x86::cpu::flags::IOPL);
     cpu.eflags = keep | x86::cpu::flags::FIXED1 | rng.next() & (x86::cpu::flags::ARITH | if rng.below(3) == 0 { x86::cpu::flags::DF } else { 0 });
     for x in &mut cpu.xmm {
@@ -391,8 +394,9 @@ fn compare_forms(letters: &str, tier2: bool, chain: usize, wanted: impl Fn(&Insn
                 kicked += (began.elapsed().as_millis() > 3) as u32;
             }
             ran += 1;
-            let frame = a.regs[4] as usize % (RAM - 8);
-            let other_fault = a.regs[4] as usize > RAM - 8 || vm.mine.ram.as_slice()[frame..][..8] != vm.theirs.ram.as_slice()[frame..][..8];
+            let sp = if a.segs[SS].big() { a.regs[4] } else { a.regs[4] & 0xffff } as usize;
+            let frame = sp % (RAM - 8);
+            let other_fault = sp > RAM - 8 || vm.mine.ram.as_slice()[frame..][..8] != vm.theirs.ram.as_slice()[frame..][..8];
             // A fault in the middle of a block may leave stale flags, see `flags.rs`.
             let handler = (a.segs[CS].base.wrapping_add(a.eip) as usize).wrapping_sub(1);
             if (chain > 1 || steps > 2) && (HANDLERS..HANDLERS + 0x100).contains(&handler) {

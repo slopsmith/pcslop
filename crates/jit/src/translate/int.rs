@@ -63,7 +63,7 @@ impl Emit {
                 self.a.sub(Size::W, T_A, ZR, T_A);
                 self.write_r8(0, T_A);
             }
-            0xc8 if insn.imm2 & 0x1f != 0 || insn.op32 == self.stack16() => self.enter(insn, ow),
+            0xc8 => self.enter(insn, ow),
             0x62 => {
                 let m = insn.mem?;
                 let n = if insn.op32 { 4 } else { 2 };
@@ -321,16 +321,22 @@ impl Emit {
         let (size, level) = (insn.imm & 0xffff, insn.imm2 & 0x1f);
         let (w, n) = (ow.mem(), if insn.op32 { 4 } else { 2 });
         let (esp, ebp) = (guest_reg(4), guest_reg(5));
-        if size > 0 && self.seg.is_some() {
+        if size > 0 {
             self.stack_below(esp, n * (level + 1));
             self.add_const(T_ADDR, T_ADDR, size.wrapping_neg());
             if self.stack16() {
                 self.a.uxth(T_ADDR, T_ADDR);
             }
-            self.seg_lin(Width::B, true);
+            // ENTER faults when a write at the final stack pointer would.
+            let at = self.locked_at(Width::B);
+            self.a.ldsetal(Width::B, ZR, T_B, at);
         }
         self.stack_below(esp, n);
         self.a.mov(Size::W, T_E, T_ADDR);
+        if self.stack16() {
+            self.a.lsr_imm(Size::W, T_E, esp, 16);
+            self.a.logic_shift(Logic::Orr, false, Size::W, T_E, T_ADDR, T_E, Shift::Lsl, 16);
+        }
         self.store(w, ebp);
         for i in 1..level {
             self.stack_below(ebp, n * i);

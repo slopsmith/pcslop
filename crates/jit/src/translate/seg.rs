@@ -302,13 +302,6 @@ impl Emit {
                 self.far(insn, eip, next);
                 Step::End
             }
-            0xc8 if insn.imm2 & 0x1f == 0 && insn.op32 != seg.stack16 => {
-                self.push_n(guest_reg(5), w);
-                self.add_const(T_B, T_ADDR, (insn.imm & 0xffff).wrapping_neg());
-                self.set_sp(T_B);
-                self.write_gpr(ow, 5, T_ADDR);
-                Step::Next
-            }
             0x9c => {
                 if seg.kind == SegKind::V86 {
                     self.need_iopl3(eip);

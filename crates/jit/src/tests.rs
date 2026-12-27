@@ -1094,6 +1094,29 @@ fn an_overlapping_rep_movs_survives_a_page_fault_in_the_middle() {
 }
 
 #[test]
+fn enter_faults_when_its_final_stack_pointer_is_not_writable() {
+    let mut code = vec![0u8; 0x140];
+    code[..5].copy_from_slice(&[0xc8, 0x40, 0, 0, 0xf4]); // enter 0x40, 0; hlt
+    code[0x40] = 0xf4;
+    code[0x88..0x98].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0, 0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0]);
+    code[0x130..0x138].copy_from_slice(&[0x40, 0x10, 0x08, 0, 0, 0x8e, 0, 0]);
+    let mut a = flat_cpu(0x1000, 0x8040);
+    (a.gdtr.base, a.gdtr.limit) = (0x1080, 0x17);
+    (a.idtr.base, a.idtr.limit) = (0x10c0, 0x7f);
+    let mut b = a.clone();
+    let (mut bus_a, mut bus_b) = (bus_with(0x1000, &code), bus_with(0x1000, &code));
+    for (cpu, bus) in [(&mut a, &mut bus_a), (&mut b, &mut bus_b)] {
+        paged(cpu, bus, false);
+        bus.ram.as_mut_slice()[0x1101c..0x11020].copy_from_slice(&0x7005u32.to_le_bytes());
+    }
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    for cpu in [&a, &b] {
+        assert_eq!((cpu.cr2, cpu.eip, cpu.regs[4]), (0x7ffc, 0x1041, 0x8040 - 16));
+    }
+}
+
+#[test]
 fn lazy_fpu_switches_of_cr0_ts_stay_translated() {
     let code = [
         0x0f, 0x20, 0xc0, // mov eax, cr0

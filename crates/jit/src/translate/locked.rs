@@ -15,7 +15,7 @@ const OPERAND: Reg = Reg(1);
 impl Emit {
     /// The register that addresses a locked operand of width `w` at T_ADDR,
     /// after checks that it can be written.
-    fn locked_at(&mut self, w: Width) -> Reg {
+    pub(super) fn locked_at(&mut self, w: Width) -> Reg {
         self.stored = true;
         if self.seg.is_none() {
             return T_ADDR;
