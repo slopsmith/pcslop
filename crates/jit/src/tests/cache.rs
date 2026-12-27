@@ -40,8 +40,10 @@ fn caller() -> Vec<u8> {
     code
 }
 
+/// Translates everything, even once the cache has been full.
 fn in_small_cache(test: impl FnOnce()) {
     CODE_CACHE.with(|c| c.set(Some(512 << 10)));
+    WARMUP.with(|w| w.set(Some(1)));
     test();
 }
 
@@ -217,12 +219,23 @@ fn code_that_runs_once_is_interpreted_and_a_loop_is_translated() {
 }
 
 #[test]
+fn only_a_full_code_cache_leaves_new_code_to_the_interpreter() {
+    let cold = || {
+        let (mut cpu, mut bus) = everything_three_times();
+        run_jit(&mut cpu, &mut bus).cold_blocks
+    };
+    assert_eq!(cold(), 0);
+    CODE_CACHE.with(|c| c.set(Some(512 << 10)));
+    assert_ne!(cold(), 0);
+}
+
+#[test]
 fn a_kick_gets_a_cold_jump_to_itself_out_of_the_interpreter() {
     let code = [0xeb, 0xfe]; // jmp $
     let (mut cpu, mut bus) = apic_setup(&code);
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut jit = unsafe { Jit::new(bus.flat.ram.as_ptr(), RAM).unwrap() };
-    jit.warmup = u8::MAX;
+    jit.warmup = Some(u8::MAX);
     let kicker = jit.kicker();
     let kick = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -245,7 +258,7 @@ fn an_smi_that_cold_code_sends_itself_comes_at_once() {
     let ebx = cpu.regs[3];
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut jit = unsafe { Jit::new(bus.flat.ram.as_ptr(), RAM).unwrap() };
-    jit.warmup = 2;
+    jit.warmup = Some(2);
     let exit = jit.run(&mut cpu, &mut bus).unwrap();
     assert!(matches!(exit, RunExit::Kicked), "{exit:?}");
     assert_eq!(cpu.regs[3], ebx);

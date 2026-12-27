@@ -96,7 +96,8 @@ writes `FPSR`, 10 and 12 cycles, next to a round trip of about 0.7 us.
 
 ### Misses
 
-Per miss, from timers around each step, with the current translator:
+Per miss, from timers around each step, before proposal 2 and before the changes
+under "Programs that run a lot of cold code":
 
 | | Browser page | 64-bit Linux boot |
 | --- | --- | --- |
@@ -111,12 +112,12 @@ Of the browser's blocks, 1% never ran, 18% ran once and 49% fewer than 8 times.
 These 49% are 0.15% of all executed instructions. The 5% that ran 1,024 times or
 more are 92%.
 
-The same blocks translated again in a loop outside the VM, where the caches are
-warm, take 2.00 us each for 10.6 x86 instructions: 37,600 host instructions and
-22 allocations. Every instruction is decoded two or three times (flag liveness,
-liveness behind each side exit, code), one byte per call. Growing vectors is 20%
+Before proposal 2, the same blocks translated again in a loop outside the VM,
+where the caches are warm, took 2.00 us each for 10.6 x86 instructions: 37,600 host instructions and
+22 allocations. Every instruction was decoded two or three times (flag liveness,
+liveness behind each side exit, code), one byte per call. Growing vectors was 20%
 and freeing them 15%. The macOS allocator reads the clock in `free`, which alone
-is 10%. Finding the rotation of a bitmask immediate by trying each is 6%.
+was 10%. Finding the rotation of a bitmask immediate by trying each was 6%.
 
 Tier 2 compiled 50 to 60 regions in the browser test, 70 to 85 us each, 0.4 ms at
 most and 5 ms in total. That is no reason for a background thread.
@@ -220,7 +221,7 @@ vary by about 10%.
   12.2 s, 128 MiB 10.3 s, 256 MiB 10.3 s and 512 MiB 10.2 s. It fills about 121
   MiB. The default is 512 MiB divided by the number of CPUs, but at least 96 and
   at most 256 MiB for each.
-- **Warm-up count.** Once pages stay put and the translator is faster, the count
+- **Warm-up count.** See proposal 5 for the count today. Once pages stay put and the translator is faster, the count
   matters little for time: 1 gives 10.5 to 10.9 s, 2 gives 10.3 to 10.8 s, 3
   gives 11.0 to 11.6 s and 8 gives 12.6 s. 2 translates a quarter less code than
   1.
@@ -272,28 +273,54 @@ exit. QEMU did this with
 
 ### 2. A faster translator
 
-Decode each instruction once into a table for the block, reuse the buffers,
-compute the bitmask rotation directly, and replace the sorted list of source
-bytes with a bitmap of the page. The prototype is `ozqovkqx`:
+Done, from the prototype `ozqovkqx` and further. The decoder works from tables and
+takes a window of 16 code bytes at once, each instruction is decoded once per
+translation (`code.rs`), the buffers stay with the thread, and the rotation of a
+bitmask immediate is computed. The emitted code is the same as before, byte for
+byte, over 459,000 recorded blocks: 400,000 of a browser in XP, 48,000 of a 64-bit
+Linux boot and 11,000 of a Windows 98 CD boot (segmented code).
+
+| Translate one block, caches warm | Before | After | Allocations |
+| --- | --- | --- | --- |
+| Browser | 1.83 us, 34,300 host instructions | 1.15 us, 19,300 | 14.8, now 0.4 |
+| 64-bit Linux | 1.84 us, 33,700 | 1.06 us, 18,500 | 13.6, now 0.5 |
+| Segmented code | 1.33 us, 26,500 | 0.90 us, 17,800 | 16.5, now 3.7 |
+
+| Per miss in the guest | Browser before | After | 64-bit Linux boot before | After |
+| --- | --- | --- | --- | --- |
+| Whole miss | 3.9 us | 2.6 us | 3.4 us | 2.6 us |
+| Translate | 2.6 us | 1.4 us | 2.3 us | 1.3 us |
+| Look for a dead copy of the page | 0.12 us | 0.12 us | 0.5 us | 0.5 us |
+| Side tables | 0.65 us | 0.6 us | 0.45 us | 0.55 us |
+| Write the code, link | 0.47 us | 0.35 us | 0.16 us | 0.17 us |
+
+Both columns have the same warm-up count of 2. With a count of 1 (proposal 5), a
+miss in the browser takes 2.2 to 2.4 us.
+
+Proposal 2 and the warm-up rule of proposal 5 together, interleaved:
 
 | | Before | After |
 | --- | --- | --- |
-| Browser corpus, 400,000 blocks | 2.00 us, 37,600 host instructions | 1.29 us, 24,400 |
-| 64-bit Linux corpus, 66,000 blocks | 1.70 us, 31,500 | 1.09 us, 19,400 |
-| Miss in the browser test | 5.7 us | 4.3 us |
-| Miss time in the browser test, three pairs | 9.2 to 9.4 s | 7.3 to 7.6 s |
+| Mypal with an empty tab, until idle, six rounds | 6.4 to 7.6 s | 4.9 to 6.1 s |
+| of which misses | 1.7 to 1.9 s | 0.92 to 1.03 s |
+| Ubuntu, `/bin/true` 1,500 times, five rounds | 3.0 to 3.6 s | 2.0 to 2.2 s |
+| XP process creation, five rounds | 0.41 to 0.53 s | 0.33 to 0.39 s |
+| 64-bit Linux, `/bin/true` 1,500 times, five rounds | 0.56 to 0.61 s | 0.55 to 0.60 s |
 
-- **Gain:** measured, above: 20% of the miss time. The emitted code of both
-  corpora is identical to before, by hash. The browser test's total time did not
-  change beyond noise (20.6 to 21.6 s against 20.3 to 22.7 s).
-- **Cost and risk:** small. The prototype first read code bytes from RAM where a
-  ROM is mapped below 1 MiB, and XP did not boot. The hash cannot catch that, so
-  boot a guest as well.
-- **Then:** the side tables (1.1 us) and the search for dead pages (0.9 us) are as
-  large as what is left of translation. Four hash maps and a B-tree are updated
-  for each block. A page-indexed table of blocks would replace most of them.
-- **Files:** `translate.rs`, `translate/long.rs`, `a64/src/lib.rs`, the
-  bookkeeping in `lib.rs`.
+The static busybox of the 64-bit test finds its blocks again and hardly misses.
+The other tests of `bench-xp` and `bench-cpu` are equal within the noise.
+
+- **Search for a dead page:** the 0.9 us in the table above was the price of pages
+  that changed hands. Now the search costs time only where it finds something:
+  about 6 us for each page in the Linux boot.
+- **Side tables:** of the 0.6 us, 0.2 us is the list of keys of the physical page
+  and 0.19 us the copy of the source bytes. The first is two cache misses, since
+  the guest has used the caches in between. One allocation for all lists of a
+  block instead of up to four gained nothing. Keeping the first jump into a block
+  in the map itself, without a vector, took 0.1 us off linking.
+- **What is left of translation:** decoding and finding decoded instructions 30%,
+  the loop over the instructions 13%, `Emit::insn` 13%, the flag effects of each
+  instruction 8%, constants 4%.
 
 ### 3. Guest page faults delivered inside the VM
 
@@ -323,10 +350,40 @@ in 0.34 s instead of 0.53 s (-36%). That is more than the exits themselves took.
 
 ### 5. Interpret cold code first
 
-Done, with a threshold of 2, together with evicting the cache in parts and
-flushing only the changed lines of the instruction cache: see "Programs that run
-a lot of cold code". Proposals 1 and 2 make a miss cheaper or rarer, so choose
-the threshold again after them (`PCSLOP_JIT_WARMUP`).
+Done, and tuned again for the faster translator: a block is translated the first
+time it is reached, and once the code cache has been full, the second time
+(`WARMUP_FULL`). `PCSLOP_JIT_WARMUP` sets a fixed count.
+
+Start of Mypal with an empty tab, two to three rounds for each count. The cache
+never fills:
+
+| Count | VM, misses and interpreter | Misses | Translations | Code |
+| --- | --- | --- | --- | --- |
+| 1 | 5.6 to 6.3 s | 1.0 to 1.1 s | 414,000 | 128 MiB |
+| 2 | 6.4 s | 1.4 to 1.5 s | 323,000 | 102 MiB |
+| 3 | 6.4 to 6.7 s | 1.6 s | 287,000 | 90 MiB |
+| 4 | 6.8 to 7.3 s | 1.9 s | 261,000 | 83 MiB |
+| 6 | 7.7 to 7.8 s | 2.2 s | 237,000 | 75 MiB |
+
+The first 100 s of Ubuntu 8.04, up to an idle desktop. Randomised addresses give
+every process new blocks, and the cache fills:
+
+| Count | Host CPU | Translations | Evicted blocks |
+| --- | --- | --- | --- |
+| 1 | 44.7, 45.2, 46.8 s | 3.0 M | 1.7 M |
+| 2 | 43.3, 43.4, 44.4 s | 1.6 M | 0.54 M |
+| 1, then 2 | 43.4, 43.4, 44.7 s | 2.0 M | 0.88 M |
+| Before proposal 2, count 2 | 45.7, 46.3, 47.5 s | 1.6 M | 0.54 M |
+
+In an earlier pair of rounds a count of 4 took 0.6 s more than 2.
+
+In the browser a count of 2 saves a translation for the 22% of blocks that run
+once. All others pay for an exit and 0.75 us in the interpreter first, for 1.7
+stretches of code each, because translated blocks go on past conditional branches
+and the interpreter's do not. It would have to be more than twice as fast to
+break even. A cache of decoded instructions cannot do that, since at a count of 2
+no code runs there twice. Proposal 1 should remove most of the blocks that run
+once in Ubuntu, so look at the count again after it.
 
 ### 6. Small ones
 
@@ -349,8 +406,7 @@ Expect 0 to 3% from all of these together.
 
 | Package | Proposals | Can start | Conflicts |
 | --- | --- | --- | --- |
-| A | 2 | now | `lib.rs` with `jit-warmup`, so land that first or agree on who changes the block tables |
-| D | 1 | after A | the same files as A |
+| D | 1 | now | |
 | E | 6, then 7 | any time | `translate/tier2` only, apart from `CBZ` |
 
 ## The earlier proposals

@@ -362,8 +362,8 @@ pub struct Jit {
     pub verify: bool,
     /// Whether the interpreter goes on where translated code would soon come back to it. Off in tests.
     pub interp_runs: bool,
-    /// Visits after which a block is translated; the interpreter runs it before that.
-    pub warmup: u8,
+    /// The visit at which a block is translated, for a fixed one. The interpreter runs it before that.
+    pub warmup: Option<u8>,
     reads: Box<Reads>,
     heat: heat::Heat,
     /// Fills shadow entries inside the VM; PCSLOP_JIT_NO_VM_FILL turns it off.
@@ -452,7 +452,11 @@ fn interrupt_due<B: Bus>(cpu: &Cpu, bus: &mut B) -> bool {
     cpu.flag(x86::cpu::flags::IF) && bus.intr() || !cpu.smm && bus.smi_due()
 }
 
-const WARMUP: u8 = 2;
+/// The visit at which a block is translated once the code cache has been full.
+/// Until then it is the first: most blocks run again, and a visit to the
+/// interpreter costs half a translation. In a full cache, those that do not run
+/// again also push out others.
+const WARMUP_FULL: u8 = 2;
 const INTERP_RUN_MAX: usize = 4096;
 /// Lists of a page's writable mappings this long are checked before they grow.
 const WRITERS_PRUNE_MIN: usize = 16;
@@ -535,9 +539,8 @@ fn default_space() -> Space {
 }
 
 /// PCSLOP_JIT_WARMUP=N translates blocks when they are reached for the Nth time.
-fn default_warmup() -> u8 {
-    let usual = if cfg!(test) { 1 } else { WARMUP };
-    std::env::var("PCSLOP_JIT_WARMUP").ok().and_then(|v| v.parse().ok()).unwrap_or(usual)
+fn default_warmup() -> Option<u8> {
+    std::env::var("PCSLOP_JIT_WARMUP").ok()?.parse().ok()
 }
 
 fn ctx(cpu: &Cpu) -> Ctx {
@@ -2979,11 +2982,16 @@ impl Jit {
         None
     }
 
+    /// The visit at which a block gets translated.
+    fn warmup(&self) -> u8 {
+        self.warmup.unwrap_or(if self.cache.was_full() { WARMUP_FULL } else { 1 })
+    }
+
     /// Counts a visit to the block at EIP and says whether the interpreter
     /// should run it.
     fn is_cold<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> bool {
         let Some((key, _, _)) = self.key_at(cpu, bus) else { return false };
-        let cold = !self.blocks.contains_key(&key) && self.heat.visit(key) < self.warmup;
+        let cold = !self.blocks.contains_key(&key) && self.heat.visit(key) < self.warmup();
         self.stats.cold_blocks += cold as u64;
         cold
     }
@@ -3162,7 +3170,7 @@ impl Jit {
                             self.insert_lookup(key, va);
                         }
                     }
-                    None if self.warmup > 1 && !self.verify && self.heat.visit(key) < self.warmup => {
+                    None if self.warmup() > 1 && !self.verify && self.heat.visit(key) < self.warmup() => {
                         self.stats.cold_blocks += 1;
                         return true;
                     }

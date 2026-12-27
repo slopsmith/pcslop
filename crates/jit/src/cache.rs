@@ -83,6 +83,11 @@ impl CodeCache {
         self.next
     }
 
+    /// Whether every chunk was used since the last reset.
+    pub fn was_full(&self) -> bool {
+        self.full
+    }
+
     pub fn used(&self) -> usize {
         if self.full { self.end() - CODE_CACHE } else { self.next - CODE_CACHE }
     }

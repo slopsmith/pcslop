@@ -383,7 +383,7 @@ fn run_jit_with(cpu: &mut Cpu, bus: &mut FlatBus, before: impl FnOnce(&mut Jit),
     let mut jit = Jit::with_space(vm.into(), 0, space).unwrap();
     jit.vm_fill = true;
     jit.tier2_eager |= TIER2.with(|t| t.get());
-    jit.warmup = WARMUP.with(|w| w.get()).unwrap_or(jit.warmup);
+    jit.warmup = WARMUP.with(|w| w.get()).or(jit.warmup);
     if FAR_CODE.with(|f| f.get()) {
         if cpu.long_mode {
             jit.set_long(true);
