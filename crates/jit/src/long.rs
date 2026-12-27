@@ -140,6 +140,7 @@ impl Jit {
             && cpu.idtr.limit >= 16 * interp::vector::PF as u16 + 15
             && cpu.gdtr.limit as u32 >= sys_sels[0][0] | 7
             && !interp::tracing_page_faults();
+        let pm_timer = self.pm_timer.filter(|_| !self.verify);
         let s = self.state();
         (s.fpcr_x87, s.x87_taint, s.fpsr_saved) = (0, 0, 0);
         s.set_eflags(cpu.eflags);
@@ -168,7 +169,11 @@ impl Jit {
         {
             *slot = cpu.segs[seg].selector as u32;
         }
+        s.seg_loaded = 0;
+        s.gdt_limit = cpu.gdtr.limit as u32;
         (s.tsc_origin, s.tsc_mul, s.tsc_last) = (cpu.tsc_origin, cpu.tsc_mul, cpu.tsc);
+        let (port, mul, add) = pm_timer.map_or((u32::MAX, 0, 0), |(p, m, a)| (p as u32, m, a));
+        (s.pm_port, s.pm_mul, s.pm_add) = (port, mul, add);
         let l = &mut s.long;
         l.regs = cpu.regs;
         l.rip = cpu.eip;
@@ -180,7 +185,6 @@ impl Jit {
         let calls = read(msr::EFER) & msr::SCE != 0;
         l.syscall_ok = (calls && canonical(l.lstar)) as u32;
         l.sys_sels = sys_sels;
-        l.nulls = (0..6).filter(|&s| cpu.segs[s].selector == 0 && cpu.segs[s].attr == 0).map(|s| 1 << s).sum();
         // On the way to CPL 3 segments of the kernel's become null.
         let users = [ES, DS, FS, GS].iter().all(|&s| cpu.segs[s].selector == 0 || cpu.segs[s].attr >> 5 & 3 == 3);
         (l.gdt, l.idt, l.tss) = (cpu.gdtr.base, cpu.idtr.base, cpu.tr.base);
@@ -212,13 +216,27 @@ impl Jit {
         s.fpsr = 0;
     }
 
-    /// Takes in a SYSCALL, SYSRET or SWAPGS that translated code did, or a page
-    /// fault that the runtime delivered.
+    /// Takes in what translated code and delivered page faults did to the
+    /// segment registers and bases.
     pub(super) fn sync_long(&mut self, cpu: &mut Cpu) {
+        self.sync_switch(cpu);
+        let s = self.state();
+        let loaded = std::mem::take(&mut s.seg_loaded);
+        if loaded != 0 {
+            let sels = [s.es_sel, s.cs_sel, s.ss_sel, s.ds_sel, s.fs_sel, s.gs_sel];
+            for seg in (0..6).filter(|&i| loaded & 1 << i != 0) {
+                let (sel, d) = (sels[seg] as u16, s.seg_desc[seg]);
+                cpu.segs[seg] = if d == 0 { Segment { selector: sel, ..Default::default() } } else { super::segment(sel, d) };
+            }
+        }
+        (cpu.segs[FS].base, cpu.segs[GS].base, cpu.kernel_gs_base) = (s.long.fs_base, s.long.gs_base, s.long.kernel_gs);
+    }
+
+    /// Takes in a SYSCALL, SYSRET, IRETQ or page fault that switched CS and SS.
+    fn sync_switch(&mut self, cpu: &mut Cpu) {
         let s = self.state();
         s.eip = s.long.rip as u32;
         let user = s.user != 0;
-        (cpu.segs[GS].base, cpu.kernel_gs_base) = (s.long.gs_base, s.long.kernel_gs);
         let how = std::mem::take(&mut s.long.switched);
         match how {
             0 => return,

@@ -687,6 +687,14 @@ const SEG_STRIDE: u32 = 1 << 13;
 /// A counted block's first EIP, entries, and exits as (target, taken).
 pub type BlockCount = (u32, u64, Vec<(u32, u64)>);
 
+/// What loading `sel` with descriptor `d` puts into a segment register.
+fn segment(sel: u16, d: u64) -> x86::cpu::Segment {
+    let base = (d >> 16) as u32 & 0xff_ffff | ((d >> 56) as u32) << 24;
+    let raw = d as u32 & 0xffff | ((d >> 48) as u32 & 0xf) << 16;
+    let limit = if d >> 55 & 1 != 0 { raw << 12 | 0xfff } else { raw };
+    x86::cpu::Segment { selector: sel, attr: (d >> 40) as u16 & 0xf0ff, base: base as u64, limit }
+}
+
 impl Jit {
     /// Creates a VM with one CPU and `ram` (the board's RAM, at guest physical 0) mapped in.
     ///
@@ -1563,9 +1571,37 @@ impl Jit {
         }
     }
 
+    /// Takes in the INVLPGs and MOV CR3s that translated code did.
+    fn sync_mappings(&mut self, cpu: &mut Cpu) {
+        let long = self.long;
+        let invlpgs = std::mem::take(&mut self.state().invlpgs);
+        let switches = std::mem::take(&mut self.state().cr3_switched);
+        // Flat code dropped mappings in the VM and moved its own epochs on;
+        // segmented contexts' epochs must move too.
+        if !long && (invlpgs != 0 || switches != 0) {
+            self.new_seg_generation();
+        }
+        if invlpgs != 0 {
+            // The VM already dropped the pages from the shadow trees.
+            cpu.tlb.flush();
+            cpu.tlb.take_ops();
+            self.shadow_key = Some(cpu.tlb.generation);
+        }
+        if switches != 0 {
+            // The VM already cleared the non-global shadow leaves.
+            let s = self.state();
+            cpu.cr3 = if long { s.long.cr[3] } else { s.cr3 as u64 };
+            cpu.tlb.flush_nonglobal();
+            cpu.tlb.take_ops();
+            self.shadow_key = Some(cpu.tlb.generation);
+            self.stats.vm_cr3_switches += switches as u64;
+        }
+    }
+
     /// Takes in a SYSENTER, SYSEXIT or FS/GS load that translated code did,
     /// which switched CPL, segments and the shadow tree without an exit.
     fn sync_mode<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) {
+        self.sync_mappings(cpu);
         let long = self.long;
         let s = self.state();
         let (delivered, cr2) = (s.pf_delivered, if long { s.long.cr[2] } else { s.cr2 as u64 });
@@ -1581,27 +1617,6 @@ impl Jit {
             let s = self.state();
             (s.user, s.cs_sel, s.fs_sel, s.gs_sel, s.fs_base as u64, s.gs_base as u64)
         };
-        // Flat code dropped mappings in the VM and moved its own epochs on;
-        // segmented contexts' epochs must move too.
-        let invlpgs = std::mem::take(&mut self.state().invlpgs);
-        let switches = std::mem::take(&mut self.state().cr3_switched);
-        if invlpgs != 0 || switches != 0 {
-            self.new_seg_generation();
-        }
-        if invlpgs != 0 {
-            // The VM already dropped the pages from the shadow trees.
-            cpu.tlb.flush();
-            cpu.tlb.take_ops();
-            self.shadow_key = Some(cpu.tlb.generation);
-        }
-        if switches != 0 {
-            // The VM already cleared the non-global shadow leaves.
-            cpu.cr3 = self.state().cr3 as u64;
-            cpu.tlb.flush_nonglobal();
-            cpu.tlb.take_ops();
-            self.shadow_key = Some(cpu.tlb.generation);
-            self.stats.vm_cr3_switches += switches as u64;
-        }
         if std::mem::take(&mut self.state().ldtr_nulled) != 0 {
             let sel = self.state().ldtr_sel as u16;
             cpu.ldtr = x86::cpu::Segment { selector: sel, ..Default::default() };
@@ -1652,10 +1667,7 @@ impl Jit {
                     *s = if d == 0 {
                         Segment { selector: sel, ..Default::default() }
                     } else {
-                        let base = (d >> 16) as u32 & 0xff_ffff | ((d >> 56) as u32) << 24;
-                        let raw = d as u32 & 0xffff | ((d >> 48) as u32 & 0xf) << 16;
-                        let limit = if d >> 55 & 1 != 0 { raw << 12 | 0xfff } else { raw };
-                        Segment { selector: sel, attr: (d >> 40) as u16 & 0xf0ff, base: base as u64, limit }
+                        segment(sel, d)
                     };
                 }
                 translate::SegKind::V86 => {

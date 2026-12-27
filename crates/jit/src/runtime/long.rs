@@ -11,7 +11,7 @@
 //! - Both halves of the address space have a top table (`layout::LONG_TOP`).
 
 use a64::{Asm, Cond, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
-use x86::cpu::flags;
+use x86::cpu::{SS, cr4, flags};
 
 use super::{Entries, HASH_MUL, STATE, STATE_AT, STATE_FAR, ctl_maintenance, fault, map_leaf, replace, restore_scratch, save_scratch, tpr_access};
 use crate::layout::{self, Space};
@@ -108,10 +108,10 @@ fn store_guest(a: &mut Asm, nzcv_from_spsr: Option<Reg>) {
     a.msr(sysreg::FPSR, ZR);
 }
 
-/// `leaf` = the address of the current tree's leaf for `lin`, or a branch to
-/// `absent` when it has no table there. Clobbers `t` and `t2`.
+/// `leaf` = the address of the leaf for `lin` in the tree whose top table is
+/// at `leaf`, or a branch to `absent` when it has no table there. Clobbers `t`
+/// and `t2`.
 fn leaf_address(a: &mut Asm, lin: Reg, leaf: Reg, t: Reg, t2: Reg, absent: Label) {
-    a.ldr(Width::X, leaf, STATE, long::TOP as i32);
     a.ubfx(Size::X, t, lin, 39, 9);
     // The upper half's table follows the lower half's.
     logic(a, Logic::And, Size::X, t2, t, 0x100);
@@ -161,6 +161,7 @@ fn try_fill(a: &mut Asm, fail: Label, guest: fault::Entry, smp: bool) {
     a.b_cond(Cond::Hs, fail);
 
     let (leaf_free, no_table, absent) = (a.label(), a.label(), a.label());
+    a.ldr(Width::X, leaf, STATE, long::TOP as i32);
     leaf_address(a, far, leaf, t6, t7, no_table);
     let was_valid = r(30);
     a.ldr(Width::X, t7, leaf, 0);
@@ -356,6 +357,10 @@ pub fn switch_cpl(a: &mut Asm, user: bool, how: u32) {
             a.str(Width::W, t, STATE, at as i32);
         }
     }
+    // An earlier load of SS no longer counts.
+    a.ldr(Width::W, t, STATE, state::SEG_LOADED as i32);
+    logic(a, Logic::And, Size::W, t, t, !(1 << SS) & 0xffff_ffff);
+    a.str(Width::W, t, STATE, state::SEG_LOADED as i32);
     a.movz(Size::W, t, user as u32, 0);
     a.str(Width::W, t, STATE, state::USER as i32);
     // The host may stop the VM at any point here, and then takes in the
@@ -382,6 +387,109 @@ pub fn switch_cpl(a: &mut Asm, user: bool, how: u32) {
         a.isb();
     }
     a.ldr(Width::X, SEG_BASE, STATE, if user { long::FS_BASE } else { long::GS_BASE } as i32);
+}
+
+/// Gives the code on pages that are not global (and, with `global`, all code)
+/// a new epoch, or goes to `slow` when none is left. Clobbers x1 to x3.
+fn new_epochs(a: &mut Asm, global: bool, slow: Label) {
+    let (epoch, tag, t) = (r(1), r(2), r(3));
+    let both = [(state::VEPOCH, long::TAG_V), (state::GEPOCH, long::TAG_G)];
+    let which = &both[..1 + global as usize];
+    for &(at, _) in which {
+        a.ldr(Width::W, epoch, STATE, at as i32);
+        a.add_imm(Size::W, epoch, epoch, 1);
+        a.lsr_imm(Size::W, epoch, epoch, EPOCHS.trailing_zeros());
+        a.cbnz(Size::W, epoch, slow);
+    }
+    a.mov_imm(Size::X, t, 1 << TAG_EPOCH);
+    for &(at, tag_at) in which {
+        a.ldr(Width::W, epoch, STATE, at as i32);
+        a.add_imm(Size::W, epoch, epoch, 1);
+        a.str(Width::W, epoch, STATE, at as i32);
+        a.ldr(Width::X, tag, STATE, tag_at as i32);
+        a.add(Size::X, tag, tag, t);
+        a.str(Width::X, tag, STATE, tag_at as i32);
+    }
+}
+
+/// `Entries::invlpg`, which does what the host would for `FlushKind::Page`.
+fn invlpg(a: &mut Asm, slow: Label) {
+    let (lin, back, leaf, t, t2) = (r(7), r(6), r(3), r(4), r(5));
+    a.mov(Size::X, back, r(30));
+    check_canonical(a, lin, t, slow);
+    a.ldr(Width::X, t, STATE, state::APIC_VA as i32);
+    logic(a, Logic::And, Size::X, t2, lin, !0xfff);
+    logic(a, Logic::Orr, Size::X, t2, t2, 1);
+    a.eor(Size::X, t, t, t2);
+    a.cbz(Size::X, t, slow);
+    new_epochs(a, true, slow);
+    for tree in 0..2 {
+        let absent = a.label();
+        a.ldr(Width::X, leaf, STATE, (long::TOPS + 8 * tree) as i32);
+        leaf_address(a, lin, leaf, t, t2, absent);
+        a.str_h(Width::X, ZR, leaf, 0);
+        a.bind(absent);
+    }
+    a.dsb(0xb);
+    a.ubfx(Size::X, t, lin, 12, 44);
+    a.tlbi_vaae1(t);
+    a.dsb(0xb);
+    a.isb();
+    a.ldr(Width::W, t, STATE, state::INVLPGS as i32);
+    a.add_imm(Size::W, t, t, 1);
+    a.str(Width::W, t, STATE, state::INVLPGS as i32);
+    a.ret_to(back);
+}
+
+/// `Entries::write_cr3`: with global pages on, clears the leaves recorded in
+/// `layout::NONGLOBAL`, as `Jit::flush_nonglobal_shadow` does.
+fn write_cr3(a: &mut Asm, slow: Label) {
+    let (new, back, count, list, leaf, base) = (r(7), r(6), r(2), r(3), r(4), r(5));
+    let t = r(1);
+    a.mov(Size::X, back, r(30));
+    // The walker in the VM has no page tables above 4 GiB.
+    a.lsr_imm(Size::X, t, new, 32);
+    a.cbnz(Size::X, t, slow);
+    a.ldr(Width::X, t, STATE, (long::CR + 32) as i32);
+    a.tbz(t, cr4::PGE.trailing_zeros(), slow);
+    for tree in 0..2 {
+        a.ldr(Width::W, count, STATE, (state::NG_COUNT + 4 * tree) as i32);
+        a.mov_imm(Size::W, t, layout::NONGLOBAL_ENTRIES as u64);
+        a.sub(Size::W, t, t, count);
+        a.tbnz(t, 31, slow);
+    }
+    let apic_ok = a.label();
+    a.ldr(Width::X, t, STATE, state::APIC_VA as i32);
+    a.cbz(Size::X, t, apic_ok);
+    a.ldr(Width::W, t, STATE, state::APIC_GLOBAL as i32);
+    a.cbz(Size::W, t, slow);
+    a.bind(apic_ok);
+    new_epochs(a, false, slow);
+    a.str(Width::X, new, STATE, (long::CR + 24) as i32);
+    logic(a, Logic::And, Size::W, t, new, 0xffff_f000);
+    a.str(Width::W, t, STATE, state::WALK_CR3 as i32);
+    a.mov_imm(Size::X, base, SPACE.runtime_va());
+    for tree in 0..2 {
+        let (top, empty) = (a.label(), a.label());
+        a.ldr(Width::W, count, STATE, (state::NG_COUNT + 4 * tree) as i32);
+        a.mov_imm(Size::X, list, SPACE.va(layout::NONGLOBAL + tree * layout::NONGLOBAL_ENTRIES * 4));
+        a.bind(top);
+        a.cbz(Size::W, count, empty);
+        a.sub_imm(Size::W, count, count, 1);
+        a.ldst_reg_h(true, Width::W, leaf, list, count, a64::Extend::Uxtw, true);
+        a.ldst_reg_h(false, Width::X, ZR, base, leaf, a64::Extend::Uxtw, false);
+        a.b(top);
+        a.bind(empty);
+        a.str(Width::W, ZR, STATE, (state::NG_COUNT + 4 * tree) as i32);
+    }
+    a.dsb(0xb);
+    a.tlbi_vmalle1();
+    a.dsb(0xb);
+    a.isb();
+    a.ldr(Width::W, t, STATE, state::CR3_SWITCHED as i32);
+    a.add_imm(Size::W, t, t, 1);
+    a.str(Width::W, t, STATE, state::CR3_SWITCHED as i32);
+    a.ret_to(back);
 }
 
 /// Builds the vectors and code, to be placed at `layout::LONG_VECTORS`.
@@ -444,6 +552,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
     a.bind(translate);
     let (leaf, t, t2) = (r(1), r(2), r(4));
     let valid = |a: &mut Asm, absent: Label| {
+        a.ldr(Width::X, leaf, STATE, long::TOP as i32);
         leaf_address(a, rip, leaf, t, t2, absent);
         a.ldr_h(Width::X, leaf, leaf, 0);
         a.tbz(leaf, 0, absent);
@@ -589,6 +698,15 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
     switch_cpl(&mut a, true, switched::IRETQ);
     a.b(dispatch);
 
+    let slow = a.label();
+    let invlpg_pos = a.pos();
+    invlpg(&mut a, slow);
+    let write_cr3_pos = a.pos();
+    write_cr3(&mut a, slow);
+    a.bind(slow);
+    a.movz(Size::W, r(1), reason::INTERP, 0);
+    a.b(exit);
+
     let code = a.finish();
     assert!(layout::LONG_VECTORS + code.len() * 4 <= layout::STATE);
     let at = |pos: usize| layout::LONG_VECTORS + pos * 4;
@@ -604,6 +722,8 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
         syscall: at(syscall_pos),
         sysret: at(sysret_pos),
         iret: at(iret_pos),
+        invlpg: at(invlpg_pos),
+        write_cr3: at(write_cr3_pos),
     };
     (code, entries)
 }

@@ -49,6 +49,11 @@ pub struct Entries {
     pub sysret: usize,
     /// IRETQ to CPL 3: RIP in x0 and RFLAGS in x3; RSP and the checks are done.
     pub iret: usize,
+    /// Called with BL in long mode with the current RIP in x0: INVLPG of the
+    /// address in x7, and MOV CR3 of the value there. Both use x1 to x6 and
+    /// leave for the interpreter instead of returning when they have to.
+    pub invlpg: usize,
+    pub write_cr3: usize,
 }
 
 /// Words of each of `Entries::far_jumps`.
@@ -56,7 +61,7 @@ const FAR_JUMP: usize = 4;
 
 impl Entries {
     /// The entries translated code branches to, and a register each leaves its callers.
-    fn used_by_blocks(&mut self) -> [(&mut usize, Reg); 7] {
+    fn used_by_blocks(&mut self) -> [(&mut usize, Reg); 9] {
         [
             (&mut self.dispatch, Reg(30)),
             (&mut self.exit, Reg(30)),
@@ -65,6 +70,8 @@ impl Entries {
             (&mut self.iret, Reg(30)),
             (&mut self.unstale, Reg(15)),
             (&mut self.desc_read, Reg(16)),
+            (&mut self.invlpg, Reg(1)),
+            (&mut self.write_cr3, Reg(1)),
         ]
     }
 
@@ -929,6 +936,8 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
         smp,
         space,
         syscall: 0,
+        invlpg: 0,
+        write_cr3: 0,
         sysret: 0,
         iret: 0,
     };

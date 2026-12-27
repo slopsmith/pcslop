@@ -31,6 +31,7 @@ const RA: Reg = Reg(30);
 
 const FS: u8 = 4;
 const GS: u8 = 5;
+const SS: usize = 2;
 const SP: usize = 4;
 const CX: usize = 1;
 
@@ -225,6 +226,11 @@ impl Emit {
     fn branch_to(&mut self, entry: usize) {
         let from = self.block_va + self.a.pos() as u64 * 4;
         self.a.b_offset(((self.rt_va + entry as u64) as i64 - from as i64) as i32 / 4);
+    }
+
+    fn call_runtime(&mut self, entry: usize) {
+        let from = self.block_va + self.a.pos() as u64 * 4;
+        self.a.bl_offset(((self.rt_va + entry as u64) as i64 - from as i64) as i32 / 4);
     }
 
     fn logic(&mut self, op: Logic, sz: Size, rd: Reg, rn: Reg, imm: u64) {
@@ -1771,6 +1777,12 @@ impl Emit {
             }
             return Step::Next;
         }
+        if n == 3 {
+            self.a.mov(Size::X, T_ADDR, reg);
+            self.a.mov_imm(Size::X, T_F, self.at);
+            self.call_runtime(self.rt.write_cr3);
+            return Step::Next;
+        }
         if n != 8 {
             return Step::Unsupported;
         }
@@ -1791,6 +1803,140 @@ impl Emit {
         });
         self.a.tbnz(T_B, 31, due);
         Step::Next
+    }
+
+    /// Loads the selector in T_A into `seg`: a null one, or at CPL 0 one of a
+    /// data segment in the GDT that was loaded before. Keeps the stack pointer.
+    fn load_seg(&mut self, seg: usize) -> Step {
+        let wide = seg >= FS as usize;
+        if !self.code64 && !wide {
+            return Step::Unsupported;
+        }
+        let slow = self.bail();
+        let (sels, desc) = ([state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_SEL, state::FS_SEL, state::GS_SEL], T_D);
+        let done = self.a.label();
+        let store = |e: &mut Self, desc: Reg| {
+            e.a.str(Width::W, T_A, STATE, sels[seg] as i32);
+            e.a.str(Width::X, desc, STATE, (state::SEG_DESC + 8 * seg) as i32);
+            e.a.ldr(Width::W, T_B, STATE, state::SEG_LOADED as i32);
+            e.logic(Logic::Orr, Size::W, T_B, T_B, 1 << seg);
+            e.a.str(Width::W, T_B, STATE, state::SEG_LOADED as i32);
+        };
+        if self.user {
+            // The GDT is not the user's to read.
+            self.a.cbnz(Size::W, T_A, slow);
+            if seg == SS {
+                return Step::Unsupported;
+            }
+            store(self, ZR);
+            return Step::Next;
+        }
+        if seg != SS {
+            let some = self.a.label();
+            self.a.cbnz(Size::W, T_A, some);
+            store(self, ZR);
+            self.a.b(done);
+            self.a.bind(some);
+        }
+        self.a.tbnz(T_A, 2, slow);
+        self.logic(Logic::Orr, Size::W, T_B, T_A, 7);
+        self.a.ldr(Width::W, T_C, STATE, state::GDT_LIMIT as i32);
+        self.a.sub(Size::W, T_C, T_C, T_B);
+        self.a.tbnz(T_C, 31, slow);
+        self.logic(Logic::And, Size::W, T_B, T_A, 0xfff8);
+        self.a.ldr(Width::X, T_C, STATE, long::GDT as i32);
+        self.a.cbz(Size::W, T_B, slow);
+        self.a.add(Size::X, T_ADDR, T_C, T_B);
+        self.load(Width::X, desc, Mem { base: T_ADDR, disp: 0 });
+        // Present, no system segment, no code, accessed, and writable for SS.
+        let (mask, want) = if seg == SS { (0x9b, 0x93) } else { (0x99, 0x91) };
+        self.a.ubfx(Size::X, T_B, desc, 40, 8);
+        self.a.mov_imm(Size::W, T_C, mask);
+        self.a.and(Size::W, T_B, T_B, T_C);
+        self.a.mov_imm(Size::W, T_C, want);
+        self.a.eor(Size::W, T_B, T_B, T_C);
+        self.a.cbnz(Size::W, T_B, slow);
+        self.a.ubfx(Size::X, T_B, desc, 45, 2);
+        self.logic(Logic::And, Size::W, T_C, T_A, 3);
+        if seg == SS {
+            self.a.orr(Size::W, T_B, T_B, T_C);
+            self.a.cbnz(Size::W, T_B, slow);
+        } else {
+            self.a.sub(Size::W, T_C, T_B, T_C);
+            self.a.tbnz(T_C, 31, slow);
+            // IRETQ to CPL 3 would have to clear a segment of the kernel's.
+            let theirs = self.a.label();
+            self.logic(Logic::Eor, Size::W, T_B, T_B, 3);
+            self.a.cbz(Size::W, T_B, theirs);
+            self.a.str(Width::W, ZR, STATE, long::IRET_SELS as i32);
+            self.a.bind(theirs);
+        }
+        if wide {
+            self.a.ubfx(Size::X, T_B, desc, 16, 24);
+            self.a.lsr_imm(Size::X, T_C, desc, 56);
+            self.a.logic_shift(Logic::Orr, false, Size::X, T_B, T_B, T_C, Shift::Lsl, 24);
+            if seg == GS as usize {
+                self.a.mov(Size::X, SEG_BASE, T_B);
+            }
+            self.a.str(Width::X, T_B, STATE, if seg == GS as usize { long::GS_BASE } else { long::FS_BASE } as i32);
+        }
+        store(self, desc);
+        self.a.bind(done);
+        if seg == SS { Step::Shadow } else { Step::Next }
+    }
+
+    /// WRMSR and RDMSR of FS.BASE, GS.BASE and KERNEL_GS.BASE.
+    fn base_msr(&mut self, write: bool) {
+        let slow = self.bail();
+        let (ax, dx) = (guest_reg(0), guest_reg(2));
+        let (at, v) = ([long::FS_BASE, long::GS_BASE, long::KERNEL_GS], T_B);
+        self.a.mov_imm(Size::W, T_A, x86::msr::FS_BASE as u64);
+        self.a.sub(Size::W, T_A, guest_reg(CX), T_A);
+        if write {
+            self.a.mov(Size::W, v, ax);
+            self.a.bfi(Size::X, v, dx, 32, 32);
+            check_canonical(&mut self.a, v, T_C, slow);
+        }
+        let done = self.a.label();
+        for (i, at) in at.into_iter().enumerate() {
+            let next = self.a.label();
+            if i != 0 {
+                self.a.sub_imm(Size::W, T_A, T_A, 1);
+            }
+            self.a.cbnz(Size::W, T_A, if i == 2 { slow } else { next });
+            if write {
+                self.a.str(Width::X, v, STATE, at as i32);
+                if i == 1 {
+                    self.a.mov(Size::X, SEG_BASE, v);
+                }
+            } else {
+                self.a.ldr(Width::X, v, STATE, at as i32);
+            }
+            if i != 2 {
+                self.a.b(done);
+            }
+            self.a.bind(next);
+        }
+        self.a.bind(done);
+        if !write {
+            self.a.mov(Size::W, ax, v);
+            self.a.lsr_imm(Size::X, dx, v, 32);
+        }
+    }
+
+    /// IN EAX, DX from the ACPI PM timer.
+    fn read_pm_timer(&mut self) {
+        let slow = self.bail();
+        self.a.ubfx(Size::W, T_B, guest_reg(2), 0, 16);
+        self.a.ldr(Width::W, T_A, STATE, state::PM_PORT as i32);
+        self.a.eor(Size::W, T_A, T_A, T_B);
+        self.a.cbnz(Size::W, T_A, slow);
+        self.a.mrs(T_A, a64::sysreg::CNTVCT_EL0);
+        self.a.ldr(Width::X, T_B, STATE, state::PM_MUL as i32);
+        self.a.umulh(T_A, T_A, T_B);
+        self.a.ldr(Width::X, T_B, STATE, state::PM_ADD as i32);
+        self.a.add(Size::X, T_A, T_A, T_B);
+        self.a.ubfx(Size::W, guest_reg(0), T_A, 0, 24);
     }
 
     fn syscall(&mut self) -> Step {
@@ -1985,13 +2131,21 @@ impl Emit {
                     None => self.write_gpr(insn, Ow::full(insn), insn.rm(), T_A),
                 }
             }
-            0x8e if insn.code64 && matches!(insn.ext(), 0 | 3 | 4 | 5) => {
+            0x8e if matches!(insn.ext(), 0 | 2..=5) => {
                 let Some((v, _)) = self.read_rm(insn, Ow::H, false) else { return Step::Unsupported };
-                let slow = self.bail();
-                self.logic(Logic::And, Size::W, T_B, v, 0xffff);
-                self.a.cbnz(Size::W, T_B, slow);
-                self.a.ldr(Width::W, T_B, STATE, long::NULLS as i32);
-                self.a.tbz(T_B, insn.ext() as u32, slow);
+                self.logic(Logic::And, Size::W, T_A, v, 0xffff);
+                return self.load_seg(insn.ext());
+            }
+            0x1a0 | 0x1a8 if insn.code64 && !Self::odd_stack(insn) => {
+                self.a.ldr(Width::W, T_A, STATE, if op == 0x1a0 { state::FS_SEL } else { state::GS_SEL } as i32);
+                self.push(T_A);
+            }
+            0x1a1 | 0x1a9 if insn.code64 && !Self::odd_stack(insn) => {
+                let top = self.stack_top();
+                self.load(Width::H, T_A, top);
+                let step = self.load_seg(if op == 0x1a1 { FS } else { GS } as usize);
+                self.a.add_imm(Size::X, guest_reg(SP), guest_reg(SP), 8);
+                return step;
             }
             0x8d => {
                 let Some(m) = insn.mem else { return Step::Unsupported };
@@ -2152,6 +2306,7 @@ impl Emit {
                 self.goto(self.next);
                 return Step::End;
             }
+            0xed if insn.op32 && !self.user => self.read_pm_timer(),
             0xe8 if !Self::odd_stack(insn) => {
                 let Some(target) = self.target(insn) else { return Step::Unsupported };
                 return self.call(move |e| e.goto(target));
@@ -2224,11 +2379,18 @@ impl Emit {
                 self.a.str(Width::X, T_A, STATE, long::GS_BASE as i32);
                 self.a.mov(Size::X, SEG_BASE, T_A);
             }
+            0x101 if insn.ext() == 7 && insn.mem.is_some() && insn.code64 && !self.user => {
+                let Some(m) = self.ea(insn, &insn.mem.unwrap()) else { return Step::Unsupported };
+                self.add_const(Size::X, T_ADDR, m.base, m.disp);
+                self.a.mov_imm(Size::X, T_F, self.at);
+                self.call_runtime(self.rt.invlpg);
+            }
             0x105 => return self.syscall(),
             0x107 => return self.sysret(insn),
             0x10d | 0x118 if insn.mem.is_some() => {}
             0x119..=0x11f => {}
             0x120 | 0x122 => return self.mov_cr(insn),
+            0x130 | 0x132 if insn.code64 && !self.user => self.base_msr(op == 0x130),
             0x131 => self.rdtsc(),
             0x140..=0x14f => {
                 let w = Ow::full(insn);

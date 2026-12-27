@@ -156,6 +156,8 @@ fn far(test: fn()) {
 fn code_out_of_reach_of_the_runtime_gets_there_in_long_mode() {
     far(long::system_calls_and_swapgs_stay_in_translated_code);
     far(long::returns_to_user_code_through_iretq_stay_in_translated_code);
+    far(long::invlpg_makes_a_changed_page_table_entry_count_for_data_and_code);
+    far(long::a_new_cr3_replaces_all_pages_but_global_ones);
 }
 
 #[test]

@@ -334,8 +334,6 @@ pub struct Long {
     /// CS and SS << 16 of the user code that IRETQ may go to, or 0, and their
     /// descriptors when the interpreter last did so.
     pub iret_sels: u32,
-    /// Bit n is set if segment register n is null, so loading 0 does nothing.
-    pub nulls: u32,
     pub iret_descs: [u64; 2],
     pub gdt: u64,
     pub xmm: [u128; 16],
@@ -369,7 +367,6 @@ pub mod long {
     pub const SWITCHED: usize = AT + offset_of!(Long, switched);
     pub const SYS_SELS: usize = AT + offset_of!(Long, sys_sels);
     pub const IRET_SELS: usize = AT + offset_of!(Long, iret_sels);
-    pub const NULLS: usize = AT + offset_of!(Long, nulls);
     pub const IRET_DESCS: usize = AT + offset_of!(Long, iret_descs);
     pub const GDT: usize = AT + offset_of!(Long, gdt);
     pub const XMM: usize = AT + offset_of!(Long, xmm);

@@ -63,7 +63,9 @@ pub(super) fn both(make: impl Fn() -> (Cpu, FlatBus)) -> (Cpu, Stats, u64, u64) 
     assert_eq!(a.regs, b.regs, "registers");
     assert_eq!(a.eip, b.eip);
     assert_eq!(a.eflags & ARITH_MASK, b.eflags & ARITH_MASK, "flags {:#x} vs {:#x}", a.eflags, b.eflags);
-    assert_eq!((a.segs, a.kernel_gs_base), (b.segs, b.kernel_gs_base));
+    assert_eq!((a.segs, a.kernel_gs_base, a.cr3), (b.segs, b.kernel_gs_base, b.cr3));
+    assert_eq!((a.xmm, a.mxcsr), (b.xmm, b.mxcsr));
+    assert_eq!(format!("{:x?}", a.fpu), format!("{:x?}", b.fpu));
     assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "memory differs");
     (b, stats, steps, translated)
 }
@@ -121,8 +123,28 @@ pub(super) fn system_calls_and_swapgs_stay_in_translated_code() {
     assert!(stats.interp_exits < 100, "system calls leave translated code: {stats:?}");
 }
 
-#[test]
-pub(super) fn returns_to_user_code_through_iretq_stay_in_translated_code() {
+/// Null, kernel code and data, null, user data and code, and data at other bases.
+const GDT: [u64; 9] = [
+    0,
+    0x00af_9b00_0000_ffff,
+    0x00cf_9300_0000_ffff,
+    0,
+    0x00cf_f300_0000_ffff,
+    0x00af_fb00_0000_ffff,
+    0x00cf_f305_0000_ffff,
+    0x00cf_9306_0000_ffff,
+    0x924a_f334_5678_1234,
+];
+
+fn load_gdt(cpu: &mut Cpu, bus: &mut FlatBus) {
+    (cpu.gdtr.base, cpu.gdtr.limit) = (HIGH + 0x30000, 8 * GDT.len() as u16 - 1);
+    for (i, d) in GDT.iter().enumerate() {
+        bus.ram.as_mut_slice()[0x30000 + 8 * i..0x30008 + 8 * i].copy_from_slice(&d.to_le_bytes());
+    }
+}
+
+/// System calls whose kernel loads DS with `ds` and returns with IRETQ.
+fn iretq_after_loading(ds: u64) -> (Cpu, Stats) {
     let code = [
         0x41, 0xba, 0x10, 0x27, 0, 0, // mov r10d, 10000
         0x0f, 0x05, // 6: syscall
@@ -147,23 +169,173 @@ pub(super) fn returns_to_user_code_through_iretq_stay_in_translated_code() {
         0x48, 0xcf, // iretq
         0xf4, // hlt
     ];
-    let gdt = [0x00af_9b00_0000_ffff_u64, 0x00cf_9300_0000_ffff, 0, 0x00cf_f300_0000_ffff, 0x00af_fb00_0000_ffff];
     let (cpu, stats, ..) = both(|| {
         let (mut cpu, mut bus) = machine(&code);
         user(&mut cpu);
-        (cpu.gdtr.base, cpu.gdtr.limit) = (HIGH + 0x30000, 0x2f);
+        load_gdt(&mut cpu, &mut bus);
         let m = bus.ram.as_mut_slice();
         m[HANDLER..HANDLER + kernel.len()].copy_from_slice(&kernel);
-        for (i, d) in gdt.iter().enumerate() {
-            m[0x30008 + 8 * i..0x30010 + 8 * i].copy_from_slice(&d.to_le_bytes());
-        }
-        cpu.regs[2] = 0;
+        cpu.regs[2] = ds;
         cpu.regs[3] = 0;
         cpu.regs[6] = 0;
         (cpu, bus)
     });
     assert_eq!((cpu.regs[3], cpu.regs[6]), (10_000 * 0x2b, 10_001 * 8));
-    assert!(stats.interp_exits < 100, "IRETQ leaves translated code: {stats:?}");
+    (cpu, stats)
+}
+
+#[test]
+pub(super) fn returns_to_user_code_through_iretq_stay_in_translated_code() {
+    for ds in [0, 0x23] {
+        let (cpu, stats) = iretq_after_loading(ds);
+        assert_eq!(cpu.segs[DS].selector as u64, ds);
+        assert!(stats.interp_exits < 100, "IRETQ leaves translated code: {stats:?}");
+    }
+}
+
+#[test]
+fn a_kernel_segment_does_not_survive_iretq_to_user_code() {
+    iretq_after_loading(0x10);
+}
+
+#[test]
+fn segment_loads_take_their_bases_from_the_gdt_and_null_ones_keep_them() {
+    let code = [
+        0xb9, 0xe8, 0x03, 0, 0, // mov ecx, 1000
+        0x8e, 0x04, 0x25, 0x80, 0, 3, 0, // 5: mov es, [0x30080]
+        0x8e, 0xe2, // mov fs, edx
+        0x64, 0x48, 0x03, 0x1c, 0x25, 8, 0, 0, 0, // add rbx, [fs:8]
+        0x8e, 0xef, // mov gs, edi
+        0x65, 0x48, 0x03, 0x1c, 0x25, 8, 0, 0, 0, // add rbx, [gs:8]
+        0x0f, 0xa0, // push fs
+        0x8e, 0xd0, // mov ss, eax
+        0x48, 0x89, 0xe6, // mov rsi, rsp
+        0x0f, 0xa9, // pop gs
+        0x65, 0x48, 0x03, 0x1c, 0x25, 8, 0, 0, 0, // add rbx, [gs:8]
+        0x41, 0x8e, 0xd8, // mov ds, r8d
+        0x41, 0x8e, 0xe0, // mov fs, r8d
+        0x64, 0x48, 0x03, 0x1c, 0x25, 8, 0, 0, 0, // add rbx, [fs:8]
+        0xff, 0xc9, // dec ecx
+        0x75, 0xbe, // jnz 5
+        0x41, 0x8e, 0xe9, // mov gs, r9d
+        0xf4, // hlt
+    ];
+    let (cpu, stats, ..) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        load_gdt(&mut cpu, &mut bus);
+        let m = bus.ram.as_mut_slice();
+        (m[0x30080], m[0x50008], m[0x60008]) = (0x23, 3, 5);
+        cpu.regs[0] = 0x10;
+        cpu.regs[2] = 0x33;
+        cpu.regs[3] = 0;
+        cpu.regs[7] = 0x38;
+        cpu.regs[9] = 0x40;
+        (cpu, bus)
+    });
+    assert_eq!(cpu.regs[3], 1000 * (3 + 5 + 3 + 3));
+    assert_eq!(cpu.segs[GS].base, 0x9234_5678);
+    assert!(stats.interp_exits < 20, "segment loads leave translated code: {stats:?}");
+}
+
+/// Two pages of code that adds `n` to RBX, with data after it.
+fn put_adders(m: &mut [u8]) {
+    for (page, n) in [(0x100000, 1), (0x101000, 2), (0x102000, 3), (0x103000, 4)] {
+        m[page..page + 5].copy_from_slice(&[0x48, 0x83, 0xc3, n, 0xc3]);
+        m[page + 8] = 0x10 * n;
+    }
+}
+
+#[test]
+pub(super) fn invlpg_makes_a_changed_page_table_entry_count_for_data_and_code() {
+    let code = [
+        0xb9, 0xd0, 0x07, 0, 0, // mov ecx, 2000
+        0x89, 0xc8, // 5: mov eax, ecx
+        0x83, 0xe0, 0x01, // and eax, 1
+        0xc1, 0xe0, 0x0c, // shl eax, 12
+        0x05, 0x07, 0, 0x10, 0, // add eax, 0x100007
+        0x48, 0x89, 0x04, 0x25, 0, 0x40, 1, 0, // mov [0x14000], rax
+        0x0f, 0x01, 0x3c, 0x25, 0, 0, 0x20, 0, // invlpg [0x200000]
+        0x48, 0x03, 0x1c, 0x25, 8, 0, 0x20, 0, // add rbx, [0x200008]
+        0xba, 0, 0, 0x20, 0, // mov edx, 0x200000
+        0xff, 0xd2, // call rdx
+        0xff, 0xc9, // dec ecx
+        0x75, 0xd0, // jnz 5
+        0xf4, // hlt
+    ];
+    let (cpu, stats, ..) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        put_adders(bus.ram.as_mut_slice());
+        cpu.regs[3] = 0;
+        (cpu, bus)
+    });
+    assert_eq!(cpu.regs[3], 1000 * (1 + 2 + 0x10 + 0x20));
+    assert!(stats.interp_exits < 20, "INVLPG leaves translated code: {stats:?}");
+}
+
+#[test]
+pub(super) fn a_new_cr3_replaces_all_pages_but_global_ones() {
+    let code = [
+        0xb9, 0xd0, 0x07, 0, 0, // mov ecx, 2000
+        0x0f, 0x20, 0xd8, // 5: mov rax, cr3
+        0x35, 0, 0, 5, 0, // xor eax, 0x50000
+        0x0f, 0x22, 0xd8, // mov cr3, rax
+        0x48, 0x03, 0x1c, 0x25, 8, 0, 0x20, 0, // add rbx, [0x200008]
+        0x48, 0x03, 0x1c, 0x25, 8, 0x10, 0x20, 0, // add rbx, [0x201008]
+        0xba, 0, 0, 0x20, 0, // mov edx, 0x200000
+        0xff, 0xd2, // call rdx
+        0xff, 0xc9, // dec ecx
+        0x75, 0xda, // jnz 5
+        0xf4, // hlt
+    ];
+    let (cpu, stats, ..) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        let m = bus.ram.as_mut_slice();
+        put_adders(m);
+        let mut put = |at: usize, v: u64| m[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        for i in 0..512 {
+            put(0x13000 + 8 * i, (i << 12 | 0x107) as u64);
+        }
+        for (at, to) in [(0x40000, 0x41007), (0x40800, 0x41007), (0x41000, 0x42007), (0x42000, 0x13007), (0x42008, 0x44007)] {
+            put(at, to);
+        }
+        for (at, to) in [(0x14000, 0x100007), (0x14008, 0x102007), (0x44000, 0x101007), (0x44008, 0x103007)] {
+            put(at, to);
+        }
+        cpu.cr4 |= cr4::PGE;
+        cpu.regs[3] = 0;
+        (cpu, bus)
+    });
+    assert_eq!(cpu.regs[3], 1000 * (1 + 2 + 0x10 * (1 + 2 + 3 + 4)));
+    assert!(stats.interp_exits < 20, "MOV CR3 leaves translated code: {stats:?}");
+}
+
+#[test]
+fn the_segment_base_msrs_are_read_and_written_in_translated_code() {
+    let code = [
+        0x41, 0xb8, 0xe8, 0x03, 0, 0, // mov r8d, 1000
+        0xb9, 0, 1, 0, 0xc0, // 6: mov ecx, 0xc0000100
+        0x0f, 0x32, // b: rdmsr
+        0x83, 0xc0, 0x08, // add eax, 8
+        0x0f, 0x30, // wrmsr
+        0x64, 0x48, 0x03, 0x1c, 0x25, 0, 0, 0, 0, // add rbx, [fs:0]
+        0x65, 0x48, 0x03, 0x1c, 0x25, 0, 0, 0, 0, // add rbx, [gs:0]
+        0xff, 0xc1, // inc ecx
+        0x81, 0xf9, 3, 1, 0, 0xc0, // cmp ecx, 0xc0000103
+        0x75, 0xdd, // jnz b
+        0x0f, 0x01, 0xf8, // swapgs
+        0x41, 0xff, 0xc8, // dec r8d
+        0x75, 0xd0, // jnz 6
+        0xf4, // hlt
+    ];
+    let (_, stats, ..) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        for (i, b) in bus.ram.as_mut_slice()[0x50000..0x80000].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        (cpu.segs[FS].base, cpu.segs[GS].base, cpu.kernel_gs_base) = (0x50000, HIGH + 0x60000, HIGH + 0x70000);
+        (cpu, bus)
+    });
+    assert!(stats.interp_exits < 20, "WRMSR leaves translated code: {stats:?}");
 }
 
 #[test]
