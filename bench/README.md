@@ -16,10 +16,19 @@ pinned third-party downloads. It compiles everything into `target/bench/cd`
 and packs the ISO. Nothing binary is committed. `scripts/bench-xp` builds the
 ISO itself when it is missing or older than its sources.
 
-`scripts/bench-xp` boots a clone of `~/xp-nomp.img` with the CD, waits for an
-idle desktop, types `D:\run.bat` into the Run dialog and waits for
-`BENCH-DONE` on COM1 (the emulator's `--serial` file). Settings:
+`scripts/bench-xp [DISK]` boots a clone of an XP image with the CD, waits for
+an idle desktop, types `D:\run.bat` into the Run dialog and waits for
+`BENCH-DONE` on COM1 (the emulator's `--serial` file). The images are
+gitignored and live in `target/bench` of the main checkout; the default is
+`xp-k8n51.img` with `xp-k8n51.nvram`, an XP SP3 installed on `--board
+k8n51gmf`. `xp-aopen.img` (`--board i945gtm`) has two CPUs. Any other XP that
+starts to a desktop by itself works, with the board it was installed on.
+Settings:
 
+- `BENCH_DISK=IMG`, `BENCH_NVRAM=DIR`, `BENCH_BOARD=NAME`, `BENCH_RAM=MB` pick
+  the machine. The defaults follow from the image's name.
+- `BENCH_STATE=DIR` skips the boot (about 30 s): the first run saves the idle
+  desktop in DIR and later runs load it. Delete DIR after a device change.
 - `BENCH_TEST=NAME BENCH_REPEAT=N` runs one test N times through `D:\one.bat`.
   NAME is a `bench.exe` test (see below), `games` (all game tests), or one of
   `7zip coremark scimark whetstone linpack`.
@@ -75,6 +84,15 @@ The third-party benchmarks follow, reduced to one line each:
   `atan`, `exp`, `log` and `sqrt`, so on x87 transcendentals.
 - `linpack`: KFLOPS of the 200x200 double precision solve, repeated until a
   pass takes 1 s.
+
+`scripts/bench-native` runs the CPU tests as ARM64 programs on the Mac itself:
+the bound an emulator can approach. It uses the same GCC version and `-O2`,
+without vectors and fused multiply-adds, which the guest's code does not have
+either. `bench/native` holds the Win32 and MMX calls the sources need. The
+CoreMark and Whetstone runs are ten times longer than the guest's, so compare
+rates, not seconds. `ARCH=x86_64 scripts/bench-native` builds for Rosetta 2
+instead: 64-bit code from clang with SSE2 in place of x87, so it shows what a
+user-mode translator reaches, not the same instructions.
 
 Timings are noisy while other emulators run on the Mac. Compare large changes
 or re-run on a quiet machine.

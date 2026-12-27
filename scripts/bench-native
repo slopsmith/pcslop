@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Builds the CPU tests of bench/xp for this Mac and runs them: the speed the
+# guest would have without emulation. Takes the third-party sources from
+# scripts/build-bench. See bench/README.md.
+# Usage: scripts/bench-native [build]; "build" only builds.
+# ARCH=x86_64 builds for Rosetta 2 with the system's clang; the default,
+# arm64, uses gcc, as the guest's programs do. NATIVE_CC and NATIVE_CXX pick
+# other compilers.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+arch=${ARCH:-arm64}
+src=$root/bench/xp
+build=$root/target/bench/build
+out=$root/target/bench/native-$arch
+[ -d "$build/linpack" ] || "$root/scripts/build-bench" >&2
+mkdir -p "$out"
+if [ "$arch" = x86_64 ]; then
+	cc=("${NATIVE_CC:-/usr/bin/clang}" -arch x86_64)
+	cxx=("${NATIVE_CXX:-/usr/bin/clang++}" -arch x86_64)
+	inc=(-I"$root/bench/native")
+else
+	cc=("${NATIVE_CC:-gcc}")
+	cxx=("${NATIVE_CXX:-g++}")
+	inc=(-I"$root/bench/native" -I"$root/bench/native/arm64")
+fi
+# The guest's compiler has neither vectors nor fused multiply-adds to use.
+flags=(-O2 -w -fno-tree-vectorize -ffp-contract=off "${inc[@]}" -I"$src")
+# The barrier keeps the compiler from running a repeated call only once.
+sed 's/__attribute__((target("[^"]*"))) //; s/^    int total = 0;/    __asm__ volatile("" ::: "memory");&/' "$src/bench.c" >"$out/bench.c"
+"${cxx[@]}" "${flags[@]}" -fno-exceptions -fno-rtti -fno-threadsafe-statics -c "$src/entity.cpp" -o "$out/entity.o"
+"${cc[@]}" "${flags[@]}" -o "$out/bench" "$out/bench.c" "$src"/{xform,path,raster,physics,blit}.c "$out/entity.o" -lm
+cm=$out/coremark-src
+rm -rf "$cm"
+cp -R "$build/coremark" "$cm"
+sed -i.orig 's/^typedef ee_u32 .*ee_ptr_int;/typedef size_t ee_ptr_int;/' "$cm/simple/core_portme.h"
+"${cc[@]}" "${flags[@]}" -I"$cm" -I"$cm/simple" -DPERFORMANCE_RUN=1 -DITERATIONS=300000 -DFLAGS_STR='"-O2"' \
+	-o "$out/coremark" "$cm"/core_{list_join,main,matrix,state,util}.c "$cm/simple/core_portme.c"
+sm=$build/scimark
+"${cc[@]}" "${flags[@]}" -o "$out/scimark2" "$sm"/{scimark2,FFT,kernel,Stopwatch,Random,SOR,SparseCompRow,LU,MonteCarlo,array}.c -lm
+"${cc[@]}" "${flags[@]}" -o "$out/whetstone" "$build/whetstone/whetstone.c" -lm
+"${cc[@]}" "${flags[@]}" -std=gnu89 -o "$out/linpack" "$build/linpack/linpackc.c" -lm
+[ "${1:-}" = build ] && exit
+res=$out/results.txt
+rm -f "$res"
+{
+	for t in int sort memcpy fp xform blit path entity raster physics; do "$out/bench" "$res" "$t" 1 >/dev/null; done
+	# x87 code rounds differently, so its results only match in a guest.
+	grep -Ev '^BAD (mandel x87|xform|raster|physics)' "$res"
+	echo "== coremark"
+	"$out/coremark"
+	echo "== scimark"
+	"$out/scimark2" 0.2
+	echo "== whetstone"
+	"$out/whetstone" 40000
+	echo "== linpack"
+	"$out/linpack" <"$src/linpack.in"
+	echo BENCH-DONE
+} | tr -d '\r' | awk -f "$src/summary.awk"
