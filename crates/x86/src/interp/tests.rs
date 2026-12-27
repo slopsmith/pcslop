@@ -1903,3 +1903,18 @@ fn a_wide_operand_at_the_end_of_a_16_bit_address_range_does_not_wrap() {
     mc.run(&[0x67, 0x0f, 0xc7, 0x0f]).unwrap();
     assert_eq!((mc.cpu.regs[0], mc.cpu.regs[2]), (0x0403_0201, 0x0807_0605));
 }
+
+#[test]
+fn pop_ss_steps_the_stack_pointer_by_the_old_stack_size() {
+    use crate::cpu::{ESP, SS};
+    const GDT: u32 = 0x3000;
+    let mut mc = Machine::new();
+    mc.put(GDT + 0x10, &[0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0]);
+    mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT, limit: 0x17 };
+    mc.cpu.segs[SS].attr &= !attr::DB;
+    mc.cpu.regs[ESP] = 0x2_fffc;
+    mc.put(0xfffc, &0x10u32.to_le_bytes());
+    mc.run(&[0x17]).unwrap();
+    assert!(mc.cpu.segs[SS].big());
+    assert_eq!(mc.cpu.regs[ESP], 0x2_0000);
+}

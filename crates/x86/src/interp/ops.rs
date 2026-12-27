@@ -252,8 +252,15 @@ impl<B: Bus> Ctx<'_, B> {
             0x07 | 0x17 | 0x1f => {
                 let seg = (op >> 3) as usize;
                 let sel = self.peek(0, 2)? as u16;
+                let big = self.stack32();
+                let sp = self.sp().wrapping_add(self.opsz());
                 self.load_seg(seg, sel)?;
-                self.set_sp(self.sp().wrapping_add(self.opsz()));
+                // POP SS moves the stack pointer as the old stack does.
+                if big {
+                    self.cpu.regs[4] = sp;
+                } else {
+                    self.cpu.set_reg16(4, sp as u16);
+                }
             }
             0x27 | 0x2f => self.daa_das(op == 0x2f),
             0x37 | 0x3f => self.aaa_aas(op == 0x3f),
