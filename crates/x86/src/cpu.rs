@@ -162,6 +162,17 @@ pub enum FlushKind {
 
 pub const TLB_SIZE: usize = 1024;
 
+/// How many 4 KiB pages from `lin` on an INVLPG of it drops. TLB entries do
+/// not tell which of them came from a large page, so the start of one counts
+/// as all of it.
+pub fn invlpg_pages(lin: u64) -> u64 {
+    match lin >> 12 {
+        page if page.is_multiple_of(1024) => 1024,
+        page if page.is_multiple_of(512) => 512,
+        _ => 1,
+    }
+}
+
 /// Software TLB for the interpreter. Like a hardware TLB it may hold stale
 /// entries until CR3 is reloaded or INVLPG runs; write permission is only
 /// cached once the Dirty bit is set.
@@ -226,9 +237,12 @@ impl Tlb {
 
     pub fn flush_page(&mut self, lin: u64) {
         self.record(FlushKind::Page(lin & !0xfff));
-        let e = &mut self.entries[(lin >> 12) as usize % TLB_SIZE];
-        if e.tag == (lin >> 12) + 1 {
-            *e = TlbEntry::default();
+        let page = lin >> 12;
+        for page in page..page + invlpg_pages(lin) {
+            let e = &mut self.entries[page as usize % TLB_SIZE];
+            if e.tag == page + 1 {
+                *e = TlbEntry::default();
+            }
         }
     }
 }

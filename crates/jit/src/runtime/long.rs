@@ -417,6 +417,9 @@ fn invlpg(a: &mut Asm, slow: Label) {
     let (lin, back, leaf, t, t2) = (r(7), r(6), r(3), r(4), r(5));
     a.mov(Size::X, back, r(30));
     check_canonical(a, lin, t, slow);
+    // This may be a large page (see `x86::cpu::invlpg_pages`).
+    a.ubfx(Size::X, t, lin, 12, 9);
+    a.cbz(Size::X, t, slow);
     a.ldr(Width::X, t, STATE, state::APIC_VA as i32);
     logic(a, Logic::And, Size::X, t2, lin, !0xfff);
     logic(a, Logic::Orr, Size::X, t2, t2, 1);

@@ -1814,11 +1814,17 @@ impl Jit {
                 }
                 for &page in &ops.pages {
                     let lin = if self.long { page } else { page as u32 as u64 };
-                    if self.state().apic_va == lin | 1 {
+                    let pages = x86::cpu::invlpg_pages(lin);
+                    if (self.state().apic_va & !1).wrapping_sub(lin) < pages << 12 {
                         self.disarm_apic();
                     }
-                    for t in &mut self.shadow {
-                        t.unmap(self.mem.as_mut_slice(), lin);
+                    for i in 0..pages {
+                        for t in &mut self.shadow {
+                            t.unmap(self.mem.as_mut_slice(), lin + (i << 12));
+                        }
+                    }
+                    if pages > 1 {
+                        self.state().ctl |= ctl::TLBI_ALL;
                     }
                     self.tlbi_page(lin);
                 }
