@@ -23,7 +23,7 @@ const SEL: [usize; 6] = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_
 /// 16-bit operands.
 pub(super) fn seg_shared(insn: &Insn) -> bool {
     let (op, reg, op32) = (insn.op, insn.reg(), insn.op32);
-    if insn.rep != Rep::None && insn.op != 0x90 {
+    if insn.rep != Rep::None {
         return false;
     }
     match op {
@@ -873,6 +873,8 @@ impl Emit {
     /// LAR and LSL: the access rights or limit of a visible code or data
     /// segment with ZF set, or ZF clear; system descriptors go to the interpreter.
     fn lar_lsl(&mut self, insn: &Insn, eip: u32) -> Option<()> {
+        // `fetch_desc` uses registers x87 code keeps its state in.
+        self.x87_leave();
         let v = self.rm_w(insn, Ow::H, false)?;
         if v != T_A {
             self.a.uxth(T_A, v);

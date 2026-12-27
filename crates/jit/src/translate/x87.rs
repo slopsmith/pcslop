@@ -1791,6 +1791,12 @@ impl Emit {
         self.x87 = saved;
     }
 
+    /// Ends the block's x87 state in registers, for code that needs them.
+    pub(super) fn x87_leave(&mut self) {
+        self.x87_state_flush();
+        self.x87 = X87Block::default();
+    }
+
     /// Brings SW and TAGS up to date with `stack`.
     fn write_stack(&mut self, stack: Stack) {
         if stack.d != 0 {

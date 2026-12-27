@@ -1503,8 +1503,7 @@ impl Emit {
             return if self.sse(insn, eip) { Step::Next } else { Step::Unsupported };
         }
         let string = matches!(op, 0xa4..=0xa7 | 0xaa..=0xaf);
-        let branch = matches!(op, 0x70..=0x7f | 0x180..=0x18f | 0xe8 | 0xe9 | 0xeb) || (op == 0xff && matches!(insn.reg(), 2 | 4));
-        if insn.rep != Rep::None && !(matches!(op, 0x90 | 0xc2 | 0xc3) || string || branch) {
+        if insn.rep != Rep::None && !string {
             return Step::Unsupported;
         }
         match op {
@@ -1816,7 +1815,7 @@ impl Emit {
                 self.write_rm(insn, Ow::D, T_RES);
                 self.a.bind(skip);
             }
-            0xe3 if insn.addr32 => {
+            0xe3 if insn.addr32 && op32 => {
                 let rel = insn.imm as u8 as i8 as i32 as u32;
                 let taken = self.a.label();
                 self.a.cbz(Size::W, guest_reg(1), taken);
@@ -2471,7 +2470,7 @@ impl Emit {
                     return Step::Unsupported;
                 }
             }
-            0x1ae if insn.mem.is_some() && insn.reg() < 2 && insn.rep == Rep::None => {
+            0x1ae if insn.mem.is_some() && insn.reg() < 2 => {
                 if !self.fxsave_fxrstor(insn, eip) {
                     return Step::Unsupported;
                 }
@@ -2480,8 +2479,8 @@ impl Emit {
                     return Step::End;
                 }
             }
-            0x1ae if insn.mem.is_none() && matches!(insn.modrm, 0xe8 | 0xf0 | 0xf8) => self.a.dmb(0xb),
-            0x1ae if matches!(insn.reg(), 2 | 3) && insn.rep == Rep::None && !insn.opsize_prefix => {
+            0x1ae if insn.mem.is_none() && insn.reg() >= 5 => self.a.dmb(0xb),
+            0x1ae if matches!(insn.reg(), 2 | 3) => {
                 let Some(m) = insn.mem else { return Step::Unsupported };
                 self.leave_x87_fp();
                 if !self.ea(insn, &m) {
@@ -2844,8 +2843,7 @@ impl Emit {
     /// MMX instructions; at run time they leave faulting cases (CR0.EM/TS, a
     /// pending x87 exception) to the interpreter.
     fn mmx(&mut self, insn: &Insn, eip: u32) -> bool {
-        self.x87_state_flush();
-        self.x87 = x87::X87Block::default();
+        self.x87_leave();
         const VA: V = V(16);
         const VB: V = V(17);
         let (op, reg, rm) = (insn.op, insn.reg(), insn.rm());
@@ -3169,7 +3167,6 @@ fn is_recent(insn: &Insn) -> bool {
     match op {
         0x1c8..=0x1cf | 0xc0 | 0xd0 | 0xd2 | 0x9c | 0x9d | 0x1ba | 0xf5 | 0xf8 | 0xf9 | 0x10d..=0x10f | 0x118 | 0x11f | 0x12b => true,
         0x1ae | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x7a | 0x7b | 0x18a | 0x18b | 0x14a | 0x14b | 0x19a | 0x19b | 0xed | 0x9e => true,
-        0x70..=0x7f | 0x180..=0x18f | 0xe8 | 0xe9 | 0xeb | 0xff if insn.rep != Rep::None => true,
         0x1c0 | 0x1c1 | 0x1b0 | 0x1b1 | 0x1c7 | 0x1a4 | 0x1a5 | 0x1ac | 0x1ad | 0xfb => true,
         0xd8..=0xdf | 0x9b => true,
         _ if sse::is_sse(insn) => true,
@@ -3219,7 +3216,7 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, smp: bool, seg: Option<Seg
         seg,
         mseg: None,
     };
-    !matches!(e.insn(insn, pc), Step::Unsupported)
+    !x86::interp::bad_lock(insn) && !matches!(e.insn(&without_idle_rep(*insn), pc), Step::Unsupported)
 }
 
 /// The flags each instruction of the block at `eip` must produce, `superblock`
@@ -3288,7 +3285,18 @@ fn flag_needs(
 /// Decodes an instruction, unless a CPU with `isa` has no such one: it then
 /// goes to the interpreter, which raises #UD.
 pub(super) fn decode_for(isa: Isa, code32: bool, mut byte: impl FnMut(u32) -> Option<u8>) -> Option<Insn> {
-    decode::<()>(code32, |i| byte(i).ok_or(())).ok().filter(|insn| isa.runs(isa::needs(insn)))
+    let insn = decode::<()>(code32, |i| byte(i).ok_or(())).ok()?;
+    (isa.runs(isa::needs(&insn)) && !x86::interp::bad_lock(&insn)).then(|| without_idle_rep(insn))
+}
+
+/// `insn` without a REP prefix that it ignores: outside string instructions
+/// and the SIMD opcodes that one selects.
+fn without_idle_rep(mut insn: Insn) -> Insn {
+    let used = matches!(insn.op, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf | 0x110..=0x117 | 0x128..=0x12f | 0x150..=0x17f | 0x1c2..=0x1c6 | 0x1d0..=0x3ff);
+    if !used {
+        insn.rep = Rep::None;
+    }
+    insn
 }
 
 /// Byte `i` of the instruction at EIP `pc`, read at its linear address; None

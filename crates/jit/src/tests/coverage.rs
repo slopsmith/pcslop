@@ -16,17 +16,17 @@ use crate::translate::{Seg, SegKind, tier2, translatable};
 
 const LIST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/coverage.txt");
 
-struct Mode {
-    letter: char,
+pub(super) struct Mode {
+    pub(super) letter: char,
     name: &'static str,
-    user: bool,
-    smp: bool,
-    seg: Option<Seg>,
+    pub(super) user: bool,
+    pub(super) smp: bool,
+    pub(super) seg: Option<Seg>,
     /// The mode whose privileges an instruction needs for its fault here to be the rule.
     privileged: Option<usize>,
 }
 
-fn modes() -> Vec<Mode> {
+pub(super) fn modes() -> Vec<Mode> {
     let flat = |letter, name, user, smp, privileged| Mode { letter, name, user, smp, seg: None, privileged };
     let seg = |letter, name, user, kind, code16, privileged| Mode {
         letter,
@@ -47,7 +47,7 @@ fn modes() -> Vec<Mode> {
     ]
 }
 
-fn cpu_in(m: &Mode) -> Cpu {
+pub(super) fn cpu_in(m: &Mode) -> Cpu {
     let mut cpu = flat_cpu(0, 0x8000);
     match m.seg {
         Some(Seg { kind: SegKind::Pm, code16, .. }) => {
@@ -82,7 +82,7 @@ fn cpu_in(m: &Mode) -> Cpu {
 
 /// Every form: the bytes of each prefix, opcode and ModRM combination, with
 /// operands that name EBX (BX) or a register.
-fn forms(code16: bool) -> Vec<Vec<u8>> {
+pub(super) fn forms(code16: bool) -> Vec<Vec<u8>> {
     const PREFIXES: [&[u8]; 6] = [&[], &[0x66], &[0xf3], &[0xf2], &[0x66, 0xf3], &[0x66, 0xf2]];
     const EXTRA: [&[u8]; 6] = [&[], &[0x64], &[0x65], &[0x67], &[0x64, 0x67], &[0xf0]];
     let is_prefix = |b: u8| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3);
@@ -131,7 +131,7 @@ fn forms(code16: bool) -> Vec<Vec<u8>> {
 
 /// What names a form in the list: its bytes without the immediate, a register
 /// operand as `/n r` and a memory operand as `/n m`.
-fn name(bytes: &[u8], i: &Insn) -> (String, String) {
+pub(super) fn name(bytes: &[u8], i: &Insn) -> (String, String) {
     let len = bytes.len() - if i.has_modrm { 2 } else { 0 };
     let hex: Vec<String> = bytes[..len].iter().map(|b| format!("{b:02x}")).collect();
     let mut op = hex.join(" ");

@@ -9,6 +9,7 @@ mod string;
 mod system;
 mod x87;
 
+pub use ops::bad_lock;
 pub use simd::three_d_now_op;
 
 use crate::bus::Bus;

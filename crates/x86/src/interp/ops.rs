@@ -5,7 +5,7 @@ use crate::bus::Bus;
 use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, Monitor, SS, cr0, cr4, flags};
 use crate::cpuid::Model;
 use crate::msr;
-use crate::decode::{DecodeError, decode};
+use crate::decode::{DecodeError, Insn, decode};
 
 /// IA32_DEBUGCTL bits a family 15 CPU has: LBR, BTF, TR, BTS, BTINT, BTS_OFF_OS, BTS_OFF_USR.
 const DEBUGCTL_BITS: u32 = 0x7f;
@@ -22,6 +22,11 @@ fn lockable(op: u16, reg: usize) -> bool {
         0x1c7 => reg == 1,
         _ => false,
     }
+}
+
+/// Whether a LOCK prefix on `insn` raises #UD.
+pub fn bad_lock(insn: &Insn) -> bool {
+    insn.lock && !(lockable(insn.op, insn.reg()) && insn.mem.is_some())
 }
 
 impl<B: Bus> Ctx<'_, B> {
@@ -142,7 +147,7 @@ impl<B: Bus> Ctx<'_, B> {
         self.raise(Exception::new(vec), Source::Software)
     }
 
-    fn decode_slow(&mut self, eip: u32, code32: bool) -> Result<crate::decode::Insn, DecodeError<Trap>> {
+    fn decode_slow(&mut self, eip: u32, code32: bool) -> Result<Insn, DecodeError<Trap>> {
         let this = &mut *self;
         decode(code32, |i| this.fetch8(eip.wrapping_add(i)))
     }
@@ -183,7 +188,7 @@ impl<B: Bus> Ctx<'_, B> {
         self.insn = insn;
         let next = eip.wrapping_add(insn.len as u32);
         self.cpu.eip = next;
-        if insn.lock && !(lockable(insn.op, insn.reg()) && insn.mem.is_some()) {
+        if bad_lock(&insn) {
             return ud();
         }
         if insn.lock || matches!(insn.op, 0x86 | 0x87) && insn.mem.is_some() {
