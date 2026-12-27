@@ -107,6 +107,8 @@ pub struct Board {
     cdrom: Option<String>,
     /// The network chip soldered to the board, in the first place for cards.
     lan: Option<Handle<nic::Card>>,
+    /// A Sound Blaster Live in a PCI slot, beside whatever else makes sound.
+    live: Option<Handle<Audio>>,
 }
 
 /// Realtek's prefix, for a built-in network chip that no machine file sets up.
@@ -160,7 +162,7 @@ impl Board {
 
     pub(crate) fn assemble(model: BoardModel, devices: Devices, core: Core, parts: Parts, slots: Slots, seabios: Option<SeaBios>) -> Board {
         let rom_sha256 = roms::sha256(&core.rom);
-        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None, lan: None };
+        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None, lan: None, live: None };
         if let Some(at) = b.parts.drives.cdrom {
             b.devices.get_mut(at.ide).ide.attach_cdrom(at.channel, at.slot, None);
         }
@@ -295,10 +297,33 @@ impl Board {
     /// Moves the sound card's bus masters onto a thread of their own, so they
     /// keep time while this one is busy. `wake` is called when the card
     /// raises its interrupt and should get the CPU to call [`Board::tick`].
-    pub fn start_audio_thread(&mut self, wake: Box<dyn Fn() + Send>) {
-        if let Some(h) = self.parts.sound {
-            self.devices.get_mut(h).start_thread(wake, &mut self.core);
+    pub fn start_audio_thread(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
+        let wake: Arc<dyn Fn() + Send + Sync> = wake.into();
+        for h in [self.parts.sound, self.live].into_iter().flatten() {
+            let wake = wake.clone();
+            self.devices.get_mut(h).start_thread(Box::new(move || wake()), &mut self.core);
         }
+    }
+
+    /// Plugs a Sound Blaster Live that plays into `out` into a PCI slot,
+    /// counted from 0. Call it before the guest starts, so the firmware sees the card.
+    pub fn attach_live(&mut self, slot: usize, out: Box<dyn sound::AudioOut>) -> Result<(), String> {
+        let at = self.free_slot(slot)?;
+        let [sound, joystick] = audio::live_config();
+        let card = audio::Card::Live(emu10k1::Emu10k1::new(out));
+        self.live = Some(self.devices.add_pci(&mut self.core, at, sound, |f| Audio::new(card, f)));
+        self.devices.add_pci(&mut self.core, Bdf { func: 1, ..at }, joystick, audio::GamePort::new);
+        self.remap();
+        Ok(())
+    }
+
+    fn free_slot(&self, slot: usize) -> Result<Bdf, String> {
+        let slots = self.slots.pci;
+        let at = *slots.get(slot).ok_or_else(|| format!("the {} has {} PCI slots", self.model.spec().name, slots.len()))?;
+        if self.core.pci.functions().iter().any(|f| f.at == at) {
+            return Err(format!("PCI slot {} is taken", slot + 1));
+        }
+        Ok(at)
     }
 
     /// Runs the disks' bus master transfers on a thread of their own from
@@ -324,9 +349,9 @@ impl Board {
         self.devices.get_mut(self.parts.display).set_presenter(f);
     }
 
-    /// The sound card's state, for debugging.
-    pub fn describe_audio(&self) -> Option<String> {
-        self.parts.sound.map(|h| self.devices.get(h).describe())
+    /// The state of each sound card, for debugging.
+    pub fn describe_audio(&self) -> Vec<String> {
+        [self.parts.sound, self.live].into_iter().flatten().map(|h| self.devices.get(h).describe()).collect()
     }
 
     pub fn describe_gpu(&self) -> Option<String> {
@@ -336,8 +361,6 @@ impl Board {
     /// Plugs a network card into a PCI slot, counted from 0, cabled to
     /// `backend`. Call it before the guest starts, so the firmware sees the card.
     pub fn attach_nic(&mut self, slot: usize, model: nic::Model, mac: [u8; 6], backend: Box<dyn net::Backend>) -> Result<(), String> {
-        let slots = self.slots.pci;
-        let at = *slots.get(slot).ok_or_else(|| format!("the {} has {} PCI slots", self.model.spec().name, slots.len()))?;
         if let Some(h) = self.lan.filter(|_| slot == 0) {
             if model != nic::Model::Rtl8139 {
                 return Err(format!("the {}'s own network chip is an RTL8139", self.model.spec().name));
@@ -346,9 +369,7 @@ impl Board {
             self.parts.nics.push(h);
             return Ok(());
         }
-        if self.core.pci.functions().iter().any(|f| f.at == at) {
-            return Err(format!("PCI slot {} is taken", slot + 1));
-        }
+        let at = self.free_slot(slot)?;
         let card = nic::Nic::new(model, mac, backend);
         let h = self.devices.add_pci(&mut self.core, at, nic::Nic::config_space(model), |f| nic::Card::new(card, f));
         self.parts.nics.push(h);

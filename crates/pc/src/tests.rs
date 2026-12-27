@@ -258,6 +258,27 @@ fn board_has_no_sound_card_unless_one_is_added() {
     assert_eq!(b.io_read(0xcfc, 4), 0x2415_8086);
 }
 
+#[test]
+fn a_sound_blaster_live_has_its_ports_a_game_port_and_an_interrupt() {
+    let mut b = board();
+    b.attach_live(1, Box::new(sound::NullOut)).unwrap();
+    assert!(b.attach_nic(1, nic::Model::Rtl8139, [2; 6], Box::new(net::Unplugged)).is_err(), "the slot is taken");
+    let at = b.core.pci.functions().iter().find(|f| f.cfg.read(0, 4) == 0x0002_1102).unwrap().at;
+    let config = |func: u32, off: u32| 0x8000_0000 | (at.dev as u32) << 11 | func << 8 | off;
+    for (func, port, id) in [(0, 0xc000, 0x0002_1102), (1, 0xc100, 0x7002_1102)] {
+        b.io_write(0xcf8, 4, config(func, 0));
+        assert_eq!(b.io_read(0xcfc, 4), id);
+        b.io_write(0xcf8, 4, config(func, 0x10));
+        b.io_write(0xcfc, 4, port);
+        b.io_write(0xcf8, 4, config(func, 4));
+        b.io_write(0xcfc, 2, 5);
+    }
+    assert_eq!(b.io_read(0xc101, 1), 0xff, "no joystick");
+    let quiet = b.describe_pci_interrupts();
+    b.io_write(0xc00c, 4, 0x0010_0000);
+    assert_ne!(b.describe_pci_interrupts(), quiet);
+}
+
 const HDA_BAR: u32 = 0xfebf_0000;
 
 /// A board whose HD Audio controller is playing a two-frame buffer

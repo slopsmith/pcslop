@@ -1,4 +1,4 @@
-//! Plays a [`Ring`] on the default output device through Apple's
+//! Plays each [`Ring`] on the default output device through Apple's
 //! DefaultOutput audio unit. The unit's render callback runs on CoreAudio's
 //! real-time thread, pulls guest-rate frames and resamples them to the
 //! device rate.
@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 
 use sound::speaker::SpeakerPlayer;
 
-use super::Ring;
+use super::{Ring, Stream};
 
 type OsStatus = i32;
 type AudioUnit = *mut c_void;
@@ -83,32 +83,24 @@ const FORMAT_FLAG_FLOAT: u32 = 1;
 const FORMAT_FLAG_PACKED: u32 = 8;
 
 struct Render {
-    ring: Arc<Ring>,
+    streams: Vec<Stream>,
     speaker: Option<SpeakerPlayer>,
     tap: Option<Arc<Ring>>,
     device_rate: f64,
-    pos: f64,
-    prev: [f32; 2],
-    cur: [f32; 2],
 }
 
 extern "C" fn render(refcon: *mut c_void, _flags: *mut u32, _time: *const c_void, _bus: u32, frames: u32, data: *mut AudioBufferList) -> OsStatus {
     let r = unsafe { &mut *(refcon as *mut Render) };
     let buf = unsafe { &mut (*data).buffers[0] };
     let out = unsafe { std::slice::from_raw_parts_mut(buf.data as *mut [f32; 2], frames as usize) };
-    let step = r.ring.rate() as f64 / r.device_rate;
     if let Some(s) = &mut r.speaker {
         s.begin(r.device_rate);
     }
     for o in out {
-        while r.pos >= 1.0 {
-            r.prev = r.cur;
-            r.cur = r.ring.pop().map(|s| s as f32 / 32768.0);
-            r.pos -= 1.0;
+        *o = r.streams.iter_mut().map(|s| s.next(r.device_rate)).fold([0.0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+        if r.streams.len() > 1 {
+            *o = o.map(|v| v.clamp(-1.0, 1.0));
         }
-        let t = r.pos as f32;
-        *o = [0, 1].map(|c| r.prev[c] + (r.cur[c] - r.prev[c]) * t);
-        r.pos += step;
         if let Some(s) = &mut r.speaker {
             let add = s.sample();
             *o = o.map(|v| (v + add).clamp(-1.0, 1.0));
@@ -136,9 +128,9 @@ fn check(status: OsStatus, what: &str) -> Result<(), String> {
 }
 
 impl Output {
-    /// Plays `ring` with `speaker` on top, copying what is heard into `tap`.
+    /// Plays `rings` together with `speaker` on top, copying what is heard into `tap`.
     /// Takes the speaker only if there is a device to play on.
-    pub fn start(ring: Arc<Ring>, tap: Option<Arc<Ring>>, speaker: &mut Option<SpeakerPlayer>) -> Result<Output, String> {
+    pub fn start(rings: Vec<Arc<Ring>>, tap: Option<Arc<Ring>>, speaker: &mut Option<SpeakerPlayer>) -> Result<Output, String> {
         let desc = AudioComponentDescription {
             component_type: fourcc(b"auou"),
             sub_type: fourcc(b"def "),
@@ -152,7 +144,7 @@ impl Output {
         }
         let mut unit = std::ptr::null_mut();
         check(unsafe { AudioComponentInstanceNew(component, &mut unit) }, "AudioComponentInstanceNew")?;
-        let render = Box::into_raw(Box::new(Render { ring, speaker: None, tap, device_rate: 48000.0, pos: 1.0, prev: [0.0; 2], cur: [0.0; 2] }));
+        let render = Box::into_raw(Box::new(Render { streams: rings.into_iter().map(Stream::new).collect(), speaker: None, tap, device_rate: 48000.0 }));
         let mut out = Output { unit, render, device_rate: 0.0 };
         out.configure()?;
         unsafe { (*out.render).speaker = speaker.take() };
@@ -240,7 +232,7 @@ mod tests {
         let (line, player) = speaker(0);
         line.drive(0, 0, Line::Counter { mode: 3, period: TICK_HZ / 1000, start: 0 });
         let (speaker, tapped) = (Some(player), Some(tap.clone()));
-        let mut r = Render { ring, speaker, tap: tapped, device_rate: 48000.0, pos: 1.0, prev: [0.0; 2], cur: [0.0; 2] };
+        let mut r = Render { streams: vec![Stream::new(ring)], speaker, tap: tapped, device_rate: 48000.0 };
         let mut out = [[0f32; 2]; 960];
         let buffer = AudioBuffer { channels: 2, bytes: size_of_val(&out) as u32, data: out.as_mut_ptr() as *mut c_void };
         let mut list = AudioBufferList { count: 1, buffers: [buffer] };

@@ -91,6 +91,9 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Sound | VIA [VT1612A](https://bitsavers.mirrorservice.org/components/viaTechnologies/VT1612A_Stereo_AC97_Codec_with_SPDIF_200210.pdf), revision 1.0 | The A7V133's AC'97 codec. The controller is in the VT82C686A datasheet |
 | Sound | Linux 2.6.24 `sound/pci/via82xx.c` | GPL-2.0+. How a driver uses VIA's AC'97 controller |
 | Sound | Linux 2.6.24 `sound/pci/intel8x0.c`, by Jaroslav Kysela | GPL-2.0+. NVIDIA's S/PDIF bus master |
+| Sound | Linux `sound/pci/emu10k1/`, `include/sound/emu10k1.h` and `include/uapi/sound/emu10k1.h`, by Jaroslav Kysela, Lee Revell, James Courtier-Dutton, Oswald Buddenhagen and Creative Labs | GPL-2.0+. The Sound Blaster Live's registers, and how its voices, cache and DSP behave |
+| Sound | 86Box `src/sound/snd_emu8k.c`, by Miran Grca, Fred N. van Kempen, TheCollector1995 and the 86Box team | GPL-2.0+. The filter and the envelope timing of the EMU8000, the EMU10K1's predecessor |
+| Sound | The [as10k1 manual](https://emu10k1.sourceforge.net/as10k1-manual/) and its `explog.c`, by Daniel Bertrand | `explog.c` is in the public domain. The FX8010's instructions; the manual is only for reading |
 | Host | Arm Architecture Reference Manual, A-profile (DDI 0487 M.d) | 129 MB |
 | General | [OSDev wiki](https://wiki.osdev.org/) | Pages on PIC, PIT, CMOS, PS/2, APIC, PCI, ATA, ATAPI, VGA |
 
