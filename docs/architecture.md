@@ -65,7 +65,8 @@ Design rule from these numbers: **anything hot must be handled inside the VM**. 
 A plain host-side interpreter comes first, for three reasons:
 
 - It is the correctness oracle. We check it against the SingleStepTests suites and test386, and its 64-bit code against QEMU (`scripts/amd64-test`), and then use it to differential-test the JIT.
-- It is the fallback for rare instructions and odd modes (CPL 1 and 2, task switches, privilege changes), and for now for all of [long mode](amd64.md).
+- It is the fallback for rare instructions and odd modes (CPL 1 and 2, task switches, privilege changes).
+- [Long mode](amd64.md) has a translator, a runtime and an address space of its own in the JIT.
 - It boots firmware before the JIT exists.
 
 ## Platform and firmware (LLE)

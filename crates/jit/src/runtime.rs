@@ -3,6 +3,8 @@
 
 use a64::{Asm, Cond, Extend, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
 
+pub mod long;
+
 use crate::layout::{self, Space};
 use crate::state::{self, fill, reason, walk};
 
@@ -41,6 +43,11 @@ pub struct Entries {
     /// Other CPUs run at the same time, so read-modify-writes are atomic.
     pub smp: bool,
     pub space: Space,
+    /// In long mode, where SYSCALL and SYSRET go with the next RIP in x0.
+    pub syscall: usize,
+    pub sysret: usize,
+    /// IRETQ to CPL 3: RIP in x0 and RFLAGS in x3; RSP and the checks are done.
+    pub iret: usize,
 }
 
 /// Where `STATE` and `STATE_FAR` point in `Space::Full48`, as offsets in the state.
@@ -377,6 +384,29 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     a.and(Size::W, t7, t7, eff);
     a.logic_shift(Logic::Orr, false, Size::W, t6, t6, t7, Shift::Lsl, 1);
 
+    map_leaf(a, space, fail, smp, false);
+}
+
+/// The rest of a fill, once the walk found that `far` maps to `phys`. `pde`
+/// and `pte` are the entries, `pte` 0 for a large page, and `t6` has the
+/// `fill` flags so far. In long mode `pde` holds the whole walk's R/W in its
+/// bit 1, and x17 whether the page may not be executed.
+fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
+    let (far, flags, count, leaf, t6, t7, ram) = (r(1), r(3), r(4), r(5), r(6), r(7), r(9));
+    let (pde_va, pde, user, write, eff, phys, pte_va, pte) = (r(10), r(11), r(12), r(13), r(2), r(14), r(15), r(16));
+    let was_valid = r(30);
+    let logic = |a: &mut Asm, op: Logic, sz: Size, rd: Reg, rn: Reg, imm: u64| {
+        let ok = a.logic_imm(op, sz, rd, rn, imm);
+        assert!(ok);
+    };
+    let tlbi = |a: &mut Asm| {
+        if long {
+            a.ubfx(Size::X, t7, far, 12, 44);
+        } else {
+            a.lsr_imm(Size::X, t7, far, 12);
+        }
+        a.tlbi_vaae1(t7);
+    };
     a.subs(Size::W, ZR, phys, ram);
     a.b_cond(Cond::Hs, fail);
     let not_hole = a.label();
@@ -432,6 +462,9 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     a.orr(Size::X, t7, t7, phys);
     a.ubfx(Size::X, eff, t6, fill::GLOBAL.trailing_zeros(), 1);
     a.logic_shift(Logic::Orr, false, Size::X, t7, t7, eff, Shift::Lsl, crate::shadow::LEAF_GLOBAL.trailing_zeros());
+    if long {
+        a.logic_shift(Logic::Orr, false, Size::X, t7, t7, r(17), Shift::Lsl, crate::shadow::LEAF_NX.trailing_zeros());
+    }
     a.str(Width::X, t7, leaf, 0);
 
     let (global_leaf, overflow, tracked) = (a.label(), a.label(), a.label());
@@ -468,8 +501,13 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     if smp {
         a.mov(Size::W, t6, eff);
     }
-    a.str(Width::W, pde, t7, 12);
-    a.str(Width::W, pte, t7, 16);
+    if long {
+        a.lsr_imm(Size::X, eff, far, 32);
+        a.str(Width::W, eff, t7, 12);
+    } else {
+        a.str(Width::W, pde, t7, 12);
+        a.str(Width::W, pte, t7, 16);
+    }
     a.add_imm(Size::W, count, count, 1);
     a.str(Width::W, count, STATE, state::FILL_COUNT as i32);
 
@@ -483,8 +521,7 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
         a.bind(undo);
         a.str(Width::X, ZR, leaf, 0);
         a.dsb(0xb);
-        a.lsr_imm(Size::X, t7, far, 12);
-        a.tlbi_vaae1(t7);
+        tlbi(a);
         a.dsb(0xb);
         a.isb();
         a.b(fail);
@@ -499,8 +536,7 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     a.b(done);
     a.bind(stale);
     a.dsb(0xb);
-    a.lsr_imm(Size::X, t7, far, 12);
-    a.tlbi_vaae1(t7);
+    tlbi(a);
     a.dsb(0xb);
     a.isb();
     a.bind(done);
@@ -827,6 +863,9 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
         flush: flush_pos * 4,
         smp,
         space,
+        syscall: 0,
+        sysret: 0,
+        iret: 0,
     };
     (code, entries)
 }

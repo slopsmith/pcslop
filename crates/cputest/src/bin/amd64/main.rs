@@ -4,12 +4,16 @@
 //! multiboot image of the assembled harness and random test cases.
 //! `amd64 check IMAGE RAM [-v N]` runs it and compares the results with those
 //! in RAM, the memory of a QEMU that ran it. `scripts/amd64-test` does both.
+//! `amd64 jit IMAGE [--cpus N] [-v N]` compares the JIT with the interpreter instead.
 
 mod generate;
 mod layout;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use hvf::GuestMemory;
+use jit::{Jit, RunExit, SharedVm, supported};
 use layout::{result, *};
 use x86::bus::Bus;
 use x86::cpu::flags::*;
@@ -19,24 +23,24 @@ use x86::decode::{CodeSize, Insn, Rep, decode_as};
 use x86::interp::{Exit, step};
 
 struct Ram {
-    mem: Vec<u8>,
+    mem: GuestMemory,
     done: bool,
     tpr: u8,
 }
 
 impl Bus for Ram {
     fn read8(&mut self, addr: u32) -> u8 {
-        self.mem.get(addr as usize).copied().unwrap_or(0)
+        self.mem.as_slice().get(addr as usize).copied().unwrap_or(0)
     }
 
     fn write8(&mut self, addr: u32, value: u8) {
-        if let Some(b) = self.mem.get_mut(addr as usize) {
+        if let Some(b) = self.mem.as_mut_slice().get_mut(addr as usize) {
             *b = value;
         }
     }
 
     fn code_bytes(&mut self, addr: u32) -> Option<u128> {
-        let b = self.mem.get(addr as usize..addr as usize + 16)?;
+        let b = self.mem.as_slice().get(addr as usize..addr as usize + 16)?;
         Some(u128::from_le_bytes(b.try_into().unwrap()))
     }
 
@@ -78,10 +82,10 @@ fn build(harness: &str, image: &str, seed: u64, count: usize, only: Option<&str>
     std::fs::write(image, out).unwrap_or_else(|e| panic!("{image}: {e}"));
 }
 
-/// Runs an image the way a multiboot loader starts it.
-fn run(image: &[u8]) -> Vec<u8> {
-    let mut bus = Ram { mem: vec![0; RAM_SIZE], done: false, tpr: 0 };
-    bus.mem[LOAD..LOAD + image.len()].copy_from_slice(image);
+/// The machine as a multiboot loader leaves it.
+fn machine(image: &[u8]) -> (Cpu, Ram) {
+    let mut bus = Ram { mem: GuestMemory::new(RAM_SIZE).expect("memory"), done: false, tpr: 0 };
+    bus.mem.as_mut_slice()[LOAD..LOAD + image.len()].copy_from_slice(image);
     let mut cpu = Cpu::new();
     cpu.model = Model::Athlon64;
     cpu.cr0 = 0x11;
@@ -90,6 +94,11 @@ fn run(image: &[u8]) -> Vec<u8> {
     cpu.segs = [Segment { selector: 0x10, attr: flat, base: 0, limit: u32::MAX }; 6];
     cpu.segs[1] = Segment { selector: 8, attr: flat | attr::CODE, base: 0, limit: u32::MAX };
     cpu.eip = u32::from_le_bytes(image[28..32].try_into().unwrap()) as u64;
+    (cpu, bus)
+}
+
+fn run(image: &[u8]) -> GuestMemory {
+    let (mut cpu, mut bus) = machine(image);
     while !bus.done {
         match step(&mut cpu, &mut bus) {
             Exit::Continue => {}
@@ -99,9 +108,32 @@ fn run(image: &[u8]) -> Vec<u8> {
     bus.mem
 }
 
+/// With more than one CPU the others stay idle; the translator then has other code for LOCK.
+fn run_jit(image: &[u8], cpus: usize) -> GuestMemory {
+    let (mut cpu, mut bus) = machine(image);
+    let vm = unsafe { SharedVm::new(bus.mem.as_ptr(), RAM_SIZE, cpus) }.expect("a VM");
+    let mut jit = Jit::for_cpu(Arc::new(vm), 0).expect("a vCPU");
+    jit.interp_runs = false;
+    while !bus.done {
+        let exit = if supported(&cpu) {
+            match jit.run(&mut cpu, &mut bus).expect("running the vCPU") {
+                RunExit::Interp(e) => e,
+                RunExit::Kicked => Exit::Continue,
+            }
+        } else {
+            step(&mut cpu, &mut bus)
+        };
+        if exit != Exit::Continue {
+            panic!("stopped at {:#x} with {exit:?} in case {}", cpu.eip, bus_case(&bus));
+        }
+    }
+    println!("{:?}", jit.stats);
+    bus.mem
+}
+
 fn bus_case(bus: &Ram) -> usize {
-    let left = u32::from_le_bytes(bus.mem[COUNT..COUNT + 4].try_into().unwrap());
-    (0..MAX_CASES).take_while(|i| u64_at(&bus.mem, RESULTS + i * RESULT_SIZE + result::RIP) != 0).count() + (left == u32::MAX) as usize
+    let left = u32::from_le_bytes(bus.mem.as_slice()[COUNT..COUNT + 4].try_into().unwrap());
+    (0..MAX_CASES).take_while(|i| u64_at(bus.mem.as_slice(), RESULTS + i * RESULT_SIZE + result::RIP) != 0).count() + (left == u32::MAX) as usize
 }
 
 fn decode(case: &[u8]) -> Option<Insn> {
@@ -339,6 +371,7 @@ fn check(image: &str, ram: &str, verbose: usize) -> bool {
     let image = read(image);
     let want = read(ram);
     let got = run(&image);
+    let got = got.as_slice();
     let count = u32::from_le_bytes(image[COUNT - LOAD..COUNT - LOAD + 4].try_into().unwrap()) as usize;
     let mut failures: BTreeMap<u16, (usize, usize)> = BTreeMap::new();
     let (mut failed, mut excused_cases) = (0, 0);
@@ -377,6 +410,62 @@ fn check(image: &str, ram: &str, verbose: usize) -> bool {
     failed == 0
 }
 
+/// Whether the JIT may differ here: it knows no denormal operand exception for
+/// SQRTPS and the conversions, and at a fault the arithmetic flags may be
+/// those of an instruction that the handler's IRET restarts. The upper halves
+/// of registers are not defined after compatibility mode.
+fn jit_differs(at: usize, got: &[u8], want: &[u8], compat: bool) -> bool {
+    let changed = u64_at(got, at) ^ u64_at(want, at);
+    match at {
+        result::RFLAGS => matches!(u64_at(want, result::VECTOR), 6 | 12..=14) && changed & !(ARITH as u64) == 0,
+        0..64 => compat && changed as u32 == 0,
+        MXCSR => changed == 2 && u64_at(want, at) & 2 != 0,
+        _ => false,
+    }
+}
+
+const MXCSR: usize = result::FX + 24;
+
+/// Compares every byte of the results of the JIT with the interpreter's.
+fn check_jit(image: &str, cpus: usize, verbose: usize) -> bool {
+    let image = read(image);
+    let (got, want) = std::thread::scope(|s| {
+        let interpreter = s.spawn(|| run(&image));
+        (run_jit(&image, cpus), interpreter.join().expect("the interpreter"))
+    });
+    let count = u32::from_le_bytes(image[COUNT - LOAD..COUNT - LOAD + 4].try_into().unwrap()) as usize;
+    let mut failures: BTreeMap<u16, usize> = BTreeMap::new();
+    for n in 0..count {
+        let case = &image[CASES - LOAD + n * CASE_SIZE..][..CASE_SIZE];
+        let at = RESULTS + n * RESULT_SIZE;
+        let (got, want) = (&got.as_slice()[at..at + RESULT_SIZE], &want.as_slice()[at..at + RESULT_SIZE]);
+        let compat = matches!(u64_at(case, case::FRAME + 8) as u16, selector::USER_CODE32 | selector::USER_CODE16);
+        let differ: Vec<usize> = (0..RESULT_SIZE).step_by(8).filter(|&at| got[at..at + 8] != want[at..at + 8] && !jit_differs(at, got, want, compat)).collect();
+        if differ.is_empty() {
+            continue;
+        }
+        let op = decode(case).map_or(0xffff, |i| i.op);
+        let seen = failures.entry(op).or_default();
+        *seen += 1;
+        if *seen > verbose {
+            continue;
+        }
+        let code: Vec<String> = case[case::CODE..case::DATA].iter().map(|b| format!("{b:02x}")).collect();
+        println!("case {n}: {} (cs {:x}, op {op:x})", code.join(" "), u64_at(case, case::FRAME + 8));
+        let regs: Vec<String> = (0..16).map(|r| format!("{:x}", u64_at(case, 8 * r))).collect();
+        println!("  before: {} flags {:x}", regs.join(" "), u64_at(case, case::FRAME + 16));
+        for at in differ {
+            let name = result::NAMES.iter().find(|n| n.0 == at).map_or_else(|| format!("+{at:#x}"), |n| n.1.to_string());
+            println!("  {name}: {:x}, interpreter {:x}", u64_at(got, at), u64_at(want, at));
+        }
+    }
+    for (op, bad) in &failures {
+        println!("FAIL {op:03x}: {bad}");
+    }
+    println!("{} of {count} cases agree with the interpreter", count - failures.values().sum::<usize>());
+    failures.is_empty()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let option = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
@@ -390,8 +479,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        ["jit", image, ..] => {
+            if !check_jit(image, number("--cpus", 1) as usize, number("-v", 1) as usize) {
+                std::process::exit(1);
+            }
+        }
         _ => {
-            eprintln!("usage: amd64 build HARNESS IMAGE [--seed N] [--count N] [--only KIND] | amd64 check IMAGE RAM [-v N]");
+            eprintln!("usage: amd64 build HARNESS IMAGE [--seed N] [--count N] [--only KIND] | amd64 check IMAGE RAM [-v N] | amd64 jit IMAGE [--cpus N] [-v N]");
             std::process::exit(2);
         }
     }

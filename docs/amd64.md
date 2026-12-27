@@ -1,10 +1,10 @@
 # AMD64
 
 pcslop runs 64-bit guests on a CPU model that has long mode, `athlon64` today.
-The interpreter runs all of it. The JIT translates such a guest while it is
-outside long mode and leaves the rest to the interpreter, which manages about
-20 million instructions a second. This document describes what is there, and
-the design for the JIT.
+The interpreter runs all of it, at about 20 million instructions a second. Tier
+1 of the JIT translates its 64-bit integer and SSE code, and 32-bit programs
+under a 64-bit kernel. `PCSLOP_JIT_LONG=off` leaves long mode to the
+interpreter. This document describes what is there, and the design behind it.
 
 Section numbers of the "APM" are those of AMD's Architecture Programmer's
 Manual, volume 2, revision 3.11. Timings are from
@@ -52,16 +52,25 @@ are in the interpreter already.
   our interpreter, and compares registers, flags, memory and exceptions.
   Where QEMU is wrong or undefined results differ, `qemu_differs` in
   `crates/cputest/src/bin/amd64` gives the reason.
+- `scripts/amd64-test --jit` runs the same image through the JIT, set up for
+  one CPU and for two, and compares each byte of the results with the
+  interpreter's. `--only sequence` makes cases of several instructions.
+  `jit_differs` has the two reasons for a difference: the arithmetic flags a
+  page fault pushes may be those of the instruction that restarts, and the
+  denormal exception flag of `SQRTPS` and the conversions is not set.
+- `crates/jit/src/tests/long.rs` tests how blocks connect: calls, system calls,
+  interrupts, rewritten code, changes of mode.
 - `scripts/amd64-linux-iso` builds a CD with a current Linux kernel and
   BusyBox, whose shell is on the screen and on COM1.
 
-### Guests that ran in the interpreter
+### Guests
 
-| Guest | Result |
-| --- | --- |
-| Linux 6.18 with BusyBox | A shell after about a minute, on the virtual boards and on the GA-K8N51GMF |
-| ReactOS 0.4.17 x64 live CD | Its desktop after 4 minutes, then "Installing devices" for longer than we waited (17 minutes). QEMU held to the same speed with `-icount` takes more than 27 |
-| Windows XP x64 beta, build 1069 | Text-mode Setup in 30 minutes, then it starts from the disk into graphical Setup. We stopped there |
+| Guest | Interpreter | JIT |
+| --- | --- | --- |
+| Linux 6.18 with BusyBox | A shell after about a minute, on the virtual boards and on the GA-K8N51GMF | A shell in under 7 seconds, with one and two CPUs |
+| ReactOS 0.4.17 x64 live CD | Its desktop after 4 minutes, then "Installing devices" for longer than we waited (17 minutes). QEMU held to the same speed with `-icount` takes more than 27 | Its desktop with all devices installed in about 2 minutes |
+| Windows XP x64 beta, build 1069 | Text-mode Setup in 30 minutes, then it starts from the disk into graphical Setup. We stopped there | Text-mode Setup in 3 minutes, then graphical Setup as far as the product key. We had none |
+| Windows 8 x64, build 7880 | Not tried | Resets while it starts: its kernel reads the MSR `C0010114` (`VM_CR`) on every AMD CPU before it can handle a fault, and our `athlon64` does not have it. In a test build that returned 0, Setup's first window came in under a minute |
 
 ## The JIT's address space
 
@@ -195,27 +204,24 @@ every load misses the TLB, took 44 to 48 ns with `T0SZ = 32` and 48 to 56 ns wit
 
 ### Compatibility mode
 
-32-bit code in long mode uses the same registers and the same translator as a
-32-bit guest, with the state behind `LDTR`. Its addresses are zero-extended.
-What is new is that something may be mapped above 4 GiB: an address with a
-folded displacement may pass 4 GiB, must wrap, and today faults into a slow
-path that wraps it.
+The translator for 64-bit code does this, too, with `code64` off. It computes
+an address with a displacement or segment base in a 32-bit register before the
+access, so nothing reaches above 4 GiB and the submodes share the page
+tables. An access that starts below 4 GiB and ends above it faults, and the
+interpreter wraps it. A bit in the block's key and in the dispatcher's tag tells
+the two kinds of code apart. Only CPL 3 with flat segments is translated;
+16-bit code stays in the interpreter.
 
-So compatibility mode gets roots of its own for `TTBR0`: a top table with one
-entry, for a table with four entries, which name the same tables as the 64-bit
-tree's. Everything above 4 GiB stays unmapped and the slow path works as today.
-Only those four entries need care when a fill adds a table. The alternative,
-one root and `T0SZ = 32`, costs a write to `TCR_EL1`; Hypervisor.framework does
-not trap it, and the switch took 15 ns instead of 12.
-
-A far jump or `SYSRET` between the submodes changes the root, and the block's
-context (`Ctx`) tells 64-bit from 32-bit code.
+An earlier plan was a `TTBR0` root of its own with nothing above 4 GiB, for the
+32-bit translator with its folded displacements. That needs care at each fill
+and a write to `TTBR0` at each change of submode, and the two translators would
+have to agree on registers.
 
 ### 32-bit guests
 
 They keep today's layout in every detail: `T0SZ = 32`, state behind plain loads
 and pairs, code without `LDTR`. The JIT picks the layout when long
-mode starts or ends. It then drops the code cache and the shadow tables, sets up
+mode starts or ends (`Jit::set_long`). It then drops the code cache and the shadow tables, sets up
 the system registers and goes on. A guest does that once per boot.
 
 In the translator the difference is one abstraction for "load or store a field
@@ -229,30 +235,35 @@ blocks before and after the change, byte by byte.
 | --- | --- |
 | `x19` to `x26` | RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, as today |
 | `x8` to `x15` | R8 to R15 |
+| `x16` | The number of instructions run |
 | `x17`, `x18` | The results that PF and AF come from |
 | `x27` | The base of GS at CPL 0 and of FS at CPL 3 |
 | `x28` | The state |
-| `x29` | The return ring |
-| `x30` | Link |
-| `x0` to `x7`, `x16` | Temporaries |
+| `x29` | The state's far fields, which `LDTR`'s offsets do not reach from `x28` |
+| `x30` | Link, and the assembler's temporary |
+| `x0` to `x7` | Temporaries |
 | `v16` to `v31` | XMM0 to XMM15 |
-| `v0` to `v15` | x87 and MMX values, temporaries |
+| `v0` to `v3` | Temporaries |
 
-- jit-performance.md arrived at the same count: 16 registers fit if the
-  instruction counter moves to memory, which costs no measurable time. Nine
-  temporaries are left where tier 1 uses up to 17, so new code in tier 1 should
-  get by with that from now on.
+- The code is in files of its own: `translate/long.rs` for integers,
+  `translate/long/sse.rs`, `runtime/long.rs` for the handlers and the
+  dispatcher, and `long.rs` for the host. Tier 1 for 32-bit code uses up to 17
+  temporaries where 8 are left here.
 - **32-bit operands** zero the upper half, as writing a `w` register does. 8-bit
   and 16-bit ones insert with `BFI`, as today.
 - **FS and GS:** a 64-bit guest uses one of them all the time, GS in kernels and
   Windows programs, FS in Linux programs. `x27` holds the likely one for the
-  CPL, and the other is loaded from the state. Which one is likely should come
-  from use, since Windows uses GS at both levels.
+  CPL, and the other is loaded from the state, as GS is for 64-bit Windows
+  programs.
 - **RIP-relative operands** are constants at translation time. The lookup of a
-  block then has to include its RIP, as it does today for EIP.
-- **The return ring** needs whole 64-bit tags, with no room for an epoch in
-  them. jit-performance.md's prototype already clears the ring at a change of
-  address space, and long mode needs that version.
+  block includes its RIP, as it does for EIP. Host keys name the page of RIP by a
+  number, since 48 bits do not fit.
+- **Tags:** RIP's upper 17 bits are copies of one, so the dispatcher's tags are
+  RIP with the CPL, the submode and a 13-bit epoch XORed into them. The return
+  ring uses the same ones.
+- **Flags** are computed only where something may read them before they change
+  again. An instruction that reads and writes both flags and memory, such as
+  `ADC`, tries the write first, so that it can restart after a page fault.
 
 ### System instructions
 
@@ -264,11 +275,13 @@ These run inside the VM from the start, since a kernel uses them all the time:
 - `SWAPGS` exchanges two fields of the state and reloads `x27`.
 - `MOV CR8` works on the copy of the APIC's task priority that the state has
   for `FFFE0080` today. x64 Windows uses it for every change of IRQL.
-- `IRETQ` to the same CPL and to CPL 3.
 - `CLI`, `STI`, `PUSHFQ`, `POPFQ` as today.
 
 Interrupts and exceptions are delivered by the host through the interpreter's
-code, IST included, as today.
+code, IST included. `IRETQ` runs in the VM when it stays at the same CPL or
+goes to the user segments of the last `IRETQ` that the interpreter ran, as long
+as their descriptors in the GDT have not changed. Loading a null selector into a
+data segment that is already null stays in the VM, too.
 
 ## Save states
 
@@ -288,18 +301,13 @@ change to a device.
    The code for the old layout did not change by a byte. All of the JIT's tests
    pass in both, and XP and Ubuntu 8.04 reach their desktops with one and two
    CPUs. [What it costs](#what-the-layout-costs) is little.
-3. **Compatibility mode, PAE and 4-level fills**, NX, the roots for each half
-   and CPL. *Test:* `PCSLOP_JIT_AUDIT` against the interpreter's walker, and
-   32-bit programs under a 64-bit Linux kernel that still runs in the
-   interpreter.
-4. **Tier 1 for 64-bit integer code**, with everything in the list of system
-   instructions. *Test:* a mode of `amd64-test` that runs its cases through the
-   JIT, `PCSLOP_JIT_VERIFY`, Linux to its shell. After this stage a 64-bit guest
-   is usable.
-5. **SSE and SSE2 with 16 registers, x87 and MMX** in 64-bit code, 64-bit string
-   instructions. *Test:* as before, XP x64 to its desktop, a 64-bit build of the
-   programs in `bench/`.
-6. **Beyond the Athlon 64:** long mode for `core2` with Leopard's and Snow
+3. **Long mode in tier 1** (done): 4-level tables with fills in the VM, NX, CPL
+   and the root for each half, 64-bit integer code, SSE and SSE2, string
+   instructions, compatibility mode, and the system instructions above.
+4. **What tier 1 leaves to the interpreter:** x87 and MMX in long mode, `RCL` and
+   `RCR`, 16-bit `SHLD` and stack operands, `CMPXCHG16B`, compatibility mode with
+   segment bases or in 16 bits, most segment loads, `WRMSR`.
+5. **Beyond the Athlon 64:** long mode for `core2` with Leopard's and Snow
    Leopard's 64-bit programs, tier 2 for 64-bit code, memory above 4 GiB. The
    last needs wider physical addresses in the interpreter, the DMA paths and
    the board models, and a place for the runtime's tables above the guest's

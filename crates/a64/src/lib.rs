@@ -1354,6 +1354,19 @@ impl Asm {
         self.emit(0x3d80_0000 | ((offset / 16) as u32) << 10 | (rn.0 as u32) << 5 | rt.0 as u32);
     }
 
+    /// Loads or stores 1 << `size` bytes (4, 8 or 16) of a SIMD register at
+    /// any offset `ldst` takes.
+    pub fn ldst_v(&mut self, load: bool, size: u32, rt: V, rn: Reg, offset: i32) {
+        assert!((2..=4).contains(&size));
+        let word = (size & 3) << 30 | 0x3c00_0000 | (load as u32 | (size >> 2) << 1) << 22 | reg(rn) << 5 | rt.0 as u32;
+        if offset >= 0 && offset % (1 << size) == 0 && offset >> size < 4096 {
+            self.emit(word | 1 << 24 | ((offset >> size) as u32) << 10);
+        } else {
+            assert!((-256..256).contains(&offset), "SIMD load/store offset {offset} out of range");
+            self.emit(word | (offset as u32 & 0x1ff) << 12);
+        }
+    }
+
     /// INS: element `i` of `rd` = element `j` of `rn`, elements of 1 << `size` bytes.
     pub fn ins(&mut self, size: u32, rd: V, i: u32, rn: V, j: u32) {
         let imm5 = (i << (size + 1)) | 1 << size;

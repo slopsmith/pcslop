@@ -39,6 +39,8 @@ pub const PHYS_SLOT: usize = 256;
 
 pub const VECTORS: usize = 0x0;
 pub const RUNTIME_CODE: usize = 0x800;
+/// The vectors and runtime for long mode (`runtime::long`), next to the other's.
+pub const LONG_VECTORS: usize = 0x8000;
 pub const STATE: usize = 0x1_0000;
 pub const STACK_TOP: usize = 0x2_0000;
 pub const TTBR1_L1: usize = 0x2_0000;
@@ -46,6 +48,9 @@ pub const TTBR1_L2: usize = 0x2_1000;
 /// Top tables of `Space::Full48`: TTBR1's, then TTBR0's for each shadow tree.
 pub const TTBR1_L0: usize = 0x2_2000;
 pub const TTBR0_L0: [usize; 2] = [0x2_3000, 0x2_4000];
+/// Top tables of each shadow tree in long mode: TTBR0's, then TTBR1's, which
+/// has the runtime in its first entry.
+pub const LONG_TOP: [usize; 2] = [0x2_8000, 0x2_a000];
 /// Page tables for the parts of the region that hold both code and data.
 pub const TTBR1_L3: [usize; 2] = [0x2_5000, 0x2_6000];
 pub const LOOKUP: usize = 0x100_0000;

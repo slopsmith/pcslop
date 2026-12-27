@@ -17,6 +17,7 @@ use seg::seg_shared;
 
 mod flags;
 mod locked;
+pub mod long;
 mod seg;
 mod sse;
 mod system;

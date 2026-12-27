@@ -837,6 +837,26 @@ fn system(rng: &mut Rng, c: &mut Case) {
     }
 }
 
+/// Several instructions, of which only the first may need registers of its own.
+fn sequence(rng: &mut Rng, c: &mut Case) {
+    let mut code = Vec::new();
+    for _ in 0..30 {
+        let gpr = c.gpr;
+        if rng.one_in(3) {
+            sse(rng, c);
+        } else {
+            let f = rng.pick(INTEGER);
+            from_form(rng, c, f, 1);
+        }
+        if (c.gpr != gpr && !code.is_empty()) || code.len() + c.code.len() > 60 {
+            c.gpr = gpr;
+            continue;
+        }
+        code.append(&mut c.code);
+    }
+    c.code = code;
+}
+
 pub fn case(rng: &mut Rng, only: Option<&str>) -> Case {
     let mut c = Case::new(rng);
     let kind = only.map_or_else(|| rng.pick(&["integer", "integer", "integer", "sse", "sse", "string", "branch", "system", "system", "anything"]).to_string(), str::to_string);
@@ -856,6 +876,10 @@ pub fn case(rng: &mut Rng, only: Option<&str>) -> Case {
         "sse" => {
             c.kind = "sse";
             sse(rng, &mut c);
+        }
+        "sequence" => {
+            c.kind = "sequence";
+            sequence(rng, &mut c);
         }
         "string" => {
             c.kind = "string";

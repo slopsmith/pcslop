@@ -9,4 +9,6 @@ default-run = "cputest"
 
 [dependencies]
 flate2 = "1.1"
+hvf = { path = "../hvf" }
+jit = { path = "../jit" }
 x86 = { path = "../x86" }

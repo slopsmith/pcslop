@@ -1863,15 +1863,24 @@ fn user_mode_code_matches_the_interpreter() {
 }
 
 #[test]
-fn long_mode_is_left_to_the_interpreter() {
+fn long_mode_runs_with_64_bit_code_and_flat_compatibility_mode() {
     let mut cpu = flat_cpu(0x1000, 0x8000);
     assert!(supported(&cpu));
     cpu.model = x86::cpuid::Model::Athlon64;
     assert!(supported(&cpu));
     cpu.long_mode = true;
-    assert!(!supported(&cpu), "compatibility mode");
-    cpu.segs[1].attr |= x86::cpu::attr::L;
-    assert!(!supported(&cpu), "64-bit mode");
+    assert!(!supported(&cpu), "compatibility mode in the kernel");
+    for seg in &mut cpu.segs {
+        seg.selector |= 3;
+        seg.attr |= 3 << 5;
+    }
+    assert!(supported(&cpu), "compatibility mode");
+    cpu.segs[x86::cpu::DS].base = 0x1000;
+    assert!(!supported(&cpu), "compatibility mode with a segment base");
+    cpu.segs[1].attr = cpu.segs[1].attr & !x86::cpu::attr::DB | x86::cpu::attr::L;
+    assert!(supported(&cpu), "64-bit mode");
+    cpu.eip = 1 << 47;
+    assert!(!supported(&cpu), "RIP that is not canonical");
 }
 
 #[test]
@@ -5973,3 +5982,5 @@ fn a_cpu_runs_the_code_another_one_wrote() {
     assert_eq!(word(&ram, 0x1_0004), ROUNDS);
     assert_eq!(word(&ram, 0x1_0008), 0, "a CPU ran a stale translation of code another one replaced");
 }
+
+mod long;
