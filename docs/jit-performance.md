@@ -1,363 +1,355 @@
 # JIT performance: where the time goes and what to do next
 
-Measured on 2026-12-27 on an M4 Pro at trunk `uqlvkxkw`, with Windows XP on
-`--board k8n51gmf` as the guest. The machine was shared and often busy (load
-20 to 50), so timings vary by about 10%, sometimes more. Host instructions
-per guest instruction barely depend on load; prefer them when checking a claim
-from here. The design of the two translators is in
-[architecture.md](architecture.md) and [jit-tier2.md](jit-tier2.md).
+Measured on 2026-12-27 on an M4 Pro at `ypvyoqtq`, plus the change `lwmmrxto`
+where it says so. The machine was shared and busy (load 8 to 18). Short tests
+repeat within about 3% and file and process tests within 15 to 20%. Host
+instructions per guest instruction barely depend on load, so prefer them when
+checking a claim from here. The translators are described in
+[architecture.md](architecture.md), [jit-tier2.md](jit-tier2.md) and
+[amd64.md](amd64.md).
 
 ## Summary
 
-- pcslop is already far ahead of QEMU's TCG: 8 to 12 times faster on the
-  whole synthetic suite, 7 times on the game kernels, 2.8 times on 7-Zip.
-- Against the same C code compiled for ARM64, integer code runs 1.2 to 2.3
-  times slower, x87 code 3 to 4 times, MMX code 8 times.
-- The worst results were holes, not design limits. One missing instruction in
-  a hot loop makes the whole loop run in the interpreter. Translating `FCMOVcc`
-  and 16-bit `CMOVcc` made Linpack 7.5 times faster, the vertex transform
-  26 times and CoreMark 1.9 times.
-- After those holes, the best returns should come from the x87 and MMX register
-  work, then from tier 2 regions that do not stop at `RET`. A cheaper call and
-  return alone removed 7 to 12% of the instructions but almost no time.
-- Interrupt polls and the instruction counter cost nothing measurable in
-  cycles. Large pages and a persistent code cache are worth little here.
+- **Steady user code is in good shape.** It runs at 0.4 to 1 cycle per guest
+  instruction. Making tier 2 cover more of it changed nothing that could be
+  measured.
+- **Code that runs in a new place is slow.** Blocks belong to one linear
+  address. Linux loads its libraries at a random address in every process, so
+  each process translates them again: starting `/bin/true` takes 3.4 ms, and
+  0.7 ms with randomisation turned off in the guest.
+- **Cold code is slow.** Loading a page in a browser spends 9.3 s of 22 s CPU
+  time in 1.66 million misses, half of whose blocks run fewer than 8 times. One
+  miss costs 5.7 us, of which the translator is 3.4 us.
+- **The translator can be made a third faster** without changing what it emits.
+  A prototype takes 1.29 us a block instead of 2.00 us.
+- **Guest page faults leave the VM**, at about 1 us each: 22% of the time of
+  Linux process creation and 47% of the page fault test.
 
-## Baselines
+## Current results
 
-Lower is better for seconds. "Slowdown" is pcslop at trunk against native.
+pcslop with `lwmmrxto`, one run of `scripts/bench-xp` on `--board k8n51gmf`
+(memcpy: 16 samples, because it is short).
+The other columns are from an earlier round on the same Mac and are not part of
+that run.
 
-| Test | pcslop | With the two fixes | Native ARM64 | Slowdown | Rosetta 2 | QEMU TCG |
-| --- | --- | --- | --- | --- | --- | --- |
-| crc32, s | 0.177 | | 0.127 | 1.4 | 0.154 | 0.212 |
-| shellsort, s | 0.609 | | 0.330 | 1.8 | 0.375 | 4.75 |
-| memcpy, s | 0.018 | | 0.008 | 2.3 | 0.016 | 0.626 |
-| mandel x87, s | 0.196 | | 0.063 | 3.1 | 0.058 (SSE2) | 11.5 |
-| mandel SSE2, s | 0.073 | | 0.063 | 1.2 | 0.058 | 0.159 |
-| xform x87, s | 0.322 | 0.012 | 0.001 | 300 | 0.002 (SSE2) | 0.298 |
-| blit MMX, s | 0.184 | | 0.022 | 8.4 | 0.028 | 0.448 |
-| pathfind, s | 0.248 | | 0.199 | 1.2 | 0.223 | 1.157 |
-| entities, s | 0.245 | | 0.108 | 2.3 | 0.141 | 0.810 |
-| raster, s | 0.221 | | 0.106 | 2.1 | 0.131 | 1.956 |
-| physics x87, s | 0.146 | | 0.045 | 3.2 | 0.054 (SSE2) | 4.823 |
-| CoreMark, iterations/s | 13,800 | 26,700 to 28,200 | 48,200 | 3.5 (now 1.8) | 34,700 | 7,010 |
-| SciMark 2, Mflops | 904 | 1,220 to 1,260 | 3,750 | 4.1 (now 3.0) | 4,130 (SSE2) | 20.7 |
-| Linpack, MFLOPS | 255 | 2,010 | 8,230 | 32 (now 4.1) | 7,320 (SSE2) | 21 |
-| Whetstone, MWIPS | 172 | 172 | 26,500 | 154 | see below | 156 |
-| 7-Zip, total rating | 3,716 | | not built | | | 1,341 |
-| syscall, s | 0.028 to 0.045 | 0.028 to 0.033 | | | | 0.263 |
-| file create, s | 0.533 | | | | | 6.950 |
-| page faults, s | 0.207 | 0.200 | | | | 0.513 |
-| thread ping-pong, s | 0.055 | 0.044 | | | | 0.873 |
-| process creation, s | 0.426 | | | | | 3.527 |
+| Test | pcslop | Native ARM64 | Rosetta 2 | QEMU TCG |
+| --- | --- | --- | --- | --- |
+| crc32, s | 0.187 | 0.127 | 0.154 | 0.212 |
+| shellsort, s | 0.667 | 0.330 | 0.375 | 4.75 |
+| memcpy, s | 0.022 to 0.033 | 0.008 | 0.016 | 0.626 |
+| mandel x87, s | 0.202 | 0.063 | 0.058 (SSE2) | 11.5 |
+| mandel SSE2, s | 0.059 | 0.063 | 0.058 | 0.159 |
+| xform x87, s | 0.017 | 0.001 | 0.002 (SSE2) | 0.298 |
+| blit MMX, s | 0.077 | 0.022 | 0.028 | 0.448 |
+| pathfind, s | 0.253 | 0.199 | 0.223 | 1.157 |
+| entities, s | 0.233 | 0.108 | 0.141 | 0.810 |
+| raster, s | 0.220 | 0.106 | 0.131 | 1.956 |
+| physics x87, s | 0.119 | 0.045 | 0.054 (SSE2) | 4.823 |
+| CoreMark, iterations/s | 29,100 | 48,200 | 34,700 | 7,010 |
+| SciMark 2, Mflops | 1,455 | 3,750 | 4,130 (SSE2) | 20.7 |
+| Linpack, MFLOPS | 2,120 | 8,230 | 7,320 (SSE2) | 21 |
+| Whetstone, MWIPS | 6,450 | 26,500 | left out | 156 |
+| 7-Zip, total rating | 4,170 | not built | | 1,341 |
+| syscall, s | 0.016 | | | 0.263 |
+| file create, s | 0.571 | | | 6.950 |
+| page faults, s | 0.221 | | | 0.513 |
+| thread ping-pong, s | 0.035 | | | 0.873 |
+| process creation, s | 0.504 | | | 3.527 |
 
-The second column also has the TPR fix described below. Empty cells there were
-not measured or are not affected.
-
-### How fair each comparison is
-
-- **Native** (`scripts/bench-native`): the same sources and the same GCC
-  version as the guest programs, without vectorising or fused multiply-add,
-  because the guest code has neither. It is still 64-bit code with 31
-  registers, and doubles stand in for x87. That makes it a bound nobody can
-  reach, not a target. The xform time is at the clock's resolution, so its
-  ratio only says "very large".
-- **Rosetta 2** (`ARCH=x86_64 scripts/bench-native`): user mode only, 64-bit
-  x86 with 16 registers, built by Clang and with SSE2 where the guest uses x87.
-  macOS has no 32-bit programs, so the guest's own binaries cannot be used. Fair for integer kernels, not for x87. Its
-  Whetstone figure (126,000) is above native and probably means that Clang
-  removed part of the test, so it is left out.
-- **QEMU** 11.1.2, TCG: the same XP disk and CD, but its own `pc` machine and
-  `-cpu coreduo`. It computes x87 in 80-bit software floats, so it is exact
-  where pcslop uses doubles; that is much of the gap on x87 tests.
-- **box64 and FEX** do not run on macOS, so only published numbers apply.
-  They translate user-mode programs, without paging, interrupts or a kernel.
-  The box64 author's
-  [comparison](https://box86.org/2022/03/box86-box64-vs-qemu-vs-fex-vs-rosetta2/)
-  from 2022 gives 7-Zip on an M1 as 57% of native for box64 and 71% for
-  Rosetta 2. On a Raspberry Pi 4 it gives 53% for box64, 26% for FEX and 16%
-  for QEMU user mode. Both projects changed a lot since. FEX credits most of
-  a "nearly 39%" gain in one game to
-  [call-return prediction](https://fex-emu.com/FEX-2508/).
-- **Captive**, the published design closest to pcslop (a hypervisor that maps
-  guest pages with host page tables), reports 2.2 times QEMU on SPEC integer
-  and 6.5 times on floating point
-  ([Spink et al., ATC 2019](https://www.usenix.org/conference/atc19/presentation/spink)).
+- **Native** (`scripts/bench-native`) is the same C code built for ARM64 by the
+  same GCC version, without vectorising or fused multiply-add. It has 31
+  registers and uses doubles for x87, so it is a bound and not a target.
+- **Rosetta 2** runs 64-bit user code built by Clang, with SSE2 where the guest
+  uses x87. Its Whetstone figure is above native, probably because Clang removed
+  part of the test.
+- **QEMU** 11.1.2 runs the same XP disk on its own `pc` machine. It computes x87
+  in 80-bit software floats, where pcslop uses doubles.
 
 ## Where the time goes
 
-Host instructions per guest instruction, instructions per cycle (IPC) and
-guest speed, from the Mac's own counters
-(`proc_pid_rusage`, which include time inside the VM):
+Host instructions, instructions per cycle (IPC) and cycles come from the Mac's
+counters and include time inside the VM. "Misses" is host time spent on code
+that had no translation. These runs had profiling on, which costs up to 15%.
 
-| Test | Host/guest | IPC | Cycles/guest | Guest MIPS |
-| --- | --- | --- | --- | --- |
-| shellsort | 1.54 | 4.64 | 0.33 | 9,700 |
-| crc32 | 1.90 | 1.68 | 1.13 | 2,980 |
-| raster | 2.13 | 5.35 | 0.40 | 9,330 |
-| 7-Zip | 2.37 | 2.62 | 0.90 | 4,390 |
-| pathfind | 2.43 | 2.77 | 0.88 | 4,470 |
-| CoreMark (fixed) | 2.75 | 6.10 | 0.45 | 8,010 |
-| entities | 3.80 | 4.06 | 0.93 | 3,990 |
-| SciMark 2 (fixed) | 4.17 | 7.04 | 0.59 | 6,360 |
-| blit | 4.29 | 3.08 | 1.39 | 2,620 |
-| mandel | 4.63 | 2.95 | 1.57 | 2,810 |
-| Linpack (fixed) | 4.74 | 7.59 | 0.62 | 6,040 |
-| physics | 5.04 | 6.41 | 0.79 | 4,950 |
-| process creation | 6.91 | 2.33 | 2.97 | 1,320 |
-| file create (fixed) | 7.21 | 2.45 | 2.94 | 1,280 |
-| syscall (fixed) | 8.12 | 2.81 | 2.89 | 1,310 |
-| page faults | 20.3 | 1.85 | 11.0 | 358 |
-| Whetstone | 435 | 3.93 | 110 | 34 |
+| Workload | Host/guest | IPC | Cycles/guest | In the VM | Misses | Interpreter | Faults |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CoreMark | 2.7 | 5.3 | 0.51 | 1.2 s | 0.06 s | 0.01 s | |
+| Python in Ubuntu | 4.6 | 7.3 | 0.63 | 1.7 s | 0.05 s | | |
+| SciMark 2 | 2.7 | 4.9 | 0.55 | 3.2 s | 0.07 s | 0.02 s | |
+| physics | 3.3 | 4.6 | 0.72 | 1.3 s | 0.07 s | 0.01 s | |
+| entities | 3.4 | 3.7 | 0.93 | 1.9 s | 0.07 s | 0.02 s | |
+| 7-Zip | 2.2 | 2.3 | 0.95 | 8.2 s | 0.14 s | 0.05 s | 0.03 s |
+| XP process creation | 6.9 | 2.4 | 2.9 | 3.0 s | 0.2 s | 0.06 s | 0.06 s |
+| XP page faults | 18.7 | 2.2 | 8.4 | 2.2 s | 0.06 s | 0.3 s | 0.3 s |
+| Browser page, cold | 21.4 | 2.5 | 8.7 | 10.5 s | 9.2 s | 0.6 s | 0.09 s |
+| Ubuntu, `/bin/true` 1,500 times | 60 | 2.1 | 29 | 3.3 s | 3.8 s | 0.07 s | 0.1 s |
+| XP boot | 36 | 3.1 | 11.6 | 6.6 s | 1.5 s | 6.7 s | 0.1 s |
+| 64-bit Linux, shell loop | 3.6 | 7.1 | 0.51 | 2.5 s | | | |
+| 64-bit Linux, `/bin/true` 1,500 times | 12.7 | 2.2 | 5.9 | 1.0 s | 0.02 s | 0.2 s | 0.04 s |
 
-IPC says which work pays. At 5 to 7.6 (CoreMark, SciMark, Linpack, physics,
-raster) the core is close to its width, so fewer instructions can mean less
-time. That is a hint, not a rule: the return ring prototype below removed 12% of
-CoreMark's instructions and its time did not change, because the removed ones
-ran in parallel with the rest. Time a prototype before building on a count.
-At 1.7 to 3 (crc32, 7-Zip, pathfind) the program waits for its own dependency
-chains, mispredicted branches and cache misses, and native code waits as well.
-Shorter code gains little there, and those tests are already within 1.2 to 1.4
-times native where a native figure exists.
+All rows but the browser's used the faster translator prototype, so with the
+current one their misses take about a third longer.
 
-### Exits and the interpreter
+Time "in the VM" also includes entering and leaving it. Every exit reads and
+writes `FPSR`, 10 and 12 cycles, next to a round trip of about 0.7 us.
 
-- After an instruction the JIT cannot translate, the host keeps interpreting
-  until 12 instructions in a row needed no help (`INTERP_RUN_TAIL`). An
-  untranslated instruction in a loop shorter than that keeps the whole loop in
-  the interpreter. Each such exit cost 26 to 60 us in these tests.
-- `FCMOVcc` (`DA`/`DB` `C0` to `D7`): xform, Linpack and SciMark's LU.
-- `CMOVcc r16` (`66 0F 4x`): CoreMark.
-- `FLDL2E` and `FLDLN2` (`D9 EA`, `D9 ED`), then `FMUL` with the constant they
-  loaded, which is not an exact double: Whetstone, 742,000 exits of each
-  in 6 s.
-- Tier 2 lacks tier 1's inline path for the APIC's task priority register at
-  `FFFE0080`, so each access faults, about 10 million times a second in system
-  call loops. Tier 2 made syscall slower than tier 1 alone: 0.030 s without it,
-  0.043 s with it, 0.031 s once tier 2 leaves those accesses to tier 1.
+### Misses
 
-### Dispatch, calls and returns
+Per miss, from timers around each step, with the current translator:
 
-There are 0.4 to 3.9 calls or returns per 100 guest instructions. A predicted call
-and return costs 42 host instructions and 6.0 cycles. With the ring pointer
-in a register it is 16 instructions and 3.0 cycles; inlined into the caller it
-is 9 and 1.1 (microbenchmark, same core).
-
-### Flags, memory and state
-
-Share of instructions in the hottest blocks by purpose, a static estimate:
-
-- integer code (shellsort, pathfind, entities, 7-Zip): 29 to 42% computing,
-  20 to 25% guest loads and stores, 9 to 10% the instruction counter, 7 to 10%
-  interrupt polls and 7 to 10% loading constants;
-- x87 code: 37 to 42% integer work, much of it checks for each operation,
-  and only 10 to 14% floating-point arithmetic;
-- MMX (blit): 42% moves guest state between memory and registers, because MMX
-  registers are never kept in NEON registers.
-
-Guest memory accesses are one ARM instruction. PF and AF add two or three
-instructions wherever a flag result leaves a block.
-
-### What tier 2 covers
-
-Share of samples in tier 2 code: shellsort 99%, crc32 93%, raster 89%,
-pathfind 84%, mandel 68%, 7-Zip 67%, SciMark 59%, physics 58%, entities 50%,
-CoreMark 21%, syscall 10%, blit 3%, process creation 2%.
-
-Its regions stop early. Counting where they end in CoreMark: `RET` 48 times,
-`CALL` 20, rotates and 16-bit shifts 46, indirect jumps and calls 16. In the
-game tests: `RET` 14, `RET n` 11, indirect jumps 12, `SHR r, CL` 12, 16-bit
-`CMOVcc` more than 18, `LEA` with a prefix 11, `FLDCW` 5.
-
-### The kernel
-
-- **Page faults for the guest** leave the VM: 224,000 a second in the page
-  fault test, where the exit path takes 34% of samples. In process creation it
-  is 27,000 a second and 6%.
-- **SYSENTER and SYSEXIT** switch the shadow tree with a `TTBR0` write and an
-  `ISB`, about 8% of the syscall test.
-- **Booting XP** takes 26 s to an idle desktop. Of that, 5.8 s run inside the
-  VM. Translation takes 1.8 s (420,000 blocks, about 4 us each). About 4.5 s is
-  the interpreter while XP polls the parallel port, and probably depends on
-  the guest's clock rather than on us. The rest was not broken down.
-
-## Prototypes
-
-Two changes hold the experiments. They pass the CPU tests in XP, and the second
-passes the JIT's own tests, but they are not meant to be merged.
-
-- `xpwytnoq`: `FCMOVcc` without the unordered forms, `CMOVcc r16`, and tier 2
-  refusing the APIC page. Its results are in "With the two fixes" above.
-- `xzqlpums`: the return ring's pointer lives in `x29`, tags lose their epoch,
-  and a change of address space clears the ring instead. Compared with
-  `xpwytnoq`:
-
-| Test | Host/guest | Time |
+| | Browser page | 64-bit Linux boot |
 | --- | --- | --- |
-| entities | 3.86 to 3.59 (-7%) | 0.239 s to 0.234 s (-2%) |
-| CoreMark | 3.00 to 2.65 (-12%) | no change |
-| process creation | 7.30 to 6.60 (-10%) | no difference that can be told from noise |
-| syscall | | no change |
+| Misses | 1.66 million | 70,000 |
+| Whole miss | 5.7 us | 5.5 us |
+| Translate | 3.4 us | 2.9 us |
+| Look for a dead copy of the page | 0.9 us | 0.4 us |
+| Side tables | 1.1 us | 0.6 us |
+| Write the code, link | 0.3 us | 0.07 us |
 
-One pair showed process creation 11% faster, but three more rounds did not
-repeat it. Medians by run were 0.31, 0.37, 0.34 and 0.32 s before, and 0.27,
-0.38, 0.37 and 0.31 s after: this test varies by 15% from one start of the
-guest to the next. A real gain there may exist and be smaller than that.
+Of the browser's blocks, 1% never ran, 18% ran once and 49% fewer than 8 times.
+These 49% are 0.15% of all executed instructions. The 5% that ran 1,024 times or
+more are 92%.
 
-`xzqlpums` also has a switch, `PCSLOP_TSO=1`, that turns on the hardware's x86
-memory order for a guest with one CPU, as guests with several CPUs always have
-it. The game tests took 6% and 3% longer in two interleaved pairs. 7-Zip was 8%
-slower in one pair and 7% faster in the other, so its cost is not known.
-That is little enough to leave alone.
+The same blocks translated again in a loop outside the VM, where the caches are
+warm, take 2.00 us each for 10.6 x86 instructions: 37,600 host instructions and
+22 allocations. Every instruction is decoded two or three times (flag liveness,
+liveness behind each side exit, code), one byte per call. Growing vectors is 20%
+and freeing them 15%. The macOS allocator reads the clock in `free`, which alone
+is 10%. Finding the rotation of a bitmask immediate by trying each is 6%.
 
+Tier 2 compiled 50 to 60 regions in the browser test, 70 to 85 us each, 0.4 ms at
+most and 5 ms in total. That is no reason for a background thread.
 
-## Proposals, in order
+### Randomised addresses
 
-Gains marked "measured" come from the prototypes. The others are estimates
-from the profiles above, with the reasoning given.
+A block's key has the linear page in it, because the code contains EIP values:
+return addresses, targets of side exits, and the EIP for each exit. With 1,000
+processes, in three interleaved rounds:
 
-### 1. Close the holes (tier 1 and tier 2, local)
+| | Randomised | Guest with `randomize_va_space` at 0 |
+| --- | --- | --- |
+| Current translator | 3.3 to 3.6 s | 0.7 s |
+| Faster translator | 2.5 to 2.7 s | not run |
 
-`FCMOVcc`, `CMOVcc r16`, the inline TPR path in tier 2, `FLDL2E`/`FLDLN2` and
-arithmetic on inexact 80-bit constants, then tier 2's own list: rotates, 16-bit
-shifts, `SHR r, CL`, `CMOVcc r16`, `LEA` with a prefix, `FLDCW`.
+Each process translates about 610 blocks. The pages are the same physical pages
+every time. Windows picks library addresses once per boot, so it is hardly
+affected. 64-bit distributions do the same as this Ubuntu. The 64-bit test here
+has a static busybox at a fixed address and does not show it.
 
-- **Gain:** measured: xform 26 times, Linpack 7.5, CoreMark 1.9, syscall 1.4,
-  ping-pong 1.3. Whetstone is not measured, but should gain several times.
-- **Cost and risk:** small. Constants that are not exact doubles must be
-  rounded when they are cached, which departs from 80-bit results as tier 2
-  already may.
-- **Also:** log interpreter exits by opcode in every benchmark run, so the next
-  hole shows by itself, and try a shorter `INTERP_RUN_TAIL` for instructions
-  that can never be translated. The second was not tested.
+### Kernel work
 
-### 2. MMX and x87 values in registers across a region
+Share of samples in the runtime and in exits, with `lwmmrxto`:
 
-Keep MMX registers in NEON registers as x87 values are today. In tier 2, check
-TOP, tags and control word once at the region's entry and then treat stack
-slots as plain double registers, as jit-tier2.md already plans. FEX does the
-stack part for one block at a time (`x87StackOptimizationPass.cpp`).
+| | Fault exits to the host | Other exits | Exception entry | Dispatcher | In-VM fills |
+| --- | --- | --- | --- | --- | --- |
+| XP page faults | 47% | 19% | 9% | | 3% |
+| Linux processes, addresses fixed | 22% | 29% | 4% | 3% | 2% |
+| XP process creation | 6% | 14% | 4% | 4% | 2% |
+| XP file creation | 4% | 13% | 3% | 3% | 1% |
+| XP system calls | 1% | 16% | 2% | 8% | |
 
-- **Gain:** estimate. Blit is 8.4 times slower than native and 42% of its hot
-  code only moves state: 2 times is realistic for MMX. Physics, SciMark and Linpack
-  run at an IPC of 6.4 to 7.6 and only 10 to 14% of their hot code is
-  floating point: 1.5 to 2 times.
-- **Cost:** medium, in tier 2's IR and back end and in the side tables for faults.
-- **Risk:** medium. MMX and x87 share registers, and a fault must rebuild both.
+"Other exits" includes misses at the start of each run and the work the host does
+for them.
 
-### 3. Regions that follow calls, returns and indirect jumps
+XP raises its interrupt level with `MOV DWORD [FFFE0080], imm32`. The inline path
+for the APIC's task priority knew only register moves, so each of these took an
+exception inside the VM: 30% of the samples of the system call test. `lwmmrxto`
+translates it inline. In four interleaved pairs a system call went from 0.030 to
+0.016 s, 1.9 times as fast, and in two pairs file creation took 12 to 15% fewer
+cycles.
 
-Let a region continue into a callee, and compare the return address on the way
-out. Give indirect jumps an inline compare with the most frequent target
-before the lookup. Allow several pages, with a check of the mapping at the
-entry and the region dropped when one of its pages changes.
+### Tier 2
 
-- **Gain:** estimate, and uncertain. A third of the region ends in CoreMark are
-  returns, and tier 2 covers only 21% of it. Code it covers well runs at 1.5 to
-  2.1 host instructions per guest instruction, against CoreMark's 2.65 to 3.0.
-  If instructions were all that mattered this would be 1.2 to 1.5 times; the
-  return ring result says to expect the lower end or less. For entities, the call
-  cost alone allows up to 11%, and the ring got 2% of it.
-- **First step:** a prototype that inlines one level of small leaf callees on the
-  same page, timed on entities and CoreMark. Stop there if it gains under 5%.
-- **Cost:** large. Region selection needs edge counts, and invalidation has to
-  know several pages for each region.
-- **Risk:** medium: code growth, and self-modifying code on any of the pages.
-- **Order:** after 1, because rotates and shifts end as many regions as `RET`.
+One pair for each test, tier 2 on against off:
 
-### 4. Guest page faults delivered inside the VM
+| physics | CoreMark | entities | raster | shellsort | process creation |
+| --- | --- | --- | --- | --- | --- |
+| 1.9 times | 1.20 | 1.13 | 1.07 | 1.05 | 1.04 |
 
-The EL1 handler already walks the guest's page table. It could push the frame
-and enter the guest's handler itself when the interrupt gate is an ordinary one.
+A region ends before a conditional branch to another page or past the limit of 32
+blocks. What is left then starts with that branch, which tier 2 refuses, so it
+stays in tier 1 for good. `lolvqlmq` lets the region go on. Python's hottest
+tier 1 block moved to tier 2, but Python, CoreMark, entities, physics and 7-Zip all
+stayed within 1%, the noise.
 
-- **Gain:** estimate. An exit costs about 0.7 us, so 224,000 a second is 16% of the
-  page fault test at the least, and 34% of its samples are there. About 2 to 6% for process
-  creation.
-- **Cost:** medium, in hand-written assembly. **Risk:** medium: the rare forms
-  (task gates, a fault on the stack, a double fault) must still go to the host.
-- **For AMD64:** the frame and the four-level walk differ, so write this once
-  the AMD64 paging design is settled.
+A hot block that is dropped and translated again is also never tried again:
+`tier2_tried` is cleared only when the whole code cache is emptied. This was found
+by reading and its cost was not measured. It matters more once the cache is
+evicted in parts.
 
-### 5. Return ring pointer in a register
+### 64-bit guests
 
-- **Gain:** measured: 7 to 12% fewer host instructions, but no more than 2% of
-  time on entities and nothing certain elsewhere. The 3 cycles it saves per
-  call and return mostly overlap with other work.
-- **Cost:** small; the prototype exists. It uses `x29`, the last free register.
-- **Risk:** low to medium. Each path that changes the address space must clear
-  the ring, or a return lands in the wrong process. Only a one-CPU guest was
-  tested.
-- **For AMD64:** this is the reason to do it. A 64-bit return address leaves no
-  spare bits for an epoch in the tag, so clearing is the natural design there.
+Tier 1 code for the shell loop runs at an IPC of 7. In the process test 59,000
+exits take 14% of the time. By count: `MOV` to a segment register 33%, `INVLPG`
+18%, `MOV CR3` 15%, `FXSAVE` and `FXRSTOR` 14%, `WRMSR` 9%, `FNCLEX` 8%.
 
-### 6. Register allocation across blocks, and loop-invariant code
+### Booting XP
 
-Today tier 2 puts each guest register back into its home register at every
-memory access and shares values only within a block. Let side tables describe
-where a register is instead, and move constants and state checks out of loops.
+25 to 26 s to an idle desktop. The 6.7 s of interpreter time are not a cost of
+ours: XP's HAL (`806EB6E8` in the test image) polls bit 7 of the clock chip's
+register A, to calibrate its timers against real seconds. The guest would wait as
+long on a faster emulator.
 
-- **Gain:** estimate: 0 to 15% on code with a high IPC (raster, physics,
-  CoreMark), close to nothing on pathfind, 7-Zip and crc32. Constants and copies
-  are 7 to 18% of hot integer code, and most of them cost no cycles.
-- **Cost:** large. **Risk:** high: every fault point becomes a place where state
-  can be rebuilt wrongly.
-- **For AMD64:** with 16 guest registers there is less room to keep other
-  values, so the gain is smaller, but spilling cold guest registers inside a
-  region becomes useful.
+## What to do, in order
 
-### 7. Tier 2 on a background thread
+Ranked by gain and breadth against cost and risk. "Measured" gains come from the
+prototypes, all others are estimates.
 
-Planned in jit-tier2.md, but today it compiles on the CPU's own thread. The
-gain is smoothness rather than benchmark scores, and it must come before
-proposals 3 and 6 make compiling slower. The pause it causes was not measured.
+### 1. Blocks that work at any linear address
 
-## AMD64 guests
+Take the linear page out of the key of CPL 3 blocks. Keep the linear base of the
+running code page in `State`, set where control reaches a page: at the
+dispatcher, after a predicted return and at an indirect jump. Code that needs an
+EIP adds the page offset to it. Jumps within the page stay direct. The
+dispatcher's second level then finds the block by physical address, without an
+exit. QEMU did this with
+[`CF_PCREL`](https://git.cs.tu-dortmund.de/SYS-OSS/FRET-qemu/commit/5b6dfc6c9b56372b674ceeabde26f1260c663645).
 
-- **Registers.** Eight fixed registers are used for the 32-bit guest, and `w17`,
-  `w18`, `w27`, `x28`, `x29` and `x30` have fixed jobs. Sixteen guest registers
-  still fit: 16, plus PF, AF, state, ring and link, leaves ten for temporaries.
-  FEX does the same (`x64::SRA` in `Arm64Emitter.cpp`: 16 registers, PF and AF).
-  The instruction counter can move to memory: in the microbenchmark a counter
-  in memory was as fast as one in a register.
-- **Temporaries.** Tier 1 now uses up to 17. Going to ten touches most of the
-  translator, so new code in proposals 1 to 5 should not assume more than ten.
-- **Addresses.** The zero-extended 32-bit address no longer protects the
-  runtime. Canonical addresses could still be used unmasked with 48-bit
-  spaces on both sides (`T0SZ = T1SZ = 16`): `TTBR0` takes the user half and
-  `TTBR1` the kernel half. The runtime can live in `FFFF_0000_0000_0000` to
-  `FFFF_7FFF_FFFF_FFFF`, which is not canonical on AMD64, so a correct guest
-  never uses it. Other non-canonical addresses fault, as x86 wants. A guest
-  kernel at EL1 with a wild pointer could reach the runtime, so this needs
-  a decision. Captive masks addresses and swaps tables instead. This layout is
-  a design on paper; nothing here was run.
-- **32-bit code in long mode** keeps today's scheme.
+- **Gain:** measured upper bound: 4.9 times on starting Linux programs. Nothing for
+  Windows.
+- **Cost:** medium to large. One more load for each call and each exit from a page.
+- **Risk:** medium. Every place that writes an EIP constant has to change, and
+  tier 2 folds them. Start with tier 1 and refuse tier 2 for such blocks.
+- **Files:** `translate.rs`, `translate/long.rs`, `runtime.rs`, `runtime/long.rs`,
+  the keys and `revive` in `lib.rs`.
 
-## Rejected or low value
+### 2. A faster translator
 
-| Idea | Why |
+Decode each instruction once into a table for the block, reuse the buffers,
+compute the bitmask rotation directly, and replace the sorted list of source
+bytes with a bitmap of the page. The prototype is `ozqovkqx`:
+
+| | Before | After |
+| --- | --- | --- |
+| Browser corpus, 400,000 blocks | 2.00 us, 37,600 host instructions | 1.29 us, 24,400 |
+| 64-bit Linux corpus, 66,000 blocks | 1.70 us, 31,500 | 1.09 us, 19,400 |
+| Miss in the browser test | 5.7 us | 4.3 us |
+| Miss time in the browser test, three pairs | 9.2 to 9.4 s | 7.3 to 7.6 s |
+
+- **Gain:** measured, above: 20% of the miss time. The emitted code of both
+  corpora is identical to before, by hash. The browser test's total time did not
+  change beyond noise (20.6 to 21.6 s against 20.3 to 22.7 s).
+- **Cost and risk:** small. The prototype first read code bytes from RAM where a
+  ROM is mapped below 1 MiB, and XP did not boot. The hash cannot catch that, so
+  boot a guest as well.
+- **Then:** the side tables (1.1 us) and the search for dead pages (0.9 us) are as
+  large as what is left of translation. Four hash maps and a B-tree are updated
+  for each block. A page-indexed table of blocks would replace most of them.
+- **Files:** `translate.rs`, `translate/long.rs`, `a64/src/lib.rs`, the
+  bookkeeping in `lib.rs`.
+
+### 3. Guest page faults delivered inside the VM
+
+The EL1 handler already walks the guest's page table. For an ordinary interrupt
+gate it can write CR2, switch to the kernel stack, push the frame and enter the
+guest's handler.
+
+- **Gain:** estimate from the samples: up to 40% of the page fault test, 20% of
+  Linux process creation and 5% of XP process creation.
+- **Cost:** medium, in hand-written assembly. **Risk:** medium: x87 state cached in
+  registers has to be written back first, and rare forms must still go to the host.
+- **Files:** `runtime.rs`, `runtime/long.rs`, `state.rs`.
+
+### 4. The system instructions of 64-bit kernels
+
+`MOV` to a segment register, `INVLPG`, `MOV CR3`, `FXSAVE`, `FXRSTOR`, `SWAPGS`
+MSR writes and `FNCLEX`, as the 32-bit translator has most of them.
+
+- **Gain:** estimate: up to 14% of process creation in 64-bit Linux.
+- **Cost:** small to medium for each one. **Risk:** low to medium.
+- **Files:** `translate/long.rs`, `runtime/long.rs`.
+
+### 5. Interpret cold code first
+
+In progress in the workspace `jit-warmup`, together with evicting the cache in
+parts and flushing only the changed lines of the instruction cache. The counts
+above support it: waiting for the 8th run would save half of the translations for
+0.15% of the instructions. What this round adds for it:
+
+- Forget `tier2_tried` for a block when it is dropped.
+- Proposals 1 and 2 make a miss cheaper or rarer, so choose the threshold again
+  after them.
+
+### 6. Small ones
+
+- `TEST` or `CMP` with 0 before `JZ` or `JNZ` as one `CBZ` or `CBNZ`, when nothing
+  else needs the flags. It drops 2 to 4 instructions. `CFINV` itself costs only
+  about 0.3 cycles.
+- PF and AF worked out in the side exit that needs them and not on the main path.
+- One constant loaded twice for one `CMP` in tier 2.
+- `lolvqlmq`, if x87 or SSE regions gain from it.
+
+Expect 0 to 3% from all of these together.
+
+### 7. Tier 2 for 64-bit code
+
+- **Gain:** estimate from the 32-bit table: 5 to 20% for integer code. The 1.9 of
+  physics is x87, which 64-bit programs rarely use.
+- **Cost:** large. **Order:** after 1 and 4.
+
+### Packages
+
+| Package | Proposals | Can start | Conflicts |
+| --- | --- | --- | --- |
+| A | 2 | now | `lib.rs` with `jit-warmup`, so land that first or agree on who changes the block tables |
+| B | 3 | now | none with A |
+| C | 4 | now | `runtime/long.rs` with B |
+| D | 1 | after A | the same files as A |
+| E | 6, then 7 | any time | `translate/tier2` only, apart from `CBZ` |
+
+## The earlier proposals
+
+| Proposal | State |
 | --- | --- |
-| Remove interrupt polls or the instruction counter | 17 to 20% of the instructions in hot integer code, but no measurable cycles: a loop took 1.00 to 1.08 cycles with either, both or none |
-| Counter in a register for speed | The same loop takes 1.00 cycle with the counter in memory |
-| Large pages for the shadow tables | Random loads over 64 to 256 MB are 12 to 18% slower with 4 KiB than with 2 MiB mappings (one noisy outlier at 75%), in a test built to be the worst case. Up to 4 MB it is about 20%, but one or two ns. The guest's own pages are scattered, so few could merge |
-| Contiguous bit | No gain over 4 KiB pages from 64 MB up; smaller sizes were too noisy to tell |
-| 4 KiB stage-2 granule instead of 16 KiB | No consistent difference |
-| Persistent code cache | Translation is 1.8 s of a 26 s boot, so at most 7%, for a cache that must be checked against guest memory. FEX and box64 have one, but they start short programs far more often. Reconsider if tier 2 becomes slow to compile |
-| One `TTBR0` for both trees, the kernel's at +4 GiB | Would save two `ISB`s (8% of the syscall test) but adds an offset to every kernel address. The AMD64 layout solves it differently |
-| Keep a shadow tree for each `CR3` | x86 lets a guest edit page tables and rely on the `CR3` load, so cached trees need write protection on page tables, with a fault for each write. Not tested; look again if a guest with PCIDs matters |
-| Translating ahead of time, as Rosetta 2 does | It works on whole signed binaries. A system emulator sees physical pages. Rosetta's speed comes from simple code on a fast core, which tier 1 already has |
-| Apple's PF and AF flags in hardware | Not available to code in a Hypervisor.framework VM |
-| An LLVM back end | Instrew reports 53% overhead against native on SPEC ([Engelke et al., VEE 2021](https://doi.org/10.1145/3453933.3454022)), but for user mode, with long compile times, and without precise faults. pathfind and crc32 are already closer than that |
+| Close the holes in tier 1 and tier 2 | Done. Interpreter time is under 2% in all 32-bit tests outside boot and page faults. The priority register store above was the last large one found |
+| MMX and x87 values in registers across a region | Done, except for MMX in tier 2 |
+| Regions that follow calls, returns and indirect jumps | Done within a page. Going across pages is worth less than was thought, see `lolvqlmq` |
+| Guest page faults inside the VM | Valid, now proposal 3 |
+| Return ring pointer in a register | Valid but small: at most 2% measured |
+| Register allocation across blocks, loop-invariant code | Low value: better coverage and fewer instructions no longer show in the time |
+| Tier 2 on a background thread | Not needed at 5 ms in total and 0.4 ms at most |
+
+## Ideas that were weighed
+
+| Idea | Verdict |
+| --- | --- |
+| Background threads that translate ahead or optimise, as [HQEMU](https://cs.nthu.edu.tw/~ychung/conference/2012-CGO-HQEMU.pdf) does for hot traces | Optimising: no, tier 2 is not a bottleneck. Translating the successors of a block ahead of time: half of the browser's blocks run fewer than 8 times, so most of it would be wasted. Look again after 2 and 5 |
+| [Copy-and-patch](https://arxiv.org/abs/2011.13127) or another template translator as the first tier | Rejected for now. An interpreter for cold code costs nothing up front, and decoding, tables and the exit remain either way |
+| Code cache on disk, as in [box64](https://box86.org/2025/10/new-box64-v0-3-8-released/) and [FEX](https://phoronix.com/news/FEX-2609-Released) | Later. It needs proposal 1 first, since code from another run is at other addresses. It would help the second start of a browser, not the first |
+| Keeping a copy of each block per address and patching its EIP constants | Second choice for proposal 1. It still leaves the VM once for each block |
+| Interpreter, then translator, then retranslation where assumptions fail, as in [Transmeta's CMS](https://courses.cs.washington.edu/courses/cse548/08wi/papers/transmeta.pdf) | Already the plan with `jit-warmup` |
+| Recognising `memcpy`, `strlen` or CRC loops | Not tested. No such loop was among the hottest blocks of these workloads, except in the tests written for them |
+| Detecting wait loops | Not tested. XP's clock chip loop could sleep instead of spinning, which saves power but no time |
+| Making the clock chip run faster while XP polls it | Rejected: XP calibrates its timers against it |
+| Shorter `INTERP_RUN_TAIL` | Little left to gain: the interpreter is under 2% outside boot |
+| Large pages in the shadow tables, contiguous bit, 4 KiB stage-2 granule | Rejected by measurement: 12 to 18% in the worst case for large pages, nothing for the others |
+| Removing interrupt polls or the instruction counter | Rejected by measurement: no cycles gained |
+| One `TTBR0` for both trees | Would save two `ISB`s for each system call but adds an offset to every kernel address |
+| A shadow tree kept for each `CR3` | Not tested. x86 lets a guest edit page tables and rely on the `CR3` load, so it needs write protection on page tables |
+| An LLVM back end | Rejected. [Instrew](https://doi.org/10.1145/3453933.3454022) has 53% overhead against native in user mode, with long compile times and no precise faults |
+| Apple's PF and AF in hardware | Not available in a Hypervisor.framework VM |
 
 ## Not measured
 
-- Tier 2's compile time and the pauses it causes.
-- Where regions end because of a page boundary.
-- pcslop against QEMU with the Ubuntu guest. `scripts/bench-cpu` works
-  again and takes a total of 5.9 s in pcslop.
+- Guests with several CPUs: locks, requests between CPUs and what an invalidation
+  costs there.
+- Interrupt latency and waking up from HLT.
+- Misses of the instruction cache, the TLBs and the branch predictor, one by one.
+  Only IPC was taken.
+- Memory for side tables. By their fields they take roughly 0.5 KiB for a block,
+  twice its 272 bytes of code.
+- A 64-bit guest with randomised programs, and 64-bit Windows.
+- The interpreter's own speed.
 
 ## Reproducing
 
-`scripts/bench-xp`, `scripts/bench-cpu` and `scripts/bench-native` are
-described in [bench/README.md](../bench/README.md). With `BENCH_STATE=DIR` a
-single test takes about 10 s, which makes interleaved pairs of two builds
-practical. Never compare numbers from different hours of a shared machine.
+`scripts/bench-xp`, `scripts/bench-cpu` and `scripts/bench-native` are described
+in [bench/README.md](../bench/README.md). With `BENCH_STATE=DIR` a single test
+takes about 10 s, which makes interleaved pairs of two builds practical. Never
+compare numbers from different hours of a shared machine.
+
+The change `mxoxulor` has the tools for translation cost and is not meant to be
+merged. `PCSLOP_JIT_CORPUS=FILE` records every block that is translated,
+`cargo run --release -p jit --example xlate FILE` translates them again and
+prints time, host instructions, allocations and a hash of the output, and the
+control command `profile phases` splits the misses.
