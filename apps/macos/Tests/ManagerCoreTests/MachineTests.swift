@@ -91,14 +91,17 @@ struct HardwareCatalogTests {
                "slots": [{"id": "agp", "name": "AGP", "cards": ["radeon-9700-pro"]}, {"id": "video", "name": "Video", "cards": ["stdvga"]},
                          {"id": "sound", "name": "Sound", "cards": ["ac97-ich", "hda-ich7"]},
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}, {"id": "pci8", "name": "PCI 8", "cards": ["rtl8139", "ne2k-pci"]}],
-               "serial": ["com1", "com2", "com3", "com4"], "options": ["ide", "hpet", "smc", "battery", "boot"], "ownBIOS": false, "hasBIOS": true},
+               "serial": ["com1", "com2", "com3", "com4"], "options": ["ide", "hpet", "smc", "battery", "boot"], "ownBIOS": false, "ownSMC": false, "hasBIOS": true},
               {"id": "asus-p4b", "name": "ASUS P4B", "cpus": ["pentium4-400"], "sockets": 1, "memory": {"slots": 3, "modules": [64, 128, 256, 512]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
-               "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": false},
+               "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "ownSMC": false, "hasBIOS": false},
               {"id": "sony-pcv-rx360ds", "name": "Sony VAIO", "cpus": ["pentium3-133"], "sockets": 1, "memory": {"slots": 2, "modules": [64, 128, 256]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga"]}, {"id": "lan", "name": "Built-in LAN", "cards": ["rtl8139"]},
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
-               "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": true}],
+               "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "ownSMC": false, "hasBIOS": true},
+              {"id": "apple-imac41", "name": "Apple iMac4,1", "cpus": ["core-duo"], "sockets": 1, "memory": {"slots": 2, "modules": [256, 512, 1024]},
+               "slots": [{"id": "graphics", "name": "Built-in graphics", "cards": ["radeon-x1600"]}],
+               "serial": [], "options": [], "ownBIOS": true, "ownSMC": true, "hasBIOS": true}],
              "cpus": [], "cards": [{"id": "stdvga", "name": "Standard VGA"}, {"id": "radeon-9700-pro", "name": "ATI Radeon 9700 Pro", "hasBIOS": false},
                        {"id": "radeon-x1600", "name": "ATI Radeon X1600", "hasBIOS": true}], "drives": []}
             """.utf8))
@@ -143,6 +146,14 @@ struct HardwareCatalogTests {
         config.hardware.slots["pci1"] = nil
         config.move(to: try #require(Self.catalog.board("asus-p4b")))
         #expect(config.networkSlots == ["pci1"] && config.hardware.slots["pci1"]?.card == CardID.rtl8139)
+    }
+
+    @Test func anIMacBringsItsOwnGraphicsAndTheNextBoardGetsAPlainCard() throws {
+        var config = MachineConfig()
+        config.move(to: try #require(Self.catalog.board("apple-imac41")))
+        #expect(config.hardware.slots == ["graphics": SlotCard(card: CardID.x1600)])
+        config.move(to: try #require(Self.catalog.board("asus-p4b")))
+        #expect(config.displayCard == CardID.stdvga)
     }
 
     @Test func oddMemorySizesRoundDownToModules() {

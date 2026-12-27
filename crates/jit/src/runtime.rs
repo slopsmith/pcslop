@@ -245,8 +245,8 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
     a.and(Size::W, eff, pde, pte);
     a.b(have_eff);
 
-    // PAE: 64-bit entries whose high halves must be zero, as physical
-    // addresses have 32 bits and there is no XD; anything else goes to the host.
+    // PAE: 64-bit entries whose high halves must be zero but for XD, as
+    // physical addresses have 32 bits; anything else goes to the host.
     a.bind(pae);
     let entry = |a: &mut Asm, va: Reg, dst: Reg| {
         a.subs(Size::W, ZR, t6, ram);
@@ -254,13 +254,20 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
         a.addsub_ext(Size::X, false, false, va, phys_va, t6, Extend::Uxtw, 0);
         a.ldr(Width::X, dst, va, 0);
         a.tbz(dst, 0, fail);
-        a.lsr_imm(Size::X, t7, dst, 32);
+        a.ubfx(Size::X, t7, dst, 32, 31);
         a.cbnz(Size::X, t7, fail);
+        let no_xd = a.label();
+        a.lsr_imm(Size::X, t7, dst, 63);
+        a.cbz(Size::X, t7, no_xd);
+        a.tbz(flags, walk::NX.trailing_zeros(), fail);
+        a.bind(no_xd);
     };
     a.ldr(Width::W, t6, STATE, state::WALK_CR3 as i32);
     a.lsr_imm(Size::W, t7, far, 30);
     a.add_shift(Size::W, t6, t6, t7, Shift::Lsl, 3);
     entry(a, pte_va, eff);
+    a.lsr_imm(Size::X, t7, eff, 63);
+    a.cbnz(Size::X, t7, fail);
     for reserved in [0x1e0, 0x6] {
         logic(a, Logic::And, Size::W, t7, eff, reserved);
         a.cbnz(Size::W, t7, fail);

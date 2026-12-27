@@ -957,8 +957,11 @@ impl<B: Bus> Ctx<'_, B> {
                 }
                 1 if insn.modrm == 0xc9 && matches!(self.cpu.model, Model::Core2 | Model::CoreDuo) => {
                     self.require_cpl0()?;
-                    // MWAIT may return early, and does with interrupts off: ECX can ask for a wakeup by a masked one.
-                    self.cpu.halted = self.cpu.flag(flags::IF) && self.cpu.monitor.is_some() && !self.monitored_line_written();
+                    let masked_interrupts = self.cpu.regs[ECX] & 1 != 0;
+                    if let Some(m) = &mut self.cpu.monitor {
+                        m.masked_interrupts = masked_interrupts;
+                    }
+                    self.cpu.halted = self.cpu.monitor.is_some() && !self.monitored_line_written();
                     if !self.cpu.halted {
                         self.cpu.monitor = None;
                     }
@@ -1159,6 +1162,9 @@ impl<B: Bus> Ctx<'_, B> {
                 if (leaf == 1 || leaf == 0x8000_0001 && model.k7()) && self.bus.apic_present() {
                     d |= crate::cpuid::edx::APIC;
                 }
+                if model == Model::CoreDuo && leaf == 0x8000_0001 && self.xd_disabled() {
+                    d &= !crate::cpuid::edx::XD;
+                }
                 let b = if leaf == 1 { b | (self.cpu.apic_id as u32) << 24 } else { b };
                 self.cpu.regs[EAX] = a;
                 self.cpu.regs[EBX] = b;
@@ -1326,8 +1332,13 @@ impl<B: Bus> Ctx<'_, B> {
         Ok(Some(if lsl { d.limit() } else { d.hi & 0x00ff_ff00 }))
     }
 
+    fn xd_disabled(&self) -> bool {
+        self.cpu.msrs.read(self.cpu.model, msr::MISC_ENABLE).is_some_and(|v| v & crate::cpuid::XD_DISABLE != 0)
+    }
+
     fn rdmsr(&mut self, msr: u32) -> Res<u64> {
         Ok(match msr {
+            msr::EFER if self.cpu.model == Model::CoreDuo && !self.xd_disabled() => self.cpu.no_execute as u64 * msr::NXE,
             0x10 => self.cpu.read_tsc(),
             0x17 if !self.cpu.model.k7() => self.cpu.model.platform_id(),
             0x8b => (self.cpu.microcode as u64) << 32,
@@ -1375,6 +1386,10 @@ impl<B: Bus> Ctx<'_, B> {
             0x8b => {}
             0x1a0 if self.cpu.model.netburst_or_later() => {}
             msr::EFER if self.cpu.model.k7() && v & !msr::SCE != 0 => return gp(0),
+            msr::EFER if self.cpu.model == Model::CoreDuo && !self.xd_disabled() && v & !msr::NXE == 0 => {
+                self.cpu.no_execute = v != 0;
+                self.cpu.tlb.flush();
+            }
             msr::SMM_BASE if self.cpu.model.k7() => self.cpu.smbase = v as u32 & !0x7fff,
             0xe2 | 0x199 if self.cpu.model == Model::Core2 => {}
             0x174 => self.cpu.sysenter_cs = v as u32,

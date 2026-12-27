@@ -212,7 +212,7 @@ fn edid_reads_back_over_bit_banged_ddc() {
     assert!(m.write(0xa1));
     let got: Vec<u8> = (0..128).map(|i| m.read(i != 127)).collect();
     m.stop();
-    assert_eq!(got, ddc::edid());
+    assert_eq!(got, ddc::edid(false));
     assert_eq!(&got[..8], &[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
     assert_eq!(got.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
 }
@@ -288,12 +288,12 @@ fn pll_atomic_updates_finish_at_once() {
 
 #[test]
 fn edid_checksums_to_zero() {
-    assert_eq!(ddc::edid().iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+    assert_eq!(ddc::edid(false).iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
 }
 
 #[test]
 fn edid_prefers_1440x900_at_60_hz() {
-    let e = ddc::edid();
+    let e = ddc::edid(false);
     assert_ne!(e[24] & 2, 0);
     let d = &e[54..72];
     let clock_khz = u16::from_le_bytes([d[0], d[1]]) as u32 * 10;
@@ -309,7 +309,7 @@ fn edid_prefers_1440x900_at_60_hz() {
 
 #[test]
 fn edid_lists_the_common_lower_modes() {
-    let e = ddc::edid();
+    let e = ddc::edid(false);
     assert_eq!((e[35] & 0x21, e[36] & 0x08), (0x21, 0x08));
     let standard: Vec<(u32, u32)> = e[38..54]
         .chunks(2)
@@ -348,9 +348,9 @@ fn the_i2c_engine_reads_the_edid_in_chunks() {
     let mut r = card();
     let (status, head) = i2c_read(&mut r, 0, 8);
     assert_eq!(status & (I2C_GO | I2C_DONE | I2C_NACK), I2C_DONE);
-    assert_eq!(head, ddc::edid()[..8]);
+    assert_eq!(head, ddc::edid(false)[..8]);
     let (_, more) = i2c_read(&mut r, 0x36, 4);
-    assert_eq!(more, ddc::edid()[0x36..0x3a]);
+    assert_eq!(more, ddc::edid(false)[0x36..0x3a]);
 }
 
 #[test]

@@ -78,6 +78,10 @@ enum TaskSwitch {
     Gate(u32),
     /// IRET with NT set, back to the task in the TSS back link.
     Iret,
+    /// A far jump, which leaves the old task for good.
+    Jump,
+    /// A far call, which the new task returns from with IRET.
+    Call,
 }
 
 fn ts<T>(sel: u16) -> Res<T> {
@@ -212,6 +216,9 @@ impl<B: Bus> Ctx<'_, B> {
         if let Some(gate) = self.call_gate(sel)? {
             return self.through_call_gate(sel, gate, false);
         }
+        if let Some(tss) = self.task(sel)? {
+            return self.task_switch(tss, TaskSwitch::Jump, None);
+        }
         let (mut d, addr) = self.code_target(sel)?;
         if eip > d.limit() {
             return gp(0);
@@ -220,6 +227,27 @@ impl<B: Bus> Ctx<'_, B> {
         self.load_cs_checked(sel, &mut d, addr, cpl)?;
         self.cpu.eip = eip;
         Ok(())
+    }
+
+    /// The TSS that a far transfer to `sel` switches to, straight or through a task gate.
+    fn task(&mut self, sel: u16) -> Res<Option<u16>> {
+        if sel & !3 == 0 {
+            return Ok(None);
+        }
+        let (d, _) = self.descriptor(sel)?;
+        if !d.system() || !matches!(d.typ(), 1 | 3 | 5 | 9 | 11) {
+            return Ok(None);
+        }
+        if d.dpl() < self.cpu.cpl().max((sel & 3) as u8) {
+            return gp(sel_error(sel));
+        }
+        if d.typ() != 5 {
+            return Ok(Some(sel));
+        }
+        if !d.present() {
+            return Err(Exception::with_error(vector::NP, sel_error(sel)).into());
+        }
+        Ok(Some(d.gate_selector()))
     }
 
     /// The descriptor for `sel` when it is a 16- or 32-bit call gate.
@@ -309,6 +337,9 @@ impl<B: Bus> Ctx<'_, B> {
         }
         if let Some(gate) = self.call_gate(sel)? {
             return self.through_call_gate(sel, gate, true);
+        }
+        if let Some(tss) = self.task(sel)? {
+            return self.task_switch(tss, TaskSwitch::Call, None);
         }
         let (mut d, addr) = self.code_target(sel)?;
         if eip > d.limit() {
@@ -644,8 +675,7 @@ impl<B: Bus> Ctx<'_, B> {
         Ok(())
     }
 
-    /// Switches to the task whose 32-bit TSS `sel` names, as an interrupt
-    /// gate or IRET does (Intel SDM vol. 3A, 7.3), pushing `error` on the new stack.
+    /// Switches to the task whose 32-bit TSS `sel` names (Intel SDM vol. 3A, 7.3), pushing `error` on the new stack.
     fn task_switch(&mut self, sel: u16, how: TaskSwitch, error: Option<u32>) -> Res<()> {
         if sel & 4 != 0 {
             return ts(sel);
@@ -685,7 +715,7 @@ impl<B: Bus> Ctx<'_, B> {
         let old = self.cpu.tr;
         let eip = match how {
             TaskSwitch::Gate(eip) => eip,
-            TaskSwitch::Iret => self.cpu.eip,
+            _ => self.cpu.eip,
         };
         let mut old_flags = self.cpu.eflags;
         if how == TaskSwitch::Iret {
@@ -700,13 +730,15 @@ impl<B: Bus> Ctx<'_, B> {
             self.write_sys(old.base.wrapping_add(0x48 + 4 * i as u32), 2, self.cpu.segs[i].selector as u32)?;
         }
 
-        if how == TaskSwitch::Iret {
+        if matches!(how, TaskSwitch::Iret | TaskSwitch::Jump) {
             let (mut od, oaddr) = self.descriptor(old.selector)?;
             od.hi &= !(2 << 8);
             self.write_sys(oaddr.wrapping_add(4), 4, od.hi)?;
         } else {
             self.write_sys(new, 2, old.selector as u32)?;
             new_flags |= flags::NT;
+        }
+        if how != TaskSwitch::Iret {
             d.hi |= 2 << 8;
             self.write_sys(addr.wrapping_add(4), 4, d.hi)?;
         }

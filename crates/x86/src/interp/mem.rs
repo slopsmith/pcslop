@@ -167,7 +167,8 @@ impl<B: Bus> Ctx<'_, B> {
                 (true, true) => tlb_perm::USER_WRITE,
                 (true, false) => tlb_perm::SUPER_WRITE,
             };
-            if e.perms & need == need {
+            let executable = acc != Access::Fetch || e.perms & tlb_perm::NO_EXECUTE == 0;
+            if e.perms & need == need && executable {
                 return Ok((e.phys | (lin & 0xfff), e.perms));
             }
         }
@@ -189,7 +190,8 @@ impl<B: Bus> Ctx<'_, B> {
     /// None if another CPU changed an entry meanwhile.
     fn try_walk(&mut self, lin: u32, acc: Access, user: bool) -> Res<Option<(u32, u8)>> {
         let write = acc == Access::Write;
-        let err = (write as u32) << 1 | (user as u32) << 2;
+        let no_execute = self.cpu.no_execute && self.cpu.cr4 & cr4::PAE != 0;
+        let err = (write as u32) << 1 | (user as u32) << 2 | ((no_execute && acc == Access::Fetch) as u32) << 4;
         let pf = |cpu: &mut crate::cpu::Cpu, present: bool| {
             cpu.cr2 = lin;
             Err(Exception::with_error(vector::PF, err | present as u32).into())
@@ -198,7 +200,7 @@ impl<B: Bus> Ctx<'_, B> {
         let Some(w) = (if self.cpu.cr4 & cr4::PAE != 0 { self.tables_pae(lin) } else { self.tables(lin) }) else {
             return pf(self.cpu, false);
         };
-        let Walked { phys, perms, dir, entry_addr, mut entry } = match w {
+        let Walked { phys, perms, dir, entry_addr, mut entry, data_only } = match w {
             Ok(w) => w,
             Err(()) => {
                 self.cpu.cr2 = lin;
@@ -208,6 +210,9 @@ impl<B: Bus> Ctx<'_, B> {
         let writable = perms & 2 != 0;
         let user_ok = perms & 4 != 0;
         if user && !user_ok {
+            return pf(self.cpu, true);
+        }
+        if data_only && acc == Access::Fetch {
             return pf(self.cpu, true);
         }
         if write && !writable && (user || self.cpu.cr0 & cr0::WP != 0) {
@@ -227,7 +232,7 @@ impl<B: Bus> Ctx<'_, B> {
             }
             entry = wanted;
         }
-        let mut perms = 0;
+        let mut perms = if data_only { tlb_perm::NO_EXECUTE } else { 0 };
         if user_ok {
             perms |= tlb_perm::USER_READ;
         }
@@ -254,7 +259,7 @@ impl<B: Bus> Ctx<'_, B> {
         }
         if pde & 0x80 != 0 && self.cpu.cr4 & cr4::PSE != 0 {
             let phys = (pde & 0xffc0_0000) | (lin & 0x3f_ffff);
-            return Some(Ok(Walked { phys, perms: pde, dir: None, entry_addr: pde_addr, entry: pde }));
+            return Some(Ok(Walked { phys, perms: pde, dir: None, entry_addr: pde_addr, entry: pde, data_only: false }));
         }
         let pte_addr = (pde & !0xfff) | ((lin >> 12) & 0x3ff) << 2;
         let pte = self.bus.read32(pte_addr);
@@ -262,25 +267,30 @@ impl<B: Bus> Ctx<'_, B> {
             return None;
         }
         let phys = (pte & !0xfff) | (lin & 0xfff);
-        Some(Ok(Walked { phys, perms: pde & pte, dir: Some((pde_addr, pde)), entry_addr: pte_addr, entry: pte }))
+        Some(Ok(Walked { phys, perms: pde & pte, dir: Some((pde_addr, pde)), entry_addr: pte_addr, entry: pte, data_only: false }))
     }
 
     /// PDPTEs are read on every walk, not cached at MOV CR3. With 32-bit
-    /// physical addresses and no XD, any high-dword bit is reserved: Err(()).
+    /// physical addresses any high-dword bit but XD is reserved: Err(()).
     fn tables_pae(&mut self, lin: u32) -> Option<Result<Walked, ()>> {
-        let mut entry = |addr: u32, reserved: u32| -> Option<Result<u32, ()>> {
+        const XD: u32 = 1 << 31;
+        let allowed = if self.cpu.no_execute { XD } else { 0 };
+        let mut data_only = false;
+        let mut entry = |addr: u32, reserved: u32, allowed: u32| -> Option<Result<u32, ()>> {
             let lo = self.bus.read32(addr);
             if lo & 1 == 0 {
                 return None;
             }
-            Some(if self.bus.read32(addr + 4) != 0 || lo & reserved != 0 { Err(()) } else { Ok(lo) })
+            let hi = self.bus.read32(addr + 4);
+            data_only |= hi & XD != 0;
+            Some(if hi & !allowed != 0 || lo & reserved != 0 { Err(()) } else { Ok(lo) })
         };
-        let pdpte = match entry((self.cpu.cr3 & !0x1f) | (lin >> 30) << 3, 0x1e6)? {
+        let pdpte = match entry((self.cpu.cr3 & !0x1f) | (lin >> 30) << 3, 0x1e6, 0)? {
             Ok(e) => e,
             Err(()) => return Some(Err(())),
         };
         let pde_addr = (pdpte & !0xfff) | ((lin >> 21) & 0x1ff) << 3;
-        let pde = match entry(pde_addr, 0)? {
+        let pde = match entry(pde_addr, 0, allowed)? {
             Ok(e) => e,
             Err(()) => return Some(Err(())),
         };
@@ -289,15 +299,15 @@ impl<B: Bus> Ctx<'_, B> {
                 return Some(Err(()));
             }
             let phys = (pde & 0xffe0_0000) | (lin & 0x1f_ffff);
-            return Some(Ok(Walked { phys, perms: pde, dir: None, entry_addr: pde_addr, entry: pde }));
+            return Some(Ok(Walked { phys, perms: pde, dir: None, entry_addr: pde_addr, entry: pde, data_only }));
         }
         let pte_addr = (pde & !0xfff) | ((lin >> 12) & 0x1ff) << 3;
-        let pte = match entry(pte_addr, 0)? {
+        let pte = match entry(pte_addr, 0, allowed)? {
             Ok(e) => e,
             Err(()) => return Some(Err(())),
         };
         let phys = (pte & !0xfff) | (lin & 0xfff);
-        Some(Ok(Walked { phys, perms: pde & pte, dir: Some((pde_addr, pde)), entry_addr: pte_addr, entry: pte }))
+        Some(Ok(Walked { phys, perms: pde & pte, dir: Some((pde_addr, pde)), entry_addr: pte_addr, entry: pte, data_only }))
     }
 
     /// Translates the first and last byte of an access; returns both physical
@@ -435,4 +445,6 @@ struct Walked {
     dir: Option<(u32, u32)>,
     entry_addr: u32,
     entry: u32,
+    /// An entry has its XD bit set.
+    data_only: bool,
 }

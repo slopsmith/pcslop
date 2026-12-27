@@ -22,6 +22,9 @@ pub(crate) struct SystemTimer {
     /// Timer interrupts owed to the guest: Windows counts them to keep time,
     /// so ticks that arrive while one is still pending are delivered later.
     backlog: u32,
+    /// When the guest can take the next one. Handlers that let interrupts in
+    /// before they return would nest without end if they came back to back.
+    ready_ns: u64,
     #[snap(skip)]
     speaker: Option<Speaker>,
     /// What the speaker was last told.
@@ -57,6 +60,10 @@ impl SystemTimer {
     /// must get to run meanwhile. A BIOS that starts one gives it time through these.
     pub fn delay_until(&self, port: u16, now: u64) -> Option<u64> {
         if self.delay_port == Some(port) { Some(now + DELAY_NS) } else { (port == 0x61).then(|| self.pit.port61_ready_ns()) }
+    }
+
+    pub fn period_ns(&self) -> u64 {
+        self.pit.irq0_period_ns()
     }
 
     fn delay(&mut self, core: &Core) {
@@ -128,15 +135,16 @@ impl Device for SystemTimer {
         self.drive_speaker(now);
         let ticks = self.pit.poll_irq0(now);
         self.backlog = if core.irq.timers_replaced { 0 } else { (self.backlog + ticks).min(pit::MAX_BACKLOG) };
-        if self.backlog > 0 && !core.irq.irq0_waiting() {
+        if self.backlog > 0 && now >= self.ready_ns && !core.irq.irq0_waiting() {
             self.backlog -= 1;
+            self.ready_ns = now + self.pit.irq0_period_ns() / 4;
             core.irq.pulse_irq(0);
         }
     }
 
     fn next_event_ns(&self, now: u64, core: &Core) -> Option<u64> {
         if self.backlog > 0 && !core.irq.irq0_waiting() {
-            return Some(0);
+            return Some(self.ready_ns.saturating_sub(now));
         }
         self.pit.next_irq0_ns(now)
     }

@@ -8,6 +8,7 @@ use crate::roms::Rom;
 use crate::smc;
 
 mod aopen_i945gtm_vhl;
+mod apple_imac41;
 mod as99127f;
 mod asus_a7v133;
 mod abit_bp6;
@@ -85,6 +86,8 @@ pub enum BoardModel {
     AbitBp6,
     /// An AOpen i945GTm-VHL: Intel 945GT and ICH7-M DH, Socket M, running AOpen's own BIOS.
     AopenI945GTmVhl,
+    /// An Apple iMac4,1: Intel 945GM and ICH7-M with a Radeon X1600, Socket M, running Apple's own EFI.
+    AppleImac41,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,6 +95,8 @@ pub enum SlotKind {
     Agp,
     /// A PCI Express x16 slot for a graphics card.
     PciExpress,
+    /// A Radeon X1600 soldered to the board, whose video BIOS is part of the board's firmware.
+    BuiltInX1600,
     Pci,
     /// A network chip built into the board, whose cable is all there is to choose.
     Lan,
@@ -190,13 +195,18 @@ impl Spec {
         if self.sockets == 1 { "one CPU".into() } else { format!("1 to {} CPUs", self.sockets) }
     }
 
+    /// A Mac, which has an SMC and takes the user's OSK for it.
+    pub fn apple(&self) -> bool {
+        self.has(SlotKind::BuiltInX1600)
+    }
+
     pub fn has(&self, kind: SlotKind) -> bool {
         self.slots.iter().any(|s| s.kind == kind)
     }
 
     /// The place for the display adapter.
     pub fn display_slot(&self) -> &Slot {
-        let kinds = [SlotKind::Video, SlotKind::Agp, SlotKind::PciExpress];
+        let kinds = [SlotKind::Video, SlotKind::Agp, SlotKind::PciExpress, SlotKind::BuiltInX1600];
         let slot = kinds.into_iter().find_map(|k| self.slots.iter().find(|s| s.kind == k));
         slot.expect("every board has a place for a display adapter")
     }
@@ -213,7 +223,7 @@ impl Spec {
 }
 
 impl BoardModel {
-    pub const ALL: [BoardModel; 9] = [
+    pub const ALL: [BoardModel; 10] = [
         BoardModel::VirtualI440fx,
         BoardModel::VirtualI440bx,
         BoardModel::AsusP3bF,
@@ -223,6 +233,7 @@ impl BoardModel {
         BoardModel::SonyPcvRx360ds,
         BoardModel::AbitBp6,
         BoardModel::AopenI945GTmVhl,
+        BoardModel::AppleImac41,
     ];
 
     pub fn spec(self) -> &'static Spec {
@@ -236,6 +247,7 @@ impl BoardModel {
             BoardModel::SonyPcvRx360ds => &sony_pcv_rx360ds::SPEC,
             BoardModel::AbitBp6 => &abit_bp6::SPEC,
             BoardModel::AopenI945GTmVhl => &aopen_i945gtm_vhl::SPEC,
+            BoardModel::AppleImac41 => &apple_imac41::SPEC,
         }
     }
 
@@ -258,7 +270,8 @@ fn check(cfg: &Config) -> Result<(), String> {
             radeon::Chip::R300 => ("Radeon 9700 Pro is an AGP card, and the", SlotKind::Agp),
             radeon::Chip::Rv530 => ("Radeon X1600 is a PCI Express card, and the", SlotKind::PciExpress),
         };
-        if !spec.has(slot) {
+        let built_in = card.chip == radeon::Chip::Rv530 && spec.has(SlotKind::BuiltInX1600);
+        if !spec.has(slot) && !built_in {
             return Err(format!("the {what} {name} has no slot for it"));
         }
     }
@@ -278,7 +291,7 @@ fn check(cfg: &Config) -> Result<(), String> {
     if cfg.hpet {
         return Err(format!("the {name} has no HPET"));
     }
-    if cfg.smc_osk.is_some() {
+    if cfg.smc_osk.is_some() && !spec.apple() {
         return Err(format!("the {name} has no SMC"));
     }
     Ok(())
@@ -295,5 +308,6 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         BoardModel::SonyPcvRx360ds => sony_pcv_rx360ds::build(cfg),
         BoardModel::AbitBp6 => Ok(abit_bp6::build(cfg)),
         BoardModel::AopenI945GTmVhl => aopen_i945gtm_vhl::build(cfg),
+        BoardModel::AppleImac41 => apple_imac41::build(cfg),
     }
 }

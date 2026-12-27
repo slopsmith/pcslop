@@ -48,11 +48,12 @@ const P6: &[(u32, u32)] = &[
 
 const PERF_STATUS: u32 = 0x198;
 const PERF_CTL: u32 = 0x199;
-const MISC_ENABLE: u32 = 0x1a0;
+pub const MISC_ENABLE: u32 = 0x1a0;
 const FSB_FREQ: u32 = 0xcd;
 /// Its name and address are from coreboot's cpu/intel/model_6ex.
 const PIC_SENS_CFG: u32 = 0x1aa;
-/// SDM volume 4, "MSRs in Intel Core Solo and Intel Core Duo Processors".
+/// SDM volume 4, "MSRs in Intel Core Solo and Intel Core Duo Processors". It
+/// leaves 0x194 out, but the iMac4,1's firmware saves it for a wake-up.
 const CORE_DUO: &[(u32, u32)] = &[
     (EBL_CR_POWERON, EBL_CR_POWERON),
     (0x3a, 0x3a),
@@ -66,6 +67,7 @@ const CORE_DUO: &[(u32, u32)] = &[
     (0x11e, 0x11e),
     (0x17a, 0x17a),
     (0x186, 0x187),
+    (0x194, 0x194),
     (PERF_CTL, 0x19d),
     (MISC_ENABLE, MISC_ENABLE),
     (PIC_SENS_CFG, PIC_SENS_CFG),
@@ -78,6 +80,8 @@ const CORE_DUO: &[(u32, u32)] = &[
 pub const EFER: u32 = 0xc000_0080;
 /// EFER: SYSCALL and SYSRET work.
 pub const SCE: u64 = 1;
+/// EFER: page table entries can forbid execution.
+pub const NXE: u64 = 1 << 11;
 pub const STAR: u32 = 0xc000_0081;
 pub const SMM_BASE: u32 = 0xc001_0111;
 const SMM_MASK: u32 = 0xc001_0113;

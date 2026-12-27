@@ -7,10 +7,11 @@ pub const FREQ_HZ: u64 = sound::speaker::TICK_HZ;
 
 /// How long the memory refresh signal in port 0x61 stays at each level.
 const REFRESH_NS: u64 = 15_085;
-/// How long a read of port 0x61 takes, and the most that the refresh signal
-/// moves on between two reads. AMI's BIOS halts if a polling loop does not read
-/// both levels about equally often, however the emulator is scheduled.
+/// How long a read of port 0x61 takes.
 const PORT_READ_NS: u64 = 1_000;
+/// The most that the refresh signal moves on between two reads. AMI's BIOS halts
+/// if a polling loop does not read both levels about equally often.
+const REFRESH_STEP_NS: u64 = 4_000;
 
 pub(crate) fn ticks_at(ns: u64) -> u64 {
     (ns as u128 * FREQ_HZ as u128 / 1_000_000_000) as u64
@@ -148,6 +149,11 @@ impl Pit {
         edges
     }
 
+    /// The time between two channel-0 edges, or 0 if it does not repeat.
+    pub fn irq0_period_ns(&self) -> u64 {
+        if matches!(self.ch[0].mode, 2 | 3) { ns_at(self.ch[0].period()) } else { 0 }
+    }
+
     /// Nanoseconds until the next channel-0 edge, if one is scheduled.
     pub fn next_irq0_ns(&self, now_ns: u64) -> Option<u64> {
         let now = ticks_at(now_ns);
@@ -173,7 +179,7 @@ impl Pit {
     pub fn read(&mut self, port: u16, now_ns: u64) -> u8 {
         let now = ticks_at(now_ns);
         if port == 0x61 {
-            self.refresh_ns += now_ns.saturating_sub(self.refresh_read_ns).min(PORT_READ_NS);
+            self.refresh_ns += now_ns.saturating_sub(self.refresh_read_ns).min(REFRESH_STEP_NS);
             self.refresh_read_ns = now_ns;
             let refresh = ((self.refresh_ns / REFRESH_NS) & 1) as u8;
             let out2 = self.ch[2].out(now) as u8;
@@ -367,7 +373,7 @@ mod tests {
             levels.push(pit.read(0x61, now) & 0x10);
         }
         let runs: Vec<usize> = levels.chunk_by(|a, b| a == b).map(<[u8]>::len).collect();
-        assert!(runs.len() > 4 && runs[..runs.len() - 1].iter().all(|&n| (28..=31).contains(&n)), "{runs:?}");
+        assert!(runs.len() > 4 && runs[..runs.len() - 1].iter().all(|&n| (22..=31).contains(&n)), "{runs:?}");
     }
 
     #[test]

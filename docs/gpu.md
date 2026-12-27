@@ -268,6 +268,10 @@ Tested on the AOpen board:
 - **Windows XP SP3** first shows a picture through its VGA driver. Catalyst 10.2 installs as "Radeon X1600/X1650 Series"; dxdiag's Direct3D 7, 8 and 9 tests draw correctly, all with Metal.
 - **Shader Model 3:** a test program of 26 small shaders that read their result back matches the values Direct3D specifies. It covers flow control, derivatives, vertex textures, instancing, the face and position registers, half-float blending, depth textures and block compression.
 
+On the [iMac4,1](architecture.md#apple-imac41) the chip is built in, and Apple's firmware brings its EFI driver and video BIOS:
+
+- **Mac OS X 10.5.7** draws its installer with Quartz Extreme through ATIRadeonX1000. The driver knows the chip by the device ID in PLL register 34h and polls `WAIT_UNTIL` for idle engines. It copies each frame to the screen as one point sprite of the screen's size, with stuffed texture coordinates.
+
 Missing: everything the 3D engine lacks on the 9700, except the R5xx opcodes; the second CRTC does not drive a second monitor; the DVI and TV outputs report nothing connected.
 
 ## Open questions

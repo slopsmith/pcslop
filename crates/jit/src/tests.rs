@@ -1743,6 +1743,40 @@ fn pae_fills_in_the_vm_follow_every_level_and_2m_pages() {
 }
 
 #[test]
+fn xd_pages_take_data_and_refuse_code() {
+    let code = [
+        0xa1, 0x00, 0x00, 0x05, 0x00, // mov eax, [0x5_0000]
+        0x89, 0x05, 0x04, 0x00, 0x05, 0x00, // mov [0x5_0004], eax
+        0xbb, 0x00, 0x00, 0x05, 0x00, // mov ebx, 0x5_0000
+        0xff, 0xe3, // jmp ebx
+    ];
+    let results = [false, true].map(|jit| {
+        let mut cpu = flat_cpu(0x1000, 0x8000);
+        let mut bus = bus_with(0x1000, &code);
+        paged_pae(&mut cpu, &mut bus, false);
+        cpu.model = x86::cpuid::Model::CoreDuo;
+        cpu.no_execute = true;
+        let mem = bus.ram.as_mut_slice();
+        mem[0x12000 + 0x50 * 8 + 7] = 0x80;
+        mem[0x5_0000..0x5_0004].copy_from_slice(&[0xf4, 0x90, 0x90, 0x90]);
+        // The IDT's entry 14 leads to a HLT.
+        mem[0x6070..0x6078].copy_from_slice(&[0x00, 0x70, 0x08, 0x00, 0x00, 0x8e, 0x00, 0x00]);
+        mem[0x7000] = 0xf4;
+        cpu.idtr = x86::cpu::DescriptorTable { base: 0x6000, limit: 0x7ff };
+        mem[0x6808..0x6810].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0]);
+        cpu.gdtr = x86::cpu::DescriptorTable { base: 0x6800, limit: 0xf };
+        if jit {
+            run_jit(&mut cpu, &mut bus);
+        } else {
+            run_interp(&mut cpu, &mut bus);
+        }
+        (cpu.regs, cpu.eip, cpu.cr2, bus.ram.as_slice()[0x5_0004])
+    });
+    assert_eq!((results[0].1, results[0].2, results[0].3), (0x7001, 0x5_0000, 0xf4));
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
 fn cr3_switches_in_the_vm_drop_the_old_non_global_mappings() {
     let code = [
         0xbb, 0x00, 0x00, 0x02, 0x00, // mov ebx, 0x20000

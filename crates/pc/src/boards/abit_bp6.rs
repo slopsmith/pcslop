@@ -149,9 +149,9 @@ pub(crate) fn build(cfg: Config) -> Board {
     let parts = Parts {
         timer,
         rtc,
-        floppies,
+        floppies: Some(floppies),
         serial,
-        keyboard,
+        keyboard: Some(keyboard),
         battery: None,
         drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,

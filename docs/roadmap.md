@@ -13,20 +13,18 @@ The card goes into the PCIe slot of the [AOpen i945GTm-VHL](architecture.md#aope
 - PCIe instead of AGP
 - The ATOM BIOS, which drivers interpret for mode setting
 
-Not tried yet: hardware acceleration in Leopard, whose 10.5 disc has an Intel OpenGL driver for this card. For the 9700 it has one only for PowerPC.
-
-## 2. iMac4,1
+## 2. iMac4,1 (done)
 
 Apple's iMac EFI Firmware Update 1.1 contains a complete 2 MiB flash image, `LOCKED_IM41_0055_08B.fd`, with a reset vector, ATI's EFI graphics driver and the video BIOS for the X1600 (`1002:71c5`).
 
-New work:
+See [architecture.md](architecture.md#apple-imac41). It brought:
 
 - 32-bit EFI from the reset vector on, and its variables in the flash chip
 - An SMC with the keys that this model reads, beyond the few we have
 - USB keyboard and mouse as the only input
-- FireWire, Ethernet, AirPort and the camera as far as the firmware and Mac OS X insist on them
+- Hardware acceleration in Leopard, whose 10.5 disc has an Intel OpenGL driver for the X1600
 
-The SMC key stays out of every repository.
+FireWire, Ethernet, AirPort and the camera are still missing: neither the firmware nor Mac OS X insists on them. The SMC key stays out of every repository.
 
 ## 3. Gigabyte GA-K8N51GMF
 

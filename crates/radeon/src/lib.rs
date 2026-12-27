@@ -159,7 +159,10 @@ impl Drop for Radeon {
 }
 
 impl Radeon {
+    /// A graphics card with its video BIOS, or without one the chip that a Mac
+    /// has built in for its own panel.
     pub fn new(chip: Chip, rom: Vec<u8>) -> Self {
+        let monitor = ddc::Ddc::new(rom.is_empty());
         let mut r = Radeon {
             chip,
             vga: Vga::with_vram(chip.vram_size() + r3d::STAGING, false),
@@ -177,7 +180,7 @@ impl Radeon {
             engine: engine::Engine::default(),
             i2c: i2c::I2cEngine::default(),
             r3d: r3d::ThreeD::default(),
-            monitor: ddc::Ddc::default(),
+            monitor,
             trace: None,
             metal: None,
             fences: r3d::Fences::default(),
@@ -207,7 +210,7 @@ impl Radeon {
         self.regs[DP_WRITE_MASK as usize / 4] = u32::MAX;
         self.regs[CLR_CMP_MASK as usize / 4] = u32::MAX;
         self.vga.set_bank_window(None);
-        self.monitor = ddc::Ddc::default();
+        self.monitor = ddc::Ddc::new(self.rom.is_empty());
     }
 
     pub fn set_trace(&mut self, out: Box<dyn Write + Send>) {
@@ -408,6 +411,7 @@ impl Radeon {
     fn read_pll(&self, index: usize) -> u32 {
         match index {
             PPLL_REF_DIV | P2PLL_REF_DIV => self.pll[index] & !PLL_ATOMIC_UPDATE,
+            PLL_CHIP_ID if self.chip == Chip::Rv530 => u16::from_le_bytes([self.config[2], self.config[3]]) as u32,
             _ => self.pll[index],
         }
     }
@@ -438,6 +442,7 @@ impl Radeon {
             GEN_INT_STATUS => self.gen_int_status(),
             CP_RB_RPTR => self.cp_rptr(),
             I2C_DATA => self.i2c.pop() as u32,
+            WAIT_UNTIL if self.chip == Chip::Rv530 => !busy as u32 * WAIT_2D_3D_IDLE,
             CP_STAT if busy => CP_BUSY | CSF_RING_BUSY,
             CP_STAT | CP_CSQ_STAT => 0,
             0x0790 | 0x07b0 | 0x0a10 => IDLE_QUEUE_STATUS.iter().find(|e| e.0 == reg).map_or(0, |e| e.1),
@@ -742,6 +747,7 @@ fn idle_polled(reg: u32) -> bool {
     matches!(
         reg,
         RBBM_STATUS
+            | WAIT_UNTIL
             | CP_STAT
             | CP_CSQ_STAT
             | RB2D_DSTCACHE_CTLSTAT

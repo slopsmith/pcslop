@@ -1055,6 +1055,9 @@ impl Jit {
             if cpu.cr4 & cr4::PAE != 0 {
                 f |= state::walk::PAE;
             }
+            if cpu.no_execute {
+                f |= state::walk::NX;
+            }
             if cpu.cr4 & cr4::PSE != 0 {
                 f |= state::walk::PSE;
             }
@@ -1808,7 +1811,7 @@ impl Jit {
                 return None;
             }
             source = None;
-            let p = *next_phys.get_or_insert_with(|| interp::translate(cpu, bus, next_lin, false).ok());
+            let p = *next_phys.get_or_insert_with(|| interp::translate_code(cpu, bus, next_lin).ok());
             p.map(|p| bus.read8(p | (a & 0xfff)))
         };
         let (want_tier2, tier2_x87) = match tier2 {
@@ -2305,7 +2308,7 @@ impl Jit {
                         reason::STALE => {
                             self.stats.stale_blocks += 1;
                             let eip = self.state().eip;
-                            if let Ok(phys) = interp::translate(cpu, bus, self.lin(eip), false) {
+                            if let Ok(phys) = interp::translate_code(cpu, bus, self.lin(eip)) {
                                 self.remove_block(block_key(phys, eip, cpu.cpl() == 3) | self.key_ctx);
                             }
                         }
@@ -2335,7 +2338,7 @@ impl Jit {
         }
         let mut c = cpu.clone();
         self.store_state(&mut c);
-        let phys = interp::translate(&mut c.clone(), bus, self.lin(c.eip), false).ok()?;
+        let phys = interp::translate_code(&mut c.clone(), bus, self.lin(c.eip)).ok()?;
         let key = block_key(phys, c.eip, cpu.cpl() == 3) | self.key_ctx;
         let block = self.blocks.get(&key)?;
         if block.verified >= VERIFY_RUNS {
@@ -2397,7 +2400,7 @@ impl Jit {
             return;
         }
         let mut c = cpu.clone();
-        let bytes = match interp::translate(&mut c, bus, self.lin(exp.eip), false) {
+        let bytes = match interp::translate_code(&mut c, bus, self.lin(exp.eip)) {
             Ok(p) => (0..48).map(|i| format!("{:02x}", bus.read8(p + i))).collect::<Vec<_>>().join(" "),
             Err(_) => String::from("?"),
         };
@@ -2408,7 +2411,7 @@ impl Jit {
     fn profile_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Option<(u16, u32)> {
         let eip = cpu.eip;
         self.interp_modes[mode(cpu) as usize] += 1;
-        let Ok(phys) = interp::translate(cpu, bus, cpu.segs[CS].base.wrapping_add(eip), false) else { return None };
+        let Ok(phys) = interp::translate_code(cpu, bus, cpu.segs[CS].base.wrapping_add(eip)) else { return None };
         let insn = x86::decode::decode::<()>(cpu.segs[CS].big(), |i| Ok(bus.read8(phys.wrapping_add(i))));
         if let (Ok(i), Some(p)) = (insn, self.interp_profile.as_mut()) {
             let key = if matches!(i.op, 0xd8..=0xdf) && i.mem.is_none() {
@@ -2481,7 +2484,7 @@ impl Jit {
         if self.retry.is_empty() {
             return;
         }
-        let Ok(phys) = interp::translate(&mut cpu.clone(), bus, self.lin(cpu.eip), false) else { return };
+        let Ok(phys) = interp::translate_code(&mut cpu.clone(), bus, self.lin(cpu.eip)) else { return };
         let key = block_key(phys, cpu.eip, cpu.cpl() == 3) | self.key_ctx;
         if self.retry.contains(&key) {
             self.remove_block(key);
@@ -2496,7 +2499,7 @@ impl Jit {
             Ctx::Unsupported => return Ahead::Stop,
         };
         let lin = cpu.eip.wrapping_add(seg.map_or(0, |g| g.cs_base));
-        let Ok(phys) = interp::translate(cpu, bus, lin, false) else { return Ahead::Stop };
+        let Ok(phys) = interp::translate_code(cpu, bus, lin) else { return Ahead::Stop };
         let user = cpu.cpl() == 3;
         let key = block_key(phys, cpu.eip, user) | seg.map_or(0, |g| seg_key(&g));
         let insn = match self.ahead_cache.get(&key) {
@@ -2732,7 +2735,7 @@ impl Jit {
     fn finish_in_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, any: bool) -> hvf::Result<Option<Option<interp::Exit>>> {
         let pc = self.vcpu.reg(reg::PC)?;
         let Some(eip) = self.eip_at(pc) else { return Ok(None) };
-        let Ok(phys) = interp::translate(&mut cpu.clone(), bus, eip, false) else { return Ok(None) };
+        let Ok(phys) = interp::translate_code(&mut cpu.clone(), bus, eip) else { return Ok(None) };
         let insn = x86::decode::decode::<()>(true, |i| Ok(bus.read8(phys.wrapping_add(i))));
         let Ok(insn) = insn else { return Ok(None) };
         let string = insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf);

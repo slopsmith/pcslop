@@ -482,10 +482,12 @@ impl Channel {
             self.reply(vec![0x05, 0x00, 0x00, 0x01, 0x00], alloc, mem);
             return;
         }
-        let mut out = vec![0x05, 0x80, 0x00, 0x21, 31, 0, 0, 0];
+        // Like most drives it has 96 bytes. Apple's EFI waits for all of them.
+        let mut out = vec![0x05, 0x80, 0x00, 0x21, 91, 0, 0, 0];
         out.extend_from_slice(b"86SLOPPR");
         out.extend_from_slice(b"DVD-ROM         ");
         out.extend_from_slice(b"1.0 ");
+        out.resize(96, 0);
         self.reply(out, alloc, mem);
     }
 

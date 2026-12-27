@@ -11,6 +11,7 @@ pub(crate) const EXTENDED_LEN: usize = 0x1000 - CONFIG_LEN;
 pub(crate) struct Function {
     pub at: Bdf,
     pub cfg: ConfigSpace,
+    after_reset: ConfigSpace,
     /// Index of the device behind the function.
     pub owner: Option<usize>,
     has_msi: bool,
@@ -63,8 +64,16 @@ impl PciBus {
 
     pub fn add(&mut self, at: Bdf, cfg: ConfigSpace, owner: Option<usize>) -> usize {
         let has_msi = cfg.capability(CAP_MSI).is_some();
-        self.functions.push(Function { at, cfg, owner, has_msi, hidden: false, extended: Vec::new(), msi_raised: false });
+        self.functions.push(Function { at, after_reset: cfg.clone(), cfg, owner, has_msi, hidden: false, extended: Vec::new(), msi_raised: false });
         self.functions.len() - 1
+    }
+
+    /// The board's reset signal, which also reaches the cards.
+    pub fn reset(&mut self) {
+        self.addr = 0;
+        for f in &mut self.functions {
+            f.cfg = f.after_reset.clone();
+        }
     }
 
     /// Adds a bridge that leads to the devices whose `Bdf` names `bus`.
@@ -165,6 +174,22 @@ impl PciBus {
             // PCI Express root ports are functions of one device, and each one starts at another pin.
             pin = (pin - 1 + at.func) % 4 + 1;
         }
+    }
+
+    /// The functions that hold their interrupt line, with the PIRQ it is wired
+    /// to and the command register.
+    pub fn describe_interrupts(&self, raised: impl Fn(usize) -> bool) -> String {
+        let mut out = String::new();
+        for f in &self.functions {
+            let pin = f.cfg.data[INTERRUPT_PIN];
+            if pin == 0 || !f.owner.is_some_and(&raised) {
+                continue;
+            }
+            let (at, pirq) = (f.at, self.pirq(f.at, pin));
+            let irq = (self.wiring.route)(self.cfg(self.wiring.router), pirq);
+            out += &format!(" {:02x}:{:02x}.{} pirq {pirq} irq {irq:?} command {:04x}", at.bus, at.dev, at.func, f.cfg.read(0x04, 2));
+        }
+        out
     }
 
     /// Collects the interrupts of the functions whose owner `raised` says

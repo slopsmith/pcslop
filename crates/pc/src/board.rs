@@ -45,9 +45,9 @@ pub enum Ac97Model {
 pub(crate) struct Parts {
     pub timer: Handle<SystemTimer>,
     pub rtc: Handle<Rtc>,
-    pub floppies: Handle<Floppies>,
+    pub floppies: Option<Handle<Floppies>>,
     pub serial: Handle<SerialPorts>,
-    pub keyboard: Handle<I8042>,
+    pub keyboard: Option<Handle<I8042>>,
     pub battery: Option<Battery>,
     pub drives: Drives,
     pub usb: Handle<UsbHost>,
@@ -122,6 +122,32 @@ fn trace_unclaimed(what: &str, port: u16, v: u8) {
     }
 }
 
+/// `PCSLOP_SMM_TRACE=io` also logs the port accesses that SMI handlers make.
+fn traces_smm_ports() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PCSLOP_SMM_TRACE").is_some_and(|v| v == "io"))
+}
+
+fn no_floppy_drive() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotFound, "this machine has no such floppy drive")
+}
+
+/// `PCSLOP_PCI_TRACE` logs accesses to PCI configuration space.
+fn trace_config(what: &str, at: Option<Bdf>, off: usize, size: u8, v: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("PCSLOP_PCI_TRACE").is_some_and(|v| !v.is_empty())) {
+        let at = at.map_or("nobody".into(), |a| format!("{:02x}:{:02x}.{}", a.bus, a.dev, a.func));
+        eprintln!("pci: {what} {at} {off:03x}.{size} {v:0width$x}", width = 2 * size as usize);
+    }
+}
+
+/// Mac OS X stretches the middle 85% of an absolute pointer's range over the
+/// screen, so the whole screen goes there.
+pub(crate) fn inside_apples_bounds(v: u16) -> u16 {
+    let middle = usb::MAX_COORD as i32 / 2;
+    (middle + (v as i32 - middle) * 85 / 100) as u16
+}
+
 impl Board {
     /// Builds the board that `cfg` describes, or says which part does not fit on it.
     pub fn new(cfg: Config) -> Result<Self, String> {
@@ -151,6 +177,11 @@ impl Board {
             self.core.irq.send_msi(addr, data);
         }
         self.core.irq.set_pci_lines(lines.pirqs, lines.irqs);
+    }
+
+    /// The PCI functions that hold their interrupt line.
+    pub fn describe_pci_interrupts(&self) -> String {
+        self.core.pci.describe_interrupts(|dev| self.devices.at(dev).intx())
     }
 
     fn sync_changed_irqs(&mut self) {
@@ -361,6 +392,12 @@ impl Board {
         Some((port, mul, add))
     }
 
+    /// How often `tick` has to run for the system timer's interrupts to keep up,
+    /// or 0 if it does not matter.
+    pub fn timer_period_ns(&self) -> u64 {
+        if self.core.irq.timers_replaced { 0 } else { self.devices.get(self.parts.timer).period_ns() }
+    }
+
     pub fn now_ns(&self) -> u64 {
         self.core.now_ns()
     }
@@ -537,7 +574,9 @@ impl Board {
 
     /// Connects COM1 to `out`.
     pub fn set_serial_output(&mut self, out: Box<dyn Write + Send>) {
-        self.devices.get_mut(self.parts.serial).0[0].set_output(out);
+        if let Some(first) = self.devices.get_mut(self.parts.serial).0.first_mut() {
+            first.set_output(out);
+        }
     }
 
     /// Adds the next of COM2 to COM4. Call it before the guest starts.
@@ -569,21 +608,26 @@ impl Board {
         if self.devices.get_mut(self.parts.usb).key(code, pressed) {
             return;
         }
-        let kbc = self.devices.get_mut(self.parts.keyboard);
-        kbc.key(code, pressed);
-        kbc.drive_lines(&mut self.core);
+        if let Some(h) = self.parts.keyboard {
+            let kbc = self.devices.get_mut(h);
+            kbc.key(code, pressed);
+            kbc.drive_lines(&mut self.core);
+        }
     }
 
     /// PS/2 mouse motion (positive `dy` is up), wheel detents (positive is
     /// away from the user) and buttons.
     pub fn mouse_motion(&mut self, dx: i32, dy: i32, wheel: i32, buttons: u8) {
-        let kbc = self.devices.get_mut(self.parts.keyboard);
-        kbc.mouse_motion(dx, dy, wheel, buttons);
-        kbc.drive_lines(&mut self.core);
+        if let Some(h) = self.parts.keyboard {
+            let kbc = self.devices.get_mut(h);
+            kbc.mouse_motion(dx, dy, wheel, buttons);
+            kbc.drive_lines(&mut self.core);
+        }
     }
 
     /// Moves the USB tablet to (`x`, `y`), each 0..=`usb::MAX_COORD`.
     pub fn tablet(&mut self, x: u16, y: u16, buttons: u8, wheel: i32) {
+        let [x, y] = if self.core.mac_os_x { [x, y].map(inside_apples_bounds) } else { [x, y] };
         self.devices.get_mut(self.parts.usb).tablet(x, y, buttons, wheel);
     }
 
@@ -672,7 +716,8 @@ impl Board {
     /// Connects floppy drive `n` (0 is A:, 1 is B:), of a kind that reads
     /// `image` or a 1.44 MB drive without one, and inserts `image`.
     pub fn add_floppy_drive(&mut self, n: usize, image: Option<&str>) -> std::io::Result<()> {
-        self.devices.get_mut(self.parts.floppies).fdc.add_drive(n);
+        let floppies = self.parts.floppies.ok_or_else(no_floppy_drive)?;
+        self.devices.get_mut(floppies).fdc.add_drive(n);
         self.change_floppy(n, image)?;
         let size = image.map(|p| std::fs::metadata(p).map(|m| m.len())).transpose()?;
         if self.seabios.is_some() {
@@ -684,9 +729,9 @@ impl Board {
     /// Puts the floppy image at `path` in drive `n`, or takes the disk out
     /// with `None`. An image the user cannot write is write-protected.
     pub fn change_floppy(&mut self, n: usize, path: Option<&str>) -> std::io::Result<()> {
-        let floppies = self.devices.get_mut(self.parts.floppies);
+        let floppies = self.devices.get_mut(self.parts.floppies.ok_or_else(no_floppy_drive)?);
         if !floppies.fdc.has_drive(n) {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "this machine has no such floppy drive"));
+            return Err(no_floppy_drive());
         }
         let image = match path {
             Some(p) => Some(match ide::FileBackend::open(p, false) {
@@ -702,11 +747,11 @@ impl Board {
 
     /// The image in floppy drive `n`, if any.
     pub fn floppy(&self, n: usize) -> Option<&str> {
-        self.devices.get(self.parts.floppies).images[n].as_deref()
+        self.devices.get(self.parts.floppies?).images[n].as_deref()
     }
 
     pub fn has_floppy_drive(&self, n: usize) -> bool {
-        self.devices.get(self.parts.floppies).fdc.has_drive(n)
+        self.parts.floppies.is_some_and(|f| self.devices.get(f).fdc.has_drive(n))
     }
 
     /// Makes SeaBIOS try `order` first, in that order, then the drives left out.
@@ -756,7 +801,7 @@ impl Board {
         for &c in &self.parts.drives.controllers {
             self.devices.get_mut(c).ide.flush()?;
         }
-        self.devices.get_mut(self.parts.floppies).fdc.flush()
+        self.parts.floppies.map_or(Ok(()), |f| self.devices.get_mut(f).fdc.flush())
     }
 
     pub fn reset(&mut self) {
@@ -764,6 +809,56 @@ impl Board {
         core.reset();
         self.devices.for_each(|d| d.reset(core));
         self.remap();
+    }
+
+    fn read_port(&mut self, port: u16, size: u8) -> u32 {
+        if let Some(c) = self.map.port(port)
+            && let Some(v) = self.devices.at_mut(c.dev as usize).io_read(Self::port_access(c, port, size), &mut self.core)
+        {
+            return v;
+        }
+        match port {
+            CONFIG_ADDRESS if size == 4 => return self.core.pci.addr,
+            CONFIG_DATA..=0xcff => return self.config_read(port, size),
+            _ => {}
+        }
+        bytes_le(size, |i| {
+            let port = port.wrapping_add(i as u16);
+            match self.map.port(port) {
+                Some(c) => self.devices.at_mut(c.dev as usize).io_read8(Self::port_access(c, port, 1), &mut self.core),
+                None => {
+                    trace_unclaimed("read", port, 0xff);
+                    0xff
+                }
+            }
+        })
+    }
+
+    fn write_port(&mut self, port: u16, size: u8, value: u32) {
+        if let Some(c) = self.map.port(port)
+            && self.devices.at_mut(c.dev as usize).io_write(Self::port_access(c, port, size), value, &mut self.core)
+        {
+            return self.sync_changed_irqs();
+        }
+        match port {
+            CONFIG_ADDRESS if size == 4 => {
+                self.core.pci.addr = value;
+                return;
+            }
+            CONFIG_DATA..=0xcff => return self.config_write(port, size, value),
+            _ => {}
+        }
+        for i in 0..size as u16 {
+            let (port, v) = (port.wrapping_add(i), (value >> (8 * i)) as u8);
+            if port == RESET_CONTROL && v & 4 != 0 {
+                self.core.reset_requested = true;
+            } else if let Some(c) = self.map.port(port) {
+                self.devices.at_mut(c.dev as usize).io_write8(Self::port_access(c, port, 1), v, &mut self.core);
+            } else {
+                trace_unclaimed("write", port, v);
+            }
+        }
+        self.sync_changed_irqs();
     }
 
     fn read_slow(&mut self, addr: u32) -> u8 {
@@ -876,6 +971,7 @@ impl Board {
     }
 
     fn function_write(&mut self, f: Option<usize>, off: usize, size: u8, v: u32) {
+        trace_config("write", f.map(|f| self.core.pci.functions()[f].at), off, size, v);
         if let Some(f) = f {
             self.core.pci.write_config(f, off, size as usize, v);
             if let Some(dev) = self.core.pci.owner(f) {
@@ -892,7 +988,9 @@ impl Board {
     }
 
     fn function_read(&self, f: Option<usize>, off: usize, size: u8) -> u32 {
-        f.map_or(floating(size), |f| self.core.pci.read_config(f, off, size as usize))
+        let v = f.map_or(floating(size), |f| self.core.pci.read_config(f, off, size as usize));
+        trace_config("read", f.map(|f| self.core.pci.functions()[f].at), off, size, v);
+        v
     }
 
     fn port_access(c: Claim, port: u16, size: u8) -> Io {
@@ -990,55 +1088,19 @@ impl Bus for Board {
     }
 
     fn io_read(&mut self, port: u16, size: u8) -> u32 {
-        if let Some(c) = self.map.port(port)
-            && let Some(v) = self.devices.at_mut(c.dev as usize).io_read(Self::port_access(c, port, size), &mut self.core)
-        {
-            return v;
+        let v = self.read_port(port, size);
+        if traces_smm_ports() && self.core.in_smm() {
+            eprintln!("smm: read {port:04x}.{size} {v:x}");
         }
-        match port {
-            CONFIG_ADDRESS if size == 4 => return self.core.pci.addr,
-            CONFIG_DATA..=0xcff => return self.config_read(port, size),
-            _ => {}
-        }
-        bytes_le(size, |i| {
-            let port = port.wrapping_add(i as u16);
-            match self.map.port(port) {
-                Some(c) => self.devices.at_mut(c.dev as usize).io_read8(Self::port_access(c, port, 1), &mut self.core),
-                None => {
-                    trace_unclaimed("read", port, 0xff);
-                    0xff
-                }
-            }
-        })
+        v
     }
 
     fn io_write(&mut self, port: u16, size: u8, value: u32) {
-        if let Some(c) = self.map.port(port)
-            && self.devices.at_mut(c.dev as usize).io_write(Self::port_access(c, port, size), value, &mut self.core)
-        {
-            return self.sync_changed_irqs();
+        if traces_smm_ports() && self.core.in_smm() {
+            eprintln!("smm: write {port:04x}.{size} {value:x}");
         }
-        match port {
-            CONFIG_ADDRESS if size == 4 => {
-                self.core.pci.addr = value;
-                return;
-            }
-            CONFIG_DATA..=0xcff => return self.config_write(port, size, value),
-            _ => {}
-        }
-        for i in 0..size as u16 {
-            let (port, v) = (port.wrapping_add(i), (value >> (8 * i)) as u8);
-            if port == RESET_CONTROL && v & 4 != 0 {
-                self.core.reset_requested = true;
-            } else if let Some(c) = self.map.port(port) {
-                self.devices.at_mut(c.dev as usize).io_write8(Self::port_access(c, port, 1), v, &mut self.core);
-            } else {
-                trace_unclaimed("write", port, v);
-            }
-        }
-        self.sync_changed_irqs();
+        self.write_port(port, size, value);
     }
-
     fn intr(&mut self) -> bool {
         self.core.irq.intr()
     }

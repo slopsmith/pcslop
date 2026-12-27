@@ -742,6 +742,14 @@ fn i945gtm_config() -> Config {
     }
 }
 
+fn x1600() -> Gpu {
+    Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::Rv530, rom: Vec::new(), trace: None, metal: false })
+}
+
+fn imac_config() -> Config {
+    Config { board: BoardModel::AppleImac41, bios: vec![0xff; 0x20_0000], gpu: x1600(), ..i945gtm_config() }
+}
+
 fn function_config(b: &mut Board, func: u32, off: u32, v: u32) {
     b.io_write(0xcf8, 4, 0x8000_0000 | 0x1f << 11 | func << 8 | off & 0xfc);
     b.io_write(0xcfc, 4, v);
@@ -957,6 +965,35 @@ fn the_i945gtm_has_one_dual_core_cpu_and_no_agp() {
 }
 
 #[test]
+fn the_imac_has_its_own_graphics_and_takes_an_smc_key() {
+    assert!(Board::new(imac_config()).is_ok());
+    assert!(Board::new(Config { smc_osk: Some([0; smc::OSK_LEN]), ..imac_config() }).is_ok());
+    assert!(Board::new(Config { gpu: Gpu::StdVga, ..imac_config() }).is_err());
+}
+
+#[test]
+fn each_new_imac_has_a_uuid_of_its_own() {
+    let uuid = || {
+        let b = Board::new(imac_config()).unwrap();
+        let name: Vec<u8> = "platform-uuid\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let at = b.core.rom.windows(name.len()).position(|w| w == name).expect("no variable in the flash chip") + name.len();
+        b.core.rom[at..at + 16].to_vec()
+    };
+    assert_ne!(uuid(), uuid(), "Mac OS X takes two machines for one");
+    let used = Config { bios: vec![0; 0x20_0000], ..imac_config() };
+    assert!(Board::new(used).unwrap().core.rom.iter().all(|&b| b == 0), "variables that are there already stay");
+}
+
+#[test]
+fn the_tablets_corners_stay_inside_mac_os_xs_bounds() {
+    use crate::board::inside_apples_bounds;
+    let on_screen = |v: u16| (v as f64 - 0.075 * usb::MAX_COORD as f64) / 0.85;
+    for v in [0, 1000, usb::MAX_COORD / 2, usb::MAX_COORD] {
+        assert!((on_screen(inside_apples_bounds(v)) - v as f64).abs() < 3.0, "{v}");
+    }
+}
+
+#[test]
 fn the_ich7s_disk_channels_answer_where_their_registers_put_them() {
     const SIGNATURE: (u32, u32) = (0x14, 0xeb);
     let mut b = Board::new(i945gtm_config()).unwrap();
@@ -991,6 +1028,15 @@ fn the_ich7_switches_its_hpet_on_and_picks_the_address() {
     b.write32(0xfed1_f404, 0x81);
     assert_eq!(b.read32(0xfed0_0000), u32::MAX);
     assert_eq!(b.read32(0xfed0_1000) >> 16, 0x8086);
+}
+
+/// The iMac's firmware waits in its SMI handler for these bits to clear.
+#[test]
+fn the_ich7s_io_trap_status_clears_by_writing_ones() {
+    let mut b = Board::new(i945gtm_config()).unwrap();
+    config_write(&mut b, 0, 0x1f, 0xf0, 0xfed1_c001);
+    b.write32(0xfed1_de00, 0xf);
+    assert_eq!(b.read32(0xfed1_de00), 0);
 }
 
 #[test]

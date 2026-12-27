@@ -112,11 +112,19 @@ pub fn translate<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, write: bool) -> R
     translate_global(cpu, bus, lin, write).map(|(p, _)| p)
 }
 
+/// Like `translate`, for the instruction at `lin`.
+pub fn translate_code<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32) -> Result<u32, Exception> {
+    translate_for(cpu, bus, lin, mem::Access::Fetch).map(|(p, _)| p)
+}
+
 /// Like `translate`, also reporting whether the mapping is global.
 pub fn translate_global<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, write: bool) -> Result<(u32, bool), Exception> {
+    translate_for(cpu, bus, lin, if write { mem::Access::Write } else { mem::Access::Read })
+}
+
+fn translate_for<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, acc: mem::Access) -> Result<(u32, bool), Exception> {
     let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
     let user = ctx.cpu.cpl() == 3;
-    let acc = if write { mem::Access::Write } else { mem::Access::Read };
     match ctx.translate_full(lin, acc, user) {
         Ok((p, perms)) => Ok((p, perms & crate::cpu::tlb_perm::GLOBAL != 0)),
         Err(Trap::Fault(e)) => Err(e),
@@ -153,7 +161,8 @@ impl<B: Bus> Ctx<'_, B> {
             return self.deliver(Exception::new(vec), Source::External);
         }
         if self.cpu.halted {
-            if !self.monitored_line_written() {
+            let interrupted = self.cpu.monitor.is_some_and(|m| m.masked_interrupts) && self.bus.intr();
+            if !interrupted && !self.monitored_line_written() {
                 return Exit::Halted;
             }
             self.cpu.halted = false;

@@ -1275,6 +1275,8 @@ impl Radeon {
                         }
                     }
                 }
+                // Flat shading takes a vertex's value, which stuffed coordinates do not come from.
+                r.tex_flat = 0;
                 for v in vertices.iter().filter(|v| !behind(v)) {
                     let v = vp.apply(*v);
                     let half = match v.psize {

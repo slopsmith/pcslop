@@ -88,7 +88,7 @@ pub(crate) fn build(cfg: Config) -> Board {
         d.add(Hpet::default());
     }
     if let Some(osk) = cfg.smc_osk {
-        d.add(Smc::new(osk));
+        d.add(Smc::new(Some(osk)));
     }
     let floppies = d.add(Floppies::default());
     let serial = d.add(SerialPorts(vec![Uart::new(Box::new(std::io::sink()))]));
@@ -122,9 +122,9 @@ pub(crate) fn build(cfg: Config) -> Board {
     let parts = Parts {
         timer,
         rtc,
-        floppies,
+        floppies: Some(floppies),
         serial,
-        keyboard,
+        keyboard: Some(keyboard),
         battery: Some(Battery { device: power, pm }),
         drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,

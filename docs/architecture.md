@@ -227,6 +227,24 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **Sound:** HD Audio with the Mac mini's STAC9221 in place of the board's Realtek ALC882.
 - **Not there:** SATA's combined mode and AHCI, the lock bit of SMRAM, and XD and VMX in the CPU.
 
+### Apple iMac4,1
+
+`--board imac41` is the first Intel iMac (early 2006, 17-inch), here with the 2.16 GHz Core Duo that Apple offered in the larger one, a Mobile Intel 945 and a built-in [Radeon X1600](gpu.md#radeon-x1600-rv530). It runs Apple's own firmware, version IM41.0055.B08: 32-bit EFI with a PC BIOS module (CSM) for Windows. Hard disks are on Serial ATA and the CD-ROM drive is on parallel ATA. The keyboard and the pointer are USB devices, since there is no keyboard controller, no floppy controller and no serial port. FireWire, Ethernet, AirPort and the camera are left out.
+
+- **SPI flash** (`spi_flash.rs`, `chipset/ich7.rs`): the firmware is in an SPI chip behind the ICH7's SPI controller, and keeps its EFI variables there. `--nvram` keeps the chip's contents.
+- **UUID:** a new flash chip gets a random `platform-uuid` variable, which Mac OS X uses as the machine's hardware UUID. Machines with their own `--nvram` keep it.
+- **SMC** (`smc.rs`): the keys that this model's firmware and Mac OS X read, as fixed values. The OSK is not among them. Mac OS X's own programs need it, Windows does not.
+- **Embedded controller** (`embedded_controller.rs`): Apple's ACPI tables talk to one at ports 62h and 66h, and Windows restarts and turns off only if it answers.
+- **Fast timer:** the EFI runs the PIT at 4 kHz, so the emulator interrupts the CPU as often as the board's timer needs (`Board::timer_period_ns`).
+- **MONITOR and MWAIT:** the firmware parks the second core with interrupts masked, where it sleeps until its memory is written.
+- **Pointer:** Mac OS X leaves out the outer 15% of an absolute pointer's range. Once the guest has read the OSK, `Board::tablet` moves the whole screen into the rest.
+- **Built-in display:** its EDID says digital, and Mac OS X then starts in 1440x900.
+- **Not there:** I/O trap SMIs, `NTOK` interrupts of the SMC, sensors and fans that change.
+
+Leopard starts with a pause of 5 seconds that is its own: before it mounts the start disk it looks for a disk named `root_device`, which no Mac has, until `IOBSDIsMediaEjectable` gives up.
+
+Tested: Windows XP SP3 installs from its CD and shuts down, and Mac OS X 10.5.7's installer runs with hardware acceleration.
+
 `PCSLOP_PORT_TRACE=1` logs every access to a port that no device answers, which shows what the BIOS of a new board still looks for.
 
 ## Save states

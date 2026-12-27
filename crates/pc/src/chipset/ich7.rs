@@ -39,6 +39,7 @@ pub(crate) const ICH7: Hub = Hub {
     registers: Registers { acpi_en: 1 << 7, gpio_base: 0x48, gpio_cntl: 0x4c, cpu_straps: None },
 };
 
+const GEN_PMCON_2: usize = 0xa2;
 const RCBA: usize = 0xf0;
 
 /// The LPC bridge, 8086:27BD.
@@ -55,6 +56,8 @@ pub(crate) fn lpc() -> ConfigSpace {
     c.data[0x60..0x64].fill(0x80);
     c.data[0x64] = 0x10;
     c.data[0x68..0x6c].fill(0x80);
+    c.writable[GEN_PMCON_2] = 0xe0;
+    c.clear_on_one[GEN_PMCON_2] = 0x1d;
     c.set32(0xd0, 0x0011_2233);
     c.set16(0xd4, 0x4567);
     c.set16(0xd8, 0xffcf);
@@ -63,6 +66,13 @@ pub(crate) fn lpc() -> ConfigSpace {
     c.data[pci::CAP_PTR] = 0xe0;
     c.lock(0xe0, 12);
     c.set_mask32(RCBA, 0xffff_c001);
+    c
+}
+
+/// The LPC bridge of the ICH7-M, 8086:27B9.
+pub(crate) fn mobile_lpc() -> ConfigSpace {
+    let mut c = lpc();
+    c.set16(0x02, 0x27b9);
     c
 }
 
@@ -199,6 +209,8 @@ fn port_extended() -> Vec<u8> {
 }
 
 const LEN: usize = 0x4000;
+/// Which I/O traps have hit. None ever does here, but firmware clears their bits.
+const TRAP_STATUS: usize = 0x1e00;
 /// HPTC: whether the HPET answers, and at which of four addresses.
 const HPET_CONTROL: usize = 0x3404;
 const HPET_ENABLE: u32 = 1 << 7;
@@ -289,6 +301,26 @@ const AFTER_RESET: [(usize, u32); 39] = [
 /// LCTL, with the read-only LSTS in the upper half: four lanes to the north bridge.
 const LINK: usize = 0x01a8;
 
+/// The SPI controller. The offsets below are from here.
+const SPI: usize = 0x3020;
+const SPI_LEN: usize = 0x70;
+const SPI_STATUS: usize = 0x00;
+const SPI_GRANT: u8 = 1 << 1;
+const SPI_DONE: u8 = 1 << 2;
+/// The cycle finished, or something blocked it.
+const SPI_WRITE_ONE_TO_CLEAR: u8 = SPI_DONE | 1 << 3;
+/// In the upper byte of the status: only a reset opens the registers from `SPI_LOCKED` on again.
+const SPI_LOCK: u8 = 1 << 7;
+const SPI_CONTROL: usize = 0x02;
+const SPI_REQUEST: u8 = 1 << 0;
+const SPI_GO: u8 = 1 << 1;
+const SPI_ADDRESS: usize = 0x04;
+const SPI_DATA: usize = 0x08;
+const SPI_LOCKED: usize = 0x50;
+const SPI_PREFIXES: usize = 0x54;
+const SPI_TYPES: usize = 0x56;
+const SPI_OPCODES: usize = 0x58;
+
 /// The chipset configuration registers, in memory where the LPC bridge's RCBA
 /// puts them, and the HPET, which they switch on.
 pub(crate) struct ChipsetConfiguration {
@@ -312,6 +344,53 @@ impl ChipsetConfiguration {
 
     fn reg(&self, off: usize) -> u32 {
         u32::from_le_bytes(self.regs[off..off + 4].try_into().unwrap())
+    }
+
+    /// A byte for the SPI controller. True if it starts a cycle.
+    fn write_spi(&mut self, off: usize, v: u8) -> bool {
+        let regs = &mut self.regs[SPI..SPI + SPI_LEN];
+        match off {
+            SPI_STATUS => regs[off] &= !(v & SPI_WRITE_ONE_TO_CLEAR),
+            1 => regs[off] |= v & SPI_LOCK,
+            SPI_CONTROL => {
+                regs[off] = v & !SPI_GO;
+                let granted = if v & SPI_REQUEST != 0 { SPI_GRANT } else { 0 };
+                regs[SPI_STATUS] = regs[SPI_STATUS] & !SPI_GRANT | granted;
+                return v & SPI_GO != 0;
+            }
+            SPI_LOCKED.. if regs[1] & SPI_LOCK != 0 => {}
+            _ => regs[off] = v,
+        }
+        false
+    }
+
+    fn run_spi_cycle(&mut self, core: &mut Core) {
+        let regs = &mut self.regs[SPI..SPI + SPI_LEN];
+        let control = u16::from_le_bytes([regs[SPI_CONTROL], regs[SPI_CONTROL + 1]]);
+        let choice = control as usize >> 4 & 7;
+        let op = regs[SPI_OPCODES + choice];
+        let kind = u16::from_le_bytes([regs[SPI_TYPES], regs[SPI_TYPES + 1]]) >> (2 * choice);
+        let (writes, has_address) = (kind & 1 != 0, kind & 2 != 0);
+        let len = if control & 1 << 14 != 0 { (control as usize >> 8 & 0x3f) + 1 } else { 0 };
+        let mut sent = Vec::new();
+        if has_address {
+            sent.extend([2, 1, 0].map(|i| regs[SPI_ADDRESS + i]));
+        }
+        let data = SPI_DATA..SPI_DATA + len;
+        if writes {
+            sent.extend(&regs[data.clone()]);
+        }
+        let mut reply = vec![0xff; if writes { 0 } else { len }];
+        if let Some(chip) = &mut core.spi_flash {
+            if control & 1 << 2 != 0 {
+                chip.command(&mut core.rom, regs[SPI_PREFIXES + (control as usize >> 3 & 1)], &[], &mut []);
+            }
+            chip.command(&mut core.rom, op, &sent, &mut reply);
+        }
+        if !writes {
+            regs[data].copy_from_slice(&reply);
+        }
+        regs[SPI_STATUS] |= SPI_DONE;
     }
 
     /// The access as the HPET sees it, if it answers there.
@@ -364,11 +443,19 @@ impl Device for ChipsetConfiguration {
             }
             return;
         }
+        let mut start_spi = false;
         for i in 0..at.size as usize {
             let off = at.off as usize + i;
-            if off < LEN && !(LINK + 2..LINK + 4).contains(&off) {
+            if (SPI..SPI + SPI_LEN).contains(&off) {
+                start_spi |= self.write_spi(off - SPI, (v >> (8 * i)) as u8);
+            } else if (TRAP_STATUS..TRAP_STATUS + 4).contains(&off) {
+                self.regs[off] &= !(v >> (8 * i)) as u8;
+            } else if off < LEN && !(LINK + 2..LINK + 4).contains(&off) {
                 self.regs[off] = (v >> (8 * i)) as u8;
             }
+        }
+        if start_spi {
+            self.run_spi_cycle(core);
         }
         if (0x3100..FD + 4).contains(&(at.off as usize)) {
             self.follow_registers(core);

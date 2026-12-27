@@ -1,4 +1,5 @@
 use super::*;
+use crate::regs::{CLOCK_CNTL_DATA, CLOCK_CNTL_INDEX, PLL_CHIP_ID, WAIT_2D_3D_IDLE, WAIT_UNTIL};
 use crate::{Chip, NoBus};
 
 fn card() -> Radeon {
@@ -44,4 +45,12 @@ fn the_gart_maps_pages_through_its_table_in_vram() {
     assert_eq!(bus(&r, 0x2000_2123), Some(0x0765_4123));
     assert!(r.rv530_in_system(0x2000_3fff) && !r.rv530_in_system(0x2000_4000));
     assert!(matches!(r.rv530_place(0x1010_0008), Place::Vram(0x10_0008)));
+}
+
+#[test]
+fn apples_driver_finds_the_chip_and_its_idle_engines() {
+    let mut r = card();
+    r.mmio_write(CLOCK_CNTL_INDEX, 4, PLL_CHIP_ID as u32, &mut NoBus);
+    assert_eq!(r.mmio_read(CLOCK_CNTL_DATA, 4), u16::from_le_bytes([r.config[2], r.config[3]]) as u32);
+    assert_eq!(r.mmio_read(WAIT_UNTIL, 4), WAIT_2D_3D_IDLE);
 }

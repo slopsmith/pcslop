@@ -87,6 +87,6 @@ fn the_i2c_engine_reads_the_edid_from_the_monitors_line_only() {
     assert_eq!(i2c(&mut r, MONITOR_DDC, &[0xa0, 0x36], 0), I2C_DONE);
     assert_eq!(i2c(&mut r, MONITOR_DDC, &[0xa1], 4), I2C_DONE);
     let got: Vec<u8> = (0..4).map(|_| r.mmio_read(DC_I2C_DATA, 4) as u8).collect();
-    assert_eq!(got, crate::ddc::edid()[0x36..0x3a]);
+    assert_eq!(got, crate::ddc::edid(false)[0x36..0x3a]);
     assert_eq!(i2c(&mut r, MONITOR_DDC + 1, &[0xa0, 0], 0), I2C_NACK);
 }

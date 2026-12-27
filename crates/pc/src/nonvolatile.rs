@@ -56,7 +56,7 @@ impl Board {
                 self.devices.at_mut(i).restore_nonvolatile(&data);
             }
         }
-        if self.core.flash.is_some() {
+        if self.core.has_flash() {
             // An untouched chip needs no file.
             let name = self.flash_file();
             store.files.insert(name.clone(), self.core.rom.clone());
@@ -75,7 +75,7 @@ impl Board {
         for (name, data) in self.devices.iter().filter_map(|d| d.nonvolatile()) {
             store.write(name, &data)?;
         }
-        if self.core.flash.is_some() {
+        if self.core.has_flash() {
             store.write(&flash, &self.core.rom)?;
         }
         Ok(())

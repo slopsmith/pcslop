@@ -64,6 +64,9 @@ enum BatterySource {
 }
 
 const BOOT_MENU_MS: u16 = 3000;
+/// How often guest code is interrupted for the devices, and how often at most.
+const KICK_NS: u64 = 500_000;
+const MIN_KICK_NS: u64 = 100_000;
 const NVRAM_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const SMC_OSK_VAR: &str = "PCSLOP_SMC_OSK";
 const BATTERY_USAGE: &str = "host | off | PERCENT[:ac]";
@@ -141,7 +144,8 @@ fn parse_args() -> Result<Option<Args>, String> {
     }
     let own_nvram = source.as_ref().filter(|_| machine.board.vendor_bios()).map(|s| s.folder.join("nvram"));
     let smc_osk = match cli.smc_osk {
-        _ if !machine.smc => None,
+        None if machine.board.spec().apple() && !machine.smc => std::env::var(SMC_OSK_VAR).ok().map(|k| parse_osk(&k)).transpose()?,
+        _ if !machine.smc && !machine.board.spec().apple() => None,
         Some(key) => Some(key),
         None => {
             let key = std::env::var(SMC_OSK_VAR).map_err(|_| format!("the machine has an Apple SMC, so {SMC_OSK_VAR} must hold its OSK"))?;
@@ -224,6 +228,8 @@ struct Shared {
     frame: Mutex<Frame>,
     done: AtomicBool,
     instructions: AtomicU64,
+    /// How long guest code runs at most before the devices get to.
+    kick_ns: AtomicU64,
     /// The guest gets relative PS/2 motion only and tablet input is dropped.
     mouse_captured: AtomicBool,
     tablet_in_use: AtomicBool,
@@ -237,6 +243,11 @@ impl Shared {
             wake();
         }
     }
+}
+
+/// Half the period of a fast system timer: Apple's EFI has one of 250 us.
+fn kick_interval(timer_period_ns: u64) -> u64 {
+    if timer_period_ns == 0 { KICK_NS } else { (timer_period_ns / 2).clamp(MIN_KICK_NS, KICK_NS) }
 }
 
 fn dump(cpu: &Cpu) {
@@ -530,7 +541,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         let shared = shared.clone();
         std::thread::spawn(move || {
             while !shared.done.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_micros(500));
+                std::thread::sleep(Duration::from_nanos(shared.kick_ns.load(Ordering::Relaxed).max(MIN_KICK_NS)));
                 vm.kick_all();
             }
         });
@@ -710,7 +721,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         }
         match outcome {
             Some(Exit::Halted) => {
-                if !cpu.flag(x86::cpu::flags::IF) && board.halted_for_good() {
+                if !cpu.flag(x86::cpu::flags::IF) && cpu.monitor.is_none() && board.halted_for_good() {
                     cpu.reset();
                     others.reset(&mut board, &cpu);
                     continue;
@@ -741,6 +752,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         shared.instructions.store(executed + jit_insns + others.instructions(), Ordering::Relaxed);
         board.set_irq(13, cpu.ferr_pending);
         board.tick();
+        shared.kick_ns.store(kick_interval(board.timer_period_ns()), Ordering::Relaxed);
         if let Some((len, every, next)) = stall.as_mut()
             && Instant::now() >= *next
         {
@@ -888,6 +900,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 sl.1,
                                 sl.2
                             );
+                            out += &format!("\npci interrupts:{}", board.describe_pci_interrupts());
                             if let Some(a) = board.describe_audio() {
                                 out += &format!("\n{a}");
                             }
@@ -1505,6 +1518,7 @@ fn read_vga_rom(args: &Args, chip: pc::RadeonChip) -> Result<Vec<u8>, String> {
     };
     match &args.vga_rom {
         Some(path) => read_file(path),
+        None if args.machine.board.spec().has(pc::SlotKind::BuiltInX1600) => Ok(Vec::new()),
         None => find_rom(what, "--vga-rom", &args.roms, video_bioses(chip)),
     }
 }
@@ -1650,6 +1664,11 @@ mod tests {
         let missing = in_checkout(&[deep], "vga/y.bin");
         std::fs::remove_dir_all(&top).unwrap();
         assert_eq!((found, missing), (Some(file.to_string_lossy().into_owned()), None));
+    }
+
+    #[test]
+    fn a_fast_timer_shortens_the_kicks_and_a_slow_one_does_not_lengthen_them() {
+        assert_eq!([0, 54_925_000, 250_000, 1_000].map(kick_interval), [KICK_NS, KICK_NS, 125_000, MIN_KICK_NS]);
     }
 
     #[test]

@@ -25,6 +25,29 @@ impl Bus for Ram {
     fn io_write(&mut self, _: u16, _: u8, _: u32) {}
 }
 
+/// A bus on which an interrupt waits.
+struct Interrupting<'a>(&'a mut Ram);
+
+impl Bus for Interrupting<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.0.read8(addr)
+    }
+
+    fn write8(&mut self, addr: u32, v: u8) {
+        self.0.write8(addr, v)
+    }
+
+    fn io_read(&mut self, _port: u16, _size: u8) -> u32 {
+        0
+    }
+
+    fn io_write(&mut self, _port: u16, _size: u8, _v: u32) {}
+
+    fn intr(&mut self) -> bool {
+        true
+    }
+}
+
 struct Machine {
     cpu: Cpu,
     ram: Ram,
@@ -1552,6 +1575,20 @@ fn mwait_does_not_sleep_through_a_write_that_came_before_it() {
 }
 
 #[test]
+fn a_masked_interrupt_ends_mwait_only_if_ecx_asks_for_it() {
+    for (ecx, halted) in [(0, true), (1, false)] {
+        let mut mc = Machine::with_ssse3();
+        mc.cpu.regs[0] = DATA;
+        mc.run(&[0x0f, 0x01, 0xc8]).unwrap();
+        mc.cpu.regs[crate::cpu::ECX] = ecx;
+        mc.run(&[0x0f, 0x01, 0xc9]).unwrap();
+        assert!(mc.cpu.halted);
+        crate::interp::step(&mut mc.cpu, &mut Interrupting(&mut mc.ram));
+        assert_eq!(mc.cpu.halted, halted);
+    }
+}
+
+#[test]
 fn a_core_duo_tells_the_handler_which_port_raised_the_smi() {
     let mut mc = Machine::new();
     mc.cpu.model = crate::cpuid::Model::CoreDuo;
@@ -1734,4 +1771,70 @@ fn syscall_enters_the_kernel_star_names_once_efer_allows_it() {
     assert_eq!((mc.cpu.eip, mc.cpu.cpl()), (CODE + 2, 3));
     assert_eq!((mc.cpu.segs[crate::cpu::CS].selector, mc.cpu.segs[crate::cpu::SS].selector), (0x1b, 0x23));
     assert!(mc.cpu.flag(flags::IF));
+}
+
+#[test]
+fn a_far_jump_and_a_far_call_switch_tasks() {
+    use crate::cpu::ESP;
+    const GDT: u32 = 0x3000;
+    const TSS_A: u32 = 0x4000;
+    const TSS_B: u32 = 0x4100;
+    for (op, nested) in [(0xea, false), (0x9a, true)] {
+        let mut mc = Machine::new();
+        mc.put(CODE, &[op, 0, 0, 0, 0, 0x20, 0]);
+        mc.put(GDT + 0x08, &descriptor(0, 0xfffff, 0x9b, 0xc));
+        mc.put(GDT + 0x10, &descriptor(0, 0xfffff, 0x93, 0xc));
+        mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT, limit: 0x27 };
+        mc.put(GDT + 0x18, &descriptor(TSS_A, 0x67, 0x8b, 0));
+        mc.put(GDT + 0x20, &descriptor(TSS_B, 0x67, 0x89, 0));
+        for (off, v) in [(0x20, 0x2000u32), (0x24, 2), (0x38, 0x9000), (0x48, 0x10), (0x4c, 8), (0x50, 0x10), (0x54, 0x10)] {
+            mc.put(TSS_B + off, &v.to_le_bytes());
+        }
+        mc.cpu.tr = Segment { selector: 0x18, attr: 0x8b, base: TSS_A, limit: 0x67 };
+        assert_eq!(mc.run_at(CODE), Ok(()));
+        assert_eq!((mc.cpu.eip, mc.cpu.regs[ESP], mc.cpu.tr.selector), (0x2000, 0x9000, 0x20));
+        assert_eq!(mc.get(TSS_A + 0x20, 4), 0x1007u32.to_le_bytes(), "saved EIP");
+        assert_eq!(mc.get(GDT + 0x1d, 1)[0] & 0xf, if nested { 0xb } else { 0x9 }, "a jump frees the old TSS");
+        assert_eq!(mc.get(GDT + 0x25, 1)[0] & 0xf, 0xb, "new TSS busy");
+        assert_eq!((mc.cpu.flag(flags::NT), mc.get(TSS_B, 1)[0]), (nested, if nested { 0x18 } else { 0 }));
+    }
+}
+
+#[test]
+fn efer_nxe_makes_xd_pages_data_only() {
+    let fetch = |mc: &mut Machine| {
+        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0, port_access: 0 };
+        match ctx.translate(0x4012_3000, super::mem::Access::Fetch, true) {
+            Err(Trap::Fault(e)) => Err(e),
+            r => Ok(r.is_ok()),
+        }
+    };
+    let mut mc = pae_machine();
+    mc.cpu.model = crate::cpuid::Model::CoreDuo;
+    map_4k(&mut mc, 1 << 63 | 7);
+    assert_eq!(translate(&mut mc, 0x4012_3000, false, true).unwrap_err().error, Some(0xd), "reserved without NXE");
+    mc.cpu.no_execute = true;
+    assert_eq!(fetch(&mut mc).unwrap_err().error, Some(0x15));
+    assert_eq!(translate(&mut mc, 0x4012_3000, true, true), Ok(0x5000));
+    assert_eq!(fetch(&mut mc).unwrap_err().error, Some(0x15), "with the page in the TLB");
+    map_4k(&mut mc, 7);
+    mc.cpu.tlb.flush();
+    assert_eq!(fetch(&mut mc), Ok(true));
+}
+
+#[test]
+fn only_a_core_duo_with_xd_has_efer() {
+    use crate::cpu::{EAX, ECX, EDX};
+    let nxe = crate::msr::NXE as u32;
+    let mut mc = Machine::new();
+    mc.cpu.model = crate::cpuid::Model::CoreDuo;
+    mc.cpu.regs[EDX] = 0;
+    (mc.cpu.regs[ECX], mc.cpu.regs[EAX]) = (crate::msr::EFER, nxe);
+    assert_eq!((mc.run(&[0x0f, 0x30]), mc.cpu.no_execute), (Ok(()), true));
+    assert_eq!((mc.run(&[0x0f, 0x32]), mc.cpu.regs[EAX]), (Ok(()), nxe));
+    mc.cpu.regs[EAX] = nxe | 1;
+    assert!(mc.run(&[0x0f, 0x30]).is_err());
+    mc.cpu.model = crate::cpuid::Model::Core2;
+    mc.cpu.regs[EAX] = nxe;
+    assert!(mc.run(&[0x0f, 0x30]).is_err());
 }

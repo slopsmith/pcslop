@@ -51,6 +51,13 @@ impl Chip {
         }
     }
 
+    /// Selects the level-triggered inputs. Their requests follow the line, so
+    /// an edge latched before does not stay.
+    fn set_elcr(&mut self, v: u8) {
+        self.elcr = v;
+        self.irr = self.irr & !v | self.lines & v;
+    }
+
     /// Priority order starting after `lowest_priority`.
     fn order(&self) -> impl Iterator<Item = u8> + '_ {
         (1..=8).map(move |i| (self.lowest_priority + i) & 7)
@@ -253,8 +260,11 @@ impl Pic {
                 self.chips[1].write(port & 1 != 0, v);
                 self.update_cascade();
             }
-            0x4d0 => self.chips[0].elcr = v & 0xf8,
-            0x4d1 => self.chips[1].elcr = v & 0xde,
+            0x4d0 => self.chips[0].set_elcr(v & 0xf8),
+            0x4d1 => {
+                self.chips[1].set_elcr(v & 0xde);
+                self.update_cascade();
+            }
             _ => {}
         }
     }
@@ -314,6 +324,21 @@ mod tests {
         p.io_write(0xa0, 0x20);
         p.io_write(0x20, 0x20);
         assert!(!p.intr());
+    }
+
+    #[test]
+    fn switching_to_level_drops_a_latched_edge() {
+        let mut p = Pic::default();
+        init(&mut p);
+        p.pulse_irq(11);
+        p.io_write(0x4d1, 0x08);
+        assert_eq!(p.registers()[1].0, 0);
+        assert_eq!(p.inta(), 0x77, "the master saw an edge that the slave no longer backs");
+        p.io_write(0x20, 0x20);
+        p.io_write(0x4d1, 0);
+        p.set_irq(11, true);
+        p.io_write(0x4d1, 0x08);
+        assert_eq!(p.inta(), 0x73);
     }
 
     #[test]

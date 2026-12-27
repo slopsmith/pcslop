@@ -308,6 +308,25 @@ fn a_flat_texture_coordinate_keeps_its_first_vertexs_value() {
     }
 }
 
+/// Mac OS X copies its frame to the screen with one screen-sized point.
+#[test]
+fn stuffed_coordinates_vary_over_a_flat_shaded_point() {
+    let g = both(|g| {
+        g.w(GB_ENABLE, 1 | 1 << 16);
+        g.w(GA_POINT_SIZE, 128 << 16 | 128);
+        for (reg, val) in [(GA_POINT_S0, 0.0), (GA_POINT_T0, 1.0), (GA_POINT_S1, 1.0), (GA_POINT_T1, 0.0)] {
+            g.w(reg, f(val));
+        }
+        g.w(VAP_OUT_VTX_FMT_0, 1);
+        g.w(R500_RS_IP_0, 1 << 6 | 62 << 12 | 63 << 18);
+        g.w(R500_RS_INST_0, 1 << 4);
+        g.w(GA_COLOR_CONTROL_PS3, 5);
+        g.draw(1, &[v(8.0, 8.0, RED)]);
+    });
+    let [s, t, ..] = g.rgba(9, 5);
+    assert!((s - 9.5 / 16.0).abs() < 1e-3 && (t - 5.5 / 16.0).abs() < 1e-3, "the whole screen would show texel ({s}, {t})");
+}
+
 #[test]
 fn draws_add_the_index_offset_and_may_take_their_count_from_a_register() {
     let scene = |offset: i32, vf: u32, index: Option<u32>| {

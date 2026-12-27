@@ -46,7 +46,8 @@ final class MachineSession {
         let child = Process()
         child.executableURL = settings.binary
         child.arguments = args
-        child.environment = LaunchCommand.environment(for: machine.config, firmware: settings.firmware)
+        child.environment = LaunchCommand.environment(
+            for: machine.config, board: Hardware.shared.catalog.board(machine.config.hardware.board.model), firmware: settings.firmware)
         child.currentDirectoryURL = file.deletingLastPathComponent()
         child.standardInput = FileHandle.nullDevice
         let pipe = Pipe()

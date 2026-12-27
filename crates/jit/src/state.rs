@@ -34,6 +34,8 @@ pub mod walk {
     pub const ON: u32 = 8;
     /// The x86 page tables have the three PAE levels.
     pub const PAE: u32 = 16;
+    /// Bit 63 of a PAE entry forbids execution, and is not reserved.
+    pub const NX: u32 = 32;
 }
 
 /// Bits in the third word of a fill log entry, next to the physical page.

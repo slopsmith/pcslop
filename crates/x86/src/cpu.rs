@@ -145,6 +145,7 @@ pub mod tlb_perm {
     pub const SUPER_WRITE: u8 = 4;
     /// The mapping is global (PTE.G with CR4.PGE) and survives CR3 loads.
     pub const GLOBAL: u8 = 8;
+    pub const NO_EXECUTE: u8 = 16;
 }
 
 /// What the most recent TLB flush covered.
@@ -235,12 +236,14 @@ pub struct Monitor {
     pub(crate) line: u32,
     /// What the line held at MONITOR. A write that leaves it as it was goes unnoticed.
     pub(crate) seen: [u32; 16],
+    /// MWAIT asked that an interrupt end the wait even with IF clear.
+    pub(crate) masked_interrupts: bool,
     polls: u32,
 }
 
 impl Monitor {
     pub(crate) fn new(line: u32, seen: [u32; 16]) -> Monitor {
-        Monitor { line, seen, polls: 0 }
+        Monitor { line, seen, masked_interrupts: false, polls: 0 }
     }
 }
 
@@ -303,6 +306,8 @@ pub struct Cpu {
     /// clock to avoid it would disagree with each other.
     #[snap(skip)]
     pub tsc_repeats: bool,
+    /// IA32_EFER.NXE: page table entries can forbid execution.
+    pub no_execute: bool,
     /// In system management mode.
     pub smm: bool,
     /// SMRAM base; a hardware reset sets it, firmware may relocate it.
@@ -352,6 +357,7 @@ impl Cpu {
             model: crate::cpuid::Model::default(),
             apic_id: 0,
             tsc_repeats: false,
+            no_execute: false,
             smm: false,
             smbase: crate::smm::SMBASE_RESET,
         };
@@ -401,6 +407,7 @@ impl Cpu {
         self.xmm = [0; 8];
         self.mxcsr = mxcsr::RESET;
         self.ferr_pending = false;
+        self.no_execute = false;
         self.smm = false;
         self.smbase = crate::smm::SMBASE_RESET;
     }

@@ -16,7 +16,7 @@ pub enum Model {
     /// without long mode, XD, VMX or EIST.
     Core2,
     /// Core Duo T2600 "Yonah" 2.16 GHz on a 667 MT/s bus (family 6, model 14, stepping 8), for Socket M,
-    /// without VMX and XD.
+    /// without VMX.
     CoreDuo,
     /// Pentium II "Deschutes" 450 MHz on a 100 MHz bus (family 6, model 5, stepping 2).
     PentiumII,
@@ -182,6 +182,8 @@ pub mod edx {
     pub const TSC: u32 = 1 << 4;
     pub const MSR: u32 = 1 << 5;
     pub const PAE: u32 = 1 << 6;
+    /// In leaf 0x80000001.
+    pub const XD: u32 = 1 << 20;
     pub const MCE: u32 = 1 << 7;
     pub const CX8: u32 = 1 << 8;
     pub const APIC: u32 = 1 << 9;
@@ -325,6 +327,8 @@ pub const CORE_DUO_PERF_STATUS: u64 = CORE_DUO_FASTEST << 32 | CORE_DUO_SLOWEST 
 
 /// IA32_MISC_ENABLE of a Core Duo after a reset: fast strings, performance monitoring and no PEBS.
 pub const CORE_DUO_MISC_ENABLE: u64 = 1 | 1 << 7 | 1 << 12;
+/// IA32_MISC_ENABLE: hides XD, which many BIOSes have an option for.
+pub const XD_DISABLE: u64 = 1 << 34;
 
 /// MSR_EBL_CR_POWERON (0x2A): the bus ratio in bits 26:22.
 pub const CORE_DUO_EBL_CR_POWERON: u64 = CORE_DUO_RATIO << 22;
@@ -416,6 +420,7 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             6 => [1, 2, 1, 0],
             0xa => [0x0728_0201, 0, 0, 0],
             0x8000_0000 => [0x8000_0008, 0, 0, 0],
+            0x8000_0001 => [0, 0, 0, edx::XD],
             0x8000_0002..=0x8000_0004 => brand_regs(model, (leaf - 0x8000_0002) as usize),
             0x8000_0006 => [0, 0, 0x0800_6040, 0],
             0x8000_0008 => [0x2020, 0, 0, 0],

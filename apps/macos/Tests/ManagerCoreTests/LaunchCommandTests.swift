@@ -35,8 +35,10 @@ struct LaunchCommandTests {
         var config = MachineConfig()
         config.hardware.board.smc = true
         #expect(!args(config).contains { $0.contains("secret") })
-        #expect(LaunchCommand.environment(for: config, firmware: firmware, base: ["A": "b"]) == ["A": "b", "PCSLOP_SMC_OSK": "secret"])
-        #expect(LaunchCommand.environment(for: MachineConfig(), firmware: firmware, base: [:]).isEmpty)
+        #expect(LaunchCommand.environment(for: config, board: nil, firmware: firmware, base: ["A": "b"]) == ["A": "b", "PCSLOP_SMC_OSK": "secret"])
+        #expect(LaunchCommand.environment(for: MachineConfig(), board: nil, firmware: firmware, base: [:]).isEmpty)
+        let imac = HardwareCatalogTests.catalog.board("apple-imac41")
+        #expect(LaunchCommand.environment(for: MachineConfig(), board: imac, firmware: firmware, base: [:]) == ["PCSLOP_SMC_OSK": "secret"])
     }
 
     @Test func socketPathsFitInSunPath() {

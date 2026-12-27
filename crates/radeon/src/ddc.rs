@@ -2,10 +2,11 @@
 //! EDID we generate. Drivers bit-bang I2C through the GPIO registers, so this
 //! works one SCL edge at a time.
 
-/// EDID 1.3 for an analog 16:10 monitor whose preferred mode is 1440x900 at
+/// EDID 1.3 for a 16:10 monitor, analog or `digital`, whose preferred mode is 1440x900 at
 /// 60 Hz with CVT reduced blanking. It also lists 640x480, 800x600, 1024x768,
-/// 1280x800, 1280x1024 and 1440x900 at 60 Hz.
-pub fn edid() -> [u8; 128] {
+/// 1280x800, 1280x1024 and 1440x900 at 60 Hz. Mac OS X starts an analog one
+/// in another mode than it prefers.
+pub fn edid(digital: bool) -> [u8; 128] {
     let mut e = [0u8; 128];
     e[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
     // "SLP" as three 5-bit letters, big-endian.
@@ -14,7 +15,7 @@ pub fn edid() -> [u8; 128] {
     e[16] = 1;
     e[17] = (2002 - 1990) as u8;
     e[18..20].copy_from_slice(&[1, 3]);
-    e[20] = 0x08;
+    e[20] = if digital { 0x80 } else { 0x08 };
     e[21..23].copy_from_slice(&[41, 26]);
     e[23] = 120;
     e[24] = 0x2a;
@@ -104,13 +105,11 @@ pub struct Ddc {
     reading_next: bool,
 }
 
-impl Default for Ddc {
-    fn default() -> Self {
-        Ddc { edid: edid(), state: State::Idle, scl: true, sda: true, hold: false, clocks: 0, shift: 0, offset: 0, reading_next: false }
-    }
-}
-
 impl Ddc {
+    pub fn new(digital: bool) -> Self {
+        Ddc { edid: edid(digital), state: State::Idle, scl: true, sda: true, hold: false, clocks: 0, shift: 0, offset: 0, reading_next: false }
+    }
+
     pub fn edid(&self) -> &[u8; 128] {
         &self.edid
     }

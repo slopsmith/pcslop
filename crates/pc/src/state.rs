@@ -85,6 +85,11 @@ fn save_core(core: &Core, w: &mut Writer) {
     w.put(&core.usb2_smi);
     if let Some(f) = &core.flash {
         w.put(f);
+    }
+    if let Some(f) = &core.spi_flash {
+        w.put(f);
+    }
+    if core.has_flash() {
         w.blob(&core.rom);
     }
 }
@@ -125,6 +130,11 @@ fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
     r.get(&mut core.usb2_smi)?;
     if let Some(f) = &mut core.flash {
         r.get(f)?;
+    }
+    if let Some(f) = &mut core.spi_flash {
+        r.get(f)?;
+    }
+    if core.has_flash() {
         let rom = r.blob()?;
         if rom.len() != core.rom.len() {
             return Err(Error::new("the snapshot has a flash chip of another size"));

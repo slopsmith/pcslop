@@ -15,6 +15,7 @@ mod device;
 mod display;
 pub mod dma;
 mod ehci;
+mod embedded_controller;
 pub mod fdc;
 mod flash;
 pub mod fw_cfg;
@@ -38,6 +39,7 @@ mod seabios;
 mod super_io;
 mod smbus;
 pub mod smc;
+mod spi_flash;
 mod state;
 mod storage;
 #[cfg(test)]

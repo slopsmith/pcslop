@@ -37,7 +37,7 @@ enum State {
 }
 
 /// `PCSLOP_FLASH_TRACE` logs every write to the chip.
-fn trace() -> bool {
+pub(crate) fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PCSLOP_FLASH_TRACE").is_some_and(|v| !v.is_empty()))
 }

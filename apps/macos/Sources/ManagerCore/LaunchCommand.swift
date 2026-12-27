@@ -28,10 +28,11 @@ public enum LaunchCommand {
 
     // The SMC's key goes in the environment, since anyone can list a process's arguments.
     public static func environment(
-        for config: MachineConfig, firmware: Firmware, base: [String: String] = ProcessInfo.processInfo.environment
+        for config: MachineConfig, board: HardwareCatalog.Board?, firmware: Firmware,
+        base: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: String] {
         var env = base
-        env["PCSLOP_SMC_OSK"] = config.hardware.board.smc == true ? firmware.smcKey : nil
+        env["PCSLOP_SMC_OSK"] = config.hardware.board.smc == true || board?.ownSMC == true ? firmware.smcKey : nil
         return env
     }
 

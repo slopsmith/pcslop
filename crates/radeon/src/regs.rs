@@ -27,6 +27,9 @@ pub const RBBM_STATUS: u32 = 0x0e40;
 pub const RBBM_FIFOCNT_IDLE: u32 = 0x40;
 /// RBBM_STATUS: some engine is busy (GUI_ACTIVE in AMD's R5xx guide).
 pub const RBBM_ACTIVE: u32 = 1 << 31;
+pub const WAIT_UNTIL: u32 = 0x1720;
+/// R5xx: WAIT_UNTIL also reads back which of the engines it can wait for are idle.
+pub const WAIT_2D_3D_IDLE: u32 = 3 << 16;
 pub const MEM_VGA_WP_SEL: u32 = 0x0038;
 pub const MEM_VGA_RP_SEL: u32 = 0x003c;
 pub const GEN_INT_CNTL: u32 = 0x0040;
@@ -78,6 +81,8 @@ pub const MC_FB_LOCATION: u32 = 0x0148;
 pub const DISPLAY_BASE_ADDR: u32 = 0x023c;
 pub const PPLL_REF_DIV: usize = 0x03;
 pub const P2PLL_REF_DIV: usize = 0x2b;
+/// R5xx: the PCI device ID and the ASIC revision, by which Apple's driver knows the chip.
+pub const PLL_CHIP_ID: usize = 0x34;
 /// PPLL_REF_DIV and P2PLL_REF_DIV: ATOMIC_UPDATE_W on writes, ATOMIC_UPDATE_R on reads.
 pub const PLL_ATOMIC_UPDATE: u32 = 1 << 15;
 pub const BUS_CNTL: u32 = 0x0030;

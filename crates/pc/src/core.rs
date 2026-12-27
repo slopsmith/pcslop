@@ -12,6 +12,7 @@ use crate::agp::Aperture;
 use crate::audio::SharedClock;
 use crate::dma::Dma;
 use crate::flash::Flash;
+use crate::spi_flash::SpiFlash;
 use crate::interrupts::Interrupts;
 use crate::pci_bus::PciBus;
 use crate::pm::PM_TIMER_HZ;
@@ -195,6 +196,8 @@ pub(crate) struct Core {
     pub rom: Vec<u8>,
     /// The ROM is a flash chip that firmware can write.
     pub flash: Option<Flash>,
+    /// The ROM is a flash chip behind an SPI controller instead.
+    pub spi_flash: Option<SpiFlash>,
     pub smram: Smram,
     /// The RAM (TSEG) that only code in system management mode reaches. Empty if there is none.
     pub tseg: Range<u32>,
@@ -207,6 +210,8 @@ pub(crate) struct Core {
     /// The CPUs that SMI# reaches, a bit for each. CPU 0 alone unless the board says otherwise: the ABIT BP6's
     /// BIOS gives every CPU that takes one the same SMBASE, and so the same save area.
     pub smi_cpus: u32,
+    /// The guest has read the SMC's OSK, as only Mac OS X does.
+    pub mac_os_x: bool,
     /// USB controllers that ask for an SMI, by function index.
     pub usb_smi: u32,
     /// The USB 2.0 controller asks for one.
@@ -259,12 +264,14 @@ impl Core {
             a20: A20::new(),
             rom,
             flash: None,
+            spi_flash: None,
             smram: Smram::default(),
             tseg: 0..0,
             ranks: None,
             smm: 0,
             smi: false,
             smi_cpus: 1,
+            mac_os_x: false,
             usb_smi: 0,
             usb2_smi: false,
             shadow: Default::default(),
@@ -334,6 +341,11 @@ impl Core {
             return 0xff;
         }
         self.rom_byte(self.rom.len() - 0x2_0000 + (addr - 0xe_0000) as usize)
+    }
+
+    /// The guest can change the ROM.
+    pub fn has_flash(&self) -> bool {
+        self.flash.is_some() || self.spi_flash.is_some()
     }
 
     pub fn rom_byte(&self, off: usize) -> u8 {
@@ -431,6 +443,7 @@ impl Core {
 
     pub fn reset(&mut self) {
         self.reset_cpus();
+        self.pci.reset();
         self.a20 = A20::new();
         self.irq.reset();
         self.dma = Dma::new();
@@ -439,6 +452,9 @@ impl Core {
         self.set_legacy_memory(LegacyMemory::default());
         if let Some(f) = &mut self.flash {
             f.reset();
+        }
+        if let Some(f) = &mut self.spi_flash {
+            *f = SpiFlash::new();
         }
         self.reset_requested = false;
     }

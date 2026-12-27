@@ -36,7 +36,12 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         public var serial: [String]
         public var options: [String]
         public var ownBIOS: Bool
+        // Whether the board has an Apple SMC of its own.
+        public var ownSMC: Bool
         public var hasBIOS: Bool
+
+        // The first display card that fits: the chip on the board where it has one.
+        var defaultDisplay: String { HardwareCatalog.displayCards.first { slot(for: $0) != nil } ?? CardID.stdvga }
 
         public func slot(for card: String) -> String? {
             slots.first { $0.cards.contains(card) }?.id
@@ -112,7 +117,7 @@ extension MachineConfig {
             let free = board.networkSlots.first { hardware.slots[$0.id] == nil && $0.cards.contains(card.card) }
             if let free { hardware.slots[free.id] = card }
         }
-        setDisplay(board.slot(for: display) == nil ? CardID.stdvga : display, on: board)
+        setDisplay(board.slot(for: display) == nil ? board.defaultDisplay : display, on: board)
         if let card = sound?.card ?? board.soundCards.first, board.soundCards.contains(card) {
             hardware.slots["sound"] = SlotCard(card: card)
         }

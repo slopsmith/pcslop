@@ -306,6 +306,12 @@ struct MachineSettings: View {
                     }
                 }
             }
+            if board?.ownSMC == true, smcKey.count != MachineConfig.smcKeyLength {
+                Section("Mac hardware") {
+                    SettingsLink { Text("Enter the SMC's OSK in Settings…") }
+                    Text("Mac OS X stops during startup without it. Windows does not need it.").foregroundStyle(.secondary)
+                }
+            }
             Section {
                 Toggle("Run guest code with the JIT", isOn: Binding(
                     get: { machine.config.host.jit ?? true }, set: { machine.config.host.jit = $0 ? nil : false }))

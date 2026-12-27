@@ -203,9 +203,9 @@ const CARDS: [(&str, &str, Card); 8] = [
 impl Card {
     fn fits(self, slot: SlotKind, board: &Spec) -> bool {
         match self {
-            Card::StdVga => slot == board.display_slot().kind,
+            Card::StdVga => slot == board.display_slot().kind && slot != SlotKind::BuiltInX1600,
             Card::Radeon(RadeonChip::R300) => slot == SlotKind::Agp,
-            Card::Radeon(RadeonChip::Rv530) => slot == SlotKind::PciExpress,
+            Card::Radeon(RadeonChip::Rv530) => matches!(slot, SlotKind::PciExpress | SlotKind::BuiltInX1600),
             Card::Sound(_) => slot == SlotKind::Sound,
             Card::Nic(model) => slot == SlotKind::Pci || slot == SlotKind::Lan && model == pc::nic::Model::Rtl8139,
         }
@@ -422,16 +422,18 @@ fn set(root: &mut Value, key: &str, value: Value) -> Result<(), String> {
 /// The machine that no options at all describe, on `board`.
 fn defaults(board: &Spec, memory_mib: u32) -> Value {
     let display = board.display_slot().id;
-    let network = board.nic_slots().next().map_or("pci1", |s| s.id);
+    let built_in = if board.has(SlotKind::BuiltInX1600) { Card::Radeon(RadeonChip::Rv530) } else { Card::StdVga };
     let mut hardware = json!({
         "board": { "model": board.id },
         "memory": board.memory.split(memory_mib),
         "slots": {
-            display: { "card": card_id(Card::StdVga) },
-            network: { "card": "rtl8139", "network": { "type": "user" } },
+            display: { "card": card_id(built_in) },
         },
         "drives": { "secondary-master": { "type": "cdrom" } },
     });
+    if let Some(slot) = board.nic_slots().next() {
+        hardware["slots"][slot.id] = json!({ "card": "rtl8139", "network": { "type": "user" } });
+    }
     if board.has(SlotKind::Sound) {
         hardware["slots"]["sound"] = json!({ "card": "ac97-ich" });
     }
@@ -497,6 +499,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         unplug(r, |c| matches!(c, Card::StdVga | Card::Radeon(_)));
         let (slot, card) = match gpu.as_str() {
             "radeon" => ("agp", Card::Radeon(RadeonChip::R300)),
+            "x1600" if board.has(SlotKind::BuiltInX1600) => (board.display_slot().id, Card::Radeon(RadeonChip::Rv530)),
             "x1600" => ("pcie1", Card::Radeon(RadeonChip::Rv530)),
             _ => (board.display_slot().id, Card::StdVga),
         };
@@ -617,7 +620,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
         let extras = [
             (hw.board.ide.is_some(), "ide", "has its own IDE controller"),
             (hw.board.hpet, "hpet", "has no HPET"),
-            (hw.board.smc, "smc", "has no SMC"),
+            (hw.board.smc && !spec.apple(), "smc", "has no SMC"),
             (battery || host_battery, "battery", "has no battery"),
             (hw.board.boot.is_some(), "boot", "keeps the boot order in its BIOS setup"),
         ];
@@ -825,6 +828,7 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
             "serial": COM_PORTS[..spec.serial_ports],
             "options": options,
             "ownBIOS": b.vendor_bios(),
+            "ownSMC": spec.apple(),
             "hasBIOS": !b.vendor_bios() || pc::roms::find(roms, spec.roms).is_some(),
         })
     });
@@ -1017,6 +1021,9 @@ mod tests {
         let x1600 = with(None, &["--gpu", "x1600"]).unwrap();
         assert!(x1600.board == BoardModel::AopenI945GTmVhl && x1600.radeon == Some(RadeonChip::Rv530));
         assert!(with(None, &["--gpu", "x1600", "--board", "p4b"]).is_err());
+        let imac = with(None, &["--board", "imac41"]).unwrap();
+        assert!(imac.radeon == Some(RadeonChip::Rv530) && imac.nics.is_empty());
+        assert!(with(None, &["--board", "imac41", "--gpu", "stdvga"]).is_err());
         assert!(with(None, &["--set", "hardware.board.model=asus-p4b"]).unwrap().board == BoardModel::AsusP4b);
     }
 

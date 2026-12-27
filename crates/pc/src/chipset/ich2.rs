@@ -170,14 +170,19 @@ pub(crate) struct Lpc {
     function: usize,
     /// The hub's functions, which a platform reset takes back to their defaults.
     reset: Vec<ResetConfig>,
+    /// The strapping bits, which the battery keeps over resets.
+    straps: u8,
 }
 
 impl Lpc {
     pub fn new(hub: &'static Hub, function: usize, reset: Vec<ResetConfig>) -> Lpc {
-        Lpc { hub, function, reset }
+        Lpc { hub, function, reset, straps: 0 }
     }
 
-    fn follow_registers(&self, core: &mut Core) {
+    fn follow_registers(&mut self, core: &mut Core) {
+        if let Some(at) = self.hub.registers.cpu_straps {
+            self.straps = core.pci.cfg(self.function).data[at] & FREQ_STRAP;
+        }
         let disabled = core.pci.cfg(self.function).read(FUNC_DIS, 2);
         core.irq.sci_irq = sci_irq(core.pci.cfg(self.function).data[ACPI_CNTL]);
         core.irq.pci_changed = true;
@@ -209,12 +214,11 @@ impl Device for Lpc {
     }
 
     fn reset(&mut self, core: &mut Core) {
-        let strap = self.hub.registers.cpu_straps.map(|at| (at, core.pci.cfg(self.function).data[at] & FREQ_STRAP));
         for &(f, config) in &self.reset {
             *core.pci.cfg_mut(f) = config();
         }
-        if let Some((at, strap)) = strap {
-            core.pci.cfg_mut(self.function).data[at] = strap;
+        if let Some(at) = self.hub.registers.cpu_straps {
+            core.pci.cfg_mut(self.function).data[at] = self.straps;
         }
         self.follow_registers(core);
     }
@@ -438,14 +442,16 @@ const GPIO_LEN: u16 = 64;
 
 mod gpio {
     pub const LEVEL: usize = 0x0c;
-    /// GPIO 0 to 15 are inputs, pulled up here.
-    pub const INPUTS: u8 = 0xff;
+    /// GPIO 0 to 15 are inputs, pulled up unless the board says otherwise.
+    pub const PULLED_UP: u16 = 0xffff;
 }
 
-/// The general purpose I/O registers, with nothing on the pins.
+/// The general purpose I/O registers.
 pub(crate) struct Gpio {
     hub: &'static Hub,
     function: usize,
+    /// The levels on GPIO 0 to 15.
+    inputs: u16,
     regs: [u8; GPIO_LEN as usize],
 }
 
@@ -455,7 +461,13 @@ impl Gpio {
         for &(off, v) in hub.gpio {
             regs[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
-        Gpio { hub, function: lpc, regs }
+        Gpio { hub, function: lpc, inputs: gpio::PULLED_UP, regs }
+    }
+
+    /// Has the pins in `low` pulled low.
+    pub fn with_low(mut self, low: u16) -> Gpio {
+        self.inputs &= !low;
+        self
     }
 }
 
@@ -472,7 +484,7 @@ impl Device for Gpio {
 
     fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {
         match at.off as usize {
-            gpio::LEVEL | 0x0d => gpio::INPUTS,
+            off @ (gpio::LEVEL | 0x0d) => self.inputs.to_le_bytes()[off - gpio::LEVEL],
             off => self.regs[off],
         }
     }
@@ -482,7 +494,7 @@ impl Device for Gpio {
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        *self = Gpio::new(self.hub, self.function);
+        *self = Gpio { inputs: self.inputs, ..Gpio::new(self.hub, self.function) };
     }
 
     fn schema(&self) -> u64 {

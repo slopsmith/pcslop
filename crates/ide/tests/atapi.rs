@@ -93,11 +93,11 @@ fn no_medium_reports_not_ready() {
 #[test]
 fn inquiry_identifies_a_cdrom() {
     let mut pc = pc_with_cd(16);
-    let d = pc.packet_data(SEC, &[0x12, 0, 0, 0, 36, 0], 36);
-    assert_eq!(d.len(), 36);
+    let d = pc.packet_data(SEC, &[0x12, 0, 0, 0, 96, 0], 96);
+    assert_eq!(d.len(), 96);
     assert_eq!(d[0], 0x05);
     assert_eq!(d[1] & 0x80, 0x80);
-    assert_eq!(d[4] as usize, 36 - 5);
+    assert_eq!(d[4] as usize, 96 - 5);
 }
 
 #[test]
