@@ -1,0 +1,10 @@
+[package]
+name = "voodoo"
+description = "3dfx Voodoo 2 3D accelerator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+snapshot = { path = "../snapshot" }

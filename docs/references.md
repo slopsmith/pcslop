@@ -80,6 +80,8 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | GPU | Radeon X1600 video BIOSes: Sapphire X1600 Pro (`references/bios/sapphire-x1600-pro/`) and the iMac4,1's (`references/bios/apple-imac41/video/`) | ATI's copyrighted firmware, ATOM BIOS, PCI IDs `1002:71C2` and `1002:71C5`. Never committed here or shipped |
 | GPU | Linux 2.6.24 `include/video/radeon.h`, by Ani Joshi, Benjamin Herrenschmidt and others | GPL-2.0. The name of `DP_SRC_ENDIAN`, which AMD's guides leave out |
 | GPU | OpenGL `ARB_vertex_program`, `ARB_fragment_program` specs ([Khronos registry](https://registry.khronos.org/OpenGL/index_gl.php)) | The semantics R300's shader units were designed around |
+| 3dfx | [Glide 2.x and 3.x sources](https://github.com/sezero/glide), by 3dfx Interactive | 3dfx Glide Source Code General Public License. Facts only: how Glide probes and programs the card |
+| 3dfx | Linux `drivers/video/fbdev/sstfb.c`, by Ghozlane Toumi and others | GPL-2.0. How a driver finds the DAC and sets a mode |
 | Firmware | ASUS P3B-F BIOS 1008 beta 004 (`references/bios/1008.004.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ABIT BP6 BIOS RU (`references/bios/abit-bp6/BP6_RU.BIN`, from the bp6.com archive's `bp6ru.exe`) | ABIT's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ASUS A7V133 BIOS 1009 (`references/bios/asus-a7v133/1009.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
@@ -104,5 +106,7 @@ Not found as free, trustworthy copies: PCI BIOS Spec 2.1, PCI Local Bus 2.3, the
 | --- | --- | --- | --- |
 | `crates/pc/src/rtc.rs` | `civil_from_days` / `days_from_civil` date conversions | Howard Hinnant, [chrono-compatible low-level date algorithms](https://howardhinnant.github.io/date_algorithms.html) | Public domain |
 | `crates/cputest/src/moo.rs` | MOO reader, written from the format spec (no code copied) | Daniel Balsom, [moo_format_v1.md](https://github.com/dbalsom/moo/blob/main/doc/moo_format_v1.md) | MIT |
+| `crates/voodoo` | Pixel pipeline, texture units, register map, command FIFO, setup unit and frame buffer formats | MAME `src/devices/video/voodoo*.cpp`, by Aaron Giles | BSD-3-Clause (`LICENSE.mame`) |
+| `crates/voodoo` | The 2D engine, the DAC's timing and the clip and y-origin order | [86Box](https://github.com/86Box/86Box) `src/video/vid_voodoo*.c`, by Sarah Walker and others | GPL-2.0+ |
 | `crates/net/src/rtl8139.rs`, `crates/net/src/eeprom.rs` | RTL8139C+ registers, receive ring, transmit descriptors, C+ rings and offloads, 93C46 EEPROM; the multicast hash follows `net_crc32` in `net/net.c` | QEMU `hw/net/rtl8139.c`, Igor Kovalenko with Mark Malakanov, Juergen Lock, Frediano Ziglio, Benjamin Poirier and others | MIT |
 | `crates/net/src/slirp.rs` | Links libslirp (not copied) and declares the parts of `libslirp.h` it calls | [libslirp](https://gitlab.freedesktop.org/slirp/libslirp) | BSD-3-Clause |
