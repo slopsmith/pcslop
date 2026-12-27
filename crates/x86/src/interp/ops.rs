@@ -1155,12 +1155,15 @@ impl<B: Bus> Ctx<'_, B> {
                 let without_psn = self.cpu.msrs.serial_number_off(model);
                 let cpuid = if without_psn { crate::cpuid::cpuid_without_serial_number } else { crate::cpuid::cpuid };
                 let leaf = self.cpu.regs[EAX];
-                let [a, b, c, mut d] = match leaf {
-                    0x8000_0002..=0x8000_0004 if model.k7() => self.cpu.msrs.brand(model, leaf - 0x8000_0002),
+                let [a, b, mut c, mut d] = match leaf {
+                    0x8000_0002..=0x8000_0004 if model.amd() => self.cpu.msrs.brand(model, leaf - 0x8000_0002),
                     _ => cpuid(model, leaf, self.cpu.regs[ECX]),
                 };
-                if (leaf == 1 || leaf == 0x8000_0001 && model.k7()) && self.bus.apic_present() {
-                    d |= crate::cpuid::edx::APIC;
+                if let Some(features) = self.cpu.msrs.features(model, leaf) {
+                    (c, d) = features;
+                }
+                if leaf == 1 || leaf == 0x8000_0001 && model.amd() {
+                    d = d & !crate::cpuid::edx::APIC | if self.bus.apic_present() { crate::cpuid::edx::APIC } else { 0 };
                 }
                 if model == Model::CoreDuo && leaf == 0x8000_0001 && self.xd_disabled() {
                     d &= !crate::cpuid::edx::XD;
@@ -1340,7 +1343,8 @@ impl<B: Bus> Ctx<'_, B> {
         Ok(match msr {
             msr::EFER if self.cpu.model == Model::CoreDuo && !self.xd_disabled() => self.cpu.no_execute as u64 * msr::NXE,
             0x10 => self.cpu.read_tsc(),
-            0x17 if !self.cpu.model.k7() => self.cpu.model.platform_id(),
+            0x17 if !self.cpu.model.amd() => self.cpu.model.platform_id(),
+            0x8b if self.cpu.model.amd() => self.cpu.microcode as u64,
             0x8b => (self.cpu.microcode as u64) << 32,
             0x17a if self.cpu.model.netburst_or_later() && self.cpu.model != Model::Pentium4Ht => 0,
             0x2a if self.cpu.model == Model::Core2 => crate::cpuid::CORE2_EBL_CR_POWERON,
@@ -1356,7 +1360,7 @@ impl<B: Bus> Ctx<'_, B> {
             0x1d7 | 0x1d8 | 0x1da..=0x1de => 0,
             0x1d9 => self.cpu.debugctl as u64,
             0x277 => self.cpu.pat,
-            msr::SMM_BASE if self.cpu.model.k7() => self.cpu.smbase as u64,
+            msr::SMM_BASE if self.cpu.model.amd() => self.cpu.smbase as u64,
             _ => match self.cpu.msrs.read(self.cpu.model, msr) {
                 Some(v) => v,
                 None => return self.bus.rdmsr(msr).map_or_else(|| gp(0), Ok),
@@ -1382,15 +1386,24 @@ impl<B: Bus> Ctx<'_, B> {
     fn wrmsr(&mut self, msr: u32, v: u64) -> Res<()> {
         match msr {
             0x10 => self.cpu.write_tsc(v),
-            0x79 if !self.cpu.model.k7() => self.load_microcode(v as u32)?,
+            0x79 if !self.cpu.model.amd() => self.load_microcode(v as u32)?,
             0x8b => {}
             0x1a0 if self.cpu.model.netburst_or_later() => {}
-            msr::EFER if self.cpu.model.k7() && v & !msr::SCE != 0 => return gp(0),
+            msr::EFER if self.cpu.model.amd() => {
+                let known = if self.cpu.model == Model::Sempron { msr::SCE | msr::NXE | msr::FFXSE } else { msr::SCE };
+                if v & !known != 0 {
+                    return gp(0);
+                }
+                self.cpu.msrs.write(self.cpu.model, msr, v);
+                self.cpu.no_execute = v & msr::NXE != 0;
+                self.cpu.tlb.flush();
+            }
+            msr::PATCH_LOADER if self.cpu.model == Model::Sempron => self.cpu.microcode = self.read_sys((v as u32).wrapping_add(4), 4)?,
             msr::EFER if self.cpu.model == Model::CoreDuo && !self.xd_disabled() && v & !msr::NXE == 0 => {
                 self.cpu.no_execute = v != 0;
                 self.cpu.tlb.flush();
             }
-            msr::SMM_BASE if self.cpu.model.k7() => self.cpu.smbase = v as u32 & !0x7fff,
+            msr::SMM_BASE if self.cpu.model.amd() => self.cpu.smbase = v as u32 & !0x7fff,
             0xe2 | 0x199 if self.cpu.model == Model::Core2 => {}
             0x174 => self.cpu.sysenter_cs = v as u32,
             0x175 => self.cpu.sysenter_esp = v as u32,
@@ -1398,7 +1411,7 @@ impl<B: Bus> Ctx<'_, B> {
             0x1d9 => self.cpu.debugctl = v as u32 & DEBUGCTL_BITS,
             0x277 if v.to_le_bytes().iter().all(|&t| matches!(t, 0 | 1 | 4..=7)) => self.cpu.pat = v,
             _ if self.cpu.msrs.write(self.cpu.model, msr, v) => {
-                if self.cpu.model.k7() {
+                if self.cpu.model.amd() {
                     self.bus.set_legacy_memory(self.cpu.msrs.legacy_memory(self.cpu.model));
                 }
             }

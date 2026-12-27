@@ -270,27 +270,28 @@ impl<B: Bus> Ctx<'_, B> {
         Some(Ok(Walked { phys, perms: pde & pte, dir: Some((pde_addr, pde)), entry_addr: pte_addr, entry: pte, data_only: false }))
     }
 
-    /// PDPTEs are read on every walk, not cached at MOV CR3. With 32-bit
-    /// physical addresses any high-dword bit but XD is reserved: Err(()).
+    /// PDPTEs are read on every walk, not cached at MOV CR3. A reserved bit
+    /// gives Err(()), and so does a table above 4 GiB.
     fn tables_pae(&mut self, lin: u32) -> Option<Result<Walked, ()>> {
         const XD: u32 = 1 << 31;
         let allowed = if self.cpu.no_execute { XD } else { 0 };
+        let above = ((1u64 << (self.cpu.model.physical_bits() - 32)) - 1) as u32;
         let mut data_only = false;
-        let mut entry = |addr: u32, reserved: u32, allowed: u32| -> Option<Result<u32, ()>> {
+        let mut entry = |addr: u32, reserved: u32, allowed: u32| -> Option<Result<(u32, bool), ()>> {
             let lo = self.bus.read32(addr);
             if lo & 1 == 0 {
                 return None;
             }
             let hi = self.bus.read32(addr + 4);
             data_only |= hi & XD != 0;
-            Some(if hi & !allowed != 0 || lo & reserved != 0 { Err(()) } else { Ok(lo) })
+            Some(if hi & !allowed != 0 || lo & reserved != 0 { Err(()) } else { Ok((lo, hi & above != 0)) })
         };
         let pdpte = match entry((self.cpu.cr3 & !0x1f) | (lin >> 30) << 3, 0x1e6, 0)? {
-            Ok(e) => e,
+            Ok((e, _)) => e,
             Err(()) => return Some(Err(())),
         };
         let pde_addr = (pdpte & !0xfff) | ((lin >> 21) & 0x1ff) << 3;
-        let pde = match entry(pde_addr, 0, allowed)? {
+        let (pde, high) = match entry(pde_addr, 0, allowed | above)? {
             Ok(e) => e,
             Err(()) => return Some(Err(())),
         };
@@ -298,15 +299,18 @@ impl<B: Bus> Ctx<'_, B> {
             if pde & 0x1f_e000 != 0 {
                 return Some(Err(()));
             }
-            let phys = (pde & 0xffe0_0000) | (lin & 0x1f_ffff);
+            let phys = if high { NOWHERE | lin & 0xfff } else { (pde & 0xffe0_0000) | (lin & 0x1f_ffff) };
             return Some(Ok(Walked { phys, perms: pde, dir: None, entry_addr: pde_addr, entry: pde, data_only }));
         }
+        if high {
+            return Some(Err(()));
+        }
         let pte_addr = (pde & !0xfff) | ((lin >> 12) & 0x1ff) << 3;
-        let pte = match entry(pte_addr, 0, allowed)? {
+        let (pte, high) = match entry(pte_addr, 0, allowed | above)? {
             Ok(e) => e,
             Err(()) => return Some(Err(())),
         };
-        let phys = (pte & !0xfff) | (lin & 0xfff);
+        let phys = if high { NOWHERE } else { pte & !0xfff } | (lin & 0xfff);
         Some(Ok(Walked { phys, perms: pde & pte, dir: Some((pde_addr, pde)), entry_addr: pte_addr, entry: pte, data_only }))
     }
 
@@ -435,6 +439,9 @@ impl<B: Bus> Ctx<'_, B> {
         Ok(())
     }
 }
+
+/// A page that no board decodes, for all of physical memory above 4 GiB.
+pub(super) const NOWHERE: u32 = 0xfeff_f000;
 
 /// The low 32 bits of the entries a page walk found.
 struct Walked {

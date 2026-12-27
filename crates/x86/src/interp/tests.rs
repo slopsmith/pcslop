@@ -1145,6 +1145,19 @@ fn pae_entry_with_a_physical_address_above_4g_faults_as_reserved() {
 }
 
 #[test]
+fn pages_above_4g_reach_nothing_on_a_cpu_that_can_address_them() {
+    let nowhere = super::mem::NOWHERE;
+    let mut mc = pae_machine();
+    mc.cpu.model = crate::cpuid::Model::PentiumIII;
+    map_4k(&mut mc, 7 | 1 << 35);
+    assert_eq!(translate(&mut mc, 0x4012_3456, true, true), Ok(nowhere | 0x456));
+    put64(&mut mc, PD + 8, 0x1_0000_0000 | 0x80 | 3);
+    assert_eq!(translate(&mut mc, 0x4034_5678, false, false), Ok(nowhere | 0x678));
+    put64(&mut mc, PD + 16, 1 << 36 | 0x80 | 3);
+    assert!(translate(&mut mc, 0x4040_0000, false, false).is_err(), "a P6 has 36 address bits");
+}
+
+#[test]
 fn pae_xd_bit_is_reserved_without_xd_support() {
     let mut mc = pae_machine();
     map_4k(&mut mc, 7 | 1 << 63);
@@ -1549,6 +1562,28 @@ fn rsm_returns_to_the_interrupted_code_with_its_state() {
 }
 
 #[test]
+fn a_k8_saves_its_state_in_amds_64_bit_map() {
+    use crate::cpu::{EAX, SS};
+    let mut mc = Machine::new();
+    mc.cpu.model = crate::cpuid::Model::Sempron;
+    mc.cpu.regs[EAX] = 0x1234_5678;
+    mc.cpu.eip = 0x4321;
+    mc.cpu.halted = true;
+    mc.cpu.segs[SS] = Segment { selector: 0x10, attr: 0xc093, base: 0x55_0000, limit: 0xf_ffff };
+    crate::smm::enter(&mut mc.cpu, &mut mc.ram, 0);
+    let area = crate::smm::SMBASE_RESET + 0xfe00;
+    assert_eq!(mc.get(area + 0xfc, 4), 0x0003_0064u32.to_le_bytes(), "revision");
+    assert_eq!((mc.ram.read32(area + 0x1f8), mc.ram.read32(area + 0x178)), (0x1234_5678, 0x4321));
+    assert_eq!(mc.ram.read32(area + 0x20), 0x0c93_0010, "SS");
+    mc.ram.write32(area + 0x1f8, 0x99);
+    mc.ram.write32(area + 0x100, 0xa_0000);
+    crate::smm::rsm(&mut mc.cpu, &mut mc.ram);
+    assert_eq!((mc.cpu.regs[EAX], mc.cpu.eip, mc.cpu.halted, mc.cpu.smbase), (0x99, 0x4321, true, 0xa_0000));
+    let ss = mc.cpu.segs[SS];
+    assert_eq!((ss.selector, ss.attr, ss.base, ss.limit), (0x10, 0xc093, 0x55_0000, 0xf_ffff));
+}
+
+#[test]
 fn mwait_ends_when_another_cpu_writes_the_monitored_line() {
     let mut mc = Machine::with_ssse3();
     mc.cpu.eflags |= flags::IF;
@@ -1820,6 +1855,23 @@ fn efer_nxe_makes_xd_pages_data_only() {
     map_4k(&mut mc, 7);
     mc.cpu.tlb.flush();
     assert_eq!(fetch(&mut mc), Ok(true));
+}
+
+#[test]
+fn a_sempron_has_efer_with_nx_but_no_long_mode() {
+    use crate::cpu::{EAX, ECX, EDX};
+    use crate::msr::{EFER, NXE, SCE};
+    let mut mc = Machine::new();
+    mc.cpu.model = crate::cpuid::Model::Sempron;
+    let efer = (NXE | SCE) as u32;
+    mc.cpu.regs[EDX] = 0;
+    (mc.cpu.regs[ECX], mc.cpu.regs[EAX]) = (EFER, efer);
+    assert_eq!((mc.run(&[0x0f, 0x30]), mc.cpu.no_execute), (Ok(()), true));
+    assert_eq!((mc.run(&[0x0f, 0x32]), mc.cpu.regs[EAX]), (Ok(()), efer));
+    mc.cpu.regs[EAX] = 1 << 8;
+    assert!(mc.run(&[0x0f, 0x30]).is_err());
+    let extended = crate::cpuid::cpuid(mc.cpu.model, 0x8000_0001, 0);
+    assert_eq!((extended[0], extended[3]), (0x0002_0fc0, 0xc3d3_f9ff));
 }
 
 #[test]
