@@ -879,7 +879,7 @@ impl Jit {
         let b = &self.blocks[&key];
         let word = ((pc - va) / 4) as u32;
         let Some(&(start, _)) = b.boundaries.iter().rev().find(|(w, _)| *w <= word) else { return Ok(()) };
-        let Some(&(_, snap)) = b.x87.iter().find(|(w, _)| *w == start) else { return Ok(()) };
+        let Some(&(_, snap)) = b.x87.iter().rev().find(|(w, _)| *w == start) else { return Ok(()) };
         for n in 0..8 {
             if snap.xmm & 1 << n != 0 {
                 let v = self.vcpu.simd_reg(n as u32)?;
@@ -899,9 +899,13 @@ impl Jit {
             }
         }
         if snap.meta {
+            let (mut tags, mut sw) = (xregs[1] as u32, xregs[2] as u32);
+            if let Some(stack) = snap.stack {
+                (sw, tags) = stack.apply(top as u32, sw, tags);
+            }
             let s = self.state();
-            s.ftags = ((((xregs[1] as u32 & 0xff) * 0x101) << top) >> 8) & 0xff;
-            s.fsw = xregs[2] as u32;
+            s.ftags = ((((tags & 0xff) * 0x101) << top) >> 8) & 0xff;
+            s.fsw = sw;
             if snap.note.1 != 0 {
                 s.fip = snap.note.0;
                 s.fnote = snap.note.1;

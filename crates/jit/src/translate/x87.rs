@@ -74,6 +74,30 @@ pub(super) struct X87Block {
     fds: u32,
     /// SSE code ran since entry: FPSR must be saved again before more x87 code.
     resave: bool,
+    /// In a tier-2 region, what SW's TOP field and TAGS do not show yet.
+    stack: Option<Stack>,
+}
+
+/// The x87 stack at a point of a tier-2 region, where TOP and TAGS stay as
+/// they were at the region's entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stack {
+    /// How far TOP moved since entry, mod 8.
+    pub d: u8,
+    /// The slots of `known` that are full now.
+    pub full: u8,
+    pub known: u8,
+    /// `full` at entry.
+    pub entry_full: u8,
+}
+
+impl Stack {
+    /// SW and TAGS (rotated by the entry's `top`) as they should be, from
+    /// the values the region's registers hold.
+    pub fn apply(&self, top: u32, sw: u32, tags: u32) -> (u32, u32) {
+        let top = (top + self.d as u32) & 7;
+        ((sw & !(7 << 11)) | top << 11, (tags & !(self.known as u32)) | self.full as u32)
+    }
 }
 
 /// What the host needs to write the x87 state back when it abandons a block
@@ -86,17 +110,19 @@ pub struct Snap {
     pub xmm: u8,
     pub meta: bool,
     pub note: (u32, u32),
+    /// Set when x3 and x4 are behind, in tier-2 regions.
+    pub stack: Option<Stack>,
 }
 
 impl X87Block {
     pub(super) fn snap(&self) -> Option<Snap> {
-        (self.entered && (self.dirty != 0 || self.meta)).then_some(Snap { dirty: self.dirty, xmm: 0, meta: self.meta, note: self.note })
+        (self.entered && (self.dirty != 0 || self.meta)).then_some(Snap { dirty: self.dirty, xmm: 0, meta: self.meta, note: self.note, stack: self.stack })
     }
 
-    /// The state of a tier-2 region's body: every slot it uses is in its
-    /// register and written back on the way out, with SW and TAGS.
-    pub(super) fn region_body(touched: u8) -> X87Block {
-        X87Block { entered: true, fpcr: true, cached: touched, dirty: touched, meta: true, ..X87Block::default() }
+    /// The state at a point of a tier-2 region that leaves it: the `dirty`
+    /// slots are written back from their registers, with SW and TAGS.
+    pub(super) fn region_body(dirty: u8, stack: Stack) -> X87Block {
+        X87Block { entered: true, fpcr: true, cached: dirty, dirty, meta: true, stack: Some(stack), ..X87Block::default() }
     }
 
     /// Whether a jump back to the block's start with this state could keep
@@ -1724,7 +1750,7 @@ impl Emit {
     pub(super) fn boundary_snap(&self) -> Option<Snap> {
         match self.x87.snap() {
             Some(s) => Some(Snap { xmm: self.xmm.dirty, ..s }),
-            None => (self.xmm.dirty != 0).then_some(Snap { dirty: 0, xmm: self.xmm.dirty, meta: false, note: (0, 0) }),
+            None => (self.xmm.dirty != 0).then_some(Snap { dirty: 0, xmm: self.xmm.dirty, meta: false, note: (0, 0), stack: None }),
         }
     }
 
@@ -1742,10 +1768,31 @@ impl Emit {
         }
         let saved = self.x87;
         self.write_back(saved.cached, saved.dirty);
+        if let Some(stack) = saved.stack {
+            self.write_stack(stack);
+        }
         if saved.meta {
             self.write_meta(saved.note);
         }
         self.x87 = saved;
+    }
+
+    /// Brings SW and TAGS up to date with `stack`.
+    fn write_stack(&mut self, stack: Stack) {
+        if stack.d != 0 {
+            self.a.add_imm(Size::W, U, TOP, stack.d as u32);
+            self.and_imm(Size::W, U, U, 7);
+            self.a.bfi(Size::W, SW, U, 11, 3);
+        }
+        let (now_full, now_empty) = (stack.full & !stack.entry_full, stack.entry_full & stack.known & !stack.full);
+        if now_full != 0 {
+            self.a.mov_imm(Size::W, U, now_full as u64);
+            self.a.orr(Size::W, TAGS, TAGS, U);
+        }
+        if now_empty != 0 {
+            self.a.mov_imm(Size::W, U, now_empty as u64);
+            self.a.bic(Size::W, TAGS, TAGS, U);
+        }
     }
 
     /// Stores the `cached` slots as doubles, marking the `dirty` ones' 80-bit

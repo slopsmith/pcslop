@@ -388,6 +388,16 @@ impl Op {
         matches!(self, Op::Store { .. } | Op::Load { .. } | Op::LoadTpr { .. } | Op::StoreTpr { .. }) || self.is_x87()
     }
 
+    /// The x87 slots whose value the operation changes.
+    pub fn x87_written(&self) -> u8 {
+        match *self {
+            Op::FLoad { slot, .. } | Op::FConst { slot, .. } | Op::FUnary { slot, .. } => 1 << slot,
+            Op::FCopy { dst, .. } | Op::FArith { dst, .. } | Op::FSelect { dst, .. } => 1 << dst,
+            Op::FXch { a, b } => 1 << a | 1 << b,
+            _ => 0,
+        }
+    }
+
     pub fn is_x87(&self) -> bool {
         matches!(
             self,
@@ -505,6 +515,7 @@ pub struct X87Info {
     pub entry_full: u8,
     /// Slots the region reads or writes.
     pub touched: u8,
+    pub written: u8,
 }
 
 impl Func {

@@ -3665,6 +3665,49 @@ fn x87_results_survive_a_store_into_the_running_code() {
     assert_eq!(a.fpu, b.fpu);
 }
 
+/// A store into the running code abandons a region in the middle, where the
+/// stack is deeper or shallower than at the region's entry.
+#[test]
+fn abandoning_a_tier_2_region_restores_the_x87_stack() {
+    TIER2.with(|t| t.set(true));
+    let steps: [&[&[u8]]; 4] = [
+        &[&[0xd9, 0xe8], &[0xd8, 0xc1]],                         // fld1; fadd st0, st1
+        &[&[0xde, 0xc1], &[0xdd, 0xd8]],                         // faddp; fstp st0
+        &[&[0xd9, 0xc9], &[0xd9, 0xc2], &[0xde, 0xcb]],          // fxch; fld st2; fmulp st3
+        &[&[0xdd, 0xd8], &[0xdd, 0xd8], &[0xd9, 0xee, 0xd9, 0xe8]], // fstp st0; fstp st0; fldz; fld1
+    ];
+    for (n, step) in steps.iter().enumerate() {
+        let mut code = Vec::new();
+        for k in 0..3 {
+            mem_abs(&mut code, 0xdd, 0, 0x3000 + 8 * k);
+        }
+        code.extend([0xe9, 0x00, 0x10, 0x00, 0x00]); // jmp to the next page
+        let start = 0x1000 + code.len() as u32 + 0x1000;
+        let mut region = step.concat();
+        let store = start + region.len() as u32;
+        region.extend([0xc6, 0x05]); // mov byte [the nop after it], 0x90
+        region.extend((store + 7).to_le_bytes());
+        region.extend([0x90, 0x90]);
+        region.extend([0xdf, 0xe0, 0xd9, 0xe1, 0xf4]); // fnstsw ax; fabs; hlt
+        let mut a = flat_cpu(0x1000, 0x8000);
+        let mut bus_a = bus_with(0x1000, &code);
+        let ram = bus_a.ram.as_mut_slice();
+        ram[start as usize..start as usize + region.len()].copy_from_slice(&region);
+        for (k, v) in [1.5f64, -2.25, 7.0].into_iter().enumerate() {
+            ram[0x3000 + 8 * k..0x3008 + 8 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut b = a.clone();
+        let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+        bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
+        run_interp(&mut a, &mut bus_a);
+        let stats = run_jit(&mut b, &mut bus_b);
+        assert!(stats.smc_invalidations > 0, "case {n}: the store did not hit the running block: {stats:?}");
+        assert_eq!(a.regs, b.regs, "case {n}");
+        let stack = |c: &Cpu| (0..8).map(|i| (!c.fpu.is_empty(i)).then(|| c.fpu.st(i))).collect::<Vec<_>>();
+        assert_eq!((a.fpu.top(), stack(&a)), (b.fpu.top(), stack(&b)), "case {n}");
+    }
+}
+
 #[test]
 fn code_mapped_at_two_linear_addresses_pushes_each_return_address() {
     let code = [

@@ -28,7 +28,7 @@ pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, user
     let mut f = Func::default();
     // Exceptions masked, as the region's entry checks.
     let x87 = x87.filter(|&(cw, _)| cw & 0x3f == 0x3f);
-    f.x87 = x87.map(|(_, entry_full)| X87Info { entry_full, touched: 0 });
+    f.x87 = x87.map(|(_, entry_full)| X87Info { entry_full, touched: 0, written: 0 });
     let mut index: HashMap<u32, Blk> = HashMap::new();
     let mut work = vec![entry];
     let mut total = 0;
@@ -112,6 +112,9 @@ pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, user
     }
     if f.blocks[0].insns == 0 {
         return None;
+    }
+    if let Some(x) = &mut f.x87 {
+        x.written = f.insts.iter().fold(0, |m, i| m | i.op.x87_written());
     }
     for b in &mut f.blocks {
         if let Term::Exit(t) = b.term {

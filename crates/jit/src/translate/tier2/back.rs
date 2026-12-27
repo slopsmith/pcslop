@@ -13,7 +13,7 @@ use a64::{Cond, Label, Logic, Reg, Shift, Size, Width as AW};
 
 use a64::V;
 
-use super::super::x87::{Snap, X87Block, cv};
+use super::super::x87::{Snap, Stack, X87Block, cv};
 use super::super::{Emit, ICOUNT, x86_cond};
 use super::ir::*;
 use super::opt::{AF, CF, OF, PF, SF, ZF};
@@ -43,6 +43,7 @@ const FB: V = V(19);
 pub fn lower(e: &mut Emit, f: &Func, fallback: Label) -> Option<Lowered> {
     let labels: Vec<Label> = (0..f.blocks.len()).map(|_| e.a.label()).collect();
     let mut boundaries = Vec::new();
+    let mut x87 = Vec::new();
     let mut insns = 0;
     if let Some(x) = f.x87 {
         x87_prologue(e, &x, fallback);
@@ -51,13 +52,9 @@ pub fn lower(e: &mut Emit, f: &Func, fallback: Label) -> Option<Lowered> {
     for (i, &b) in order.iter().enumerate() {
         e.a.bind(labels[b]);
         let next = order.get(i + 1).map(|&n| labels[n]);
-        BlockLower::new(e, f, b, &labels, next, &mut boundaries).run()?;
+        BlockLower::new(e, f, b, &labels, next, &mut boundaries, &mut x87).run()?;
         insns += f.blocks[b].insns as usize;
     }
-    let x87 = match f.x87 {
-        Some(x) => boundaries.iter().map(|&(w, _)| (w, Snap { dirty: x.touched, xmm: 0, meta: true, note: (0, 0) })).collect(),
-        None => Vec::new(),
-    };
     Some(Lowered { boundaries, insns, x87 })
 }
 
@@ -114,7 +111,6 @@ fn x87_prologue(e: &mut Emit, x: &X87Info, fallback: Label) {
         e.a.bind(bail);
         e.a.b(fallback);
     });
-    e.x87 = X87Block::region_body(x.touched);
 }
 
 struct BlockLower<'a> {
@@ -124,6 +120,10 @@ struct BlockLower<'a> {
     labels: &'a [Label],
     next: Option<Label>,
     boundaries: &'a mut Vec<(u32, u32)>,
+    x87_snaps: &'a mut Vec<(u32, Snap)>,
+    /// The x87 stack at the instruction being lowered: `d` and the full
+    /// slots, as in `Block::x87_in`.
+    stack: (u8, u8),
     /// Index in the block of each value's last use; `END` for live-out.
     last: HashMap<Val, usize>,
     temp_of: HashMap<Val, Reg>,
@@ -151,7 +151,7 @@ struct BlockLower<'a> {
 const END: usize = usize::MAX;
 
 impl<'a> BlockLower<'a> {
-    fn new(e: &'a mut Emit, f: &'a Func, b: usize, labels: &'a [Label], next: Option<Label>, boundaries: &'a mut Vec<(u32, u32)>) -> Self {
+    fn new(e: &'a mut Emit, f: &'a Func, b: usize, labels: &'a [Label], next: Option<Label>, boundaries: &'a mut Vec<(u32, u32)>, x87_snaps: &'a mut Vec<(u32, Snap)>) -> Self {
         let blk = &f.blocks[b];
         let mut home = [0; 8];
         home.copy_from_slice(&blk.params[..8]);
@@ -162,6 +162,8 @@ impl<'a> BlockLower<'a> {
             labels,
             next,
             boundaries,
+            x87_snaps,
+            stack: blk.x87_in,
             last: HashMap::new(),
             temp_of: HashMap::new(),
             // x2..x4 hold TOP, TAGS and SW in regions with x87 code, as in tier 1.
@@ -339,7 +341,7 @@ impl<'a> BlockLower<'a> {
             let at = self.f.insts[v as usize].eip;
             if eip != Some(at) {
                 eip = Some(at);
-                self.boundaries.push((self.e.a.pos() as u32, at));
+                self.boundary(at);
                 self.e.at = at;
             }
             if let Some(snap) = self.f.snaps.get(&v) {
@@ -353,9 +355,27 @@ impl<'a> BlockLower<'a> {
             self.release(i);
         }
         if eip.is_none() {
-            self.boundaries.push((self.e.a.pos() as u32, blk.eip));
+            self.boundary(blk.eip);
         }
         self.term()
+    }
+
+    /// Notes that instruction `eip` starts here and how to leave the region at it.
+    fn boundary(&mut self, eip: u32) {
+        let at = self.e.a.pos() as u32;
+        self.boundaries.push((at, eip));
+        if let Some((dirty, stack)) = self.x87_here() {
+            self.x87_snaps.push((at, Snap { dirty, xmm: 0, meta: true, note: (0, 0), stack: Some(stack) }));
+        }
+    }
+
+    /// The slots whose registers are newer than the state, and the stack.
+    /// Registers of slots empty by now are not worth writing back.
+    fn x87_here(&self) -> Option<(u8, Stack)> {
+        let x = self.f.x87?;
+        let (d, full) = self.stack;
+        let stack = Stack { d, full: full & x.touched, known: x.touched, entry_full: x.entry_full & x.touched };
+        Some((stack.full & x.written, stack))
     }
 
     fn release(&mut self, i: usize) {
@@ -757,22 +777,12 @@ impl<'a> BlockLower<'a> {
             Op::FSw => {
                 let d = self.alloc(v)?;
                 self.e.a.mov(Size::W, d, Reg(4));
-            }
-            Op::FTop { d, set, clear } => {
-                let e = &mut self.e.a;
-                e.add_imm(Size::W, SCRATCH, Reg(2), d as u32);
-                let ok = e.logic_imm(Logic::And, Size::W, SCRATCH, SCRATCH, 7);
-                assert!(ok, "and with 7 must encode");
-                e.bfi(Size::W, Reg(4), SCRATCH, 11, 3);
-                if set != 0 {
-                    let ok = e.logic_imm(Logic::Orr, Size::W, Reg(3), Reg(3), set as u64);
-                    assert!(ok, "a single tag bit must encode");
-                }
-                if clear != 0 {
-                    let ok = e.logic_imm(Logic::And, Size::W, Reg(3), Reg(3), !(clear as u32) as u64);
-                    assert!(ok, "all but one tag bit must encode");
+                if self.stack.0 != 0 {
+                    self.e.a.add_imm(Size::W, SCRATCH, Reg(2), self.stack.0 as u32);
+                    self.e.a.bfi(Size::W, d, SCRATCH, 11, 3);
                 }
             }
+            Op::FTop { d, set, clear } => self.stack = (d, (self.stack.1 | set) & !clear),
             _ => unreachable!("not an x87 operation"),
         }
         Some(())
@@ -1286,6 +1296,7 @@ impl<'a> BlockLower<'a> {
 
     fn term(&mut self) -> Option<()> {
         self.commit_outs()?;
+        self.e.x87 = self.x87_here().map_or_else(X87Block::default, |(dirty, stack)| X87Block::region_body(dirty, stack));
         match self.blk().term.clone() {
             Term::Exit(eip) => self.e.goto(eip),
             Term::Ret(v) => {
