@@ -1,0 +1,40 @@
+#!/bin/sh
+# Makes a CD that boots an x86-64 Linux kernel to a busybox shell on the screen and on COM1.
+# Usage: scripts/amd64-linux-iso OUTPUT.iso
+# The kernel, busybox and isolinux come from nixpkgs' binary cache.
+set -e
+[ $# = 1 ] || { sed -n 2,4p "$0" >&2; exit 2; }
+get() { nix build --no-link --print-out-paths "$1" | grep -v -- -man | head -1; }
+linux=$(get nixpkgs#legacyPackages.x86_64-linux.linuxPackages.kernel)
+busybox=$(get nixpkgs#legacyPackages.x86_64-linux.pkgsStatic.busybox)
+syslinux=$(get nixpkgs#legacyPackages.x86_64-linux.syslinux)
+xorriso=$(get nixpkgs#xorriso)
+work=$(mktemp -d)
+trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
+mkdir -p "$work/root/bin" "$work/root/proc" "$work/root/sys" "$work/root/dev" "$work/cd/isolinux"
+cp "$busybox/bin/busybox" "$work/root/bin/"
+cat > "$work/root/init" << 'EOF'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+echo "init: $(uname -m) up after $(cut -d ' ' -f 1 /proc/uptime) s"
+setsid sh -c 'exec sh -i < /dev/ttyS0 > /dev/ttyS0 2>&1' &
+exec setsid sh -c 'exec sh -i < /dev/tty1 > /dev/tty1 2>&1'
+EOF
+chmod +x "$work/root/init"
+( cd "$work/root" && find . | cpio -o -H newc 2> /dev/null | gzip ) > "$work/cd/initrd"
+cp "$linux/bzImage" "$work/cd/vmlinuz"
+cp "$syslinux/share/syslinux/isolinux.bin" "$syslinux/share/syslinux/ldlinux.c32" "$work/cd/isolinux/"
+chmod -R u+w "$work/cd"
+cat > "$work/cd/isolinux/isolinux.cfg" << 'EOF'
+default linux
+prompt 1
+timeout 10
+label linux
+  kernel /vmlinuz
+  append initrd=/initrd console=tty0 console=ttyS0,115200 panic=1 no_timer_check
+EOF
+"$xorriso/bin/xorriso" -as mkisofs -quiet -o "$1" -b isolinux/isolinux.bin -c isolinux/boot.cat \
+    -no-emul-boot -boot-load-size 4 -boot-info-table "$work/cd"

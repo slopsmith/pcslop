@@ -1,0 +1,26 @@
+#!/bin/sh
+# Compares the interpreter in long mode with QEMU's TCG on random instructions.
+# Usage: scripts/amd64-test [--seed N] [--count N] [--only integer|sse|string|branch|system|anything] [-v N]
+# Files go to $AMD64_TEST_DIR, or target/amd64-test. Runs in `nix develop`, with QEMU from nixpkgs.
+set -e
+cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/work}"
+dir=${AMD64_TEST_DIR:-$PWD/target/amd64-test}
+mkdir -p "$dir"
+nix develop . -c sh -c "nasm -f bin -w-all -o '$dir/harness.bin' crates/cputest/src/bin/amd64/harness.asm && cargo build -q --release -p cputest --bin amd64"
+test="$CARGO_TARGET_DIR/release/amd64"
+"$test" build "$dir/harness.bin" "$dir/image" "$@"
+rm -f "$dir/ram"
+qemu=${QEMU:-$(nix build --no-link --print-out-paths nixpkgs#qemu)/bin/qemu-system-x86_64}
+# The harness ends with a write to the exit device, which makes QEMU's exit status 1.
+"$qemu" -accel tcg -cpu Opteron_G1,-pni -m 256 -display none -serial none -monitor none -net none -no-reboot \
+    -object memory-backend-file,id=ram,size=256M,mem-path="$dir/ram",share=on -machine pc,memory-backend=ram \
+    -device isa-debug-exit,iobase=0xf4 -kernel "$dir/image" &
+pid=$!
+( sleep "${QEMU_TIMEOUT:-90}"; kill $pid 2> /dev/null ) &
+watchdog=$!
+status=0
+wait $pid || status=$?
+{ kill $watchdog && wait $watchdog; } 2> /dev/null || true
+[ $status = 1 ] || { echo "QEMU did not finish: status $status" >&2; exit 2; }
+"$test" check "$dir/image" "$dir/ram" "$@"
