@@ -246,7 +246,8 @@ blocks before and after the change, byte by byte.
 | `v0` to `v3` | Temporaries |
 
 - The code is in files of its own: `translate/long.rs` for integers,
-  `translate/long/sse.rs`, `runtime/long.rs` for the handlers and the
+  `translate/long/sse.rs`, `translate/long/x87.rs` (see
+  [below](#x87-and-mmx)), `runtime/long.rs` for the handlers and the
   dispatcher, and `long.rs` for the host. Tier 1 for 32-bit code uses up to 17
   temporaries where 8 are left here.
 - **32-bit operands** zero the upper half, as writing a `w` register does. 8-bit
@@ -276,14 +277,59 @@ These run inside the VM from the start, since a kernel uses them all the time:
 - `MOV CR8` works on the copy of the APIC's task priority that the state has
   for `FFFE0080` today. x64 Windows uses it for every change of IRQL.
 - `CLI`, `STI`, `PUSHFQ`, `POPFQ` as today.
+- `MOV` and `POP` to a segment register: a null selector at any CPL, and at CPL 0
+  a data segment from the GDT that is already marked accessed. A null selector
+  keeps the base of FS and GS. The host takes the new segments in at the next
+  exit.
+- `WRMSR` and `RDMSR` of FS.BASE, GS.BASE and KERNEL_GS.BASE.
+- `INVLPG` of a 4 KiB page, and `MOV CR3` with CR4.PGE set. `MOV CR3` clears the
+  leaves on the list of pages that are not global. A process with more of them
+  than the list holds goes to the host.
+- `FXSAVE`, `FXRSTOR`, `LDMXCSR` and `STMXCSR`, unless the control bits of FCW or
+  MXCSR change.
+- `WBINVD` does nothing, and `IN EAX` from the ACPI timer is read in the VM.
 
 Interrupts and exceptions are delivered by the host through the interpreter's
 code, IST included, except for page faults, which the fault handler delivers in
 the VM when the gate leads to `SYSCALL`'s code segment (see
 [architecture.md](architecture.md)). `IRETQ` runs in the VM when it stays at the same CPL or
 goes to the user segments of the last `IRETQ` that the interpreter ran, as long
-as their descriptors in the GDT have not changed. Loading a null selector into a
-data segment that is already null stays in the VM, too.
+as their descriptors in the GDT have not changed.
+
+### x87 and MMX
+
+The 32-bit translator does these for 64-bit code, too, so there is one version
+of them. It needs registers that hold R8 to R15 and some XMM registers here, so
+a run of x87 and MMX instructions forms a *window*:
+
+- **Opening** it puts R8 to R15 into the state and the XMM registers in question
+  into `v0` to `v7`. Closing it, before any other instruction, puts them back.
+- **An address** is computed by the 64-bit translator, then the 32-bit one does
+  the access.
+- **A fault** cannot be handled from inside, since the host and the fault handler
+  expect the guest's registers in their places. Each access therefore has a stub,
+  which closes the window and gives the instruction to the interpreter. The host
+  continues at the stub when it cannot resolve the fault. It never adds such an
+  access to `FAULT_SITES`, so the VM does not deliver a page fault there.
+
+The interpreter still runs MMX with values that x87 code left in `fp64`, moves
+between MMX and R8 to R15 or 64-bit registers, conversions between MMX and SSE,
+SSSE3 on MMX registers, and `FST m32` of a NaN or an infinity.
+
+### Exits to the interpreter
+
+From 64-bit code (the interpreter also counts instructions that it runs right
+after an exit for something else), before and after stage 4:
+
+| Guest | Before | After | What is left |
+| --- | --- | --- | --- |
+| Linux, `/bin/true` 1,500 times | 61,257 | 1,130 | The serial port |
+| Linux, boot to the shell | 133,227 | 47,640 | Serial port, PCI, ACPI |
+| ReactOS x64 to its first dialog | 2,624,876 | 483,515 | Ports: VGA, PIC, PIT, IDE |
+| XP x64 Setup to its regional options | 16,900,762 | 1,333,565 | Ports, mostly IDE and VGA |
+
+The process test takes 0.34 s instead of 0.53 s, medians of ten interleaved
+runs of four each (0.32 to 0.38 s and 0.50 to 0.58 s).
 
 ## Save states
 
@@ -306,9 +352,11 @@ change to a device.
 3. **Long mode in tier 1** (done): 4-level tables with fills in the VM, NX, CPL
    and the root for each half, 64-bit integer code, SSE and SSE2, string
    instructions, compatibility mode, and the system instructions above.
-4. **What tier 1 leaves to the interpreter:** x87 and MMX in long mode, `RCL` and
-   `RCR`, 16-bit `SHLD` and stack operands, `CMPXCHG16B`, compatibility mode with
-   segment bases or in 16 bits, most segment loads, `WRMSR`.
+4. **What tier 1 left to the interpreter** (done): x87 and MMX, segment loads,
+   `INVLPG`, `MOV CR3`, `FXSAVE` and the like, `RCL` and `RCR` by one.
+   [The counts](#exits-to-the-interpreter) are below. Still missing: `RCL` and
+   `RCR` by more, 16-bit `SHLD`, `BT` with a 16-bit register and stack operands,
+   `CMPXCHG16B`, and compatibility mode with other segment bases or in 16 bits.
 5. **Beyond the Athlon 64:** long mode for `core2` with Leopard's and Snow
    Leopard's 64-bit programs, tier 2 for 64-bit code, memory above 4 GiB. The
    last needs wider physical addresses in the interpreter, the DMA paths and

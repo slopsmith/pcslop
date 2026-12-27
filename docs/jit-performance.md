@@ -316,12 +316,10 @@ the Ubuntu test went from 6.8 s to 6.0 s for 1,000 processes, three runs between
 
 ### 4. The system instructions of 64-bit kernels
 
-`MOV` to a segment register, `INVLPG`, `MOV CR3`, `FXSAVE`, `FXRSTOR`, `SWAPGS`
-MSR writes and `FNCLEX`, as the 32-bit translator has most of them.
-
-- **Gain:** estimate: up to 14% of process creation in 64-bit Linux.
-- **Cost:** small to medium for each one. **Risk:** low to medium.
-- **Files:** `translate/long.rs`, `runtime/long.rs`.
+Done, see [amd64.md](amd64.md#exits-to-the-interpreter): segment registers,
+`INVLPG`, `MOV CR3`, `FXSAVE`, `FXRSTOR`, the base MSRs, `LDMXCSR`, `STMXCSR`, and
+x87 and MMX code. On top of proposal 3, 64-bit Linux runs `/bin/true` 1,500 times
+in 0.34 s instead of 0.53 s (-36%). That is more than the exits themselves took.
 
 ### 5. Interpret cold code first
 
@@ -352,7 +350,6 @@ Expect 0 to 3% from all of these together.
 | Package | Proposals | Can start | Conflicts |
 | --- | --- | --- | --- |
 | A | 2 | now | `lib.rs` with `jit-warmup`, so land that first or agree on who changes the block tables |
-| C | 4 | now | none with A |
 | D | 1 | after A | the same files as A |
 | E | 6, then 7 | any time | `translate/tier2` only, apart from `CBZ` |
 
