@@ -440,7 +440,7 @@ impl Emit {
                 Step::Next
             }
             0x102 | 0x103 if self.seg.is_none_or(|s| s.kind == SegKind::Pm) => {
-                if self.lar_lsl(insn, eip).is_none() {
+                if self.descriptor_check(insn, eip).is_none() {
                     return Some(Step::Unsupported);
                 }
                 Step::Next
@@ -913,9 +913,10 @@ impl Emit {
         self.a.str(Width::W, T_B, STATE, state::DF as i32);
     }
 
-    /// LAR and LSL: the access rights or limit of a visible code or data
-    /// segment with ZF set, or ZF clear; system descriptors go to the interpreter.
-    fn lar_lsl(&mut self, insn: &Insn, eip: u32) -> Option<()> {
+    /// LAR, LSL, VERR and VERW: ZF tells whether the code or data segment is
+    /// visible, and for VERR and VERW readable or writable; LAR and LSL then load
+    /// its access rights or limit. System descriptors go to the interpreter.
+    pub(super) fn descriptor_check(&mut self, insn: &Insn, eip: u32) -> Option<()> {
         // `fetch_desc` uses registers x87 code keeps its state in.
         self.x87_leave();
         let v = self.rm_w(insn, Ow::H, false)?;
@@ -941,14 +942,25 @@ impl Emit {
             self.a.tbnz(T_C, 31, fail);
         }
         self.a.bind(ok);
-        if insn.op == 0x103 {
+        if insn.op == 0x100 {
+            let right = self.a.label();
+            if insn.reg() == 5 {
+                self.a.tbnz(T_B, 3, fail);
+            } else {
+                self.a.tbz(T_B, 3, right);
+            }
+            self.a.tbz(T_B, 1, fail);
+            self.a.bind(right);
+        } else if insn.op == 0x103 {
             self.desc_limit(T_D);
             self.a.sub_imm(Size::X, T_D, T_D, 1);
         } else {
             self.a.lsr_imm(Size::X, T_D, T_E, 32);
             self.andw(T_D, T_D, 0x00ff_ff00);
         }
-        self.write_gpr(if insn.op32 { Ow::D } else { Ow::H }, insn.reg(), T_D);
+        if insn.op != 0x100 {
+            self.write_gpr(if insn.op32 { Ow::D } else { Ow::H }, insn.reg(), T_D);
+        }
         self.a.movz(Size::W, T_C, 4, 0);
         self.a.rmif(T_C, 0, 0b0100);
         self.a.b(done);

@@ -1517,11 +1517,16 @@ impl Emit {
         if let Some(step) = self.int_insn(insn, eip) {
             return step;
         }
+        if let Some(step) = self.system_insn(insn, eip) {
+            return step;
+        }
         if self.seg.is_some() || seg::flat_shared(insn) {
             if let Some(step) = self.seg_insn(insn, eip) {
                 return step;
             }
-            if self.seg.is_some() && !seg_shared(insn) {
+            // Real mode reaches the control and debug registers as flat code does.
+            let system = !self.user && (matches!(op, 0x106 | 0x120 | 0x121 | 0x123) || (op == 0x122 && insn.reg() == 0));
+            if self.seg.is_some() && !system && !seg_shared(insn) {
                 return Step::Unsupported;
             }
         }

@@ -1151,6 +1151,8 @@ impl Jit {
         (s.pm_port, s.pm_mul, s.pm_add) = (port, mul, add);
         s.dr = cpu.dr;
         s.ldtr_nulled = 0;
+        s.ldtr_sel = cpu.ldtr.selector as u32;
+        s.tr_sel = cpu.tr.selector as u32;
         s.sse_fp_ok = (sse_ok && afp && cpu.mxcsr & 0x1f80 == 0x1f80) as u32;
         self.set_epoch_ctx(seg.map(|g| epoch_key(&g, cpu.cpl() == 3)));
     }
