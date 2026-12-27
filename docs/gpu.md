@@ -314,6 +314,7 @@ On the [GA-K8N51GMF](architecture.md#gigabyte-ga-k8n51gmf) **Windows Vista SP2**
 - **A second ring** at `0x1F80`-`0x1FA8`, undocumented, with its own interrupt (`GEN_INT_CNTL` bit 27). The driver only sends it 48 dwords at start-up and does not wait for them. We do not run it.
 - **The vertical sync interrupt comes from a CRTC trigger.** The driver leaves the vertical blank interrupt off. It sets trigger A to the VSYNCA pin (`D1CRTC_TRIGA_CNTL`, 0x6060) and enables its interrupt in `D1CRTC_INTERRUPT_CONTROL` (0x60DC). Page flips complete on it, so without it every flip times out and Windows resets the driver until it stops with 0x116.
 - **MSI re-arm.** A message goes out when the interrupt line rises. When a fence and a vertical sync overlap, the line stays high, and the driver writes 1 to 0x0160 after each interrupt to get another message.
+- **A pointer without a width.** On every pointer move the driver writes 63, its width, to the whole of `D1CUR_SIZE`, for all cards of this generation. AMD's guide reads that as 1 pixel wide and 64 high. Such a pointer would have been invisible on real cards, so we take a width of 0 as the full 64 by 64. That is an inference, not documented.
 
 On the [iMac4,1](architecture.md#apple-imac41) the chip is built in, and Apple's firmware brings its EFI driver and video BIOS:
 

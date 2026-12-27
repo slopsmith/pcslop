@@ -111,6 +111,16 @@ fn a_trigger_without_a_sync_or_an_edge_never_interrupts() {
     }
 }
 
+#[test]
+fn a_pointer_without_a_width_has_its_full_size() {
+    let mut r = card();
+    write(&mut r, D1CUR_CONTROL, 0x301);
+    for (value, size) in [(0x1f_000f, (32, 16)), (0x3f, (64, 64)), (0x20, (64, 64))] {
+        write(&mut r, D1CUR_SIZE, value);
+        assert_eq!(r.avivo_cursor().unwrap().size, size, "size register {value:#x}");
+    }
+}
+
 fn i2c(r: &mut Radeon, line: u32, bytes: &[u8], receive: u32) -> u32 {
     write(r, DC_I2C_STATUS1, DC_I2C_EVENTS);
     write(r, DC_I2C_RESET, 1);

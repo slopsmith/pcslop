@@ -213,7 +213,11 @@ impl Radeon {
         };
         let (px, py) = pair(D1CUR_POSITION, 0x1fff);
         let (hx, hy) = pair(D1CUR_HOT_SPOT, 0x3f);
-        let (w, hgt) = pair(D1CUR_SIZE, 0x3f);
+        // Vista's driver writes only 63, its width, when the pointer moves.
+        let (w, hgt) = match pair(D1CUR_SIZE, 0x3f) {
+            (0, _) => (0x3f, 0x3f),
+            size => size,
+        };
         let (vx, vy) = self.pan(h);
         (ctl & 1 != 0).then(|| Cursor {
             kind,
