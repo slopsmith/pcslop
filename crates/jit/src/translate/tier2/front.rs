@@ -553,12 +553,14 @@ impl Builder<'_> {
                 self.write_rm(loc, 4, r, eip);
                 self.cur[FLAGS] = self.push(Op::ShiftVarFlags { op: alu, a, n, r, old: self.cur[FLAGS], bits: ALL }, eip);
             }
-            0x140..=0x14f if insn.op32 && (op >> 1) & 7 != 5 => {
+            0x140..=0x14f => {
                 let flags = self.cur[FLAGS];
                 let loc = self.rm(insn, eip)?;
-                let t = self.read_rm(loc, 4, eip);
+                let s = size(false);
+                let t = self.read_rm(loc, s, eip);
                 let r = insn.reg();
-                self.cur[r] = self.push(Op::Select { cc: (op & 15) as u8, flags, t, f: self.cur[r] }, eip);
+                let v = self.push(Op::Select { cc: (op & 15) as u8, flags, t, f: self.cur[r] }, eip);
+                self.set_reg(r, s, v, eip);
             }
             0x91..=0x97 if insn.op32 => self.cur.swap(0, (op & 7) as usize),
             0x87 if insn.op32 && insn.mem.is_none() => self.cur.swap(insn.reg(), insn.rm()),

@@ -2000,6 +2000,19 @@ impl Emit {
                     }
                 }
             }
+            0x140..=0x14f => {
+                let Some(v) = self.rm_w(insn, Ow::H, false) else { return Step::Unsupported };
+                let (dst, skip) = (guest_reg(insn.reg()), self.a.label());
+                match x86_cond(op ^ 1) {
+                    Some(c) => self.a.b_cond(c, skip),
+                    None => {
+                        self.parity_odd(T_B);
+                        if op & 1 == 0 { self.a.tbnz(T_B, 0, skip) } else { self.a.tbz(T_B, 0, skip) }
+                    }
+                }
+                self.a.bfi(Size::W, dst, v, 0, 16);
+                self.a.bind(skip);
+            }
             0x190..=0x19f => {
                 match x86_cond(op) {
                     Some(c) => self.a.cset(Size::W, T_B, c),

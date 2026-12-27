@@ -270,7 +270,8 @@ fn random_repeated_compares_match_the_interpreter_in_tier_2() {
                 let cc = rng.below(16) as u8;
                 // EAX, ESI and EDI take results; ECX, EDX and EBX seldom change.
                 let to = [0, 6, 7][rng.below(3) as usize];
-                match rng.below(19) {
+                match rng.below(20) {
+                    18 => code.extend([0x66, 0x0f, 0x40 + cc, modrm_rr(to, a)]),
                     0 | 1 => code.extend([0x39, modrm_rr(a, b)]),
                     2 => code.extend([0x38, modrm_rr(a, b)]),
                     3 | 4 => code.extend([0x80, modrm_rr(7, a), 9]),
@@ -2903,6 +2904,31 @@ fn fld_of_a_float_denormal_stays_translated_and_flags_de() {
         data.extend(3.0f32.to_le_bytes());
         let stats = compare_x87(&code, &data, &format!("{bits:#x}"));
         assert_eq!(stats.interp_exits, 1, "FLD of {bits:#x} should stay translated: {stats:?}");
+    }
+}
+
+#[test]
+fn sixteen_bit_cmov_runs_translated_on_every_condition() {
+    let mut code = vec![0x9e]; // sahf
+    for cc in 0..16u8 {
+        code.extend([0x66, 0x0f, 0x40 + cc, 0xd1]); // cmovcc dx, cx
+        mem_abs(&mut code, 0x89, 2, 0x3000 + 8 * cc as u32); // mov [...], edx
+        code.extend([0x66, 0x0f, 0x40 + cc, 0x15]); // cmovcc dx, [0x3100]
+        code.extend(0x3100u32.to_le_bytes());
+        mem_abs(&mut code, 0x89, 2, 0x3004 + 8 * cc as u32); // mov [...], edx
+        code.extend([0xc1, 0xc2, 0x05, 0x9e]); // rol edx, 5; sahf
+    }
+    code.push(0xf4);
+    for test in [|| {}, || TIER2.with(|t| t.set(true))] {
+        test();
+        for ah in [0u32, 0x01, 0x04, 0x40, 0x80, 0xc5] {
+            let stats = compare(&code, |c| {
+                c.regs[0] = ah << 8;
+                c.regs[1] = 0x1111_2222;
+                c.regs[2] = 0x89ab_cdef;
+            });
+            assert!(stats.interp_exits <= 1, "CMOVcc r16 left translated code: {stats:?}");
+        }
     }
 }
 

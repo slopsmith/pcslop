@@ -500,7 +500,18 @@ impl<'a> BlockLower<'a> {
                 let x = self.get(t, SCRATCH);
                 let y = self.get(f, SCRATCH2);
                 let d = self.alloc(v)?;
-                self.e.a.csel(Size::W, d, x, y, x86_cond(cc as u16).expect("the front end leaves parity conditions out"));
+                if let Some(c) = x86_cond(cc as u16) {
+                    self.e.a.csel(Size::W, d, x, y, c);
+                } else {
+                    // y ^ ((x ^ y) & -condition), as NZCV may hold live flags.
+                    let (mask, diff) = (Reg(15), Reg(16));
+                    self.cond_to_reg(cc, mask);
+                    let e = &mut self.e.a;
+                    e.sub(Size::W, mask, ZR, mask);
+                    e.eor(Size::W, diff, x, y);
+                    e.and(Size::W, diff, diff, mask);
+                    e.eor(Size::W, d, y, diff);
+                }
             }
             Op::Cond(cc, _) => {
                 if self.fused_cond != Some(v) {
