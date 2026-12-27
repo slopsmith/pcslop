@@ -25,10 +25,150 @@ pub fn cond_reads(cc: u8) -> u8 {
 }
 
 pub fn run(f: &mut Func) {
-    fold(f);
-    simplify(f);
+    // Forwarding partial registers can leave constants to fold.
+    for _ in 0..2 {
+        fold(f);
+        simplify(f);
+    }
     demand_flags(f);
+    unshift_flags(f);
     dce(f);
+    signed_loads(f);
+}
+
+/// An upper bound on the low bits that can be set in `v`.
+fn zbits(f: &Func, v: Val, depth: u8) -> u8 {
+    if depth == 0 {
+        return 32;
+    }
+    let of = |v| zbits(f, v, depth - 1);
+    match f.op(v) {
+        Op::Const(c) => 32 - c.leading_zeros() as u8,
+        Op::Extract { width, signed: false, .. } => width,
+        Op::Load { w: Width::B, signed: false, .. } => 8,
+        Op::Load { w: Width::H, signed: false, .. } => 16,
+        Op::Cond(..) => 1,
+        Op::Bin(Alu::And, a, b, None) => of(a).min(of(b)),
+        Op::Bin(Alu::Or | Alu::Xor, a, b, None) => of(a).max(of(b)),
+        _ => 32,
+    }
+}
+
+/// A value with the same low `width` bits as `v` that needs less work.
+fn low_bits(f: &Func, mut v: Val, width: u8) -> Val {
+    loop {
+        v = match f.op(v) {
+            Op::Extract { v: x, lsb: 0, width: w, .. } if w >= width => x,
+            Op::Insert { src, lsb: 0, width: w, .. } if w >= width => src,
+            Op::Insert { dst, lsb, .. } if lsb >= width => dst,
+            _ => return v,
+        }
+    }
+}
+
+/// `op` reading past the partial register writes and extensions that do not
+/// change its result.
+fn forward(f: &Func, mut op: Op) -> Op {
+    match &mut op {
+        Op::Store { w: Width::B, val, .. } => *val = low_bits(f, *val, 8),
+        Op::Store { w: Width::H, val, .. } => *val = low_bits(f, *val, 16),
+        Op::Insert { dst, src, lsb, width } => {
+            *src = low_bits(f, *src, *width);
+            while let Op::Insert { dst: inner, lsb: l, width: w, .. } = f.op(*dst)
+                && l >= *lsb
+                && l + w <= *lsb + *width
+            {
+                *dst = inner;
+            }
+        }
+        Op::Extract { v, lsb, width, .. } => loop {
+            match f.op(*v) {
+                Op::Insert { src, lsb: l, width: w, .. } if *lsb >= l && *lsb + *width <= l + w => {
+                    *v = src;
+                    *lsb -= l;
+                }
+                Op::Insert { dst, lsb: l, width: w, .. } if *lsb >= l + w || *lsb + *width <= l => *v = dst,
+                Op::Extract { v: x, lsb: l, width: w, .. } if *lsb + *width <= w => {
+                    *v = x;
+                    *lsb += l;
+                }
+                _ => break,
+            }
+        },
+        _ => {}
+    }
+    op
+}
+
+/// Computes 8- and 16-bit flags from the operands as they are where the flags
+/// read come out the same as from operands shifted to the top.
+fn unshift_flags(f: &mut Func) {
+    for i in 0..f.insts.len() {
+        let Op::Flags { op, a, b, c, r, shift, bits } = f.insts[i].op else { continue };
+        if shift == 0 {
+            continue;
+        }
+        let fits = |v| zbits(f, v, 4) <= 32 - shift;
+        let same = match op {
+            Alu::Sub => bits & (SF | OF) == 0 && fits(a) && fits(b),
+            _ if op.logic() => bits & SF == 0 && fits(r),
+            _ => false,
+        };
+        if same {
+            f.insts[i].op = Op::Flags { op, a, b, c, r, shift: 0, bits };
+        }
+    }
+}
+
+/// Turns a narrow load only a sign extension uses into a signed load.
+fn signed_loads(f: &mut Func) {
+    let mut uses = vec![0u32; f.insts.len()];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            f.op(v).args().iter().for_each(|&a| uses[a as usize] += 1);
+            f.snaps.get(&v).into_iter().flatten().for_each(|&a| uses[a as usize] += 1);
+        }
+        b.outs.iter().for_each(|&a| uses[a as usize] += 1);
+    }
+    let mut repl: Vec<Val> = (0..f.insts.len() as Val).collect();
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            let v = f.blocks[b].insts[i];
+            if let Op::Extract { v: l, lsb: 0, width, signed: true } = f.op(v)
+                && let Op::Load { w, signed: false, addr } = f.op(l)
+                && matches!((w, width), (Width::B, 8) | (Width::H, 16))
+                && uses[l as usize] == 1
+            {
+                f.insts[l as usize].op = Op::Load { w, signed: true, addr };
+                repl[v as usize] = l;
+            }
+        }
+    }
+    replace(f, &repl);
+}
+
+/// The value `v` was replaced by, following chains.
+fn find(repl: &[Val], mut v: Val) -> Val {
+    while repl[v as usize] != v {
+        v = repl[v as usize];
+    }
+    v
+}
+
+/// Uses `repl[v]` for every `v`, dropping the values replaced.
+fn replace(f: &mut Func, repl: &[Val]) {
+    for b in 0..f.blocks.len() {
+        f.blocks[b].insts.retain(|&v| repl[v as usize] == v);
+        for i in 0..f.blocks[b].insts.len() {
+            let v = f.blocks[b].insts[i];
+            f.insts[v as usize].op.map_args(|a| find(repl, a));
+        }
+        f.blocks[b].outs.iter_mut().for_each(|o| *o = find(repl, *o));
+        if let Term::Branch { cond, .. } = &mut f.blocks[b].term {
+            *cond = find(repl, *cond);
+        }
+    }
+    f.snaps.values_mut().flatten().for_each(|s| *s = find(repl, *s));
 }
 
 /// Replaces values by equal earlier ones: identities (`x & x`, `x + 0`) and
@@ -36,18 +176,13 @@ pub fn run(f: &mut Func) {
 fn simplify(f: &mut Func) {
     let n = f.insts.len();
     let mut repl: Vec<Val> = (0..n as Val).collect();
-    let find = |repl: &Vec<Val>, mut v: Val| {
-        while repl[v as usize] != v {
-            v = repl[v as usize];
-        }
-        v
-    };
     for b in 0..f.blocks.len() {
         let mut seen: std::collections::HashMap<Op, Val> = std::collections::HashMap::new();
         for i in 0..f.blocks[b].insts.len() {
             let v = f.blocks[b].insts[i];
             let mut op = f.insts[v as usize].op;
             op.map_args(|a| find(&repl, a));
+            op = forward(f, op);
             let konst = |x: Val| match f.insts[x as usize].op {
                 Op::Const(c) => Some(c),
                 _ => None,
@@ -57,6 +192,7 @@ fn simplify(f: &mut Func) {
                 Op::Bin(Alu::Add | Alu::Sub | Alu::Or | Alu::Xor | Alu::Shl | Alu::Shr | Alu::Sar, x, y, None) if konst(y) == Some(0) => Some(x),
                 Op::Bin(Alu::Add | Alu::Or | Alu::Xor, x, y, None) if konst(x) == Some(0) => Some(y),
                 Op::Bin(Alu::And, x, y, None) if konst(y) == Some(u32::MAX) => Some(x),
+                Op::Extract { v: x, lsb: 0, width, signed } if zbits(f, x, 4) <= width - signed as u8 => Some(x),
                 _ => None,
             };
             if let Op::Bin(Alu::Xor | Alu::Sub, x, y, None) = op
@@ -79,23 +215,7 @@ fn simplify(f: &mut Func) {
             }
         }
     }
-    let map = |repl: &Vec<Val>, v: Val| find(repl, v);
-    for b in &mut f.blocks {
-        for o in &mut b.outs {
-            *o = map(&repl, *o);
-        }
-        if let Term::Branch { cond, .. } = &mut b.term {
-            *cond = map(&repl, *cond);
-        }
-    }
-    for snap in f.snaps.values_mut() {
-        for s in snap.iter_mut() {
-            *s = map(&repl, *s);
-        }
-    }
-    for b in 0..f.blocks.len() {
-        f.blocks[b].insts.retain(|&v| repl[v as usize] == v);
-    }
+    replace(f, &repl);
 }
 
 /// Folds operations on constants and drops identities.
@@ -148,9 +268,9 @@ pub fn eval(op: Alu, x: u32, y: u32) -> Option<u32> {
         Alu::And => x & y,
         Alu::Or => x | y,
         Alu::Xor => x ^ y,
-        Alu::Shl => x.checked_shl(y).unwrap_or(0),
-        Alu::Shr => x.checked_shr(y).unwrap_or(0),
-        Alu::Sar => ((x as i32) >> y.min(31)) as u32,
+        Alu::Shl => x << (y & 31),
+        Alu::Shr => x >> (y & 31),
+        Alu::Sar => ((x as i32) >> (y & 31)) as u32,
         Alu::Mul => x.wrapping_mul(y),
         Alu::SMulHi => ((x as i32 as i64 * y as i32 as i64) >> 32) as u32,
         Alu::UMulHi => ((x as u64 * y as u64) >> 32) as u32,
@@ -212,7 +332,7 @@ fn demand_flags(f: &mut Func) {
         }
     }
     for (v, inst) in f.insts.iter_mut().enumerate() {
-        if let Op::Flags { bits, .. } = &mut inst.op {
+        if let Op::Flags { bits, .. } | Op::IncDecFlags { bits, .. } | Op::ShiftFlags { bits, .. } = &mut inst.op {
             *bits = want[v];
         }
     }
@@ -229,14 +349,7 @@ fn dce(f: &mut Func) {
             stack.push(cond);
         }
         for &v in &b.insts {
-            let op = f.insts[v as usize].op;
-            if op.has_effect() {
-                stack.push(v);
-            }
-            if let Op::Flags { bits, .. } = op
-                && bits != 0
-                && live[v as usize]
-            {
+            if f.op(v).has_effect() {
                 stack.push(v);
             }
         }
@@ -248,7 +361,7 @@ fn dce(f: &mut Func) {
         if std::mem::replace(&mut live[v as usize], true) {
             continue;
         }
-        stack.extend(f.insts[v as usize].op.args());
+        stack.extend(f.insts[v as usize].op.used_args());
     }
     for b in &mut f.blocks {
         b.insts.retain(|&v| live[v as usize]);

@@ -10,6 +10,7 @@ use x86::isa::Isa;
 
 use super::super::x87::{K, classify};
 use super::ir::*;
+use super::opt::ALL;
 
 const NO_REG: u8 = 0xff;
 /// Limits on what one region takes in.
@@ -247,7 +248,7 @@ impl Builder<'_> {
     }
 
     fn load(&mut self, size: u8, addr: Val, eip: u32) -> Val {
-        let v = self.push(Op::Load { w: Self::width(size), addr }, eip);
+        let v = self.push(Op::Load { w: Self::width(size), signed: false, addr }, eip);
         self.f.snaps.insert(v, self.cur);
         v
     }
@@ -279,29 +280,16 @@ impl Builder<'_> {
         }
     }
 
-    /// `op` on `a` and `b` of `size` bytes: the result (narrow results are in
-    /// the low bits) and new flags, with the result written by `write`.
+    /// `op` on `a` and `b` of `size` bytes: the result, of which only the low
+    /// `size` bytes count, and new flags, with the result written by `write`.
     fn alu(&mut self, op: Alu, a: Val, b: Val, size: u8, write: impl FnOnce(&mut Self, Val), eip: u32) -> Option<()> {
         let c = matches!(op, Alu::Adc | Alu::Sbb).then_some(self.cur[FLAGS]);
         if c.is_some() && size != 4 {
             return None;
         }
-        let (x, y) = if size == 4 {
-            (a, b)
-        } else {
-            let sh = self.k(32 - 8 * size as u32, eip);
-            (self.push(Op::Bin(Alu::Shl, a, sh, None), eip), self.push(Op::Bin(Alu::Shl, b, sh, None), eip))
-        };
-        let wide = self.push(Op::Bin(op, x, y, c), eip);
-        let r = if size == 4 {
-            wide
-        } else {
-            let sh = self.k(32 - 8 * size as u32, eip);
-            self.push(Op::Bin(Alu::Shr, wide, sh, None), eip)
-        };
+        let r = self.push(Op::Bin(op, a, b, c), eip);
         write(self, r);
-        let shift = 32 - 8 * size;
-        self.cur[FLAGS] = self.push(Op::Flags { op, a: x, b: y, c, r: wide, shift, bits: 0x3f }, eip);
+        self.cur[FLAGS] = self.push(Op::Flags { op, a, b, c, r, shift: 32 - 8 * size, bits: ALL }, eip);
         Some(())
     }
 
@@ -449,19 +437,17 @@ impl Builder<'_> {
                 let a = self.ea(insn, &m, eip)?;
                 self.set_reg(insn.reg(), 4, a, eip);
             }
-            0x40..=0x4f if insn.op32 => {
+            0x40..=0x4f => {
                 let r = (op & 7) as usize;
-                let a = self.cur[r];
-                self.inc_dec(op >= 0x48, a, |e, v| e.set_reg(r, 4, v, eip), eip);
+                let s = if insn.op32 { 4 } else { 2 };
+                let a = self.reg(r, s, eip);
+                self.inc_dec(op >= 0x48, a, s, |e, v| e.set_reg(r, s, v, eip), eip);
             }
             0xfe | 0xff if insn.reg() < 2 => {
                 let s = size(op == 0xfe);
-                if s != 4 {
-                    return None;
-                }
                 let loc = self.rm(insn, eip)?;
                 let a = self.read_rm(loc, s, eip);
-                self.inc_dec(insn.reg() == 1, a, |e, v| e.write_rm(loc, s, v, eip), eip);
+                self.inc_dec(insn.reg() == 1, a, s, |e, v| e.write_rm(loc, s, v, eip), eip);
             }
             0x50..=0x57 if insn.op32 => {
                 let v = self.cur[(op & 7) as usize];
@@ -495,7 +481,7 @@ impl Builder<'_> {
                     _ => (m, self.k(insn.imm, eip)),
                 };
                 let lo = self.push(Op::Bin(Alu::Mul, a, b, None), eip);
-                self.cur[FLAGS] = self.push(Op::Flags { op: Alu::SMulHi, a, b, c: None, r: lo, shift: 0, bits: 0x3f }, eip);
+                self.cur[FLAGS] = self.push(Op::Flags { op: Alu::SMulHi, a, b, c: None, r: lo, shift: 0, bits: ALL }, eip);
                 self.cur[insn.reg()] = lo;
             }
             0xf7 if insn.op32 && matches!(insn.reg(), 4 | 5) => {
@@ -505,7 +491,7 @@ impl Builder<'_> {
                 let hi_op = if insn.reg() == 5 { Alu::SMulHi } else { Alu::UMulHi };
                 let lo = self.push(Op::Bin(Alu::Mul, a, b, None), eip);
                 let hi = self.push(Op::Bin(hi_op, a, b, None), eip);
-                self.cur[FLAGS] = self.push(Op::Flags { op: hi_op, a, b, c: None, r: lo, shift: 0, bits: 0x3f }, eip);
+                self.cur[FLAGS] = self.push(Op::Flags { op: hi_op, a, b, c: None, r: lo, shift: 0, bits: ALL }, eip);
                 self.cur[0] = lo;
                 self.cur[2] = hi;
             }
@@ -518,7 +504,7 @@ impl Builder<'_> {
                     let k = self.k(n, eip);
                     let r = self.push(Op::Bin(alu, a, k, None), eip);
                     self.write_rm(loc, 4, r, eip);
-                    self.cur[FLAGS] = self.push(Op::ShiftFlags { op: alu, a, n: n as u8, r, old: self.cur[FLAGS] }, eip);
+                    self.cur[FLAGS] = self.push(Op::ShiftFlags { op: alu, a, n: n as u8, r, old: self.cur[FLAGS], bits: ALL }, eip);
                 }
             }
             0xf6 if insn.reg() == 0 => {
@@ -817,11 +803,11 @@ impl Builder<'_> {
         Some(())
     }
 
-    fn inc_dec(&mut self, dec: bool, a: Val, write: impl FnOnce(&mut Self, Val), eip: u32) {
+    fn inc_dec(&mut self, dec: bool, a: Val, size: u8, write: impl FnOnce(&mut Self, Val), eip: u32) {
         let one = self.k(1, eip);
         let r = self.push(Op::Bin(if dec { Alu::Sub } else { Alu::Add }, a, one, None), eip);
         write(self, r);
-        self.cur[FLAGS] = self.push(Op::IncDecFlags { dec, a, r, old: self.cur[FLAGS] }, eip);
+        self.cur[FLAGS] = self.push(Op::IncDecFlags { dec, a, r, old: self.cur[FLAGS], shift: 32 - 8 * size, bits: ALL }, eip);
     }
 
     fn push_val(&mut self, v: Val, eip: u32) {

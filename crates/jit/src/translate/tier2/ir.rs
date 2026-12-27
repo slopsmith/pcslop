@@ -70,8 +70,9 @@ pub enum Op {
     /// A 32-bit operation. ADC and SBB take the carry from the flags value `c`.
     Bin(Alu, Val, Val, Option<Val>),
     /// The x86 flags of `op` on `a` and `b`, with `c` as in `Bin` and the
-    /// result `r`. 8- and 16-bit operations work on operands shifted left by
-    /// `shift`, so NZCV come out right; `bits` are the flags anything reads.
+    /// result `r`. 8- and 16-bit operations only define the low bits of
+    /// these: NZCV come from them shifted left by `shift`. `bits` are the
+    /// flags anything reads, here and in the other flags values.
     Flags {
         op: Alu,
         a: Val,
@@ -87,6 +88,8 @@ pub enum Op {
         a: Val,
         r: Val,
         old: Val,
+        shift: u8,
+        bits: u8,
     },
     /// Flags of a 32-bit SHL, SHR or SAR of `a` by `n` (1 to 31) giving `r`:
     /// AF stays as in `old`.
@@ -96,6 +99,7 @@ pub enum Op {
         n: u8,
         r: Val,
         old: Val,
+        bits: u8,
     },
     /// 1 when x86 condition `cc` (the low nibble of a Jcc) holds for the flags.
     Cond(u8, Val),
@@ -115,6 +119,7 @@ pub enum Op {
     },
     Load {
         w: Width,
+        signed: bool,
         addr: Val,
     },
     Store {
@@ -205,6 +210,52 @@ impl Op {
             | Op::FSw
             | Op::FTop { .. } => vec![],
         }
+    }
+
+    /// The operands needed to compute the value given which flags are read:
+    /// all of them but for flags values.
+    pub fn used_args(&self) -> Vec<Val> {
+        use super::opt::{AF, CF, OF, PF};
+        let nzcv = |bits: u8| bits & !(PF | AF) != 0;
+        let mut v = Vec::new();
+        match *self {
+            Op::Flags { op, a, b, c, r, shift, bits } => {
+                if nzcv(bits) && (op.mul() || !op.logic() || op == Alu::And && shift == 0) {
+                    v.extend([a, b]);
+                    v.extend(c);
+                }
+                if nzcv(bits) && (op.mul() || op.logic() && !(op == Alu::And && shift == 0)) || bits & PF != 0 {
+                    v.push(r);
+                }
+                if bits & AF != 0 && !op.logic() && !op.mul() {
+                    v.extend([a, b, r]);
+                }
+            }
+            Op::IncDecFlags { a, r, old, bits, .. } => {
+                if nzcv(bits) || bits & AF != 0 {
+                    v.push(a);
+                }
+                if bits & (PF | AF) != 0 {
+                    v.push(r);
+                }
+                if bits & CF != 0 {
+                    v.push(old);
+                }
+            }
+            Op::ShiftFlags { a, r, old, bits, .. } => {
+                if bits & (CF | OF) != 0 {
+                    v.push(a);
+                }
+                if nzcv(bits) || bits & PF != 0 {
+                    v.push(r);
+                }
+                if bits & AF != 0 {
+                    v.push(old);
+                }
+            }
+            _ => return self.args(),
+        }
+        v
     }
 
     /// Replaces every operand with `f(operand)`.
