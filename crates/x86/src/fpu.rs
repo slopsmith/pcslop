@@ -403,11 +403,11 @@ pub struct Fpu {
     /// Bit i set when physical register i is not empty (the FXSAVE abridged tag).
     pub tags: u8,
     /// Last non-control instruction: offset, CS selector and opcode (11 bits).
-    pub fip: u32,
+    pub fip: u64,
     pub fcs: u16,
     pub fop: u16,
     /// Last memory operand of a non-control instruction.
-    pub fdp: u32,
+    pub fdp: u64,
     pub fds: u16,
 }
 
@@ -490,11 +490,11 @@ impl Fpu {
 
     /// MMX register `n` (the significand of physical register `n`).
     pub fn mm(&self, n: usize) -> u64 {
-        self.regs[n].mant
+        self.regs[n & 7].mant
     }
 
     pub fn set_mm(&mut self, n: usize, v: u64) {
-        self.regs[n] = F80 { mant: v, se: 0xffff };
+        self.regs[n & 7] = F80 { mant: v, se: 0xffff };
     }
 
     /// The x87-to-MMX transition every MMX instruction except EMMS performs.

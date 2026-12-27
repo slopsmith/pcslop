@@ -84,7 +84,20 @@ pub const SCE: u64 = 1;
 pub const NXE: u64 = 1 << 11;
 /// EFER: FXSAVE and FXRSTOR skip the XMM registers, in long mode only.
 pub const FFXSE: u64 = 1 << 14;
+/// EFER: long mode goes on with paging.
+pub const LME: u64 = 1 << 8;
+/// EFER: long mode is on. Read-only.
+pub const LMA: u64 = 1 << 10;
 pub const STAR: u32 = 0xc000_0081;
+/// Where SYSCALL goes from 64-bit code.
+pub const LSTAR: u32 = 0xc000_0082;
+/// Where it goes from compatibility mode.
+pub const CSTAR: u32 = 0xc000_0083;
+/// The flags that SYSCALL clears in long mode.
+pub const SFMASK: u32 = 0xc000_0084;
+pub const FS_BASE: u32 = 0xc000_0100;
+pub const GS_BASE: u32 = 0xc000_0101;
+pub const KERNEL_GS_BASE: u32 = 0xc000_0102;
 pub const SMM_BASE: u32 = 0xc001_0111;
 const SMM_MASK: u32 = 0xc001_0113;
 /// SMM_MASK: A0000-BFFFF is SMM's own memory.
@@ -137,6 +150,8 @@ const K8: &[(u32, u32)] = &[
     (0xc001_100d, 0xc001_100d),
     (0xc001_1020, 0xc001_1023),
 ];
+/// The same with the registers of 64-bit system calls.
+const K8_LONG_MODE: &[(u32, u32)] = &[(LSTAR, SFMASK)];
 /// What CPUID leaf 1 returns in EDX (low half) and ECX. The BIOS can change it.
 const FEATURES: u32 = 0xc001_1004;
 /// The same for leaf 0x80000001.
@@ -148,7 +163,7 @@ pub const PATCH_LOADER: u32 = 0xc001_0020;
 const K7_NAME: &[u8; 48] = b"AMD Athlon(tm) Processor\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
 /// What a register holds after a reset.
-fn reset_value(msr: u32) -> u64 {
+fn reset_value(model: Model, msr: u32) -> u64 {
     match msr {
         NAME..=0xc001_0035 => {
             let at = (msr - NAME) as usize * 8;
@@ -156,7 +171,7 @@ fn reset_value(msr: u32) -> u64 {
         }
         FEATURES | EXTENDED_FEATURES => {
             let leaf = if msr == FEATURES { 1 } else { 0x8000_0001 };
-            let [_, _, c, d] = cpuid::cpuid(Model::Sempron, leaf, 0);
+            let [_, _, c, d] = cpuid::cpuid(model, leaf, 0);
             (c as u64) << 32 | (d | cpuid::edx::APIC) as u64
         }
         PERF_CTL => cpuid::CORE_DUO_FASTEST,
@@ -175,10 +190,11 @@ fn slot(model: Model, msr: u32) -> Option<usize> {
         Model::Core2 => &[],
         Model::CoreDuo => CORE_DUO,
         Model::Athlon | Model::AthlonXp => K7,
-        Model::Sempron => K8,
+        Model::Sempron | Model::Athlon64 => K8,
     };
+    let long_mode = if model.long_mode() { K8_LONG_MODE } else { &[] };
     let mut at = 0;
-    for &(first, last) in EVERY_MODEL.iter().chain(own) {
+    for &(first, last) in EVERY_MODEL.iter().chain(own).chain(long_mode) {
         if (first..=last).contains(&msr) {
             return Some(at + (msr - first) as usize);
         }
@@ -242,6 +258,7 @@ impl Msrs {
             MCG_CAP => Some(model.mcg_cap()),
             FSB_FREQ if model == Model::CoreDuo => Some(cpuid::CORE_DUO_FSB_FREQ),
             FIDVID_STATUS if model == Model::Sempron => Some(cpuid::SEMPRON_FIDVID_STATUS),
+            FIDVID_STATUS if model == Model::Athlon64 => Some(cpuid::ATHLON64_FIDVID_STATUS),
             PERF_STATUS if model == Model::CoreDuo => Some(cpuid::CORE_DUO_PERF_STATUS | self.stored(model, PERF_CTL)? & 0xffff),
             EBL_CR_POWERON if model == Model::CoreDuo => Some(self.stored(model, msr)? | cpuid::CORE_DUO_EBL_CR_POWERON),
             _ => {
@@ -259,12 +276,12 @@ impl Msrs {
         if model.amd() && FIXED_MTRRS.contains(&msr) && !self.routing_shown(model) {
             v = v & !(RD_MEM | WR_MEM) | self.0[i] & (RD_MEM | WR_MEM);
         }
-        self.0[i] = v ^ reset_value(msr);
+        self.0[i] = v ^ reset_value(model, msr);
         true
     }
 
     fn stored(&self, model: Model, msr: u32) -> Option<u64> {
-        Some(self.0[slot(model, msr)?] ^ reset_value(msr))
+        Some(self.0[slot(model, msr)?] ^ reset_value(model, msr))
     }
 
     fn routing_shown(&self, model: Model) -> bool {
@@ -278,7 +295,7 @@ impl Msrs {
         }
         let value = |msr| self.stored(model, msr).unwrap_or(0);
         let on = value(SYSCFG) & FIXED_DRAM_ENABLE != 0;
-        let (memory, cache) = (on.then(|| routing(value)), if model == Model::Sempron { cache_as_ram(value) } else { None });
+        let (memory, cache) = (on.then(|| routing(value)), if model.k8() { cache_as_ram(value) } else { None });
         let either = |a: Routing, b: Routing| Routing { read_ram: a.read_ram | b.read_ram, write_ram: a.write_ram | b.write_ram };
         let routing = match (memory, cache) {
             (Some(memory), Some(cache)) => Some(either(memory, cache)),
@@ -332,7 +349,7 @@ mod tests {
 
     #[test]
     fn every_register_of_every_model_has_its_own_place() {
-        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::Pentium4Ht, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Celeron, Model::Core2, Model::CoreDuo, Model::Athlon, Model::AthlonXp, Model::Sempron] {
+        for model in [Model::Pentium4, Model::Pentium4Fsb400, Model::Pentium4Ht, Model::PentiumII, Model::PentiumIII, Model::PentiumIIIFsb133, Model::Celeron, Model::Core2, Model::CoreDuo, Model::Athlon, Model::AthlonXp, Model::Sempron, Model::Athlon64] {
             let slots: Vec<usize> = (0..0x1000).chain(0xc000_0000..0xc000_1000).chain(0xc001_0000..0xc001_2000).filter_map(|m| slot(model, m)).collect();
             let mut unique = slots.clone();
             unique.sort_unstable();

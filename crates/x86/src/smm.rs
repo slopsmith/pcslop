@@ -66,6 +66,8 @@ mod save64 {
     pub const DR6: u32 = 0x7f68;
     pub const EFLAGS: u32 = 0x7f70;
     pub const EIP: u32 = 0x7f78;
+    /// R15 first, down to R8.
+    pub const R15: u32 = 0x7f80;
     /// EDI first, then in the order of `REGS`.
     pub const EDI: u32 = 0x7fc0;
     /// The numbers of EDI, ESI, EBP, ESP, EBX, EDX, ECX and EAX.
@@ -77,17 +79,12 @@ fn put_seg64<B: Bus>(bus: &mut B, at: u32, s: &Segment) {
     bus.write16(at, s.selector);
     bus.write16(at + 2, s.attr & 0xff | (s.attr >> 4) & 0xf00);
     bus.write32(at + 4, s.limit);
-    put64(bus, at + 8, s.base);
+    bus.write64(at + 8, s.base);
 }
 
 fn get_seg64<B: Bus>(bus: &mut B, at: u32) -> Segment {
     let attr = bus.read16(at + 2);
-    Segment { selector: bus.read16(at), attr: attr & 0xff | (attr & 0xf00) << 4, limit: bus.read32(at + 4), base: bus.read32(at + 8) }
-}
-
-fn put64<B: Bus>(bus: &mut B, at: u32, v: u32) {
-    bus.write32(at, v);
-    bus.write32(at + 4, 0);
+    Segment { selector: bus.read16(at), attr: attr & 0xff | (attr & 0xf00) << 4, limit: bus.read32(at + 4), base: bus.read64(at + 8) }
 }
 
 fn save_64<B: Bus>(cpu: &Cpu, bus: &mut B, s: u32) {
@@ -98,46 +95,64 @@ fn save_64<B: Bus>(cpu: &Cpu, bus: &mut B, s: u32) {
     put_seg64(bus, s + save64::TR, &cpu.tr);
     for (at, table) in [(save64::GDTR, &cpu.gdtr), (save64::IDTR, &cpu.idtr)] {
         bus.write32(s + at + 4, table.limit as u32);
-        put64(bus, s + at + 8, table.base);
+        bus.write64(s + at + 8, table.base);
     }
     bus.write8(s + save64::AUTO_HALT, cpu.halted as u8);
-    let efer = cpu.msrs.read(cpu.model, msr::EFER).unwrap_or(0);
+    let active = if cpu.long_mode { msr::LMA } else { 0 };
+    let efer = cpu.msrs.read(cpu.model, msr::EFER).unwrap_or(0) | active;
     let words = [
-        (save64::EFER, efer as u32),
-        (save64::CR4, cpu.cr4),
+        (save64::EFER, efer),
+        (save64::CR4, cpu.cr4 as u64),
         (save64::CR3, cpu.cr3),
-        (save64::CR0, cpu.cr0),
+        (save64::CR0, cpu.cr0 as u64),
         (save64::DR7, cpu.dr[7]),
         (save64::DR6, cpu.dr[6]),
-        (save64::EFLAGS, cpu.eflags),
+        (save64::EFLAGS, cpu.eflags as u64),
         (save64::EIP, cpu.eip),
     ];
     for (at, v) in words {
-        put64(bus, s + at, v);
+        bus.write64(s + at, v);
     }
     for (i, reg) in (0..).zip(save64::REGS) {
-        put64(bus, s + save64::EDI + 8 * i, cpu.regs[reg]);
+        bus.write64(s + save64::EDI + 8 * i, cpu.regs[reg]);
+    }
+    if cpu.model.long_mode() {
+        for (i, &v) in (0..).zip(cpu.regs[8..].iter().rev()) {
+            bus.write64(s + save64::R15 + 8 * i, v);
+        }
     }
     bus.write32(s + save::REVISION, save64::REVISION);
     bus.write32(s + save64::SMBASE, cpu.smbase);
+}
+
+fn set_efer(cpu: &mut Cpu, v: u64) {
+    cpu.msrs.write(cpu.model, msr::EFER, v & !msr::LMA);
+    cpu.no_execute = v & msr::NXE != 0;
+    cpu.long_mode = v & msr::LMA != 0;
 }
 
 fn restore_64<B: Bus>(cpu: &mut Cpu, bus: &mut B, s: u32) {
     cpu.segs = [0, 1, 2, 3, 4, 5].map(|i| get_seg64(bus, s + save64::SEGS + 16 * i));
     cpu.ldtr = get_seg64(bus, s + save64::LDTR);
     cpu.tr = get_seg64(bus, s + save64::TR);
-    let mut table = |at| DescriptorTable { base: bus.read32(s + at + 8), limit: bus.read32(s + at + 4) as u16 };
+    let mut table = |at| DescriptorTable { base: bus.read64(s + at + 8), limit: bus.read32(s + at + 4) as u16 };
     (cpu.gdtr, cpu.idtr) = (table(save64::GDTR), table(save64::IDTR));
     cpu.halted = bus.read8(s + save64::AUTO_HALT) & 1 != 0;
     cpu.cr4 = bus.read32(s + save64::CR4);
-    cpu.cr3 = bus.read32(s + save64::CR3);
+    cpu.cr3 = bus.read64(s + save64::CR3);
     cpu.cr0 = bus.read32(s + save64::CR0) | cr0::ET;
-    cpu.dr[7] = bus.read32(s + save64::DR7);
-    cpu.dr[6] = bus.read32(s + save64::DR6);
+    cpu.dr[7] = bus.read64(s + save64::DR7);
+    cpu.dr[6] = bus.read64(s + save64::DR6);
     cpu.eflags = bus.read32(s + save64::EFLAGS) | flags::FIXED1;
-    cpu.eip = bus.read32(s + save64::EIP);
+    cpu.eip = bus.read64(s + save64::EIP);
     for (i, reg) in (0..).zip(save64::REGS) {
-        cpu.regs[reg] = bus.read32(s + save64::EDI + 8 * i);
+        cpu.regs[reg] = bus.read64(s + save64::EDI + 8 * i);
+    }
+    if cpu.model.long_mode() {
+        for (i, v) in (0..).zip(cpu.regs[8..].iter_mut().rev()) {
+            *v = bus.read64(s + save64::R15 + 8 * i);
+        }
+        set_efer(cpu, bus.read64(s + save64::EFER));
     }
     cpu.smbase = bus.read32(s + save64::SMBASE);
 }
@@ -157,11 +172,11 @@ fn seg_slot(i: usize, model: Model) -> u32 {
 fn put_seg<B: Bus>(bus: &mut B, at: u32, s: &Segment) {
     bus.write32(at, (s.attr & 0xf0ff) as u32);
     bus.write32(at + 4, s.limit);
-    bus.write32(at + 8, s.base);
+    bus.write32(at + 8, s.base as u32);
 }
 
 fn get_seg<B: Bus>(bus: &mut B, at: u32, selector: u16) -> Segment {
-    Segment { selector, attr: bus.read32(at) as u16 & 0xf0ff, limit: bus.read32(at + 4), base: bus.read32(at + 8) }
+    Segment { selector, attr: bus.read32(at) as u16 & 0xf0ff, limit: bus.read32(at + 4), base: bus.read32(at + 8) as u64 }
 }
 
 /// The I/O state field for an access of `size` bytes to `port` (SDM vol. 3,
@@ -172,21 +187,21 @@ pub fn io_misc_info(kind: u32, port: u16, size: u32) -> u32 {
 
 fn save_32<B: Bus>(cpu: &Cpu, bus: &mut B, s: u32, io: u32) {
     bus.write32(s + save::CR0, cpu.cr0);
-    bus.write32(s + save::CR3, cpu.cr3);
+    bus.write32(s + save::CR3, cpu.cr3 as u32);
     bus.write32(s + save::EFLAGS, cpu.eflags);
-    bus.write32(s + save::EIP, cpu.eip);
+    bus.write32(s + save::EIP, cpu.eip as u32);
     for i in 0..8 {
-        bus.write32(s + save::EDI - 4 * i as u32, cpu.regs[7 - i]);
+        bus.write32(s + save::EDI - 4 * i as u32, cpu.regs[7 - i] as u32);
     }
-    bus.write32(s + save::DR6, cpu.dr[6]);
-    bus.write32(s + save::DR7, cpu.dr[7]);
+    bus.write32(s + save::DR6, cpu.dr[6] as u32);
+    bus.write32(s + save::DR7, cpu.dr[7] as u32);
     bus.write32(s + save::TR_SEL, cpu.tr.selector as u32);
     put_seg(bus, s + save::TR, &cpu.tr);
     bus.write32(s + save::LDTR_SEL, cpu.ldtr.selector as u32);
     put_seg(bus, s + save::LDTR, &cpu.ldtr);
-    bus.write32(s + save::GDT_BASE, cpu.gdtr.base);
+    bus.write32(s + save::GDT_BASE, cpu.gdtr.base as u32);
     bus.write32(s + save::GDT_LIMIT, cpu.gdtr.limit as u32);
-    bus.write32(s + save::IDT_BASE, cpu.idtr.base);
+    bus.write32(s + save::IDT_BASE, cpu.idtr.base as u32);
     bus.write32(s + save::IDT_LIMIT, cpu.idtr.limit as u32);
     for i in 0..6 {
         let seg = cpu.segs[i];
@@ -206,21 +221,21 @@ fn save_32<B: Bus>(cpu: &Cpu, bus: &mut B, s: u32, io: u32) {
 
 fn restore_32<B: Bus>(cpu: &mut Cpu, bus: &mut B, s: u32) {
     cpu.cr4 = bus.read32(s + save::CR4);
-    cpu.cr3 = bus.read32(s + save::CR3);
+    cpu.cr3 = bus.read32(s + save::CR3) as u64;
     cpu.cr0 = bus.read32(s + save::CR0) | cr0::ET;
     cpu.eflags = bus.read32(s + save::EFLAGS) | flags::FIXED1;
-    cpu.eip = bus.read32(s + save::EIP);
+    cpu.eip = bus.read32(s + save::EIP) as u64;
     for i in 0..8 {
-        cpu.regs[7 - i] = bus.read32(s + save::EDI - 4 * i as u32);
+        cpu.regs[7 - i] = bus.read32(s + save::EDI - 4 * i as u32) as u64;
     }
-    cpu.dr[6] = bus.read32(s + save::DR6);
-    cpu.dr[7] = bus.read32(s + save::DR7);
+    cpu.dr[6] = bus.read32(s + save::DR6) as u64;
+    cpu.dr[7] = bus.read32(s + save::DR7) as u64;
     let tr_sel = bus.read32(s + save::TR_SEL) as u16;
     cpu.tr = get_seg(bus, s + save::TR, tr_sel);
     let ldtr_sel = bus.read32(s + save::LDTR_SEL) as u16;
     cpu.ldtr = get_seg(bus, s + save::LDTR, ldtr_sel);
-    cpu.gdtr = DescriptorTable { base: bus.read32(s + save::GDT_BASE), limit: bus.read32(s + save::GDT_LIMIT) as u16 };
-    cpu.idtr = DescriptorTable { base: bus.read32(s + save::IDT_BASE), limit: bus.read32(s + save::IDT_LIMIT) as u16 };
+    cpu.gdtr = DescriptorTable { base: bus.read32(s + save::GDT_BASE) as u64, limit: bus.read32(s + save::GDT_LIMIT) as u16 };
+    cpu.idtr = DescriptorTable { base: bus.read32(s + save::IDT_BASE) as u64, limit: bus.read32(s + save::IDT_LIMIT) as u16 };
     for i in 0..6 {
         let sel = bus.read32(s + save::SEG_SEL + 4 * i as u32) as u16;
         cpu.segs[i] = get_seg(bus, s + seg_slot(i, cpu.model), sel);
@@ -238,12 +253,15 @@ pub fn enter<B: Bus>(cpu: &mut Cpu, bus: &mut B, io: u32) {
     cpu.smm = true;
     bus.set_smm(true);
     let s = cpu.smbase.wrapping_add(0x8000);
-    if cpu.model == Model::Sempron {
+    if cpu.model.k8() {
         save_64(cpu, bus, s);
     } else {
         save_32(cpu, bus, s, io);
     }
 
+    if cpu.model.long_mode() {
+        set_efer(cpu, 0);
+    }
     cpu.eflags = flags::FIXED1;
     cpu.eip = 0x8000;
     let data = Segment { selector: 0, attr: attr::P | attr::S | attr::RW | attr::ACCESSED, base: 0, limit: 0xffff_ffff };
@@ -251,7 +269,7 @@ pub fn enter<B: Bus>(cpu: &mut Cpu, bus: &mut B, io: u32) {
     cpu.segs[CS] = Segment {
         selector: (cpu.smbase >> 4) as u16,
         attr: attr::P | attr::S | attr::CODE | attr::RW | attr::ACCESSED,
-        base: cpu.smbase,
+        base: cpu.smbase as u64,
         limit: 0xffff_ffff,
     };
     cpu.cr0 &= !(cr0::PE | cr0::EM | cr0::TS | cr0::PG);
@@ -266,7 +284,7 @@ pub fn enter<B: Bus>(cpu: &mut Cpu, bus: &mut B, io: u32) {
 /// SMBASE if the handler relocated it.
 pub fn rsm<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
     let s = cpu.smbase.wrapping_add(0x8000);
-    if cpu.model == Model::Sempron {
+    if cpu.model.k8() {
         restore_64(cpu, bus, s);
     } else {
         restore_32(cpu, bus, s);

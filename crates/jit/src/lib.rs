@@ -306,7 +306,7 @@ pub struct Jit {
     /// Interpreter exits by opcode, when profiling is on.
     interp_profile: Option<HashMap<u16, u64>>,
     /// Interpreter exits by `Mode`, when profiling is on.
-    interp_modes: [u64; 5],
+    interp_modes: [u64; Mode::ALL.len()],
     /// Interpreter exits by (opcode key, EIP), when profiling is on.
     /// Interpreter exits and the nanoseconds their first instruction took, by (opcode key, site).
     interp_sites: HashMap<(u16, u32), (u64, u64)>,
@@ -391,10 +391,12 @@ pub enum Mode {
     Pm16,
     /// Any other 32-bit protected mode state: segment bases or limits, or CPL 1 or 2.
     Seg32,
+    /// Long mode, compatibility mode included.
+    Long,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 5] = [Mode::Real, Mode::V86, Mode::Pm16, Mode::Seg32, Mode::Flat];
+    pub const ALL: [Mode; 6] = [Mode::Real, Mode::V86, Mode::Pm16, Mode::Seg32, Mode::Flat, Mode::Long];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -403,6 +405,7 @@ impl Mode {
             Mode::V86 => "v86",
             Mode::Pm16 => "pm16",
             Mode::Seg32 => "seg32",
+            Mode::Long => "long",
         }
     }
 }
@@ -410,6 +413,8 @@ impl Mode {
 pub fn mode(cpu: &Cpu) -> Mode {
     if !cpu.protected_mode() {
         Mode::Real
+    } else if cpu.long_mode {
+        Mode::Long
     } else if cpu.v86_mode() {
         Mode::V86
     } else if !cpu.segs[CS].big() {
@@ -437,8 +442,9 @@ fn seg_enabled() -> bool {
 
 fn ctx(cpu: &Cpu) -> Ctx {
     use translate::SegKind;
-    // SMRAM decodes only in SMM, which translated code knows nothing about.
-    if cpu.smm {
+    // SMRAM decodes only in SMM, which translated code knows nothing about, and
+    // neither does it about long mode.
+    if cpu.smm || cpu.long_mode {
         return Ctx::Unsupported;
     }
     let cs = &cpu.segs[CS];
@@ -465,7 +471,7 @@ fn ctx(cpu: &Cpu) -> Ctx {
     if !code16 && (kind != SegKind::Pm || cs.base & 0xfff != 0) {
         return Ctx::Unsupported;
     }
-    Ctx::Seg(translate::Seg { kind, code16, stack16: !cpu.segs[SS].big(), cs_base: cs.base })
+    Ctx::Seg(translate::Seg { kind, code16, stack16: !cpu.segs[SS].big(), cs_base: cs.base as u32 })
 }
 
 /// True for CPU states whose code the translator can run.
@@ -594,7 +600,7 @@ impl Jit {
             chain_in: HashMap::default(),
             stats: Stats::default(),
             interp_profile: std::env::var_os("PCSLOP_JIT_PROFILE").map(|_| HashMap::default()),
-            interp_modes: [0; 5],
+            interp_modes: [0; Mode::ALL.len()],
             interp_sites: HashMap::default(),
             translated_at: HashMap::default(),
             pc_samples: HashMap::default(),
@@ -687,7 +693,7 @@ impl Jit {
         for r in 0..2 {
             let tracked: HashSet<usize> = self.nonglobal_leaves(r).into_iter().collect();
             for (lin, phys, writable, off) in self.shadow[r].leaves(self.mem.as_slice()) {
-                let pde = bus.read32((cpu.cr3 & !0xfff) + (lin >> 22) * 4);
+                let pde = bus.read32((cpu.cr3 as u32 & !0xfff) + (lin >> 22) * 4);
                 let want = if pde & 1 == 0 {
                     None
                 } else if pde & 0x80 != 0 && pse {
@@ -738,7 +744,7 @@ impl Jit {
     pub fn set_profiling(&mut self, on: bool) {
         self.timing = on;
         self.interp_profile = on.then(HashMap::default);
-        self.interp_modes = [0; 5];
+        self.interp_modes = [0; Mode::ALL.len()];
         self.interp_sites.clear();
         self.translated_at.clear();
         self.pc_samples.clear();
@@ -1036,8 +1042,8 @@ impl Jit {
             }
         }
         let s = self.state();
-        s.regs = cpu.regs;
-        s.eip = cpu.eip;
+        s.regs = cpu.regs32();
+        s.eip = cpu.eip as u32;
         s.set_eflags(cpu.eflags);
         {
             use x86::cpu::flags::*;
@@ -1045,20 +1051,20 @@ impl Jit {
         }
         s.if_flag = cpu.flag(x86::cpu::flags::IF) as u32;
         s.df = cpu.flag(x86::cpu::flags::DF) as u32;
-        s.fs_base = cpu.segs[FS].base;
+        s.fs_base = cpu.segs[FS].base as u32;
         s.cs_sel = cpu.segs[CS].selector as u32;
-        s.gs_base = cpu.segs[GS].base;
+        s.gs_base = cpu.segs[GS].base as u32;
         s.cs_base = seg.map_or(0, |g| g.cs_base);
         s.key_ctx = key_ctx;
-        s.seg_base = [ES, CS, SS, DS].map(|i| cpu.segs[i].base);
+        s.seg_base = [ES, CS, SS, DS].map(|i| cpu.segs[i].base as u32);
         s.seg_lo = limits.map(|l| l.0);
         s.seg_rlim = limits.map(|l| l.1);
         s.seg_wlim = limits.map(|l| l.2);
         s.seg_loaded = 0;
         let ldt = cpu.ldtr.present() && cpu.ldtr.attr & 0x1f == 2;
-        (s.ldt_base, s.ldt_limit) = if ldt { (cpu.ldtr.base, cpu.ldtr.limit) } else { (0, 0) };
+        (s.ldt_base, s.ldt_limit) = if ldt { (cpu.ldtr.base as u32, cpu.ldtr.limit) } else { (0, 0) };
         s.ekey_mode = seg.map_or(0, |g| epoch_key(&g, cpu.cpl() == 3) & !0xffff_ffff);
-        (s.idt_base, s.idt_limit) = (cpu.idtr.base, cpu.idtr.limit as u32);
+        (s.idt_base, s.idt_limit) = (cpu.idtr.base as u32, cpu.idtr.limit as u32);
         s.seg_gen = seg_gen;
         {
             use x86::cpu::{cr0, cr4};
@@ -1082,7 +1088,7 @@ impl Jit {
                 f |= state::walk::WP;
             }
             s.walk_flags = f;
-            s.walk_cr3 = cpu.cr3 & !0x1f;
+            s.walk_cr3 = cpu.cr3 as u32 & !0x1f;
         }
         let ts_em = x86::cpu::cr0::TS | x86::cpu::cr0::EM;
         s.mm = std::array::from_fn(|i| cpu.fpu.mm(i));
@@ -1099,15 +1105,15 @@ impl Jit {
         let base = cpu.cr0 & ts_em == 0 && f.sw & x86::fpu::sw::ES == 0;
         s.x87_base = base as u32;
         s.x87_ok = state::x87_ok(base, f.cw) as u32;
-        s.fip = f.fip;
-        s.fdp = f.fdp;
+        s.fip = f.fip as u32;
+        s.fdp = f.fdp as u32;
         (s.fop, s.fcs, s.fds) = (f.fop as u32, f.fcs as u32, f.fds as u32);
         s.fnote = 0;
         s.finit = 0;
         s.fdseg = 0;
         let sse_ok = cpu.cr0 & ts_em == 0 && cpu.cr4 & x86::cpu::cr4::OSFXSR != 0;
         s.sse_ok = sse_ok as u32;
-        s.xmm = cpu.xmm;
+        s.xmm.copy_from_slice(&cpu.xmm[..8]);
         s.mxcsr = cpu.mxcsr;
         s.fpsr = 0;
         s.ds_sel = cpu.segs[DS].selector as u32;
@@ -1115,14 +1121,14 @@ impl Jit {
         s.es_sel = cpu.segs[ES].selector as u32;
         s.fs_sel = cpu.segs[FS].selector as u32;
         s.gs_sel = cpu.segs[GS].selector as u32;
-        s.gdt_base = cpu.gdtr.base;
+        s.gdt_base = cpu.gdtr.base as u32;
         s.gdt_limit = cpu.gdtr.limit as u32;
         s.sysenter_cs = cpu.sysenter_cs;
         s.sysenter_esp = cpu.sysenter_esp;
         s.sysenter_eip = cpu.sysenter_eip;
         s.cr0 = cpu.cr0;
-        s.cr2 = cpu.cr2;
-        s.cr3 = cpu.cr3;
+        s.cr2 = cpu.cr2 as u32;
+        s.cr3 = cpu.cr3 as u32;
         s.cr4 = cpu.cr4;
         s.ttbr0 = ttbr0;
         s.roots = roots;
@@ -1131,7 +1137,7 @@ impl Jit {
         s.tsc_last = cpu.tsc;
         let (port, mul, add) = pm_timer.map_or((u32::MAX, 0, 0), |(p, m, a)| (p as u32, m, a));
         (s.pm_port, s.pm_mul, s.pm_add) = (port, mul, add);
-        s.dr = cpu.dr;
+        s.dr = cpu.dr.map(|v| v as u32);
         s.ldtr_nulled = 0;
         s.sse_fp_ok = (sse_ok && afp && cpu.mxcsr & 0x1f80 == 0x1f80) as u32;
         self.set_epoch_ctx(seg.map(|g| epoch_key(&g, cpu.cpl() == 3)));
@@ -1230,8 +1236,8 @@ impl Jit {
 
     fn store_state(&mut self, cpu: &mut Cpu) {
         let s = self.state();
-        cpu.regs = s.regs;
-        cpu.eip = s.eip;
+        cpu.set_regs32(s.regs);
+        cpu.eip = s.eip as u64;
         cpu.cr0 = s.cr0;
         let (if_flag, df) = (s.if_flag != 0, s.df != 0);
         {
@@ -1240,8 +1246,8 @@ impl Jit {
         }
         cpu.set_flag(x86::cpu::flags::IF, if_flag);
         cpu.set_flag(x86::cpu::flags::DF, df);
-        cpu.xmm = s.xmm;
-        cpu.dr = s.dr;
+        cpu.xmm[..8].copy_from_slice(&s.xmm);
+        cpu.dr = s.dr.map(u64::from);
         cpu.tsc = s.tsc_last;
         cpu.mxcsr = s.mxcsr | state::mxcsr_flags(s.fpsr);
         s.fpsr = 0;
@@ -1255,21 +1261,21 @@ impl Jit {
         }
         f.cw = s.fcw as u16;
         f.sw = s.fsw as u16;
-        (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (s.fip, s.fcs as u16, s.fop as u16, s.fdp, s.fds as u16);
+        (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (s.fip as u64, s.fcs as u16, s.fop as u16, s.fdp as u64, s.fds as u16);
         if std::mem::take(&mut s.finit) != 0 {
             (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (0, 0, 0, 0, 0);
         }
         f.tags = s.ftags as u8;
         if s.fnote != 0 {
             f.fop = s.fnote as u16 & 0x7ff;
-            f.fip = s.fip;
+            f.fip = s.fip as u64;
             f.fcs = cpu.segs[CS].selector;
         }
         if s.fdseg != 0 {
-            f.fdp = s.fdp;
+            f.fdp = s.fdp as u64;
             f.fds = cpu.segs[(s.fdseg & 7) as usize].selector;
         }
-        (s.fip, s.fcs, s.fop, s.fdp, s.fds) = (f.fip, f.fcs as u32, f.fop as u32, f.fdp, f.fds as u32);
+        (s.fip, s.fcs, s.fop, s.fdp, s.fds) = (f.fip as u32, f.fcs as u32, f.fop as u32, f.fdp as u32, f.fds as u32);
         (s.fnote, s.fdseg) = (0, 0);
         let used = s.mm_used;
         for i in 0..8 {
@@ -1288,7 +1294,7 @@ impl Jit {
         use x86::cpu::{Segment, attr};
         let (user, cs, fs, gs, fs_base, gs_base) = {
             let s = self.state();
-            (s.user, s.cs_sel, s.fs_sel, s.gs_sel, s.fs_base, s.gs_base)
+            (s.user, s.cs_sel, s.fs_sel, s.gs_sel, s.fs_base as u64, s.gs_base as u64)
         };
         // Flat code dropped mappings in the VM and moved its own epochs on;
         // segmented contexts' epochs must move too.
@@ -1305,7 +1311,7 @@ impl Jit {
         }
         if switches != 0 {
             // The VM already cleared the non-global shadow leaves.
-            cpu.cr3 = self.state().cr3;
+            cpu.cr3 = self.state().cr3 as u64;
             cpu.tlb.flush_nonglobal();
             cpu.tlb.take_ops();
             self.shadow_key = Some(cpu.tlb.generation);
@@ -1364,7 +1370,7 @@ impl Jit {
                         let base = (d >> 16) as u32 & 0xff_ffff | ((d >> 56) as u32) << 24;
                         let raw = d as u32 & 0xffff | ((d >> 48) as u32 & 0xf) << 16;
                         let limit = if d >> 55 & 1 != 0 { raw << 12 | 0xfff } else { raw };
-                        Segment { selector: sel, attr: (d >> 40) as u16 & 0xf0ff, base, limit }
+                        Segment { selector: sel, attr: (d >> 40) as u16 & 0xf0ff, base: base as u64, limit }
                     };
                 }
                 translate::SegKind::V86 => {
@@ -1373,7 +1379,7 @@ impl Jit {
                 }
                 translate::SegKind::Real => {
                     s.selector = sel;
-                    s.base = (sel as u32) << 4;
+                    s.base = (sel as u64) << 4;
                 }
             }
         }
@@ -1497,7 +1503,7 @@ impl Jit {
                 if !ops.pages.is_empty() {
                     self.bump_vcache();
                 }
-                for &lin in &ops.pages {
+                for lin in ops.pages.iter().map(|&lin| lin as u32) {
                     if self.state().apic_va == u64::from(lin) | 1 {
                         self.disarm_apic();
                     }
@@ -2249,7 +2255,7 @@ impl Jit {
             if let Some(exp) = expected {
                 let why = self.state().reason;
                 let budget_spent = self.state().budget == 0;
-                let left_early = self.state().eip != exp.cpu.eip;
+                let left_early = self.state().eip != exp.cpu.eip as u32;
                 if exit.ec() == Some(0x16) && ((why == reason::PENDING && budget_spent) || why == reason::INTERP) && !left_early {
                     self.check_block(cpu, bus, exp);
                     if why == reason::PENDING {
@@ -2361,14 +2367,14 @@ impl Jit {
         }
         let mut c = cpu.clone();
         self.store_state(&mut c);
-        let phys = interp::translate_code(&mut c.clone(), bus, self.lin(c.eip)).ok()?;
-        let key = block_key(phys, c.eip, cpu.cpl() == 3) | self.key_ctx;
+        let phys = interp::translate_code(&mut c.clone(), bus, self.lin(c.eip as u32)).ok()?;
+        let key = block_key(phys, c.eip as u32, cpu.cpl() == 3) | self.key_ctx;
         let block = self.blocks.get(&key)?;
         if block.verified >= VERIFY_RUNS {
             return None;
         }
         let (n, va) = (block.insns, block.va);
-        let eip = c.eip;
+        let eip = c.eip as u32;
         let mut ov = Overlay { inner: bus, writes: HashMap::default() };
         for _ in 0..n {
             if interp::step(&mut c, &mut ov) != interp::Exit::Continue {
@@ -2446,7 +2452,7 @@ impl Jit {
             };
             *p.entry(key).or_default() += 1;
             // Port I/O through DX: the port matters more than the HAL helper's EIP.
-            let site = if matches!(i.op, 0xec..=0xef) { 0xffff_0000 | (cpu.regs[2] & 0xffff) } else { cpu.segs[CS].base.wrapping_add(eip) };
+            let site = if matches!(i.op, 0xec..=0xef) { 0xffff_0000 | (cpu.regs[2] as u32 & 0xffff) } else { cpu.segs[CS].base.wrapping_add(eip) as u32 };
             self.interp_sites.entry((key, site)).or_default().0 += 1;
             return Some((key, site));
         }
@@ -2522,8 +2528,8 @@ impl Jit {
         if self.retry.is_empty() {
             return;
         }
-        let Ok(phys) = interp::translate_code(&mut cpu.clone(), bus, self.lin(cpu.eip)) else { return };
-        let key = block_key(phys, cpu.eip, cpu.cpl() == 3) | self.key_ctx;
+        let Ok(phys) = interp::translate_code(&mut cpu.clone(), bus, self.lin(cpu.eip as u32)) else { return };
+        let key = block_key(phys, cpu.eip as u32, cpu.cpl() == 3) | self.key_ctx;
         if self.retry.contains(&key) {
             self.remove_block(key);
         }
@@ -2536,10 +2542,11 @@ impl Jit {
             Ctx::Seg(g) => Some(g),
             Ctx::Unsupported => return Ahead::Stop,
         };
-        let lin = cpu.eip.wrapping_add(seg.map_or(0, |g| g.cs_base));
+        let eip = cpu.eip as u32;
+        let lin = eip.wrapping_add(seg.map_or(0, |g| g.cs_base));
         let Ok(phys) = interp::translate_code(cpu, bus, lin) else { return Ahead::Stop };
         let user = cpu.cpl() == 3;
-        let key = block_key(phys, cpu.eip, user) | seg.map_or(0, |g| seg_key(&g));
+        let key = block_key(phys, eip, user) | seg.map_or(0, |g| seg_key(&g));
         let insn = match self.ahead_cache.get(&key) {
             Some(&a) => a,
             None => {
@@ -2550,7 +2557,7 @@ impl Jit {
                     Ahead::Stop
                 } else if insn.op == 0xed && !user {
                     Ahead::In(if insn.op32 { 4 } else { 2 })
-                } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && translate::translatable(&insn, cpu.eip, user, seg) {
+                } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && translate::translatable(&insn, eip, user, seg) {
                     Ahead::Runs
                 } else {
                     Ahead::Exits

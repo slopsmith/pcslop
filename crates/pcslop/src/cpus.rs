@@ -207,6 +207,12 @@ impl Bus for CpuBus {
     }
 
     #[inline]
+    fn code_bytes(&mut self, addr: u32) -> Option<u128> {
+        let v = Bus::code_bytes(&mut **self, addr);
+        self.after_read(v)
+    }
+
+    #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
         let v = Bus::read16(&mut **self, addr);
         self.after_read(v)

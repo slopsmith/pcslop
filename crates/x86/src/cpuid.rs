@@ -26,6 +26,8 @@ pub enum Model {
     Athlon,
     /// Athlon XP 1800+ "Palomino" 1.53 GHz on a 266 MT/s bus (family 6, model 6, stepping 2).
     AthlonXp,
+    /// Athlon 64 3200+ "Newcastle" 2.2 GHz (family 15, model 12, stepping 0), for Socket 754.
+    Athlon64,
     /// Sempron 2800+ "Palermo" 1.6 GHz (family 15, model 44, stepping 0), for Socket 754, without long mode.
     Sempron,
     /// Pentium III "Coppermine" 1 GHz on a 133 MHz bus (family 6, model 8, stepping 6), for Socket 370.
@@ -47,6 +49,7 @@ impl Model {
             Model::Athlon => 0x0000_0644,
             Model::AthlonXp => 0x0000_0662,
             Model::Sempron => 0x0002_0fc0,
+            Model::Athlon64 => 0x0000_0fc0,
         }
     }
 
@@ -63,6 +66,7 @@ impl Model {
             Model::Athlon => 4.0e9 / 3.0,
             Model::AthlonXp => 4.6e9 / 3.0,
             Model::Sempron => 1.6e9,
+            Model::Athlon64 => 2.2e9,
         }
     }
 
@@ -73,7 +77,17 @@ impl Model {
 
     /// Whether AMD made it.
     pub fn amd(self) -> bool {
-        matches!(self, Model::Athlon | Model::AthlonXp | Model::Sempron)
+        matches!(self, Model::Athlon | Model::AthlonXp) || self.k8()
+    }
+
+    /// Whether it has the K8's core and its built-in northbridge.
+    pub fn k8(self) -> bool {
+        matches!(self, Model::Sempron | Model::Athlon64)
+    }
+
+    /// Whether it runs 64-bit code.
+    pub fn long_mode(self) -> bool {
+        self.isa().runs(Isa::LongMode)
     }
 
     /// Whether it is an Intel part from the Pentium 4 on.
@@ -95,11 +109,12 @@ impl Model {
             Model::Celeron | Model::PentiumII => Isa::Mmx,
             Model::PentiumIII | Model::PentiumIIIFsb133 => P3,
             Model::Pentium4 | Model::Pentium4Fsb400 | Model::Pentium4Ht => P4,
-            Model::Core2 => P4.or(Isa::Sse3).or(Isa::Ssse3),
+            Model::Core2 => P4.or(Isa::Sse3).or(Isa::Ssse3).or(Isa::Cx16).or(Isa::Lahf64),
             Model::CoreDuo => P4.or(Isa::Sse3),
             Model::Athlon => K7,
             Model::AthlonXp => K7.or(Isa::Sse),
             Model::Sempron => K7.or(P4).or(Isa::Sse3),
+            Model::Athlon64 => K7.or(P4).or(Isa::LongMode),
         }
     }
 
@@ -123,7 +138,7 @@ impl Model {
     /// without MCG_CTL, and twelve registers with its state at the check.
     pub fn mcg_cap(self) -> u64 {
         match self {
-            Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::Sempron => 0x105,
+            Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::Sempron | Model::Athlon64 => 0x105,
             Model::Athlon | Model::AthlonXp => 0x104,
             Model::Pentium4Ht => 0x0c_0204,
             Model::CoreDuo => 0x806,
@@ -146,7 +161,7 @@ impl Model {
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => base,
-            Model::Pentium4Ht | Model::Core2 | Model::CoreDuo | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp | Model::Sempron => base | cr4::MCE | cr4::PAE,
+            Model::Pentium4Ht | Model::Core2 | Model::CoreDuo | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp | Model::Sempron | Model::Athlon64 => base | cr4::MCE | cr4::PAE,
             Model::Celeron | Model::PentiumII | Model::Athlon => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
         }
     }
@@ -159,7 +174,7 @@ impl Model {
             Model::CoreDuo => PENTIUM4_FEATURES_EDX & !edx::PSE36,
             Model::Celeron | Model::PentiumII | Model::Athlon => P6_FEATURES_EDX,
             Model::AthlonXp => P6_FEATURES_EDX | edx::SSE,
-            Model::Sempron => P6_FEATURES_EDX | edx::CLFSH | edx::SSE | edx::SSE2,
+            Model::Sempron | Model::Athlon64 => P6_FEATURES_EDX | edx::CLFSH | edx::SSE | edx::SSE2,
             Model::PentiumIII | Model::PentiumIIIFsb133 => P6_FEATURES_EDX | edx::PSN | edx::SSE,
         }
     }
@@ -232,6 +247,7 @@ pub mod edx {
 mod amd_edx {
     const SYSCALL: u32 = 1 << 11;
     const MMXEXT: u32 = 1 << 22;
+    pub const LM: u32 = 1 << 29;
     /// FXSAVE and FXRSTOR can skip the XMM registers, in long mode only.
     pub const FFXSR: u32 = 1 << 25;
     const THREE_D_NOW_EXT: u32 = 1 << 30;
@@ -357,11 +373,23 @@ pub const SEMPRON_FIDVID_STATUS: u64 = {
     const VOLTS_1_40: u64 = 0x06;
     VOLTS_1_40 << 48 | VOLTS_1_40 << 40 | VOLTS_1_40 << 32 | TIMES_8 << 16 | TIMES_8 << 8 | TIMES_8
 };
+/// The same for the multiplier 11 and 1.50 V.
+pub const ATHLON64_FIDVID_STATUS: u64 = {
+    const TIMES_11: u64 = 0x0e;
+    const VOLTS_1_50: u64 = 0x02;
+    VOLTS_1_50 << 48 | VOLTS_1_50 << 40 | VOLTS_1_50 << 32 | TIMES_11 << 16 | TIMES_11 << 8 | TIMES_11
+};
 /// CPUID leaf 0x80000001's EBX, which a BIOS makes the name of the CPU from.
 const SEMPRON_BRAND: u32 = {
     /// "AMD Sempron(tm) Processor XX00+", with 24 more than the lower six bits for XX.
     const NAME: u32 = 0x22;
     NAME << 6 | (28 - 24)
+};
+
+const ATHLON64_BRAND: u32 = {
+    /// "AMD Athlon(tm) 64 Processor XX00+", with 22 more than the lower six bits for XX.
+    const NAME: u32 = 0x04;
+    NAME << 6 | (32 - 22)
 };
 
 /// What leaf 3 returns, the lower half of the processor serial number.
@@ -435,20 +463,23 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             0x8000_0008 if model == Model::AthlonXp => [0x2022, 0, 0, 0],
             _ => [0; 4],
         },
-        Model::Sempron => match leaf {
+        Model::Sempron | Model::Athlon64 => match leaf {
             0 | 0x8000_0000 => {
                 let last = if leaf == 0 { 1 } else { 0x8000_0018 };
                 [last, u32::from_le_bytes(*b"Auth"), u32::from_le_bytes(*b"cAMD"), u32::from_le_bytes(*b"enti")]
             }
             1 => [model.signature(), 8 << 8, model.features_ecx(), model.features_edx()],
-            0x8000_0001 => [model.signature(), SEMPRON_BRAND, 0, P6_FEATURES_EDX & !edx::SEP | edx::XD | amd_edx::FFXSR | amd_edx::K7],
+            0x8000_0001 => {
+                let (brand, own) = if model == Model::Sempron { (SEMPRON_BRAND, amd_edx::FFXSR) } else { (ATHLON64_BRAND, amd_edx::LM) };
+                [model.signature(), brand, 0, P6_FEATURES_EDX & !edx::SEP | edx::XD | own | amd_edx::K7]
+            }
             // L1: 64 KiB each, 2-way, 64-byte lines, and its TLBs.
             0x8000_0005 => [0xff08_ff08, 0xff20_ff20, 0x4002_0140, 0x4002_0140],
-            // L2: 256 KiB, 16-way, and its TLBs.
-            0x8000_0006 => [0, 0x4200_4200, 0x0100_8140, 0],
+            // L2: 256 or 512 KiB, 16-way, and its TLBs.
+            0x8000_0006 => [0, 0x4200_4200, if model == Model::Sempron { 0x0100_8140 } else { 0x0200_8140 }, 0],
             // A temperature sensor and THERMTRIP#, but no changes of the clock.
             0x8000_0007 => [0, 0, 0, 1 << 3 | 1],
-            0x8000_0008 => [0x2028, 0, 0, 0],
+            0x8000_0008 => [if model.long_mode() { 0x3028 } else { 0x2028 }, 0, 0, 0],
             _ => [0; 4],
         },
         Model::CoreDuo => match leaf {

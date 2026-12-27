@@ -1,11 +1,12 @@
-use super::mem::{Access, Loc, mask, sext, sign};
+use super::mem::{Access, Loc, canonical, mask, sext, sign};
 use super::string::StrOp;
 use super::{Ctx, Exception, Res, Source, Trap, alu, gp, ud, vector};
 use crate::bus::Bus;
-use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, Monitor, SS, cr0, cr4, flags};
+use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, Monitor, SS, attr, cr0, cr4, flags};
 use crate::cpuid::Model;
 use crate::msr;
-use crate::decode::{DecodeError, decode};
+use crate::decode::{CodeSize, DecodeError, Insn, decode_as};
+use crate::isa::Isa;
 
 /// IA32_DEBUGCTL bits a family 15 CPU has: LBR, BTF, TR, BTS, BTINT, BTS_OFF_OS, BTS_OFF_USR.
 const DEBUGCTL_BITS: u32 = 0x7f;
@@ -24,18 +25,70 @@ fn lockable(op: u16, reg: usize) -> bool {
     }
 }
 
+/// Quotient and remainder, or None if the quotient takes more than 64 bits.
+fn divide_128(n: u128, divisor: u64, signed: bool) -> Option<(u64, u64)> {
+    if signed {
+        let (n, d) = (n as i128, divisor as i64 as i128);
+        let q = i64::try_from(n.checked_div(d)?).ok()?;
+        Some((q as u64, (n % d) as u64))
+    } else {
+        Some((u64::try_from(n / divisor as u128).ok()?, (n % divisor as u128) as u64))
+    }
+}
+
 impl<B: Bus> Ctx<'_, B> {
     pub fn set_arith(&mut self, f: u32) {
         self.cpu.eflags = (self.cpu.eflags & !flags::ARITH) | (f & flags::ARITH);
     }
 
-    fn opsz(&self) -> u32 {
-        if self.insn.op32 { 4 } else { 2 }
+    pub(super) fn opsz(&self) -> u32 {
+        if self.insn.op64 {
+            8
+        } else if self.insn.op32 {
+            4
+        } else {
+            2
+        }
     }
 
     /// Byte size for even opcodes, operand size for odd ones.
     fn bsz(&self) -> u32 {
         if self.insn.op & 1 == 0 { 1 } else { self.opsz() }
+    }
+
+    /// Operand size of the stack and of near branches, which 64-bit code has no 32-bit form of.
+    fn near_sz(&self) -> u32 {
+        if self.insn.code64 && self.insn.op32 { 8 } else { self.opsz() }
+    }
+
+    /// Operand size of port accesses, which have no 64-bit form.
+    fn port_sz(&self) -> u32 {
+        self.bsz().min(4)
+    }
+
+    /// Operand size of far pointers, which have no 64-bit offset on AMD's CPUs.
+    fn far_sz(&self) -> u32 {
+        self.opsz().min(4)
+    }
+
+    fn imm(&self) -> u64 {
+        self.insn.imm as i32 as u64
+    }
+
+    fn imm8(&self) -> u64 {
+        self.insn.imm as i8 as u64
+    }
+
+    /// The immediate that is as wide as the operand or address.
+    fn full_imm(&self) -> u64 {
+        self.insn.imm as u64 | (self.insn.imm2 as u64) << 32
+    }
+
+    /// Checks a branch target and cuts it to the operand size.
+    fn near_target(&self, target: u64) -> Res<u64> {
+        let target = target & mask(self.near_sz());
+        let ok = if self.insn.code64 { canonical(target) } else { target <= self.cpu.segs[CS].limit as u64 };
+        if ok { Ok(target) } else { gp(0) }
     }
 
     pub(super) fn cond(&self, cc: u16) -> bool {
@@ -53,27 +106,29 @@ impl<B: Bus> Ctx<'_, B> {
         r ^ (cc & 1 != 0)
     }
 
-    fn jump_to(&mut self, target: u32) -> Res<()> {
-        let target = if self.insn.op32 { target } else { target & 0xffff };
-        if target > self.cpu.segs[CS].limit {
-            return gp(0);
-        }
+    fn jump_to(&mut self, target: u64) -> Res<()> {
+        self.cpu.eip = self.near_target(target)?;
+        Ok(())
+    }
+
+    fn jump_rel(&mut self, rel: u64) -> Res<()> {
+        self.jump_to(self.cpu.eip.wrapping_add(rel))
+    }
+
+    fn call_near(&mut self, target: u64) -> Res<()> {
+        let target = self.near_target(target)?;
+        self.push(self.cpu.eip, self.near_sz())?;
         self.cpu.eip = target;
         Ok(())
     }
 
-    fn jump_rel(&mut self, rel: u32) -> Res<()> {
-        self.jump_to(self.cpu.eip.wrapping_add(rel))
+    /// Offset of a later part of a multi-part memory operand; wraps at the
+    /// address size.
+    pub(super) fn off_add(&self, off: u64, n: u32) -> u64 {
+        off.wrapping_add(n as u64) & self.addr_mask()
     }
 
-    /// Offset of a later part of a multi-part memory operand; wraps at 64 KiB
-    /// with 16-bit addressing.
-    pub(super) fn off_add(&self, off: u32, n: u32) -> u32 {
-        let v = off.wrapping_add(n);
-        if self.insn.addr32 { v } else { v & 0xffff }
-    }
-
-    pub(super) fn require_mem(&self) -> Res<(usize, u32)> {
+    pub(super) fn require_mem(&self) -> Res<(usize, u64)> {
         match self.rm_loc() {
             Loc::Mem(seg, off) => Ok((seg, off)),
             Loc::Reg(_) => ud(),
@@ -82,33 +137,26 @@ impl<B: Bus> Ctx<'_, B> {
 
     // Windows 95's IOS divides 10^10 by the milliseconds a million `LOOP $`
     // passes take; at JIT speed that overflows, so each pass costs real time.
-    fn delay_loop(&mut self, addr32: bool) {
-        const SLICE: u32 = 4096;
+    fn delay_loop(&mut self) {
+        const SLICE: u64 = 4096;
         const NS_PER_PASS: u64 = 10;
-        let mask = if addr32 { u32::MAX } else { 0xffff };
-        let left = self.count_reg().wrapping_sub(1) & mask;
-        let passes = left.min(SLICE - 1) + 1;
-        self.set_count_reg(left.wrapping_sub(passes - 1) & mask);
-        if left >= SLICE {
-            self.cpu.eip = self.start_eip;
+        let left = self.count_reg().wrapping_sub(1) & self.addr_mask();
+        let slice = if self.cpu.flag(flags::TF) { 1 } else { SLICE };
+        let passes = left.min(slice - 1) + 1;
+        self.set_index(ECX, left - (passes - 1));
+        if left >= slice {
+            // Behind any prefixes
+            self.cpu.eip = self.start_eip.wrapping_add(self.insn.len as u64 - 2);
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_nanos(passes as u64 * NS_PER_PASS);
+        let until = std::time::Instant::now() + std::time::Duration::from_nanos(passes * NS_PER_PASS);
         while std::time::Instant::now() < until {
             std::hint::spin_loop();
         }
         self.bus.time_passed();
     }
 
-    fn count_reg(&self) -> u32 {
-        if self.insn.addr32 { self.cpu.regs[ECX] } else { self.cpu.regs[ECX] & 0xffff }
-    }
-
-    fn set_count_reg(&mut self, v: u32) {
-        if self.insn.addr32 {
-            self.cpu.regs[ECX] = v;
-        } else {
-            self.cpu.set_reg16(ECX, v as u16);
-        }
+    fn count_reg(&self) -> u64 {
+        self.cpu.regs[ECX] & self.addr_mask()
     }
 
     pub(super) fn pm(&self) -> bool {
@@ -134,7 +182,7 @@ impl<B: Bus> Ctx<'_, B> {
 
     pub(super) fn unimplemented<T>(&self) -> Res<T> {
         let i = &self.insn;
-        let what = if i.has_modrm { format!("opcode {:#05x} /{} (modrm {:#04x})", i.op, i.reg(), i.modrm) } else { format!("opcode {:#05x}", i.op) };
+        let what = if i.has_modrm { format!("opcode {:#05x} /{} (modrm {:#04x})", i.op, i.ext(), i.modrm) } else { format!("opcode {:#05x}", i.op) };
         Err(Trap::Unimplemented(what))
     }
 
@@ -142,38 +190,49 @@ impl<B: Bus> Ctx<'_, B> {
         self.raise(Exception::new(vec), Source::Software)
     }
 
-    fn decode_slow(&mut self, eip: u32, code32: bool) -> Result<crate::decode::Insn, DecodeError<Trap>> {
+    fn decode_slow(&mut self, eip: u64, size: CodeSize) -> Result<Insn, DecodeError<Trap>> {
         let this = &mut *self;
-        decode(code32, |i| this.fetch8(eip.wrapping_add(i)))
+        decode_as(size, |i| this.fetch8(this.eip_add(eip, i)))
     }
 
-    fn code_window(&mut self, eip: u32) -> Option<(u32, u32)> {
-        let cs = &self.cpu.segs[CS];
-        if eip > cs.limit {
-            return None;
-        }
-        let lin = self.seg_check(CS, eip, 1, super::mem::Access::Fetch).ok()?;
-        let in_limit = cs.limit - eip;
+    fn eip_add(&self, eip: u64, n: u32) -> u64 {
+        let v = eip.wrapping_add(n as u64);
+        if self.cpu.code64() { v } else { v & 0xffff_ffff }
+    }
+
+    fn code_window(&mut self, eip: u64) -> Option<(u32, u32)> {
+        let limit = if self.cpu.code64() { u64::MAX } else { self.cpu.segs[CS].limit as u64 };
+        let in_limit = limit.checked_sub(eip)?;
+        let lin = self.seg_check(CS, eip, 1, Access::Fetch).ok()?;
         let in_page = 0xfff - (lin & 0xfff);
-        let avail = in_limit.min(in_page).saturating_add(1).min(crate::decode::MAX_LEN as u32);
-        let phys = self.translate(lin, super::mem::Access::Fetch, self.cpu.cpl() == 3).ok()?;
-        Some((phys, avail))
+        let avail = in_limit.min(in_page).saturating_add(1).min(crate::decode::MAX_LEN as u64);
+        let phys = self.translate(lin, Access::Fetch, self.cpu.cpl() == 3).ok()?;
+        Some((phys, avail as u32))
     }
 
     pub(super) fn exec(&mut self) -> Res<()> {
         let eip = self.cpu.eip;
-        let code32 = self.cpu.segs[CS].big();
+        let size = if self.cpu.code64() {
+            CodeSize::Bits64
+        } else if self.cpu.segs[CS].big() {
+            CodeSize::Bits32
+        } else {
+            CodeSize::Bits16
+        };
         let insn = match self.code_window(eip) {
             Some((phys, avail)) => {
                 let bus = &mut *self.bus;
-                let fast = decode(code32, |i| if i < avail { Ok(bus.read8(phys + i)) } else { Err(()) });
+                let fast = match bus.code_bytes(phys) {
+                    Some(b) => decode_as(size, |i| if i < avail { Ok((b >> (8 * i)) as u8) } else { Err(()) }),
+                    None => decode_as(size, |i| if i < avail { Ok(bus.read8(phys + i)) } else { Err(()) }),
+                };
                 match fast {
                     Ok(i) => Ok(i),
                     Err(DecodeError::TooLong) => Err(DecodeError::TooLong),
-                    Err(DecodeError::Fetch(())) => self.decode_slow(eip, code32),
+                    Err(DecodeError::Fetch(())) => self.decode_slow(eip, size),
                 }
             }
-            None => self.decode_slow(eip, code32),
+            None => self.decode_slow(eip, size),
         };
         let insn = match insn {
             Ok(i) => i,
@@ -181,9 +240,8 @@ impl<B: Bus> Ctx<'_, B> {
             Err(DecodeError::Fetch(t)) => return Err(t),
         };
         self.insn = insn;
-        let next = eip.wrapping_add(insn.len as u32);
-        self.cpu.eip = next;
-        if insn.lock && !(lockable(insn.op, insn.reg()) && insn.mem.is_some()) {
+        self.cpu.eip = self.eip_add(eip, insn.len as u32);
+        if insn.lock && !(lockable(insn.op, insn.ext()) && insn.mem.is_some()) {
             return ud();
         }
         if insn.lock || matches!(insn.op, 0x86 | 0x87) && insn.mem.is_some() {
@@ -232,7 +290,7 @@ impl<B: Bus> Ctx<'_, B> {
                     }
                     _ => {
                         let a = self.get_reg(EAX, sz);
-                        let (r, f) = alu::group1(aop, a, insn.imm, cf, sz);
+                        let (r, f) = alu::group1(aop, a, self.imm() & mask(sz), cf, sz);
                         if aop != 7 {
                             self.set_reg(EAX, sz, r);
                         }
@@ -242,13 +300,13 @@ impl<B: Bus> Ctx<'_, B> {
             }
             0x06 | 0x0e | 0x16 | 0x1e => {
                 let seg = (op >> 3) as usize;
-                self.push(self.cpu.segs[seg].selector as u32, self.opsz())?;
+                self.push(self.cpu.segs[seg].selector as u64, self.near_sz())?;
             }
             0x07 | 0x17 | 0x1f => {
                 let seg = (op >> 3) as usize;
                 let sel = self.peek(0, 2)? as u16;
                 self.load_seg(seg, sel)?;
-                self.set_sp(self.sp().wrapping_add(self.opsz()));
+                self.set_sp(self.sp().wrapping_add(self.near_sz() as u64));
             }
             0x27 | 0x2f => self.daa_das(op == 0x2f),
             0x37 | 0x3f => self.aaa_aas(op == 0x3f),
@@ -261,13 +319,13 @@ impl<B: Bus> Ctx<'_, B> {
                 self.set_arith((f & !flags::CF) | (self.cpu.eflags & flags::CF));
             }
             0x50..=0x57 => {
-                let sz = self.opsz();
-                self.push(self.get_reg((op & 7) as usize, sz), sz)?;
+                let sz = self.near_sz();
+                self.push(self.get_reg(insn.op_reg(), sz), sz)?;
             }
             0x58..=0x5f => {
-                let sz = self.opsz();
+                let sz = self.near_sz();
                 let v = self.pop(sz)?;
-                self.set_reg((op & 7) as usize, sz, v);
+                self.set_reg(insn.op_reg(), sz, v);
             }
             0x60 => {
                 let sz = self.opsz();
@@ -292,17 +350,23 @@ impl<B: Bus> Ctx<'_, B> {
                         self.set_reg(r, sz, vals[7 - r]);
                     }
                 }
-                self.set_sp(self.sp().wrapping_add(8 * sz));
+                self.set_sp(self.sp().wrapping_add(8 * sz as u64));
             }
             0x62 => {
                 let (seg, off) = self.require_mem()?;
                 let sz = self.opsz();
-                let lo = sext(self.read_seg(seg, off, sz)?, sz) as i32;
-                let hi = sext(self.read_seg(seg, self.off_add(off, sz), sz)?, sz) as i32;
-                let idx = sext(self.get_reg(insn.reg(), sz), sz) as i32;
+                let lo = sext(self.read_seg(seg, off, sz)?, sz) as i64;
+                let hi = sext(self.read_seg(seg, self.off_add(off, sz), sz)?, sz) as i64;
+                let idx = sext(self.get_reg(insn.reg(), sz), sz) as i64;
                 if idx < lo || idx > hi {
                     return Err(Exception::new(vector::BR).into());
                 }
+            }
+            0x63 if insn.code64 => {
+                let sz = self.opsz();
+                let src_sz = sz.min(4);
+                let v = self.read(self.rm_loc(), src_sz)?;
+                self.set_reg(insn.reg(), sz, sext(v, src_sz));
             }
             0x63 => {
                 if !self.pm() {
@@ -318,27 +382,27 @@ impl<B: Bus> Ctx<'_, B> {
                     self.cpu.set_flag(flags::ZF, false);
                 }
             }
-            0x68 => self.push(insn.imm, self.opsz())?,
-            0x6a => self.push(sext(insn.imm, 1), self.opsz())?,
+            0x68 => self.push(self.imm(), self.near_sz())?,
+            0x6a => self.push(self.imm8(), self.near_sz())?,
             0x69 | 0x6b => {
                 let sz = self.opsz();
                 let a = self.read(self.rm_loc(), sz)?;
-                let b = if op == 0x6b { sext(insn.imm, 1) } else { insn.imm };
+                let b = if op == 0x6b { self.imm8() } else { self.imm() };
                 let r = self.imul2(a, b, sz);
                 self.set_reg(insn.reg(), sz, r);
             }
-            0x6c | 0x6d => self.string_op(StrOp::Ins, self.bsz())?,
-            0x6e | 0x6f => self.string_op(StrOp::Outs, self.bsz())?,
+            0x6c | 0x6d => self.string_op(StrOp::Ins, self.port_sz())?,
+            0x6e | 0x6f => self.string_op(StrOp::Outs, self.port_sz())?,
             0x70..=0x7f => {
                 if self.cond(op & 0xf) {
-                    self.jump_rel(sext(insn.imm, 1))?;
+                    self.jump_rel(self.imm8())?;
                 }
             }
             0x80..=0x83 => {
                 let sz = self.bsz();
-                let imm = if op == 0x81 { insn.imm } else { sext(insn.imm, 1) };
+                let imm = if op == 0x81 { self.imm() } else { self.imm8() };
                 let loc = self.rm_loc();
-                let aop = insn.reg();
+                let aop = insn.ext();
                 if aop != 7 {
                     self.probe_write(loc, sz)?;
                 }
@@ -375,10 +439,10 @@ impl<B: Bus> Ctx<'_, B> {
                 self.set_reg(insn.reg(), sz, v);
             }
             0x8c => {
-                if insn.reg() > 5 {
+                if insn.ext() > 5 {
                     return ud();
                 }
-                let sel = self.cpu.segs[insn.reg()].selector as u32;
+                let sel = self.cpu.segs[insn.ext()].selector as u64;
                 match self.rm_loc() {
                     Loc::Reg(r) => self.set_reg(r, self.opsz(), sel),
                     loc => self.write(loc, 2, sel)?,
@@ -390,7 +454,7 @@ impl<B: Bus> Ctx<'_, B> {
                 self.set_reg(insn.reg(), self.opsz(), ea);
             }
             0x8e => {
-                let seg = insn.reg();
+                let seg = insn.ext();
                 if seg == CS || seg > 5 {
                     return ud();
                 }
@@ -398,10 +462,10 @@ impl<B: Bus> Ctx<'_, B> {
                 self.load_seg(seg, sel)?;
             }
             0x8f => {
-                if insn.reg() != 0 {
+                if insn.ext() != 0 {
                     return ud();
                 }
-                let sz = self.opsz();
+                let sz = self.near_sz();
                 let saved = self.cpu.regs[4];
                 let v = self.pop(sz)?;
                 let loc = self.rm_loc();
@@ -410,54 +474,54 @@ impl<B: Bus> Ctx<'_, B> {
                     return Err(e);
                 }
             }
-            0x90 => {}
-            0x91..=0x97 => {
+            0x90 if insn.op_reg() == EAX => {}
+            0x90..=0x97 => {
                 let sz = self.opsz();
-                let r = (op & 7) as usize;
+                let r = insn.op_reg();
                 let a = self.get_reg(EAX, sz);
                 let b = self.get_reg(r, sz);
                 self.set_reg(EAX, sz, b);
                 self.set_reg(r, sz, a);
             }
             0x98 => {
-                if insn.op32 {
-                    self.cpu.regs[EAX] = sext(self.cpu.regs[EAX], 2);
-                } else {
-                    let v = sext(self.cpu.regs[EAX], 1);
-                    self.cpu.set_reg16(EAX, v as u16);
-                }
+                let sz = self.opsz();
+                let v = sext(self.cpu.regs[EAX], sz / 2);
+                self.set_reg(EAX, sz, v);
             }
             0x99 => {
                 let sz = self.opsz();
                 let neg = self.get_reg(EAX, sz) & sign(sz) != 0;
-                self.set_reg(EDX, sz, if neg { 0xffff_ffff } else { 0 });
+                self.set_reg(EDX, sz, if neg { u64::MAX } else { 0 });
             }
-            0x9a => self.call_far(insn.imm2 as u16, insn.imm, self.opsz())?,
+            0x9a => self.call_far(insn.imm2 as u16, insn.imm as u64, self.opsz())?,
             0x9b => self.fwait()?,
             0x9c => {
                 if self.cpu.v86_mode() && self.cpu.iopl() < 3 {
                     return gp(0);
                 }
                 let v = self.cpu.eflags & !(flags::VM | flags::RF);
-                self.push(v, self.opsz())?;
+                self.push(v as u64, self.near_sz())?;
             }
             0x9d => {
                 if self.cpu.v86_mode() && self.cpu.iopl() < 3 {
                     return gp(0);
                 }
-                let sz = self.opsz();
-                let v = self.pop(sz)?;
+                let sz = self.near_sz();
+                let v = self.pop(sz)? as u32;
                 if !self.cpu.protected_mode() {
                     let w = if sz == 2 { flags::WRITABLE & 0xffff } else { flags::WRITABLE & !(flags::VM | flags::VIP | flags::VIF) };
                     self.cpu.eflags = (self.cpu.eflags & !w) | (v & w) | flags::FIXED1;
                 } else if self.cpu.v86_mode() {
-                    let w = flags::WRITABLE & !(flags::VM | flags::VIP | flags::VIF | flags::IOPL) & mask(sz);
+                    let w = flags::WRITABLE & !(flags::VM | flags::VIP | flags::VIF | flags::IOPL) & mask(sz) as u32;
                     self.cpu.eflags = (self.cpu.eflags & !w) | (v & w) | flags::FIXED1;
                 } else {
                     let cpl = self.cpu.cpl();
+                    // IRET alone brings RF back.
+                    let v = if self.cpu.long_mode { v & !flags::RF } else { v };
                     self.write_eflags(v, sz, cpl);
                 }
             }
+            0x9e | 0x9f if insn.code64 && !self.cpu.model.isa().runs(Isa::Lahf64) => return ud(),
             0x9e => {
                 let m = flags::SF | flags::ZF | flags::AF | flags::PF | flags::CF;
                 let ah = self.cpu.reg8(4) as u32;
@@ -471,25 +535,25 @@ impl<B: Bus> Ctx<'_, B> {
                 let sz = self.bsz();
                 let seg = insn.seg_override.map_or(DS, |s| s as usize);
                 if op < 0xa2 {
-                    let v = self.read_seg(seg, insn.imm, sz)?;
+                    let v = self.read_seg(seg, self.full_imm(), sz)?;
                     self.set_reg(EAX, sz, v);
                 } else {
                     let v = self.get_reg(EAX, sz);
-                    self.write_seg(seg, insn.imm, sz, v)?;
+                    self.write_seg(seg, self.full_imm(), sz, v)?;
                 }
             }
             0xa4 | 0xa5 => self.string_op(StrOp::Movs, self.bsz())?,
             0xa6 | 0xa7 => self.string_op(StrOp::Cmps, self.bsz())?,
             0xa8 | 0xa9 => {
                 let sz = self.bsz();
-                let (_, f) = alu::logic(self.get_reg(EAX, sz) & insn.imm, sz);
+                let (_, f) = alu::logic(self.get_reg(EAX, sz) & self.imm(), sz);
                 self.set_arith(f);
             }
             0xaa | 0xab => self.string_op(StrOp::Stos, self.bsz())?,
             0xac | 0xad => self.string_op(StrOp::Lods, self.bsz())?,
             0xae | 0xaf => self.string_op(StrOp::Scas, self.bsz())?,
-            0xb0..=0xb7 => self.cpu.set_reg8((op & 7) as usize, insn.imm as u8),
-            0xb8..=0xbf => self.set_reg((op & 7) as usize, self.opsz(), insn.imm),
+            0xb0..=0xb7 => self.set_reg(insn.op_reg(), 1, insn.imm as u64),
+            0xb8..=0xbf => self.set_reg(insn.op_reg(), self.opsz(), self.full_imm()),
             0xc0 | 0xc1 | 0xd0..=0xd3 => {
                 let sz = self.bsz();
                 let count = match op {
@@ -501,17 +565,20 @@ impl<B: Bus> Ctx<'_, B> {
                 self.probe_write(loc, sz)?;
                 let a = self.read(loc, sz)?;
                 let cf = self.cpu.flag(flags::CF);
-                if let Some((r, f)) = alu::shift(insn.reg(), a, count, cf, self.cpu.eflags, sz) {
+                if let Some((r, f)) = alu::shift(insn.ext(), a, count, cf, self.cpu.eflags, sz) {
                     self.write(loc, sz, r)?;
                     self.set_arith(f);
+                } else if insn.code64 {
+                    // A 32-bit register loses its upper half all the same.
+                    self.write(loc, sz, a)?;
                 }
             }
             0xc2 | 0xc3 => {
-                let sz = self.opsz();
+                let sz = self.near_sz();
                 let target = self.peek(0, sz)?;
                 self.jump_to(target)?;
                 let release = if op == 0xc2 { insn.imm } else { 0 };
-                self.set_sp(self.sp().wrapping_add(sz + release));
+                self.set_sp(self.sp().wrapping_add((sz + release) as u64));
             }
             0xc4 | 0xc5 => {
                 let (seg, off) = self.require_mem()?;
@@ -522,17 +589,17 @@ impl<B: Bus> Ctx<'_, B> {
                 self.set_reg(insn.reg(), sz, v);
             }
             0xc6 | 0xc7 => {
-                if insn.reg() != 0 {
+                if insn.ext() != 0 {
                     return ud();
                 }
-                self.write(self.rm_loc(), self.bsz(), insn.imm)?;
+                self.write(self.rm_loc(), self.bsz(), self.imm())?;
             }
             0xc8 => self.enter(insn.imm & 0xffff, insn.imm2 & 0x1f)?,
             0xc9 => {
-                let sz = self.opsz();
-                let bp = if self.stack32() { self.cpu.regs[EBP] } else { self.cpu.regs[EBP] & 0xffff };
+                let sz = self.near_sz();
+                let bp = self.cpu.regs[EBP] & self.stack_mask();
                 let v = self.read_seg(SS, bp, sz)?;
-                self.set_sp(bp.wrapping_add(sz));
+                self.set_sp(bp.wrapping_add(sz as u64));
                 self.set_reg(EBP, sz, v);
             }
             0xca | 0xcb => {
@@ -555,13 +622,13 @@ impl<B: Bus> Ctx<'_, B> {
                 let al = self.cpu.reg8(0) as u32;
                 self.cpu.set_reg8(4, (al / base) as u8);
                 self.cpu.set_reg8(0, (al % base) as u8);
-                let (_, f) = alu::logic(al % base, 1);
+                let (_, f) = alu::logic((al % base) as u64, 1);
                 self.set_arith(f);
             }
             0xd5 => {
-                let al = self.cpu.reg8(0) as u32;
-                let ah = self.cpu.reg8(4) as u32;
-                let (r, f) = alu::add(al, (ah * (insn.imm & 0xff)) & 0xff, false, 1);
+                let al = self.cpu.reg8(0) as u64;
+                let ah = self.cpu.reg8(4) as u64;
+                let (r, f) = alu::add(al, (ah * self.imm()) & 0xff, false, 1);
                 self.cpu.set_reg16(EAX, r as u16);
                 self.set_arith(f);
             }
@@ -571,19 +638,15 @@ impl<B: Bus> Ctx<'_, B> {
             }
             0xd7 => {
                 let seg = insn.seg_override.map_or(DS, |s| s as usize);
-                let mut off = self.cpu.regs[EBX].wrapping_add(self.cpu.reg8(0) as u32);
-                if !insn.addr32 {
-                    off &= 0xffff;
-                }
+                let off = self.cpu.regs[EBX].wrapping_add(self.cpu.reg8(0) as u64) & self.addr_mask();
                 let v = self.read_seg(seg, off, 1)?;
                 self.cpu.set_reg8(0, v as u8);
             }
             0xd8..=0xdf => self.x87()?,
-            0xe2 if insn.imm as u8 == 0xfe => self.delay_loop(insn.addr32),
+            0xe2 if insn.imm as u8 == 0xfe => self.delay_loop(),
             0xe0..=0xe2 => {
-                let count = self.count_reg().wrapping_sub(1);
-                self.set_count_reg(count);
-                let count = if insn.addr32 { count } else { count & 0xffff };
+                let count = self.count_reg().wrapping_sub(1) & self.addr_mask();
+                self.set_index(ECX, count);
                 let zf = self.cpu.flag(flags::ZF);
                 let take = count != 0
                     && match op {
@@ -592,44 +655,34 @@ impl<B: Bus> Ctx<'_, B> {
                         _ => true,
                     };
                 if take {
-                    self.jump_rel(sext(insn.imm, 1))?;
+                    self.jump_rel(self.imm8())?;
                 }
             }
             0xe3 => {
                 if self.count_reg() == 0 {
-                    self.jump_rel(sext(insn.imm, 1))?;
+                    self.jump_rel(self.imm8())?;
                 }
             }
             0xe4 | 0xe5 | 0xec | 0xed => {
-                let sz = self.bsz();
+                let sz = self.port_sz();
                 let port = if op < 0xec { insn.imm as u16 } else { self.cpu.reg16(EDX) };
                 self.check_io(port, sz)?;
                 self.port_access = crate::smm::io_misc_info(1 | (((op < 0xec) as u32) << 3), port, sz);
-                let v = self.bus.io_read(port, sz as u8);
+                let v = self.bus.io_read(port, sz as u8) as u64;
                 self.set_reg(EAX, sz, v);
             }
             0xe6 | 0xe7 | 0xee | 0xef => {
-                let sz = self.bsz();
+                let sz = self.port_sz();
                 let port = if op < 0xee { insn.imm as u16 } else { self.cpu.reg16(EDX) };
                 self.check_io(port, sz)?;
                 self.port_access = crate::smm::io_misc_info((op < 0xee) as u32 * 8, port, sz);
                 let v = self.get_reg(EAX, sz);
-                self.bus.io_write(port, sz as u8, v);
+                self.bus.io_write(port, sz as u8, v as u32);
             }
-            0xe8 => {
-                let sz = self.opsz();
-                let ret = self.cpu.eip;
-                let target = ret.wrapping_add(insn.imm);
-                let target = if insn.op32 { target } else { target & 0xffff };
-                if target > self.cpu.segs[CS].limit {
-                    return gp(0);
-                }
-                self.push(ret, sz)?;
-                self.cpu.eip = target;
-            }
-            0xe9 => self.jump_rel(insn.imm)?,
-            0xea => self.jmp_far(insn.imm2 as u16, insn.imm)?,
-            0xeb => self.jump_rel(sext(insn.imm, 1))?,
+            0xe8 => self.call_near(self.cpu.eip.wrapping_add(self.imm()))?,
+            0xe9 => self.jump_rel(self.imm())?,
+            0xea => self.jmp_far(insn.imm2 as u16, insn.imm as u64)?,
+            0xeb => self.jump_rel(self.imm8())?,
             0xf1 => self.raise(Exception::new(vector::DB), Source::External)?,
             0xf4 => {
                 self.require_cpl0()?;
@@ -659,7 +712,7 @@ impl<B: Bus> Ctx<'_, B> {
             0xfc => self.cpu.set_flag(flags::DF, false),
             0xfd => self.cpu.set_flag(flags::DF, true),
             0xfe => {
-                if insn.reg() > 1 {
+                if insn.ext() > 1 {
                     return ud();
                 }
                 self.inc_dec_rm(1)?;
@@ -674,38 +727,32 @@ impl<B: Bus> Ctx<'_, B> {
         let loc = self.rm_loc();
         self.probe_write(loc, sz)?;
         let a = self.read(loc, sz)?;
-        let (v, f) = if self.insn.reg() == 0 { alu::inc(a, sz) } else { alu::dec(a, sz) };
+        let (v, f) = if self.insn.ext() == 0 { alu::inc(a, sz) } else { alu::dec(a, sz) };
         self.write(loc, sz, v)?;
         self.set_arith((f & !flags::CF) | (self.cpu.eflags & flags::CF));
         Ok(())
     }
 
     fn group5(&mut self) -> Res<()> {
-        let sz = self.opsz();
-        match self.insn.reg() {
-            0 | 1 => self.inc_dec_rm(sz),
+        match self.insn.ext() {
+            0 | 1 => self.inc_dec_rm(self.opsz()),
             2 => {
-                let target = self.read(self.rm_loc(), sz)?;
-                let ret = self.cpu.eip;
-                let target = if self.insn.op32 { target } else { target & 0xffff };
-                if target > self.cpu.segs[CS].limit {
-                    return gp(0);
-                }
-                self.push(ret, sz)?;
-                self.cpu.eip = target;
-                Ok(())
+                let target = self.read(self.rm_loc(), self.near_sz())?;
+                self.call_near(target)
             }
             3 | 5 => {
                 let (seg, off) = self.require_mem()?;
+                let sz = self.far_sz();
                 let eip = self.read_seg(seg, off, sz)?;
                 let sel = self.read_seg(seg, self.off_add(off, sz), 2)? as u16;
-                if self.insn.reg() == 3 { self.call_far(sel, eip, sz) } else { self.jmp_far(sel, eip) }
+                if self.insn.ext() == 3 { self.call_far(sel, eip, sz) } else { self.jmp_far(sel, eip) }
             }
             4 => {
-                let target = self.read(self.rm_loc(), sz)?;
+                let target = self.read(self.rm_loc(), self.near_sz())?;
                 self.jump_to(target)
             }
             6 => {
+                let sz = self.near_sz();
                 let v = self.read(self.rm_loc(), sz)?;
                 self.push(v, sz)
             }
@@ -716,10 +763,10 @@ impl<B: Bus> Ctx<'_, B> {
     fn group3(&mut self) -> Res<()> {
         let sz = self.bsz();
         let loc = self.rm_loc();
-        match self.insn.reg() {
+        match self.insn.ext() {
             0 | 1 => {
                 let a = self.read(loc, sz)?;
-                let (_, f) = alu::logic(a & self.insn.imm, sz);
+                let (_, f) = alu::logic(a & self.imm(), sz);
                 self.set_arith(f);
             }
             2 => {
@@ -737,17 +784,15 @@ impl<B: Bus> Ctx<'_, B> {
             4 | 5 => {
                 let b = self.read(loc, sz)?;
                 let a = self.get_reg(EAX, sz);
-                let signed = self.insn.reg() == 5;
-                let (lo, hi, overflow) = if signed {
-                    let p = sext(a, sz) as i32 as i64 * sext(b, sz) as i32 as i64;
-                    let lo = p as u32 & mask(sz);
-                    let hi = (p >> (sz * 8)) as u32 & mask(sz);
-                    (lo, hi, p != sext(lo, sz) as i32 as i64)
+                let bits = sz * 8;
+                let (lo, hi, overflow) = if self.insn.ext() == 5 {
+                    let p = sext(a, sz) as i64 as i128 * sext(b, sz) as i64 as i128;
+                    let lo = p as u64 & mask(sz);
+                    (lo, (p >> bits) as u64 & mask(sz), p != sext(lo, sz) as i64 as i128)
                 } else {
-                    let p = a as u64 * b as u64;
-                    let lo = p as u32 & mask(sz);
-                    let hi = (p >> (sz * 8)) as u32 & mask(sz);
-                    (lo, hi, hi != 0)
+                    let p = a as u128 * b as u128;
+                    let hi = (p >> bits) as u64;
+                    (p as u64 & mask(sz), hi, hi != 0)
                 };
                 if sz == 1 {
                     self.cpu.set_reg16(EAX, (hi << 8 | lo) as u16);
@@ -761,31 +806,24 @@ impl<B: Bus> Ctx<'_, B> {
             }
             _ => {
                 let divisor = self.read(loc, sz)?;
-                let signed = self.insn.reg() == 7;
-                let dividend: u64 =
-                    if sz == 1 { self.cpu.reg16(EAX) as u64 } else { (self.get_reg(EDX, sz) as u64) << (sz * 8) | self.get_reg(EAX, sz) as u64 };
-                let de = || Err(Exception::new(vector::DE).into());
-                if divisor == 0 {
-                    return de();
-                }
-                let (q, r) = if signed {
-                    let bits = sz * 16;
-                    let n = ((dividend << (64 - bits)) as i64) >> (64 - bits);
-                    let d = sext(divisor, sz) as i32 as i64;
+                let signed = self.insn.ext() == 7;
+                let bits = sz * 8;
+                let (lo, hi) = if sz == 1 { (self.cpu.reg8(0) as u64, self.cpu.reg8(4) as u64) } else { (self.get_reg(EAX, sz), self.get_reg(EDX, sz)) };
+                let quotient = if divisor == 0 {
+                    None
+                } else if sz == 8 {
+                    divide_128((hi as u128) << 64 | lo as u128, divisor, signed)
+                } else if signed {
+                    let n = sext(hi << bits | lo, 2 * sz) as i64;
+                    let d = sext(divisor, sz) as i64;
                     let q = n.wrapping_div(d);
-                    let r = n.wrapping_rem(d);
-                    let half = 1i64 << (sz * 8 - 1);
-                    if q >= half || q < -half {
-                        return de();
-                    }
-                    (q as u32 & mask(sz), r as u32 & mask(sz))
+                    (sext(q as u64, sz) == q as u64).then(|| (q as u64 & mask(sz), n.wrapping_rem(d) as u64 & mask(sz)))
                 } else {
-                    let q = dividend / divisor as u64;
-                    if q > mask(sz) as u64 {
-                        return de();
-                    }
-                    (q as u32, (dividend % divisor as u64) as u32)
+                    let n = hi << bits | lo;
+                    let q = n / divisor;
+                    (q <= mask(sz)).then(|| (q, n % divisor))
                 };
+                let Some((q, r)) = quotient else { return Err(Exception::new(vector::DE).into()) };
                 if sz == 1 {
                     self.cpu.set_reg16(EAX, (r << 8 | q) as u16);
                 } else {
@@ -797,10 +835,10 @@ impl<B: Bus> Ctx<'_, B> {
         Ok(())
     }
 
-    fn imul2(&mut self, a: u32, b: u32, sz: u32) -> u32 {
-        let p = sext(a, sz) as i32 as i64 * sext(b, sz) as i32 as i64;
-        let r = p as u32 & mask(sz);
-        let overflow = p != sext(r, sz) as i32 as i64;
+    fn imul2(&mut self, a: u64, b: u64, sz: u32) -> u64 {
+        let p = sext(a, sz) as i64 as i128 * sext(b, sz) as i64 as i128;
+        let r = p as u64 & mask(sz);
+        let overflow = p != sext(r, sz) as i64 as i128;
         let (_, f) = alu::logic(r, sz);
         let f = (f & !(flags::CF | flags::OF)) | if overflow { flags::CF | flags::OF } else { 0 };
         self.set_arith(f);
@@ -824,7 +862,7 @@ impl<B: Bus> Ctx<'_, B> {
             cf = true;
         }
         self.cpu.set_reg8(0, al);
-        let (_, mut f) = alu::logic(al as u32, 1);
+        let (_, mut f) = alu::logic(al as u64, 1);
         if cf {
             f |= flags::CF;
         }
@@ -850,7 +888,7 @@ impl<B: Bus> Ctx<'_, B> {
     }
 
     fn enter(&mut self, size: u32, level: u32) -> Res<()> {
-        let sz = self.opsz();
+        let sz = self.near_sz();
         let saved_sp = self.cpu.regs[4];
         let saved_bp = self.cpu.regs[EBP];
         let result = (|| -> Res<()> {
@@ -858,21 +896,17 @@ impl<B: Bus> Ctx<'_, B> {
             self.push(bp, sz)?;
             let frame = self.sp();
             if level > 0 {
-                let mut bp = if self.stack32() { self.cpu.regs[EBP] } else { self.cpu.regs[EBP] & 0xffff };
+                let mut bp = self.cpu.regs[EBP] & self.stack_mask();
                 for _ in 1..level {
-                    bp = bp.wrapping_sub(sz);
-                    if !self.stack32() {
-                        bp &= 0xffff;
-                    }
+                    bp = bp.wrapping_sub(sz as u64) & self.stack_mask();
                     let v = self.read_seg(SS, bp, sz)?;
                     self.push(v, sz)?;
                 }
                 self.push(frame, sz)?;
             }
-            let new_sp = self.sp().wrapping_sub(size);
-            let probe = if self.stack32() { new_sp } else { new_sp & 0xffff };
+            let new_sp = self.sp().wrapping_sub(size as u64) & self.stack_mask();
             if size > 0 {
-                self.seg_check(SS, probe, 1, super::mem::Access::Write)?;
+                self.seg_check(SS, new_sp, 1, Access::Write)?;
             }
             self.set_reg(EBP, sz, frame);
             self.set_sp(new_sp);
@@ -888,17 +922,16 @@ impl<B: Bus> Ctx<'_, B> {
     fn bit_op(&mut self, kind: usize, bit_from_reg: bool) -> Res<()> {
         let sz = self.opsz();
         let bits = sz * 8;
-        let offset = if bit_from_reg { self.get_reg(self.insn.reg(), sz) } else { self.insn.imm };
+        let offset = if bit_from_reg { self.get_reg(self.insn.reg(), sz) } else { self.insn.imm as u64 };
         let loc = match self.rm_loc() {
             Loc::Mem(seg, off) if bit_from_reg => {
-                let signed = sext(offset, sz) as i32;
-                let delta = (signed >> (bits.trailing_zeros())) * sz as i32;
-                let off = off.wrapping_add(delta as u32);
-                Loc::Mem(seg, if self.insn.addr32 { off } else { off & 0xffff })
+                let signed = sext(offset, sz) as i64;
+                let delta = (signed >> bits.trailing_zeros()) * sz as i64;
+                Loc::Mem(seg, off.wrapping_add(delta as u64) & self.addr_mask())
             }
             loc => loc,
         };
-        let bit = offset & (bits - 1);
+        let bit = offset & (bits as u64 - 1);
         if kind != 0 {
             self.probe_write(loc, sz)?;
         }
@@ -925,31 +958,31 @@ impl<B: Bus> Ctx<'_, B> {
                 if !self.pm() {
                     return ud();
                 }
-                match insn.reg() {
+                match insn.ext() {
                     0 | 1 => {
-                        let sel = if insn.reg() == 0 { self.cpu.ldtr.selector } else { self.cpu.tr.selector };
+                        let sel = if insn.ext() == 0 { self.cpu.ldtr.selector } else { self.cpu.tr.selector };
                         match self.rm_loc() {
-                            Loc::Reg(r) => self.set_reg(r, self.opsz(), sel as u32),
-                            loc => self.write(loc, 2, sel as u32)?,
+                            Loc::Reg(r) => self.set_reg(r, self.opsz(), sel as u64),
+                            loc => self.write(loc, 2, sel as u64)?,
                         }
                     }
                     2 | 3 => {
                         self.require_cpl0()?;
                         let sel = self.read(self.rm_loc(), 2)? as u16;
-                        if insn.reg() == 2 { self.lldt(sel)? } else { self.ltr(sel)? }
+                        if insn.ext() == 2 { self.lldt(sel)? } else { self.ltr(sel)? }
                     }
                     4 | 5 => {
                         let sel = self.read(self.rm_loc(), 2)? as u16;
-                        let ok = self.verify(sel, insn.reg() == 5)?;
+                        let ok = self.verify(sel, insn.ext() == 5)?;
                         self.cpu.set_flag(flags::ZF, ok);
                     }
                     _ => return ud(),
                 }
             }
-            0x01 => match insn.reg() {
+            0x01 => match insn.ext() {
                 1 if insn.modrm == 0xc8 && matches!(self.cpu.model, Model::Core2 | Model::CoreDuo) => {
                     self.require_cpl0()?;
-                    let off = if insn.addr32 { self.cpu.regs[EAX] } else { self.cpu.regs[EAX] & 0xffff };
+                    let off = self.cpu.regs[EAX] & self.addr_mask();
                     let lin = self.seg_check(insn.seg_override.map_or(DS, |s| s as usize), off, 1, Access::Read)?;
                     let line = self.translate(lin, Access::Read, false)? & !63;
                     let seen = self.line(line);
@@ -968,28 +1001,30 @@ impl<B: Bus> Ctx<'_, B> {
                 }
                 0 | 1 => {
                     let (seg, off) = self.require_mem()?;
-                    let t = if insn.reg() == 0 { self.cpu.gdtr } else { self.cpu.idtr };
-                    self.write_seg(seg, off, 2, t.limit as u32)?;
-                    let base = if insn.op32 { t.base } else { t.base & 0x00ff_ffff };
-                    self.write_seg(seg, self.off_add(off, 2), 4, base)?;
+                    let t = if insn.ext() == 0 { self.cpu.gdtr } else { self.cpu.idtr };
+                    self.write_seg(seg, off, 2, t.limit as u64)?;
+                    let (base, sz) = self.table_base(t.base);
+                    self.write_seg(seg, self.off_add(off, 2), sz, base)?;
                 }
                 2 | 3 => {
-                    self.require_cpl0()?;
                     let (seg, off) = self.require_mem()?;
+                    self.require_cpl0()?;
                     let limit = self.read_seg(seg, off, 2)? as u16;
-                    let mut base = self.read_seg(seg, self.off_add(off, 2), 4)?;
-                    if !insn.op32 {
-                        base &= 0x00ff_ffff;
+                    let (_, sz) = self.table_base(0);
+                    let base = self.read_seg(seg, self.off_add(off, 2), sz)?;
+                    let (base, _) = self.table_base(base);
+                    if insn.code64 && !canonical(base) {
+                        return gp(0);
                     }
                     let t = crate::cpu::DescriptorTable { base, limit };
-                    if insn.reg() == 2 {
+                    if insn.ext() == 2 {
                         self.cpu.gdtr = t;
                     } else {
                         self.cpu.idtr = t;
                     }
                 }
                 4 => {
-                    let v = self.cpu.cr0;
+                    let v = self.cpu.cr0 as u64;
                     match self.rm_loc() {
                         Loc::Reg(r) => self.set_reg(r, self.opsz(), v),
                         loc => self.write(loc, 2, v)?,
@@ -997,7 +1032,7 @@ impl<B: Bus> Ctx<'_, B> {
                 }
                 6 => {
                     self.require_cpl0()?;
-                    let v = self.read(self.rm_loc(), 2)?;
+                    let v = self.read(self.rm_loc(), 2)? as u32;
                     let keep_pe = self.cpu.cr0 & cr0::PE;
                     let old = self.cpu.cr0;
                     self.cpu.cr0 = (self.cpu.cr0 & !0xe) | (v & 0xf) | keep_pe;
@@ -1005,10 +1040,18 @@ impl<B: Bus> Ctx<'_, B> {
                         self.cpu.tlb.flush();
                     }
                 }
-                7 => {
+                7 if insn.code64 && insn.modrm == 0xf8 => {
                     self.require_cpl0()?;
+                    std::mem::swap(&mut self.cpu.segs[GS].base, &mut self.cpu.kernel_gs_base);
+                }
+                7 => {
                     let (seg, off) = self.require_mem()?;
-                    let lin = self.cpu.segs[seg].base.wrapping_add(off);
+                    self.require_cpl0()?;
+                    let lin = if insn.code64 {
+                        if seg == FS || seg == GS { self.cpu.segs[seg].base.wrapping_add(off) } else { off }
+                    } else {
+                        self.cpu.segs[seg].base.wrapping_add(off) & 0xffff_ffff
+                    };
                     self.cpu.tlb.flush_page(lin);
                 }
                 _ => return ud(),
@@ -1020,7 +1063,7 @@ impl<B: Bus> Ctx<'_, B> {
                 let sel = self.read(self.rm_loc(), 2)? as u16;
                 match self.lar_lsl(sel, op == 0x03)? {
                     Some(v) => {
-                        self.set_reg(insn.reg(), self.opsz(), v);
+                        self.set_reg(insn.reg(), self.opsz(), v as u64);
                         self.cpu.set_flag(flags::ZF, true);
                     }
                     None => self.cpu.set_flag(flags::ZF, false),
@@ -1035,32 +1078,28 @@ impl<B: Bus> Ctx<'_, B> {
             0x18..=0x1f => {}
             0x20 | 0x22 => {
                 self.require_cpl0()?;
+                let sz = if insn.code64 { 8 } else { 4 };
                 let r = insn.rm();
                 let n = insn.reg();
                 if op == 0x20 {
                     let v = match n {
-                        0 => self.cpu.cr0,
+                        0 => self.cpu.cr0 as u64,
                         2 => self.cpu.cr2,
                         3 => self.cpu.cr3,
-                        4 => self.cpu.cr4,
+                        4 => self.cpu.cr4 as u64,
+                        8 => (self.bus.apic_tpr() >> 4) as u64,
                         _ => return ud(),
                     };
-                    self.cpu.regs[r] = v;
+                    self.set_reg(r, sz, v);
                 } else {
-                    let v = self.cpu.regs[r];
+                    let v = self.get_reg(r, sz);
                     match n {
-                        0 => {
-                            if v & cr0::PG != 0 && v & cr0::PE == 0 {
-                                return gp(0);
-                            }
-                            let old = self.cpu.cr0;
-                            self.cpu.cr0 = v | cr0::ET;
-                            if (old ^ self.cpu.cr0) & (cr0::PG | cr0::WP | cr0::PE) != 0 {
-                                self.cpu.tlb.flush();
-                            }
-                        }
+                        0 => self.set_cr0(v)?,
                         2 => self.cpu.cr2 = v,
                         3 => {
+                            if v >> 52 != 0 {
+                                return gp(0);
+                            }
                             self.cpu.cr3 = v;
                             if self.cpu.cr4 & cr4::PGE != 0 {
                                 self.cpu.tlb.flush_nonglobal();
@@ -1069,14 +1108,23 @@ impl<B: Bus> Ctx<'_, B> {
                             }
                         }
                         4 => {
-                            if v & !self.cpu.model.cr4_bits() != 0 {
+                            if v & !(self.cpu.model.cr4_bits() as u64) != 0 {
                                 return gp(0);
                             }
-                            let old = self.cpu.cr4;
-                            self.cpu.cr4 = v;
-                            if (old ^ v) & (cr4::PSE | cr4::PGE | cr4::PAE) != 0 {
+                            let (old, new) = (self.cpu.cr4, v as u32);
+                            if self.cpu.long_mode && new & cr4::PAE == 0 {
+                                return gp(0);
+                            }
+                            self.cpu.cr4 = new;
+                            if (old ^ new) & (cr4::PSE | cr4::PGE | cr4::PAE) != 0 {
                                 self.cpu.tlb.flush();
                             }
+                        }
+                        8 => {
+                            if v > 0xf {
+                                return gp(0);
+                            }
+                            self.bus.set_apic_tpr((v as u8) << 4);
                         }
                         _ => return ud(),
                     }
@@ -1084,37 +1132,41 @@ impl<B: Bus> Ctx<'_, B> {
             }
             0x21 | 0x23 => {
                 self.require_cpl0()?;
+                let sz = if insn.code64 { 8 } else { 4 };
                 let r = insn.rm();
                 let n = match insn.reg() {
                     4 | 5 if self.cpu.cr4 & cr4::DE != 0 => return ud(),
                     4 => 6,
                     5 => 7,
+                    8.. => return ud(),
                     n => n,
                 };
                 if op == 0x21 {
-                    self.cpu.regs[r] = self.cpu.dr[n];
+                    self.set_reg(r, sz, self.cpu.dr[n]);
                 } else {
-                    self.cpu.dr[n] = self.cpu.regs[r];
+                    let v = self.get_reg(r, sz);
+                    if n >= 6 && v >> 32 != 0 {
+                        return gp(0);
+                    }
+                    self.cpu.dr[n] = v;
                 }
             }
             0x30 => {
                 self.require_cpl0()?;
-                let v = (self.cpu.regs[EDX] as u64) << 32 | self.cpu.regs[EAX] as u64;
-                self.wrmsr(self.cpu.regs[ECX], v)?;
+                let v = self.edx_eax();
+                self.wrmsr(self.cpu.regs[ECX] as u32, v)?;
             }
             0x31 => {
                 if self.cpu.cr4 & cr4::TSD != 0 && self.cpu.protected_mode() && self.cpu.cpl() != 0 {
                     return gp(0);
                 }
                 let t = self.cpu.read_tsc();
-                self.cpu.regs[EAX] = t as u32;
-                self.cpu.regs[EDX] = (t >> 32) as u32;
+                self.set_edx_eax(t);
             }
             0x32 => {
                 self.require_cpl0()?;
-                let v = self.rdmsr(self.cpu.regs[ECX])?;
-                self.cpu.regs[EAX] = v as u32;
-                self.cpu.regs[EDX] = (v >> 32) as u32;
+                let v = self.rdmsr(self.cpu.regs[ECX] as u32)?;
+                self.set_edx_eax(v);
             }
             0x05 => self.syscall()?,
             0x07 => self.sysret()?,
@@ -1127,37 +1179,36 @@ impl<B: Bus> Ctx<'_, B> {
             0x40..=0x4f => {
                 let sz = self.opsz();
                 let v = self.read(self.rm_loc(), sz)?;
-                if self.cond(op & 0xf) {
-                    self.set_reg(insn.reg(), sz, v);
-                }
+                let v = if self.cond(op & 0xf) { v } else { self.get_reg(insn.reg(), sz) };
+                self.set_reg(insn.reg(), sz, v);
             }
             0x80..=0x8f => {
                 if self.cond(op & 0xf) {
-                    self.jump_rel(insn.imm)?;
+                    self.jump_rel(self.imm())?;
                 }
             }
             0x90..=0x9f => {
-                let v = self.cond(op & 0xf) as u32;
+                let v = self.cond(op & 0xf) as u64;
                 self.write(self.rm_loc(), 1, v)?;
             }
             0xa0 | 0xa8 => {
                 let seg = if op == 0xa0 { FS } else { GS };
-                self.push(self.cpu.segs[seg].selector as u32, self.opsz())?;
+                self.push(self.cpu.segs[seg].selector as u64, self.near_sz())?;
             }
             0xa1 | 0xa9 => {
                 let seg = if op == 0xa1 { FS } else { GS };
                 let sel = self.peek(0, 2)? as u16;
                 self.load_seg(seg, sel)?;
-                self.set_sp(self.sp().wrapping_add(self.opsz()));
+                self.set_sp(self.sp().wrapping_add(self.near_sz() as u64));
             }
             0xa2 => {
                 let model = self.cpu.model;
                 let without_psn = self.cpu.msrs.serial_number_off(model);
                 let cpuid = if without_psn { crate::cpuid::cpuid_without_serial_number } else { crate::cpuid::cpuid };
-                let leaf = self.cpu.regs[EAX];
+                let leaf = self.cpu.regs[EAX] as u32;
                 let [a, b, mut c, mut d] = match leaf {
                     0x8000_0002..=0x8000_0004 if model.amd() => self.cpu.msrs.brand(model, leaf - 0x8000_0002),
-                    _ => cpuid(model, leaf, self.cpu.regs[ECX]),
+                    _ => cpuid(model, leaf, self.cpu.regs[ECX] as u32),
                 };
                 if let Some(features) = self.cpu.msrs.features(model, leaf) {
                     (c, d) = features;
@@ -1169,10 +1220,10 @@ impl<B: Bus> Ctx<'_, B> {
                     d &= !crate::cpuid::edx::XD;
                 }
                 let b = if leaf == 1 { b | (self.cpu.apic_id as u32) << 24 } else { b };
-                self.cpu.regs[EAX] = a;
-                self.cpu.regs[EBX] = b;
-                self.cpu.regs[ECX] = c;
-                self.cpu.regs[EDX] = d;
+                self.cpu.regs[EAX] = a as u64;
+                self.cpu.regs[EBX] = b as u64;
+                self.cpu.regs[ECX] = c as u64;
+                self.cpu.regs[EDX] = d as u64;
             }
             0xaa => {
                 if !self.cpu.smm {
@@ -1185,10 +1236,10 @@ impl<B: Bus> Ctx<'_, B> {
             0xb3 => self.bit_op(2, true)?,
             0xbb => self.bit_op(3, true)?,
             0xba => {
-                if insn.reg() < 4 {
+                if insn.ext() < 4 {
                     return ud();
                 }
-                self.bit_op(insn.reg() - 4, false)?;
+                self.bit_op(insn.ext() - 4, false)?;
             }
             0xa4 | 0xa5 | 0xac | 0xad => {
                 let sz = self.opsz();
@@ -1200,6 +1251,9 @@ impl<B: Bus> Ctx<'_, B> {
                 if let Some((r, f)) = alu::shift_double(op < 0xa8, dst, src, count, self.cpu.eflags, sz) {
                     self.write(loc, sz, r)?;
                     self.set_arith(f);
+                } else if insn.code64 {
+                    // A 32-bit register loses its upper half all the same.
+                    self.write(loc, sz, dst)?;
                 }
             }
             0xae => self.group15()?,
@@ -1223,13 +1277,16 @@ impl<B: Bus> Ctx<'_, B> {
                     let src = self.get_reg(insn.reg(), sz);
                     self.write(loc, sz, src)?;
                 } else {
-                    self.write(loc, sz, dst)?;
+                    // Memory gets a write either way. A register keeps even its upper half.
+                    if insn.mem.is_some() {
+                        self.write(loc, sz, dst)?;
+                    }
                     self.set_reg(EAX, sz, dst);
                 }
             }
             0xb2 | 0xb4 | 0xb5 => {
                 let (seg, off) = self.require_mem()?;
-                let sz = self.opsz();
+                let sz = self.far_sz();
                 let v = self.read_seg(seg, off, sz)?;
                 let sel = self.read_seg(seg, self.off_add(off, sz), 2)? as u16;
                 let target = match op {
@@ -1252,8 +1309,8 @@ impl<B: Bus> Ctx<'_, B> {
                 if v == 0 {
                     self.cpu.set_flag(flags::ZF, true);
                 } else {
-                    let idx = if op == 0xbc { v.trailing_zeros() } else { 31 - v.leading_zeros() };
-                    self.set_reg(insn.reg(), sz, idx);
+                    let idx = if op == 0xbc { v.trailing_zeros() } else { 63 - v.leading_zeros() };
+                    self.set_reg(insn.reg(), sz, idx as u64);
                     self.cpu.set_flag(flags::ZF, false);
                 }
             }
@@ -1269,33 +1326,86 @@ impl<B: Bus> Ctx<'_, B> {
                 self.set_arith(f);
             }
             0xc7 => {
-                if insn.reg() != 1 {
+                if insn.ext() != 1 || insn.op64 && !self.cpu.model.isa().runs(Isa::Cx16) {
                     return ud();
                 }
+                let sz = if insn.op64 { 8 } else { 4 };
                 let (seg, off) = self.require_mem()?;
-                let loc = Loc::Mem(seg, off);
-                self.probe_write(loc, 4)?;
-                self.probe_write(Loc::Mem(seg, self.off_add(off, 4)), 4)?;
-                let lo = self.read_seg(seg, off, 4)?;
-                let hi = self.read_seg(seg, self.off_add(off, 4), 4)?;
-                if lo == self.cpu.regs[EAX] && hi == self.cpu.regs[EDX] {
-                    let (nlo, nhi) = (self.cpu.regs[EBX], self.cpu.regs[ECX]);
-                    self.write_seg(seg, off, 4, nlo)?;
-                    self.write_seg(seg, self.off_add(off, 4), 4, nhi)?;
-                    self.cpu.set_flag(flags::ZF, true);
-                } else {
-                    self.write_seg(seg, off, 4, lo)?;
-                    self.write_seg(seg, self.off_add(off, 4), 4, hi)?;
-                    self.cpu.regs[EAX] = lo;
-                    self.cpu.regs[EDX] = hi;
-                    self.cpu.set_flag(flags::ZF, false);
+                if insn.op64 && self.seg_check(seg, off, 16, Access::Write)? & 15 != 0 {
+                    return gp(0);
                 }
+                let upper = self.off_add(off, sz);
+                self.probe_write(Loc::Mem(seg, off), sz)?;
+                self.probe_write(Loc::Mem(seg, upper), sz)?;
+                let lo = self.read_seg(seg, off, sz)?;
+                let hi = self.read_seg(seg, upper, sz)?;
+                let equal = lo == self.get_reg(EAX, sz) && hi == self.get_reg(EDX, sz);
+                let (new_lo, new_hi) = if equal { (self.get_reg(EBX, sz), self.get_reg(ECX, sz)) } else { (lo, hi) };
+                self.write_seg(seg, off, sz, new_lo)?;
+                self.write_seg(seg, upper, sz, new_hi)?;
+                if !equal {
+                    self.set_reg(EAX, sz, lo);
+                    self.set_reg(EDX, sz, hi);
+                }
+                self.cpu.set_flag(flags::ZF, equal);
             }
             0xc8..=0xcf => {
-                let r = (op & 7) as usize;
-                self.cpu.regs[r] = if insn.op32 { self.cpu.regs[r].swap_bytes() } else { self.cpu.regs[r] & 0xffff_0000 };
+                let r = insn.op_reg();
+                let v = self.cpu.regs[r];
+                match self.opsz() {
+                    8 => self.cpu.regs[r] = v.swap_bytes(),
+                    4 => self.cpu.regs[r] = (v as u32).swap_bytes() as u64,
+                    _ => self.cpu.set_reg16(r, 0),
+                }
             }
             _ => return self.undefined_opcode(),
+        }
+        Ok(())
+    }
+
+    /// The part of a descriptor table's base that SGDT and LGDT move, and its size in memory.
+    fn table_base(&self, base: u64) -> (u64, u32) {
+        if self.insn.code64 {
+            (base, 8)
+        } else if self.insn.op32 {
+            (base & 0xffff_ffff, 4)
+        } else {
+            (base & 0x00ff_ffff, 4)
+        }
+    }
+
+    fn edx_eax(&self) -> u64 {
+        self.cpu.regs[EDX] << 32 | self.cpu.regs[EAX] & 0xffff_ffff
+    }
+
+    fn set_edx_eax(&mut self, v: u64) {
+        self.cpu.regs[EAX] = v & 0xffff_ffff;
+        self.cpu.regs[EDX] = v >> 32;
+    }
+
+    /// Paging goes on and off here, and with it long mode if EFER.LME is set.
+    fn set_cr0(&mut self, v: u64) -> Res<()> {
+        let new = v as u32;
+        if v >> 32 != 0 || new & cr0::PG != 0 && new & cr0::PE == 0 {
+            return gp(0);
+        }
+        let old = self.cpu.cr0;
+        if (old ^ new) & cr0::PG != 0 {
+            if new & cr0::PG != 0 && self.efer() & msr::LME != 0 {
+                if self.cpu.cr4 & cr4::PAE == 0 || self.cpu.segs[CS].attr & attr::L != 0 {
+                    return gp(0);
+                }
+                self.cpu.long_mode = true;
+            } else {
+                if self.cpu.code64() {
+                    return gp(0);
+                }
+                self.cpu.long_mode = false;
+            }
+        }
+        self.cpu.cr0 = new | cr0::ET;
+        if (old ^ self.cpu.cr0) & (cr0::PG | cr0::WP | cr0::PE) != 0 {
+            self.cpu.tlb.flush();
         }
         Ok(())
     }
@@ -1321,7 +1431,11 @@ impl<B: Bus> Ctx<'_, B> {
             return Ok(None);
         }
         let Ok((d, _)) = self.descriptor(sel) else { return Ok(None) };
-        if d.system() {
+        if d.system() && self.cpu.long_mode {
+            if !matches!(d.typ(), 2 | 9 | 11) && (lsl || d.typ() != 12) {
+                return Ok(None);
+            }
+        } else if d.system() {
             let ok = if lsl { matches!(d.typ(), 1 | 2 | 3 | 9 | 11) } else { matches!(d.typ(), 1..=5 | 9 | 11 | 12) };
             if !ok {
                 return Ok(None);
@@ -1339,8 +1453,16 @@ impl<B: Bus> Ctx<'_, B> {
         self.cpu.msrs.read(self.cpu.model, msr::MISC_ENABLE).is_some_and(|v| v & crate::cpuid::XD_DISABLE != 0)
     }
 
+    pub(super) fn efer(&self) -> u64 {
+        self.cpu.msrs.read(self.cpu.model, msr::EFER).unwrap_or(0)
+    }
+
     fn rdmsr(&mut self, msr: u32) -> Res<u64> {
         Ok(match msr {
+            msr::EFER if self.cpu.long_mode => self.efer() | msr::LMA,
+            msr::FS_BASE if self.cpu.model.long_mode() => self.cpu.segs[FS].base,
+            msr::GS_BASE if self.cpu.model.long_mode() => self.cpu.segs[GS].base,
+            msr::KERNEL_GS_BASE if self.cpu.model.long_mode() => self.cpu.kernel_gs_base,
             msr::EFER if self.cpu.model == Model::CoreDuo && !self.xd_disabled() => self.cpu.no_execute as u64 * msr::NXE,
             0x10 => self.cpu.read_tsc(),
             0x17 if !self.cpu.model.amd() => self.cpu.model.platform_id(),
@@ -1370,12 +1492,12 @@ impl<B: Bus> Ctx<'_, B> {
 
     /// Takes the revision of a microcode update whose data is at `lin`, if it is
     /// for this CPU (SDM vol. 3, 11.11). Nothing else of it matters here.
-    fn load_microcode(&mut self, lin: u32) -> Res<()> {
-        const HEADER_LEN: u32 = 48;
+    fn load_microcode(&mut self, lin: u64) -> Res<()> {
+        const HEADER_LEN: u64 = 48;
         let header = lin.wrapping_sub(HEADER_LEN);
-        let revision = self.read_sys(header.wrapping_add(4), 4)?;
-        let signature = self.read_sys(header.wrapping_add(12), 4)?;
-        let platforms = self.read_sys(header.wrapping_add(24), 4)?;
+        let revision = self.read_sys32(header.wrapping_add(4))?;
+        let signature = self.read_sys32(header.wrapping_add(12))?;
+        let platforms = self.read_sys32(header.wrapping_add(24))?;
         let platform = 1 << (self.cpu.model.platform_id() >> 50 & 7);
         if signature == self.cpu.model.signature() && platforms & platform != 0 {
             self.cpu.microcode = revision;
@@ -1386,19 +1508,36 @@ impl<B: Bus> Ctx<'_, B> {
     fn wrmsr(&mut self, msr: u32, v: u64) -> Res<()> {
         match msr {
             0x10 => self.cpu.write_tsc(v),
-            0x79 if !self.cpu.model.amd() => self.load_microcode(v as u32)?,
+            0x79 if !self.cpu.model.amd() => self.load_microcode(v)?,
             0x8b => {}
             0x1a0 if self.cpu.model.netburst_or_later() => {}
             msr::EFER if self.cpu.model.amd() => {
-                let known = if self.cpu.model == Model::Sempron { msr::SCE | msr::NXE | msr::FFXSE } else { msr::SCE };
-                if v & !known != 0 {
+                let known = match self.cpu.model {
+                    Model::Sempron => msr::SCE | msr::NXE | msr::FFXSE,
+                    Model::Athlon64 => msr::SCE | msr::LME | msr::LMA | msr::NXE,
+                    _ => msr::SCE,
+                };
+                let paging = self.cpu.cr0 & cr0::PG != 0;
+                // LMA is read-only. A K8 refuses to set it, and clearing it does nothing.
+                if v & !known != 0 || v & msr::LMA != 0 && !self.cpu.long_mode || paging && (v ^ self.efer()) & msr::LME != 0 {
                     return gp(0);
                 }
-                self.cpu.msrs.write(self.cpu.model, msr, v);
+                self.cpu.msrs.write(self.cpu.model, msr, v & !msr::LMA);
                 self.cpu.no_execute = v & msr::NXE != 0;
                 self.cpu.tlb.flush();
             }
-            msr::PATCH_LOADER if self.cpu.model == Model::Sempron => self.cpu.microcode = self.read_sys((v as u32).wrapping_add(4), 4)?,
+            msr::LSTAR | msr::CSTAR | msr::FS_BASE | msr::GS_BASE | msr::KERNEL_GS_BASE if self.cpu.model.long_mode() => {
+                if !canonical(v) {
+                    return gp(0);
+                }
+                match msr {
+                    msr::FS_BASE => self.cpu.segs[FS].base = v,
+                    msr::GS_BASE => self.cpu.segs[GS].base = v,
+                    msr::KERNEL_GS_BASE => self.cpu.kernel_gs_base = v,
+                    _ => drop(self.cpu.msrs.write(self.cpu.model, msr, v)),
+                }
+            }
+            msr::PATCH_LOADER if self.cpu.model.k8() => self.cpu.microcode = self.read_sys32(v.wrapping_add(4))?,
             msr::EFER if self.cpu.model == Model::CoreDuo && !self.xd_disabled() && v & !msr::NXE == 0 => {
                 self.cpu.no_execute = v != 0;
                 self.cpu.tlb.flush();

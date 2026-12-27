@@ -55,11 +55,11 @@ fn load_cpu(regs: &Regs) -> Cpu {
     let mut cpu = Cpu::new();
     let get = |i: usize| regs[i].unwrap_or(0);
     cpu.cr0 = get(R_CR0);
-    cpu.cr3 = get(R_CR3);
+    cpu.cr3 = get(R_CR3) as u64;
     // MOO order is eax ebx ecx edx esi edi ebp esp; x86 order is eax ecx edx ebx esp ebp esi edi.
     const MAP: [usize; 8] = [0, 3, 1, 2, 6, 7, 5, 4];
     for (r, &x86) in MAP.iter().enumerate() {
-        cpu.regs[x86] = get(R_EAX + r);
+        cpu.regs[x86] = get(R_EAX + r) as u64;
     }
     // MOO order: cs ds es fs gs ss; x86 order: es cs ss ds fs gs.
     const SEG_MAP: [usize; 6] = [1, 3, 0, 4, 5, 2];
@@ -67,17 +67,17 @@ fn load_cpu(regs: &Regs) -> Cpu {
         cpu.segs[seg] = Segment::real(get(R_CS + i) as u16);
     }
     cpu.segs[1].attr |= x86::cpu::attr::CODE;
-    cpu.eip = get(R_EIP);
+    cpu.eip = get(R_EIP) as u64;
     cpu.eflags = get(R_EFLAGS) & EFLAGS_MASK | 2;
-    cpu.dr[6] = get(R_DR6);
-    cpu.dr[7] = get(R_DR7);
+    cpu.dr[6] = get(R_DR6) as u64;
+    cpu.dr[7] = get(R_DR7) as u64;
     cpu
 }
 
 fn cpu_regs(cpu: &Cpu) -> [u32; 20] {
     let s = |i: usize| cpu.segs[i].selector as u32;
-    let r = &cpu.regs;
-    [cpu.cr0, cpu.cr3, r[0], r[3], r[1], r[2], r[6], r[7], r[5], r[4], s(1), s(3), s(0), s(4), s(5), s(2), cpu.eip, cpu.eflags, cpu.dr[6], cpu.dr[7]]
+    let r = cpu.regs32();
+    [cpu.cr0, cpu.cr3 as u32, r[0], r[3], r[1], r[2], r[6], r[7], r[5], r[4], s(1), s(3), s(0), s(4), s(5), s(2), cpu.eip as u32, cpu.eflags, cpu.dr[6] as u32, cpu.dr[7] as u32]
 }
 
 /// Flags the SDM leaves undefined for an opcode (file name without 66/67 prefixes).

@@ -237,6 +237,16 @@ pub fn to_i32<F: Float>(x: F, rc: u8) -> (i32, u16) {
     (r as i32, if r != v { exc::PE } else { 0 })
 }
 
+pub fn to_i64<F: Float>(x: F, rc: u8) -> (i64, u16) {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    let v = x.widen();
+    let r = round_f64(v, rc);
+    if x.nan() || !(-LIMIT..LIMIT).contains(&r) {
+        return (i64::MIN, exc::IE);
+    }
+    (r as i64, if r != v { exc::PE } else { 0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

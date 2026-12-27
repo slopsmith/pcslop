@@ -1034,6 +1034,12 @@ impl Bus for Board {
     }
 
     #[inline]
+    fn code_bytes(&mut self, addr: u32) -> Option<u128> {
+        let a = addr as usize;
+        self.core.plain_ram(addr, 16).then(|| u128::from_le_bytes(self.core.mem.ram[a..a + 16].try_into().unwrap()))
+    }
+
+    #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
         if self.core.plain_ram(addr, 2) {
             let a = addr as usize;

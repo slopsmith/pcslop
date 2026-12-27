@@ -79,9 +79,9 @@ impl Machine {
 
     fn run(&mut self, code: &[u8]) -> Result<(), Exception> {
         self.ram.0[CODE as usize..CODE as usize + code.len()].copy_from_slice(code);
-        self.cpu.eip = CODE;
+        self.cpu.eip = CODE as u64;
         let end = CODE + code.len() as u32;
-        while self.cpu.eip < end {
+        while self.cpu.eip < end as u64 {
             let start = self.cpu.eip;
             let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
             match ctx.exec() {
@@ -98,12 +98,12 @@ impl Machine {
 
     /// Runs one instruction already in memory at `eip`, restoring EIP on a fault.
     fn run_at(&mut self, eip: u32) -> Result<(), Exception> {
-        self.cpu.eip = eip;
-        let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: eip, port_access: 0 };
+        self.cpu.eip = eip as u64;
+        let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: eip as u64, port_access: 0 };
         match ctx.exec() {
             Ok(()) => Ok(()),
             Err(Trap::Fault(e)) => {
-                self.cpu.eip = eip;
+                self.cpu.eip = eip as u64;
                 Err(e)
             }
             Err(Trap::Unimplemented(what)) => panic!("unimplemented: {what}"),
@@ -692,7 +692,7 @@ fn ldmxcsr_rejects_reserved_bits() {
 #[test]
 fn maskmovq_writes_selected_bytes() {
     let mut mc = Machine::new();
-    mc.cpu.regs[crate::cpu::EDI] = DATA;
+    mc.cpu.regs[crate::cpu::EDI] = DATA as u64;
     mc.put(DATA, &[0xaa; 8]);
     mc.cpu.fpu.set_mm(0, 0x1122_3344_5566_7788);
     mc.cpu.fpu.set_mm(1, 0x8000_0000_0000_0080);
@@ -748,7 +748,7 @@ fn back_to_back_rdtsc_reads_always_advance() {
     let mut last = None;
     for _ in 0..1000 {
         mc.run(&[0x0f, 0x31]).unwrap();
-        let t = (mc.cpu.regs[EDX] as u64) << 32 | mc.cpu.regs[EAX] as u64;
+        let t = mc.cpu.regs[EDX] << 32 | mc.cpu.regs[EAX];
         assert!(last.is_none_or(|l| t > l), "Windows 7 divides by the TSC delta of two reads a few instructions apart: {last:?} then {t}");
         last = Some(t);
     }
@@ -808,7 +808,7 @@ fn cr4_mce_is_accepted_only_by_a_model_that_has_it() {
     for (model, ok) in [(crate::cpuid::Model::Pentium4, false), (crate::cpuid::Model::Core2, true)] {
         let mut mc = Machine::new();
         mc.cpu.model = model;
-        mc.cpu.regs[EAX] = crate::cpu::cr4::MCE;
+        mc.cpu.regs[EAX] = crate::cpu::cr4::MCE as u64;
         assert_eq!(mc.run(&[0x0f, 0x22, 0xe0]).is_ok(), ok, "{model:?}");
     }
 }
@@ -904,14 +904,14 @@ fn double_fault_through_a_task_gate_switches_tasks_and_iret_returns() {
         mc.put(TSS_B + off, &v.to_le_bytes());
     }
     mc.put(TSS_B + 0x48, &0x10u32.to_le_bytes());
-    mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT, limit: 0x27 };
-    mc.cpu.idtr = crate::cpu::DescriptorTable { base: IDT, limit: 0x7ff };
-    mc.cpu.tr = Segment { selector: 0x18, attr: 0x8b, base: TSS_A, limit: 0x67 };
+    mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT as u64, limit: 0x27 };
+    mc.cpu.idtr = crate::cpu::DescriptorTable { base: IDT as u64, limit: 0x7ff };
+    mc.cpu.tr = Segment { selector: 0x18, attr: 0x8b, base: TSS_A as u64, limit: 0x67 };
     mc.cpu.regs[ESP] = 0x8000;
     mc.cpu.eip = 0x1234;
 
     super::deliver_fault(&mut mc.cpu, &mut mc.ram, Exception::with_error(vector::DF, 0));
-    assert_eq!((mc.cpu.tr.selector, mc.cpu.eip, mc.cpu.regs[ESP]), (0x20, HANDLER, 0x8ffc));
+    assert_eq!((mc.cpu.tr.selector, mc.cpu.eip, mc.cpu.regs[ESP]), (0x20, HANDLER as u64, 0x8ffc));
     assert!(mc.cpu.flag(flags::NT) && mc.cpu.cr0 & cr0::TS != 0);
     assert_eq!(mc.get(TSS_B, 2), [0x18, 0], "back link");
     assert_eq!(mc.get(TSS_A + 0x20, 4), 0x1234u32.to_le_bytes(), "saved EIP");
@@ -919,7 +919,7 @@ fn double_fault_through_a_task_gate_switches_tasks_and_iret_returns() {
     assert_eq!(mc.get(GDT + 0x25, 1)[0] & 0xf, 0xb, "new TSS busy");
 
     mc.put(HANDLER, &[0xcf]);
-    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: HANDLER, port_access: 0 };
+    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: HANDLER as u64, port_access: 0 };
     assert!(ctx.exec().is_ok());
     assert_eq!((mc.cpu.tr.selector, mc.cpu.eip, mc.cpu.regs[ESP]), (0x18, 0x1234, 0x8000));
     assert!(!mc.cpu.flag(flags::NT));
@@ -939,8 +939,8 @@ fn entering_protected_mode_from_a_cs_with_low_bits_set_runs_at_cpl0() {
     mc.cpu.segs[CS].attr |= attr::CODE;
     mc.cpu.segs[SS] = Segment::real(0x7000);
     mc.put(GDT + 0x08, &descriptor(0, 0xfffff, 0x9b, 0xc));
-    mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT, limit: 0x0f };
-    mc.cpu.regs[EAX] = mc.cpu.cr0 | cr0::PE;
+    mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT as u64, limit: 0x0f };
+    mc.cpu.regs[EAX] = (mc.cpu.cr0 | cr0::PE) as u64;
     let at = 0xb330 + 0x100;
     mc.put(at, &[0x0f, 0x22, 0xc0, 0xea, 0x00, 0x60, 0x08, 0x00]);
     mc.cpu.eip = 0x100;
@@ -976,8 +976,8 @@ fn ring3_machine_with_gates() -> Machine {
     mc.put(GDT + 0x38, &call_gate(0x1b, 0x7000, 4, 3, 0));
     mc.put(TSS + 4, &0x9000u32.to_le_bytes());
     mc.put(TSS + 8, &0x10u32.to_le_bytes());
-    mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT, limit: 0x3f };
-    mc.cpu.tr = Segment { selector: 0x28, attr: 0x8b, base: TSS, limit: 0x67 };
+    mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT as u64, limit: 0x3f };
+    mc.cpu.tr = Segment { selector: 0x28, attr: 0x8b, base: TSS as u64, limit: 0x67 };
     for s in mc.cpu.segs.iter_mut() {
         *s = Segment { selector: 0x23, attr: 0xf3, base: 0, limit: 0xffff };
     }
@@ -1015,7 +1015,7 @@ fn a_16bit_tss_supplies_the_inner_stack() {
     mc.put(0x3000 + 0x28, &descriptor(TSS16, 0x2b, 0x83, 0));
     mc.put(TSS16 + 2, &0x9000u16.to_le_bytes());
     mc.put(TSS16 + 4, &0x10u16.to_le_bytes());
-    mc.cpu.tr = Segment { selector: 0x28, attr: 0x83, base: TSS16, limit: 0x2b };
+    mc.cpu.tr = Segment { selector: 0x28, attr: 0x83, base: TSS16 as u64, limit: 0x2b };
     mc.cpu.regs[ESP] = 0x8000;
     mc.put(0x5000, &[0x9a, 0x00, 0x00, 0x33, 0x00]);
     mc.cpu.eip = 0x5000;
@@ -1075,7 +1075,7 @@ fn pae_machine() -> Machine {
     mc.cpu.model = crate::cpuid::Model::Core2;
     mc.cpu.cr0 |= cr0::PG | cr0::WP;
     mc.cpu.cr4 |= cr4::PAE;
-    mc.cpu.cr3 = PDPT;
+    mc.cpu.cr3 = PDPT as u64;
     mc
 }
 
@@ -1090,7 +1090,7 @@ fn get32(mc: &Machine, addr: u32) -> u32 {
 fn translate(mc: &mut Machine, lin: u32, write: bool, user: bool) -> Result<u32, Exception> {
     let acc = if write { super::mem::Access::Write } else { super::mem::Access::Read };
     let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0, port_access: 0 };
-    ctx.translate(lin, acc, user).map_err(|t| match t {
+    ctx.translate(lin as u64, acc, user).map_err(|t| match t {
         Trap::Fault(e) => e,
         Trap::Unimplemented(w) => panic!("{w}"),
     })
@@ -1123,7 +1123,7 @@ fn pae_honours_2m_pages_without_cr4_pse() {
 #[test]
 fn pae_uses_cr3_bits_above_the_low_five() {
     let mut mc = pae_machine();
-    mc.cpu.cr3 = PDPT + 0x20;
+    mc.cpu.cr3 = (PDPT + 0x20) as u64;
     put64(&mut mc, PDPT + 0x20, PD as u64 | 1);
     put64(&mut mc, PD, 0x0020_0000 | 0x80 | 3);
     assert_eq!(translate(&mut mc, 0x1234, false, false), Ok(0x0020_1234));
@@ -1186,7 +1186,7 @@ fn pae_checks_user_and_write_permissions_of_both_levels() {
 fn pentium4_rejects_cr4_pae() {
     use crate::cpu::EAX;
     let mut mc = Machine::new();
-    mc.cpu.regs[EAX] = cr4::PAE;
+    mc.cpu.regs[EAX] = cr4::PAE as u64;
     assert_eq!(mc.run(&[0x0f, 0x22, 0xe0]).unwrap_err().vector, vector::GP);
 }
 
@@ -1551,7 +1551,7 @@ fn rsm_returns_to_the_interrupted_code_with_its_state() {
     let (eflags, cr0, cr4, cs) = (mc.cpu.eflags, mc.cpu.cr0, mc.cpu.cr4, mc.cpu.segs[CS]);
     crate::smm::enter(&mut mc.cpu, &mut mc.ram, 0);
     assert!(mc.cpu.smm);
-    assert_eq!((mc.cpu.segs[CS].base, mc.cpu.eip, mc.cpu.cr0 & cr0::PE), (mc.cpu.smbase, 0x8000, 0));
+    assert_eq!((mc.cpu.segs[CS].base, mc.cpu.eip, mc.cpu.cr0 & cr0::PE), (mc.cpu.smbase as u64, 0x8000, 0));
     mc.cpu.regs[EAX] = 0;
     crate::smm::rsm(&mut mc.cpu, &mut mc.ram);
     assert!(!mc.cpu.smm);
@@ -1587,14 +1587,14 @@ fn a_k8_saves_its_state_in_amds_64_bit_map() {
 fn mwait_ends_when_another_cpu_writes_the_monitored_line() {
     let mut mc = Machine::with_ssse3();
     mc.cpu.eflags |= flags::IF;
-    mc.cpu.regs[0] = DATA + 8;
+    mc.cpu.regs[0] = (DATA + 8) as u64;
     mc.run(&[0x0f, 0x01, 0xc8, 0x0f, 0x01, 0xc9]).unwrap();
     let step = |mc: &mut Machine| crate::interp::step(&mut mc.cpu, &mut mc.ram);
     assert_eq!(step(&mut mc), crate::interp::Exit::Halted);
     mc.ram.write8(DATA + 64, 1);
     assert_eq!(step(&mut mc), crate::interp::Exit::Halted);
     mc.ram.write8(DATA + 63, 1);
-    mc.ram.write8(mc.cpu.eip, 0x90);
+    mc.ram.write8(mc.cpu.eip as u32, 0x90);
     assert_eq!((step(&mut mc), mc.cpu.halted), (crate::interp::Exit::Continue, false));
 }
 
@@ -1602,7 +1602,7 @@ fn mwait_ends_when_another_cpu_writes_the_monitored_line() {
 fn mwait_does_not_sleep_through_a_write_that_came_before_it() {
     let mut mc = Machine::with_ssse3();
     mc.cpu.eflags |= flags::IF;
-    mc.cpu.regs[0] = DATA;
+    mc.cpu.regs[0] = DATA as u64;
     mc.run(&[0x0f, 0x01, 0xc8]).unwrap();
     mc.ram.write32(DATA, 7);
     mc.run(&[0x0f, 0x01, 0xc9]).unwrap();
@@ -1613,7 +1613,7 @@ fn mwait_does_not_sleep_through_a_write_that_came_before_it() {
 fn a_masked_interrupt_ends_mwait_only_if_ecx_asks_for_it() {
     for (ecx, halted) in [(0, true), (1, false)] {
         let mut mc = Machine::with_ssse3();
-        mc.cpu.regs[0] = DATA;
+        mc.cpu.regs[0] = DATA as u64;
         mc.run(&[0x0f, 0x01, 0xc8]).unwrap();
         mc.cpu.regs[crate::cpu::ECX] = ecx;
         mc.run(&[0x0f, 0x01, 0xc9]).unwrap();
@@ -1681,11 +1681,11 @@ fn the_serial_number_disappears_from_cpuid_until_a_reset() {
         (mc.cpu.regs[EAX], mc.cpu.regs[EDX])
     };
     assert_eq!(cpuid(&mut mc, 0).0, 3);
-    assert_ne!(cpuid(&mut mc, 1).1 & edx::PSN, 0);
+    assert_ne!(cpuid(&mut mc, 1).1 & edx::PSN as u64, 0);
     (mc.cpu.regs[ECX], mc.cpu.regs[EAX]) = (0x119, 1 << 21);
     mc.run(&[0x0f, 0x30]).unwrap();
     assert_eq!(cpuid(&mut mc, 0).0, 2);
-    assert_eq!(cpuid(&mut mc, 1).1 & edx::PSN, 0);
+    assert_eq!(cpuid(&mut mc, 1).1 & edx::PSN as u64, 0);
     assert_eq!(cpuid(&mut mc, 3), cpuid(&mut mc, 2));
 }
 
@@ -1800,10 +1800,10 @@ fn syscall_enters_the_kernel_star_names_once_efer_allows_it() {
     assert!(mc.cpu.msrs.write(model, STAR, 0x001b_0008_0000_0000 | (CODE as u64 + 0x100)));
     mc.cpu.eflags |= flags::IF;
     mc.run(&[0x0f, 0x05]).unwrap();
-    assert_eq!((mc.cpu.eip, mc.cpu.regs[1], mc.cpu.cpl()), (CODE + 0x100, CODE + 2, 0));
+    assert_eq!((mc.cpu.eip, mc.cpu.regs[1], mc.cpu.cpl()), (CODE as u64 + 0x100, CODE as u64 + 2, 0));
     assert!(!mc.cpu.flag(flags::IF));
     mc.run(&[0x0f, 0x07]).unwrap();
-    assert_eq!((mc.cpu.eip, mc.cpu.cpl()), (CODE + 2, 3));
+    assert_eq!((mc.cpu.eip, mc.cpu.cpl()), (CODE as u64 + 2, 3));
     assert_eq!((mc.cpu.segs[crate::cpu::CS].selector, mc.cpu.segs[crate::cpu::SS].selector), (0x1b, 0x23));
     assert!(mc.cpu.flag(flags::IF));
 }
@@ -1819,13 +1819,13 @@ fn a_far_jump_and_a_far_call_switch_tasks() {
         mc.put(CODE, &[op, 0, 0, 0, 0, 0x20, 0]);
         mc.put(GDT + 0x08, &descriptor(0, 0xfffff, 0x9b, 0xc));
         mc.put(GDT + 0x10, &descriptor(0, 0xfffff, 0x93, 0xc));
-        mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT, limit: 0x27 };
+        mc.cpu.gdtr = crate::cpu::DescriptorTable { base: GDT as u64, limit: 0x27 };
         mc.put(GDT + 0x18, &descriptor(TSS_A, 0x67, 0x8b, 0));
         mc.put(GDT + 0x20, &descriptor(TSS_B, 0x67, 0x89, 0));
         for (off, v) in [(0x20, 0x2000u32), (0x24, 2), (0x38, 0x9000), (0x48, 0x10), (0x4c, 8), (0x50, 0x10), (0x54, 0x10)] {
             mc.put(TSS_B + off, &v.to_le_bytes());
         }
-        mc.cpu.tr = Segment { selector: 0x18, attr: 0x8b, base: TSS_A, limit: 0x67 };
+        mc.cpu.tr = Segment { selector: 0x18, attr: 0x8b, base: TSS_A as u64, limit: 0x67 };
         assert_eq!(mc.run_at(CODE), Ok(()));
         assert_eq!((mc.cpu.eip, mc.cpu.regs[ESP], mc.cpu.tr.selector), (0x2000, 0x9000, 0x20));
         assert_eq!(mc.get(TSS_A + 0x20, 4), 0x1007u32.to_le_bytes(), "saved EIP");
@@ -1865,9 +1865,9 @@ fn a_sempron_has_efer_with_nx_but_no_long_mode() {
     mc.cpu.model = crate::cpuid::Model::Sempron;
     let efer = (NXE | SCE) as u32;
     mc.cpu.regs[EDX] = 0;
-    (mc.cpu.regs[ECX], mc.cpu.regs[EAX]) = (EFER, efer);
+    (mc.cpu.regs[ECX], mc.cpu.regs[EAX]) = (EFER as u64, efer as u64);
     assert_eq!((mc.run(&[0x0f, 0x30]), mc.cpu.no_execute), (Ok(()), true));
-    assert_eq!((mc.run(&[0x0f, 0x32]), mc.cpu.regs[EAX]), (Ok(()), efer));
+    assert_eq!((mc.run(&[0x0f, 0x32]), mc.cpu.regs[EAX]), (Ok(()), efer as u64));
     mc.cpu.regs[EAX] = 1 << 8;
     assert!(mc.run(&[0x0f, 0x30]).is_err());
     let extended = crate::cpuid::cpuid(mc.cpu.model, 0x8000_0001, 0);
@@ -1881,12 +1881,12 @@ fn only_a_core_duo_with_xd_has_efer() {
     let mut mc = Machine::new();
     mc.cpu.model = crate::cpuid::Model::CoreDuo;
     mc.cpu.regs[EDX] = 0;
-    (mc.cpu.regs[ECX], mc.cpu.regs[EAX]) = (crate::msr::EFER, nxe);
+    (mc.cpu.regs[ECX], mc.cpu.regs[EAX]) = (crate::msr::EFER as u64, nxe as u64);
     assert_eq!((mc.run(&[0x0f, 0x30]), mc.cpu.no_execute), (Ok(()), true));
-    assert_eq!((mc.run(&[0x0f, 0x32]), mc.cpu.regs[EAX]), (Ok(()), nxe));
-    mc.cpu.regs[EAX] = nxe | 1;
+    assert_eq!((mc.run(&[0x0f, 0x32]), mc.cpu.regs[EAX]), (Ok(()), nxe as u64));
+    mc.cpu.regs[EAX] = (nxe | 1) as u64;
     assert!(mc.run(&[0x0f, 0x30]).is_err());
     mc.cpu.model = crate::cpuid::Model::Core2;
-    mc.cpu.regs[EAX] = nxe;
+    mc.cpu.regs[EAX] = nxe as u64;
     assert!(mc.run(&[0x0f, 0x30]).is_err());
 }

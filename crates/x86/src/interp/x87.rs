@@ -24,11 +24,12 @@ const UNORDERED: u8 = 3;
 
 impl<B: Bus> Ctx<'_, B> {
     /// Reads `n` bytes (at most 16) as a little-endian integer.
-    pub(super) fn read_wide(&mut self, seg: usize, off: u32, n: u32) -> Res<u128> {
+    pub(super) fn read_wide(&mut self, seg: usize, off: u64, n: u32) -> Res<u128> {
         let mut v = 0u128;
         let mut i = 0;
         while i < n {
             let sz = match n - i {
+                8.. => 8,
                 4.. => 4,
                 2 | 3 => 2,
                 _ => 1,
@@ -41,23 +42,24 @@ impl<B: Bus> Ctx<'_, B> {
     }
 
     /// Writes `n` bytes (at most 16), faulting before any byte is stored.
-    pub(super) fn write_wide(&mut self, seg: usize, off: u32, n: u32, v: u128) -> Res<()> {
+    pub(super) fn write_wide(&mut self, seg: usize, off: u64, n: u32, v: u128) -> Res<()> {
         self.probe_span(seg, off, n)?;
         let mut i = 0;
         while i < n {
             let sz = match n - i {
+                8.. => 8,
                 4.. => 4,
                 2 | 3 => 2,
                 _ => 1,
             };
-            self.write_seg(seg, self.off_add(off, i), sz, (v >> (8 * i)) as u32)?;
+            self.write_seg(seg, self.off_add(off, i), sz, (v >> (8 * i)) as u64)?;
             i += sz;
         }
         Ok(())
     }
 
     /// Checks that the first and last byte of an `n`-byte store are writable.
-    pub(super) fn probe_span(&mut self, seg: usize, off: u32, n: u32) -> Res<()> {
+    pub(super) fn probe_span(&mut self, seg: usize, off: u64, n: u32) -> Res<()> {
         self.probe_write(Loc::Mem(seg, off), 1)?;
         self.probe_write(Loc::Mem(seg, self.off_add(off, n - 1)), 1)
     }
@@ -152,7 +154,7 @@ impl<B: Bus> Ctx<'_, B> {
         }
         let insn = self.insn;
         let op = (insn.op & 7) as u8;
-        let reg = insn.reg();
+        let reg = insn.ext();
         let modrm = insn.modrm;
         let mem = insn.mem.is_some();
         if !valid(op, reg, modrm, mem) {
@@ -170,7 +172,7 @@ impl<B: Bus> Ctx<'_, B> {
         if mem { self.x87_mem(op, reg, control) } else { self.x87_reg(op, modrm, control) }
     }
 
-    fn note_fpu_insn(&mut self, data: Option<(usize, u32)>) {
+    fn note_fpu_insn(&mut self, data: Option<(usize, u64)>) {
         let sel = self.cpu.segs[CS].selector;
         let f = &mut self.cpu.fpu;
         f.fip = self.start_eip;
@@ -192,7 +194,7 @@ impl<B: Bus> Ctx<'_, B> {
             (0 | 2 | 4 | 6, _) => {
                 let (v, e) = match op {
                     0 => {
-                        let b = self.read_seg(seg, off, 4)?;
+                        let b = self.read_seg(seg, off, 4)? as u32;
                         (F80::from_f32_bits(b), if b & 0x7f80_0000 == 0 && b & 0x7f_ffff != 0 { exc::DE } else { 0 })
                     }
                     4 => {
@@ -212,7 +214,7 @@ impl<B: Bus> Ctx<'_, B> {
                 }
             }
             (1, 0) => {
-                let b = self.read_seg(seg, off, 4)?;
+                let b = self.read_seg(seg, off, 4)? as u32;
                 let den = b & 0x7f80_0000 == 0 && b & 0x7f_ffff != 0;
                 self.fld_checked(F80::from_f32_bits(b), if den { exc::DE } else { 0 });
             }
@@ -333,14 +335,14 @@ impl<B: Bus> Ctx<'_, B> {
                 self.cpu.fpu.init();
                 self.fpu_sync_ferr();
             }
-            (1, 7) => self.write_seg(seg, off, 2, self.cpu.fpu.cw as u32)?,
-            (5, 7) => self.write_seg(seg, off, 2, self.cpu.fpu.sw as u32)?,
+            (1, 7) => self.write_seg(seg, off, 2, self.cpu.fpu.cw as u64)?,
+            (5, 7) => self.write_seg(seg, off, 2, self.cpu.fpu.sw as u64)?,
             _ => return ud(),
         }
         Ok(())
     }
 
-    fn fstore_mem(&mut self, seg: usize, off: u32, n: u32, v: u128, e: u16, pop: bool) -> Res<()> {
+    fn fstore_mem(&mut self, seg: usize, off: u64, n: u32, v: u128, e: u16, pop: bool) -> Res<()> {
         if self.fpu_store_ok(e) {
             self.write_wide(seg, off, n, v)?;
             if e & sw::SF != 0 {
@@ -871,10 +873,10 @@ impl<B: Bus> Ctx<'_, B> {
         }
     }
 
-    fn fstenv(&mut self, seg: usize, off: u32, with_regs: bool) -> Res<()> {
+    fn fstenv(&mut self, seg: usize, off: u64, with_regs: bool) -> Res<()> {
         let f = &self.cpu.fpu;
         let (cw, sw, tw) = (f.cw as u32, f.sw as u32, f.full_tag_word() as u32);
-        let (fip, fdp, fop) = (f.fip, f.fdp, f.fop as u32);
+        let (fip, fdp, fop) = (f.fip as u32, f.fdp as u32, f.fop as u32);
         let (fcs, fds) = (f.fcs as u32, f.fds as u32);
         let hi = 0xffff_0000;
         // Layouts follow Bochs cpu/fpu/fpu.cc (fpu_save_environment), by Stanislav Shwartsman.
@@ -895,7 +897,7 @@ impl<B: Bus> Ctx<'_, B> {
         let total = 7 * wsz + if with_regs { 80 } else { 0 };
         self.probe_span(seg, off, total)?;
         for (k, w) in words.iter().enumerate() {
-            self.write_seg(seg, self.off_add(off, k as u32 * wsz), wsz, *w)?;
+            self.write_seg(seg, self.off_add(off, k as u32 * wsz), wsz, *w as u64)?;
         }
         if with_regs {
             for i in 0..8 {
@@ -907,11 +909,11 @@ impl<B: Bus> Ctx<'_, B> {
         Ok(())
     }
 
-    fn fldenv(&mut self, seg: usize, off: u32, with_regs: bool) -> Res<()> {
+    fn fldenv(&mut self, seg: usize, off: u64, with_regs: bool) -> Res<()> {
         let wsz = if self.insn.op32 { 4 } else { 2 };
         let mut w = [0u32; 7];
         for (k, slot) in w.iter_mut().enumerate() {
-            *slot = self.read_seg(seg, self.off_add(off, k as u32 * wsz), wsz)?;
+            *slot = self.read_seg(seg, self.off_add(off, k as u32 * wsz), wsz)? as u32;
         }
         let mut regs = [F80::ZERO; 8];
         if with_regs {
@@ -927,15 +929,15 @@ impl<B: Bus> Ctx<'_, B> {
         f.set_full_tag_word(w[2] as u16);
         if pm {
             let lo16 = |v: u32| if wsz == 4 { v } else { v & 0xffff };
-            f.fip = lo16(w[3]);
+            f.fip = lo16(w[3]) as u64;
             f.fcs = w[4] as u16;
             f.fop = if wsz == 4 { ((w[4] >> 16) & 0x7ff) as u16 } else { 0 };
-            f.fdp = lo16(w[5]);
+            f.fdp = lo16(w[5]) as u64;
             f.fds = w[6] as u16;
         } else {
             let hi_mask = if wsz == 4 { 0x0fff_f000 } else { 0xf000 };
-            f.fip = (w[3] & 0xffff) | (w[4] & hi_mask) << 4;
-            f.fdp = (w[5] & 0xffff) | (w[6] & hi_mask) << 4;
+            f.fip = ((w[3] & 0xffff) | (w[4] & hi_mask) << 4) as u64;
+            f.fdp = ((w[5] & 0xffff) | (w[6] & hi_mask) << 4) as u64;
             f.fop = (w[4] & 0x7ff) as u16;
             f.fcs = 0;
             f.fds = 0;

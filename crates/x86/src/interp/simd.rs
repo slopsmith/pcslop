@@ -7,10 +7,10 @@
 //! fires, the flags of every lane are reported, not only the
 //! pre-computation ones.
 
-use super::mem::Access;
+use super::mem::{Access, sext};
 use super::{Ctx, Exception, Res, gp, ud, vector};
 use crate::bus::Bus;
-use crate::cpu::{DS, EDI, cr0, cr4, flags, mxcsr};
+use crate::cpu::{DS, EDI, FS, GS, cr0, cr4, flags, mxcsr};
 use crate::decode::Rep;
 use crate::fparith::{self, Float, Op};
 use crate::fpu::{F80, exc, rc};
@@ -52,9 +52,14 @@ impl Mx {
         r
     }
 
+    /// Both operands. A NaN keeps a denormal next to it from being reported.
+    fn inputs<F: Float>(&mut self, a: F, b: F) -> (F, F) {
+        if a.nan() || b.nan() { (self.daz(a), self.daz(b)) } else { (self.input(a), self.input(b)) }
+    }
+
     fn arith<F: Float>(&mut self, op: Op, a: F, b: F) -> F {
-        let a = self.input(a);
-        let b = if op == Op::Sqrt { a } else { self.input(b) };
+        let before = self.flags;
+        let (a, b) = self.inputs(a, if op == Op::Sqrt { a } else { b });
         if a.nan() || b.nan() {
             if a.is_snan() || b.is_snan() {
                 self.flags |= exc::IE;
@@ -62,14 +67,17 @@ impl Mx {
             return if a.nan() { a.quieted() } else { b.quieted() };
         }
         let (r, e) = fparith::arith(op, a, b, self.rc());
+        if e & (exc::IE | exc::ZE) != 0 {
+            // These come before a denormal operand, too.
+            self.flags = before;
+        }
         self.flags |= e;
         self.ftz(r)
     }
 
     /// MINPS/MAXPS: the second operand wins on NaNs and on equal values.
     fn minmax<F: Float>(&mut self, a: F, b: F, max: bool) -> F {
-        let a = self.input(a);
-        let b = self.input(b);
+        let (a, b) = self.inputs(a, b);
         if a.nan() || b.nan() {
             self.flags |= exc::IE;
             return b;
@@ -79,8 +87,7 @@ impl Mx {
     }
 
     fn cmp<F: Float>(&mut self, a: F, b: F, pred: u8) -> bool {
-        let a = self.input(a);
-        let b = self.input(b);
+        let (a, b) = self.inputs(a, b);
         let unord = a.nan() || b.nan();
         let signaling = matches!(pred, 1 | 2 | 5 | 6);
         if (signaling && unord) || a.is_snan() || b.is_snan() {
@@ -105,10 +112,27 @@ impl Mx {
         v as u32 as u64
     }
 
-    fn int_to_f32(&mut self, v: i32) -> u64 {
-        let (b, e) = F80::from_i64(v as i64).to_f32_bits(self.rc());
+    /// Converts to an integer of `sz` bytes.
+    fn cvt_int_sized<F: Float>(&mut self, x: F, truncate: bool, sz: u32) -> u64 {
+        if sz != 8 {
+            return self.cvt_int(x, truncate);
+        }
+        let rc = if truncate { rc::ZERO } else { self.rc() };
+        let (v, e) = fparith::to_i64(self.daz(x), rc);
+        self.flags |= e;
+        v as u64
+    }
+
+    fn int_to_f32(&mut self, v: i64) -> u64 {
+        let (b, e) = F80::from_i64(v).to_f32_bits(self.rc());
         self.flags |= e;
         b as u64
+    }
+
+    fn int_to_f64(&mut self, v: i64) -> u64 {
+        let (b, e) = F80::from_i64(v).to_f64_bits(self.rc());
+        self.flags |= e;
+        b
     }
 
     fn widen(&mut self, x: f32) -> u64 {
@@ -520,12 +544,18 @@ impl<B: Bus> Ctx<'_, B> {
         Ok(())
     }
 
-    fn mem_operand(&self) -> Option<(usize, u32)> {
+    fn mem_operand(&self) -> Option<(usize, u64)> {
         self.insn.mem.map(|m| (self.insn.seg(&m), self.ea(&m)))
     }
 
-    fn check_align16(&self, seg: usize, off: u32) -> Res<()> {
-        if self.cpu.segs[seg].base.wrapping_add(off) & 15 != 0 { gp(0) } else { Ok(()) }
+    fn check_align16(&self, seg: usize, off: u64) -> Res<()> {
+        let base = if self.cpu.code64() && !matches!(seg, FS | GS) { 0 } else { self.cpu.segs[seg].base };
+        if base.wrapping_add(off) & 15 != 0 { gp(0) } else { Ok(()) }
+    }
+
+    /// Size of the general-purpose operand of an SSE instruction.
+    fn gpr_sz(&self) -> u32 {
+        if self.insn.op64 { 8 } else { 4 }
     }
 
     /// The `rm` operand as an XMM value: `n` bytes from memory, or the whole
@@ -593,7 +623,8 @@ impl<B: Bus> Ctx<'_, B> {
                 if pfx != NP {
                     return ud();
                 }
-                self.write_seg(seg, off, 4, self.cpu.regs[self.insn.reg()])
+                let sz = self.gpr_sz();
+                self.write_seg(seg, off, sz, self.get_reg(self.insn.reg(), sz))
             }
             _ => self.simd_int(op, pfx),
         }
@@ -675,10 +706,10 @@ impl<B: Bus> Ctx<'_, B> {
                 let mut m = self.mx();
                 let quiet = op == 0x2e;
                 let (lt, eq, un) = if pfx == P66 {
-                    let (x, y) = (m.input(f64::from_bits(a as u64)), m.input(f64::from_bits(b as u64)));
+                    let (x, y) = m.inputs(f64::from_bits(a as u64), f64::from_bits(b as u64));
                     (m.cmp(x, y, 1) && !x.nan() && !y.nan(), x == y, x.nan() || y.nan())
                 } else {
-                    let (x, y) = (m.input(f32::from_bits(a as u32)), m.input(f32::from_bits(b as u32)));
+                    let (x, y) = m.inputs(f32::from_bits(a as u32), f32::from_bits(b as u32));
                     (m.cmp(x, y, 1) && !x.nan() && !y.nan(), x == y, x.nan() || y.nan())
                 };
                 if quiet {
@@ -710,7 +741,7 @@ impl<B: Bus> Ctx<'_, B> {
                 let v = self.cpu.xmm[self.insn.rm()];
                 let (bits, n) = if double { (64, 2) } else { (32, 4) };
                 let mask = (0..n).fold(0, |acc, i| acc | ((lane(v, i, bits) >> (bits - 1)) as u32) << i);
-                self.cpu.regs[reg] = mask;
+                self.cpu.regs[reg] = mask as u64;
             }
             (0x51 | 0x58 | 0x59 | 0x5c | 0x5e, _) => {
                 let fop = match op {
@@ -784,7 +815,7 @@ impl<B: Bus> Ctx<'_, B> {
                 let b = self.xmm_rm(16, true)?;
                 let mut m = self.mx();
                 let r = fp_map::<f32>(b, b, false, |x, _| match pfx {
-                    NP => m.int_to_f32(x.to_bits() as i32),
+                    NP => m.int_to_f32(x.to_bits() as i32 as i64),
                     _ => m.cvt_int(x, pfx == F3),
                 });
                 self.sse_commit(&m)?;
@@ -849,6 +880,12 @@ impl<B: Bus> Ctx<'_, B> {
         if scalar { self.xmm_rm(if double { 8 } else { 4 }, false) } else { self.xmm_rm(16, true) }
     }
 
+    /// The signed general-purpose operand of a conversion.
+    fn read_int(&mut self) -> Res<i64> {
+        let sz = self.gpr_sz();
+        Ok(sext(self.read(self.rm_loc(), sz)?, sz) as i64)
+    }
+
     fn cvt_from_int(&mut self, pfx: u8) -> Res<()> {
         let reg = self.insn.reg();
         let a = self.cpu.xmm[reg];
@@ -859,7 +896,7 @@ impl<B: Bus> Ctx<'_, B> {
                 if self.insn.mem.is_none() {
                     self.mmx_transition()?;
                 }
-                let (x, y) = (b as u32 as i32, (b >> 32) as u32 as i32);
+                let (x, y) = (b as u32 as i32 as i64, (b >> 32) as u32 as i32 as i64);
                 if pfx == NP {
                     (a & !(u64::MAX as u128)) | m.int_to_f32(x) as u128 | (m.int_to_f32(y) as u128) << 32
                 } else {
@@ -867,12 +904,12 @@ impl<B: Bus> Ctx<'_, B> {
                 }
             }
             F3 => {
-                let v = self.read(self.rm_loc(), 4)? as i32;
+                let v = self.read_int()?;
                 (a & !0xffff_ffff) | m.int_to_f32(v) as u128
             }
             _ => {
-                let v = self.read(self.rm_loc(), 4)? as i32;
-                (a & !(u64::MAX as u128)) | (v as f64).to_bits() as u128
+                let v = self.read_int()?;
+                (a & !(u64::MAX as u128)) | m.int_to_f64(v) as u128
             }
         };
         self.sse_commit(&m)?;
@@ -896,15 +933,16 @@ impl<B: Bus> Ctx<'_, B> {
                 self.cpu.fpu.set_mm(reg, r);
             }
             _ => {
+                let sz = self.gpr_sz();
                 let r = if pfx == F3 {
                     let b = self.xmm_rm(4, false)?;
-                    m.cvt_int(f32::from_bits(b as u32), truncate)
+                    m.cvt_int_sized(f32::from_bits(b as u32), truncate, sz)
                 } else {
                     let b = self.xmm_rm(8, false)?;
-                    m.cvt_int(f64::from_bits(b as u64), truncate)
+                    m.cvt_int_sized(f64::from_bits(b as u64), truncate, sz)
                 };
                 self.sse_commit(&m)?;
-                self.cpu.regs[reg] = r as u32;
+                self.set_reg(reg, sz, r);
             }
         }
         Ok(())
@@ -928,20 +966,20 @@ impl<B: Bus> Ctx<'_, B> {
             }
             (0x6e, NP) => {
                 self.mmx_enter()?;
-                let v = self.read(self.rm_loc(), 4)?;
-                self.cpu.fpu.set_mm(reg, v as u64);
+                let v = self.read(self.rm_loc(), self.gpr_sz())?;
+                self.cpu.fpu.set_mm(reg, v);
             }
             (0x6e, P66) => {
                 self.sse_enter()?;
-                self.cpu.xmm[reg] = self.read(self.rm_loc(), 4)? as u128;
+                self.cpu.xmm[reg] = self.read(self.rm_loc(), self.gpr_sz())? as u128;
             }
             (0x7e, NP) => {
                 self.mmx_enter()?;
-                self.write(self.rm_loc(), 4, self.cpu.fpu.mm(reg) as u32)?;
+                self.write(self.rm_loc(), self.gpr_sz(), self.cpu.fpu.mm(reg))?;
             }
             (0x7e, P66) => {
                 self.sse_enter()?;
-                self.write(self.rm_loc(), 4, self.cpu.xmm[reg] as u32)?;
+                self.write(self.rm_loc(), self.gpr_sz(), self.cpu.xmm[reg] as u64)?;
             }
             (0x7e, F3) => {
                 self.sse_enter()?;
@@ -1013,13 +1051,13 @@ impl<B: Bus> Ctx<'_, B> {
                     (self.cpu.xmm[reg], self.cpu.xmm[rm], 16)
                 };
                 let seg = self.insn.seg_override.map_or(DS, |s| s as usize);
-                let base = if self.insn.addr32 { self.cpu.regs[EDI] } else { self.cpu.regs[EDI] & 0xffff };
+                let base = self.cpu.regs[EDI] & self.addr_mask();
                 let sel: Vec<u32> = (0..n).filter(|&i| (mask >> (8 * i + 7)) & 1 != 0).collect();
                 if let (Some(&first), Some(&last)) = (sel.first(), sel.last()) {
                     self.probe_span(seg, self.off_add(base, first), last - first + 1)?;
                 }
                 for i in sel {
-                    self.write_seg(seg, self.off_add(base, i), 1, (data >> (8 * i)) as u32 & 0xff)?;
+                    self.write_seg(seg, self.off_add(base, i), 1, (data >> (8 * i)) as u64 & 0xff)?;
                 }
             }
             (0x70, NP) => {
@@ -1043,7 +1081,7 @@ impl<B: Bus> Ctx<'_, B> {
                 let w = if pfx == NP { 64 } else { 128 };
                 let bits = 16 << (op - 0x71);
                 let count = imm as u64;
-                let kind = match (op, reg) {
+                let kind = match (op, self.insn.ext()) {
                     (0x71 | 0x72, 2) | (0x73, 2) => 0,
                     (0x71 | 0x72, 4) => 1,
                     (0x71 | 0x72, 6) | (0x73, 6) => 2,
@@ -1059,7 +1097,7 @@ impl<B: Bus> Ctx<'_, B> {
                 };
                 let r = if kind == 3 {
                     let sh = 8 * count.min(16) as u32;
-                    match (reg, sh) {
+                    match (self.insn.ext(), sh) {
                         (_, 128) => 0,
                         (3, _) => src >> sh,
                         _ => src << sh,
@@ -1074,7 +1112,7 @@ impl<B: Bus> Ctx<'_, B> {
                 }
             }
             (0xc4, NP | P66) => {
-                let v = self.read(self.rm_loc(), 2)? as u64;
+                let v = self.read(self.rm_loc(), 2)?;
                 if pfx == NP {
                     self.mmx_enter()?;
                     let mut d = self.cpu.fpu.mm(reg) as u128;
@@ -1097,17 +1135,19 @@ impl<B: Bus> Ctx<'_, B> {
                     (self.cpu.xmm[rm], 16)
                 };
                 self.cpu.regs[reg] = if op == 0xc5 {
-                    lane(src, imm as u32 & (n / 2 - 1), 16) as u32
+                    lane(src, imm as u32 & (n / 2 - 1), 16)
                 } else {
-                    (0..n).fold(0, |acc, i| acc | (((src >> (8 * i + 7)) & 1) as u32) << i)
+                    (0..n).fold(0, |acc, i| acc | (((src >> (8 * i + 7)) & 1) as u64) << i)
                 };
             }
             (_, NP) => {
+                if int_op(op, 0, 0, 64).is_none() {
+                    return ud();
+                }
                 self.mmx_enter()?;
                 let b = self.mm_rm()? as u128;
                 let a = self.cpu.fpu.mm(reg) as u128;
-                let Some(r) = int_op(op, a, b, 64) else { return ud() };
-                self.cpu.fpu.set_mm(reg, r as u64);
+                self.cpu.fpu.set_mm(reg, int_op(op, a, b, 64).unwrap() as u64);
             }
             (_, P66) => {
                 if int_op(op, 0, 0, 128).is_none() {
@@ -1166,7 +1206,7 @@ impl<B: Bus> Ctx<'_, B> {
     /// CLFLUSH.
     pub(super) fn group15(&mut self) -> Res<()> {
         let mem = self.mem_operand();
-        match (self.insn.reg(), mem) {
+        match (self.insn.ext(), mem) {
             (5..=7, None) => Ok(()),
             (7, Some((seg, off))) => {
                 let lin = self.seg_check(seg, off, 1, Access::Read)?;
@@ -1177,7 +1217,7 @@ impl<B: Bus> Ctx<'_, B> {
             (1, Some((seg, off))) => self.fxrstor(seg, off),
             (2, Some((seg, off))) => {
                 self.sse_enter()?;
-                let v = self.read_seg(seg, off, 4)?;
+                let v = self.read_seg(seg, off, 4)? as u32;
                 if v & !mxcsr::WRITABLE != 0 {
                     return gp(0);
                 }
@@ -1186,13 +1226,18 @@ impl<B: Bus> Ctx<'_, B> {
             }
             (3, Some((seg, off))) => {
                 self.sse_enter()?;
-                self.write_seg(seg, off, 4, self.cpu.mxcsr)
+                self.write_seg(seg, off, 4, self.cpu.mxcsr as u64)
             }
             _ => ud(),
         }
     }
 
-    fn fx_checks(&self, seg: usize, off: u32) -> Res<()> {
+    /// How many XMM registers the running code has.
+    fn xmm_count(&self) -> usize {
+        if self.insn.code64 { 16 } else { 8 }
+    }
+
+    fn fx_checks(&self, seg: usize, off: u64) -> Res<()> {
         if self.cpu.cr0 & (cr0::EM | cr0::TS) != 0 {
             return Err(Exception::new(vector::NM).into());
         }
@@ -1200,13 +1245,14 @@ impl<B: Bus> Ctx<'_, B> {
     }
 
     // Image layout and the OSFXSR rule follow Bochs cpu/sse_move.cc and
-    // cpu/xsave.cc (FXSAVE, xsave_x87_state), by Stanislav Shwartsman.
-    fn fxsave(&mut self, seg: usize, off: u32) -> Res<()> {
+    // cpu/xsave.cc (FXSAVE, xsave_x87_state), by Stanislav Shwartsman. With a
+    // 64-bit operand, the pointers have no selectors.
+    fn fxsave(&mut self, seg: usize, off: u64) -> Res<()> {
         self.fx_checks(seg, off)?;
         let f = &self.cpu.fpu;
-        let header =
-            f.cw as u128 | (f.sw as u128) << 16 | (f.tags as u128) << 32 | (f.fop as u128) << 48 | (f.fip as u128) << 64 | (f.fcs as u128) << 96;
-        let header2 = f.fdp as u128 | (f.fds as u128) << 32 | (self.cpu.mxcsr as u128) << 64 | (mxcsr::WRITABLE as u128) << 96;
+        let pointer = |at: u64, sel: u16| if self.insn.op64 { at } else { at & 0xffff_ffff | (sel as u64) << 32 };
+        let header = f.cw as u128 | (f.sw as u128) << 16 | (f.tags as u128) << 32 | (f.fop as u128) << 48 | (pointer(f.fip, f.fcs) as u128) << 64;
+        let header2 = pointer(f.fdp, f.fds) as u128 | (self.cpu.mxcsr as u128) << 64 | (mxcsr::WRITABLE as u128) << 96;
         let osfxsr = self.cpu.cr4 & cr4::OSFXSR != 0;
         self.probe_span(seg, off, 512)?;
         self.write_wide(seg, off, 16, header)?;
@@ -1216,14 +1262,14 @@ impl<B: Bus> Ctx<'_, B> {
             self.write_wide(seg, self.off_add(off, 32 + 16 * i as u32), 16, v)?;
         }
         if osfxsr {
-            for i in 0..8 {
+            for i in 0..self.xmm_count() {
                 self.write_wide(seg, self.off_add(off, 160 + 16 * i as u32), 16, self.cpu.xmm[i])?;
             }
         }
         Ok(())
     }
 
-    fn fxrstor(&mut self, seg: usize, off: u32) -> Res<()> {
+    fn fxrstor(&mut self, seg: usize, off: u64) -> Res<()> {
         self.fx_checks(seg, off)?;
         let header = self.read_wide(seg, off, 16)?;
         let header2 = self.read_wide(seg, self.off_add(off, 16), 16)?;
@@ -1234,7 +1280,7 @@ impl<B: Bus> Ctx<'_, B> {
         let osfxsr = self.cpu.cr4 & cr4::OSFXSR != 0;
         let mut xmm = self.cpu.xmm;
         if osfxsr {
-            for (i, x) in xmm.iter_mut().enumerate() {
+            for (i, x) in xmm.iter_mut().enumerate().take(self.xmm_count()) {
                 *x = self.read_wide(seg, self.off_add(off, 160 + 16 * i as u32), 16)?;
             }
         }
@@ -1247,10 +1293,13 @@ impl<B: Bus> Ctx<'_, B> {
         f.sw = (header >> 16) as u16;
         f.tags = (header >> 32) as u8;
         f.fop = (header >> 48) as u16 & 0x7ff;
-        f.fip = (header >> 64) as u32;
-        f.fcs = (header >> 96) as u16;
-        f.fdp = header2 as u32;
-        f.fds = (header2 >> 32) as u16;
+        if self.insn.op64 {
+            (f.fip, f.fcs) = ((header >> 64) as u64, 0);
+            (f.fdp, f.fds) = (header2 as u64, 0);
+        } else {
+            (f.fip, f.fcs) = ((header >> 64) as u32 as u64, (header >> 96) as u16);
+            (f.fdp, f.fds) = (header2 as u32 as u64, (header2 >> 32) as u16);
+        }
         for (i, r) in regs.into_iter().enumerate() {
             let p = f.phys(i);
             f.regs[p] = r;

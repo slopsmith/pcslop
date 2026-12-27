@@ -35,7 +35,7 @@ pub(crate) const SPEC: Spec = Spec {
     name: "Gigabyte GA-K8N51GMF",
     chipset: "NVIDIA GeForce 6100 and nForce 410",
     roms: &[Rom { name: "F9", len: 0x8_0000, sha256: "d7997eab70cc61e6dc266bdb5c9511d8a8b4848815eff3f79a8e853454b06ea2" }],
-    cpus: &[Model::Sempron],
+    cpus: &[Model::Sempron, Model::Athlon64],
     sockets: 1,
     memory: MemorySlots::Dimms { count: 2, smallest: 128, largest: 1024 },
     slots: &[
@@ -132,7 +132,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     d.get_mut(floppies).fdc.add_drive(0);
     let serial = d.add(SerialPorts((0..2).map(|_| Uart::new(Box::new(std::io::sink()))).collect()));
     d.add(SuperIo::new(&super_io::W83627THF));
-    d.add(HardwareMonitor::with_a_sempron());
+    d.add(HardwareMonitor::with_fine_core_volts(if cfg.cpu == Model::Athlon64 { 1500 } else { 1400 }));
     d.add(ParallelPort::default());
     let keyboard = d.add(I8042::amikey2());
 

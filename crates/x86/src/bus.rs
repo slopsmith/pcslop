@@ -22,6 +22,11 @@ pub trait Bus {
     fn read8(&mut self, addr: u32) -> u8;
     fn write8(&mut self, addr: u32, value: u8);
 
+    /// The 16 bytes at `addr` if all of them are plain RAM, for fetching code.
+    fn code_bytes(&mut self, _addr: u32) -> Option<u128> {
+        None
+    }
+
     fn read16(&mut self, addr: u32) -> u16 {
         u16::from_le_bytes([self.read8(addr), self.read8(addr.wrapping_add(1))])
     }
@@ -41,6 +46,15 @@ pub trait Bus {
         for (i, byte) in b.into_iter().enumerate() {
             self.write8(addr.wrapping_add(i as u32), byte);
         }
+    }
+
+    fn read64(&mut self, addr: u32) -> u64 {
+        self.read32(addr) as u64 | (self.read32(addr.wrapping_add(4)) as u64) << 32
+    }
+
+    fn write64(&mut self, addr: u32, value: u64) {
+        self.write32(addr, value as u32);
+        self.write32(addr.wrapping_add(4), (value >> 32) as u32);
     }
 
     /// `size` is 1, 2 or 4 bytes.

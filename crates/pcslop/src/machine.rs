@@ -221,7 +221,7 @@ fn card_by_id(id: &str) -> Option<Card> {
 }
 
 /// Each CPU with its names in machine files and on the command line.
-pub const CPUS: [(&str, &str, &str, Cpu); 12] = [
+pub const CPUS: [(&str, &str, &str, Cpu); 13] = [
     ("celeron", "celeron", "Intel Celeron 533 MHz", Cpu::Celeron),
     ("pentium2", "p2", "Intel Pentium II 450 MHz", Cpu::PentiumII),
     ("pentium3", "p3", "Intel Pentium III 1 GHz", Cpu::PentiumIII),
@@ -234,6 +234,7 @@ pub const CPUS: [(&str, &str, &str, Cpu); 12] = [
     ("athlon", "athlon", "AMD Athlon 1.33 GHz", Cpu::Athlon),
     ("athlon-xp", "athlon-xp", "AMD Athlon XP 1800+", Cpu::AthlonXp),
     ("sempron", "sempron", "AMD Sempron 2800+ 1.6 GHz, Socket 754", Cpu::Sempron),
+    ("athlon64", "athlon64", "AMD Athlon 64 3200+ 2.2 GHz, 64-bit", Cpu::Athlon64),
 ];
 
 const IDES: [(&str, IdeModel); 2] = [("piix3", IdeModel::Piix3), ("ich7", IdeModel::Ich7)];

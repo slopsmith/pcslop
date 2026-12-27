@@ -20,6 +20,11 @@ impl Isa {
     pub const ThreeDNow: Isa = Isa(1 << 6);
     pub const ThreeDNowExt: Isa = Isa(1 << 7);
     pub const Syscall: Isa = Isa(1 << 8);
+    pub const LongMode: Isa = Isa(1 << 9);
+    /// CMPXCHG16B.
+    pub const Cx16: Isa = Isa(1 << 10);
+    /// LAHF and SAHF in 64-bit code.
+    pub const Lahf64: Isa = Isa(1 << 11);
 
     pub const fn or(self, other: Isa) -> Isa {
         Isa(self.0 | other.0)
@@ -59,7 +64,7 @@ pub fn needs(insn: &Insn) -> Isa {
         0x110..=0x117 | 0x128..=0x12f | 0x150..=0x15f | 0x1c2 | 0x1c6 => fp,
         0x170 | 0x1c4 | 0x1c5 | 0x1d7 | 0x1da | 0x1de | 0x1e0 | 0x1e3 | 0x1e4 | 0x1e7 | 0x1ea | 0x1ee | 0x1f6 | 0x1f7 => mmx_of_sse,
         0x160..=0x17f | 0x1d1..=0x1fe => mmx,
-        0x1ae => match (insn.reg(), insn.mem.is_some()) {
+        0x1ae => match (insn.ext(), insn.mem.is_some()) {
             (0 | 1, true) => Isa::Mmx,
             (2 | 3, true) => Isa::Sse,
             (7, false) => Isa::Sse.or(Isa::MmxExt),

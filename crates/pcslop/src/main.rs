@@ -261,6 +261,14 @@ fn dump(cpu: &Cpu) {
         "eip={:08x} eflags={:08x} cs={:04x} ss={:04x} ds={:04x} es={:04x} cr0={:08x} cr3={:08x}",
         cpu.eip, cpu.eflags, s[1].selector, s[2].selector, s[3].selector, s[0].selector, cpu.cr0, cpu.cr3
     );
+    if cpu.long_mode {
+        eprintln!("{}", upper_regs(cpu));
+    }
+}
+
+/// R8 to R15, which only code in long mode can use.
+fn upper_regs(cpu: &Cpu) -> String {
+    cpu.regs[8..].iter().zip(8..).map(|(v, n)| format!("r{n}={v:x}")).collect::<Vec<_>>().join(" ")
 }
 
 /// The 80x25 text-mode screen as 25 newline-separated rows, with non-ASCII
@@ -1079,14 +1087,14 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             let space = other.as_mut().unwrap_or(&mut cpu);
                             match addr {
                                 Some(a) => (0..len)
-                                    .map(|i| match x86::interp::translate(space, &mut board, a + i, false) {
+                                    .map(|i| match x86::interp::translate(space, &mut board, a.wrapping_add(i as u64), false) {
                                         Ok(p) => format!("{:02x}", x86::bus::Bus::read8(&mut board, p)),
                                         Err(_) => "??".into(),
                                     })
                                     .collect::<Vec<_>>()
                                     .chunks(16)
                                     .enumerate()
-                                    .map(|(i, c)| format!("{:08x}: {}", a + 16 * i as u32, c.join(" ")))
+                                    .map(|(i, c)| format!("{:08x}: {}", a.wrapping_add(16 * i as u64), c.join(" ")))
                                     .collect::<Vec<_>>()
                                     .join("\n"),
                                 None => "usage: mem HEXADDR [LEN [CR3|phys]]".into(),
@@ -1128,7 +1136,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                         .iter()
                                         .enumerate()
                                         .filter(|&(i, &v)| {
-                                            let Ok(p) = x86::interp::translate(space, &mut board, a.wrapping_add(i as u32), false) else {
+                                            let Ok(p) = x86::interp::translate(space, &mut board, a.wrapping_add(i as u64), false) else {
                                                 return false;
                                             };
                                             x86::bus::Bus::write8(&mut board, p, v);
@@ -1254,7 +1262,7 @@ struct HostTime {
     jit: Duration,
     interp: Duration,
     /// `interp` by `jit::Mode`.
-    interp_by_mode: [Duration; 5],
+    interp_by_mode: [Duration; jit::Mode::ALL.len()],
     halted: Duration,
 }
 
@@ -1304,7 +1312,7 @@ fn format_regs(cpu: &Cpu) -> String {
             .join(" "),
         cpu.gdtr.base,
         cpu.gdtr.limit
-    )
+    ) + &if cpu.long_mode { format!("\n{}", upper_regs(cpu)) } else { String::new() }
 }
 
 /// The inode of the control socket this process bound.
@@ -1350,8 +1358,8 @@ fn control_server(path: PathBuf, tx: Sender<Event>) {
     }
 }
 
-fn hex_arg(arg: Option<&str>) -> Option<u32> {
-    u32::from_str_radix(arg?.trim_start_matches("0x"), 16).ok()
+fn hex_arg(arg: Option<&str>) -> Option<u64> {
+    u64::from_str_radix(arg?.trim_start_matches("0x"), 16).ok()
 }
 
 /// A copy of `cpu` that walks the page tables at `cr3`, if one is given.

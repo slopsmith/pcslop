@@ -86,7 +86,7 @@ pub enum Exit {
     /// Triple fault.
     Shutdown,
     /// The interpreter hit something it does not implement yet.
-    Unimplemented { eip: u32, what: String },
+    Unimplemented { eip: u64, what: String },
 }
 
 pub(crate) struct Ctx<'a, B: Bus> {
@@ -94,7 +94,7 @@ pub(crate) struct Ctx<'a, B: Bus> {
     pub bus: &'a mut B,
     pub insn: Insn,
     /// EIP of the instruction being executed.
-    pub start_eip: u32,
+    pub start_eip: u64,
     /// What an SMI reports about this instruction's port access.
     pub port_access: u32,
 }
@@ -108,21 +108,21 @@ pub fn step<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Exit {
 /// Translates `lin` for an access at the current privilege level, setting the
 /// Accessed and Dirty bits as the CPU would. A failed translation sets CR2 and
 /// returns the page fault to deliver.
-pub fn translate<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, write: bool) -> Result<u32, Exception> {
+pub fn translate<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: impl Into<u64>, write: bool) -> Result<u32, Exception> {
     translate_global(cpu, bus, lin, write).map(|(p, _)| p)
 }
 
 /// Like `translate`, for the instruction at `lin`.
-pub fn translate_code<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32) -> Result<u32, Exception> {
-    translate_for(cpu, bus, lin, mem::Access::Fetch).map(|(p, _)| p)
+pub fn translate_code<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: impl Into<u64>) -> Result<u32, Exception> {
+    translate_for(cpu, bus, lin.into(), mem::Access::Fetch).map(|(p, _)| p)
 }
 
 /// Like `translate`, also reporting whether the mapping is global.
-pub fn translate_global<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, write: bool) -> Result<(u32, bool), Exception> {
-    translate_for(cpu, bus, lin, if write { mem::Access::Write } else { mem::Access::Read })
+pub fn translate_global<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: impl Into<u64>, write: bool) -> Result<(u32, bool), Exception> {
+    translate_for(cpu, bus, lin.into(), if write { mem::Access::Write } else { mem::Access::Read })
 }
 
-fn translate_for<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u32, acc: mem::Access) -> Result<(u32, bool), Exception> {
+fn translate_for<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u64, acc: mem::Access) -> Result<(u32, bool), Exception> {
     let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
     let user = ctx.cpu.cpl() == 3;
     match ctx.translate_full(lin, acc, user) {
@@ -176,12 +176,16 @@ impl<B: Bus> Ctx<'_, B> {
                 let stack: Vec<String> =
                     (0..12).map_while(|i| self.peek(4 * i, 4).ok()).map(|v| format!("{v:08x}")).collect();
                 let c = &*self.cpu;
-                let [eax, ecx, edx, ebx, esp, ebp, esi, edi] = c.regs;
+                let [eax, ecx, edx, ebx, esp, ebp, esi, edi, ..] = c.regs;
                 eprintln!(
                     "exec {:04x}:{:04x} eax {eax:08x} ebx {ebx:08x} ecx {ecx:08x} edx {edx:08x} esi {esi:08x} edi {edi:08x} ebp {ebp:08x} esp {esp:08x} fl {:04x} stack {}",
                     c.segs[1].selector, c.eip, c.eflags & 0xfff, stack.join(" ")
                 );
             }
+        }
+        if self.cpu.long_mode {
+            // RF holds for one instruction; a fault in it sets the flag again.
+            self.cpu.eflags &= !flags::RF;
         }
         let single_step = self.cpu.flag(flags::TF);
         match self.exec() {
@@ -191,6 +195,12 @@ impl<B: Bus> Ctx<'_, B> {
                     crate::smm::enter(self.cpu, self.bus, self.port_access);
                     return Exit::Continue;
                 }
+                // INT clears TF, and with it the trap. SYSCALL and SYSRET go by the flag that they load.
+                let single_step = match self.insn.op {
+                    0xcc..=0xce | 0xf1 => single_step && self.cpu.flag(flags::TF),
+                    0x105 | 0x107 => self.cpu.flag(flags::TF),
+                    _ => single_step,
+                };
                 if single_step {
                     self.cpu.dr[6] |= 1 << 14;
                     return self.deliver(Exception::new(vector::DB), Source::External);
@@ -217,21 +227,20 @@ impl<B: Bus> Ctx<'_, B> {
     }
 
     fn deliver(&mut self, e: Exception, source: Source) -> Exit {
-        let first = match self.raise(e, source) {
-            Ok(()) => return Exit::Continue,
-            Err(Trap::Unimplemented(what)) => return Exit::Unimplemented { eip: self.cpu.eip, what },
-            Err(Trap::Fault(second)) => second,
-        };
-        let second_bad = first.contributory() || first.vector == vector::PF;
-        let df = (e.contributory() && first.contributory()) || (e.vector == vector::PF && second_bad);
-        if e.vector == vector::DF {
-            return Exit::Shutdown;
-        }
-        let next = if df { Exception::with_error(vector::DF, 0) } else { first };
-        match self.raise(next, Source::Fault) {
-            Ok(()) => Exit::Continue,
-            Err(Trap::Unimplemented(what)) => Exit::Unimplemented { eip: self.cpu.eip, what },
-            Err(Trap::Fault(_)) => Exit::Shutdown,
+        let (mut e, mut source) = (e, source);
+        loop {
+            let second = match self.raise(e, source) {
+                Ok(()) => return Exit::Continue,
+                Err(Trap::Unimplemented(what)) => return Exit::Unimplemented { eip: self.cpu.eip, what },
+                Err(Trap::Fault(second)) => second,
+            };
+            if e.vector == vector::DF {
+                return Exit::Shutdown;
+            }
+            let second_bad = second.contributory() || second.vector == vector::PF;
+            let double = (e.contributory() && second.contributory()) || (e.vector == vector::PF && second_bad);
+            e = if double { Exception::with_error(vector::DF, 0) } else { second };
+            source = Source::Fault;
         }
     }
 }
@@ -250,18 +259,19 @@ fn trace_modes() -> (u8, bool) {
 
 /// `PCSLOP_TRACE_EXEC=LO-HI` (hex linear addresses) logs every instruction
 /// that runs in that range.
-fn exec_trace() -> Option<(u32, u32)> {
-    static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+fn exec_trace() -> Option<(u64, u64)> {
+    static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
     *RANGE.get_or_init(|| {
         let v = std::env::var("PCSLOP_TRACE_EXEC").ok()?;
         let (lo, hi) = v.split_once('-')?;
-        Some((u32::from_str_radix(lo, 16).ok()?, u32::from_str_radix(hi, 16).ok()?))
+        Some((u64::from_str_radix(lo, 16).ok()?, u64::from_str_radix(hi, 16).ok()?))
     })
 }
 
 /// Whether the interpreter must run the instruction at `lin` so that it gets
 /// logged.
-pub fn tracing_exec(lin: u32) -> bool {
+pub fn tracing_exec(lin: impl Into<u64>) -> bool {
+    let lin = lin.into();
     exec_trace().is_some_and(|(lo, hi)| (lo..hi).contains(&lin))
 }
 
@@ -314,5 +324,7 @@ pub(crate) enum Source {
     Software,
 }
 
+#[cfg(test)]
+mod long_tests;
 #[cfg(test)]
 mod tests;

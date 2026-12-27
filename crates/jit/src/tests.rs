@@ -87,8 +87,8 @@ fn flat_cpu(eip: u32, esp: u32) -> Cpu {
     let data = Segment { selector: 0x10, attr: attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G, base: 0, limit: 0xffff_ffff };
     cpu.segs = [data; 6];
     cpu.segs[CS] = Segment { selector: 0x08, attr: data.attr | attr::CODE, ..data };
-    cpu.eip = eip;
-    cpu.regs[4] = esp;
+    cpu.eip = eip as u64;
+    cpu.regs[4] = esp as u64;
     cpu
 }
 
@@ -205,7 +205,7 @@ fn multiplies_and_byte_tests_match_the_interpreter_in_tier_2() {
         ];
         for (b, s) in [(0x8000_0001u32, 0xffff_fffd), (7, 0x7fff_ffff), (0xffff_ff00, 3)] {
             let stats = compare(&code, |c| {
-                c.regs[3] = b;
+                c.regs[3] = b as u64;
                 c.regs[6] = s;
                 c.regs[5] = 0x1234;
             });
@@ -269,7 +269,7 @@ fn random_repeated_compares_match_the_interpreter_in_tier_2() {
             let run = || {
                 compare(&code, |c| {
                     for i in [0, 1, 2, 3, 6, 7] {
-                        c.regs[i] = seed[i];
+                        c.regs[i] = seed[i] as u64;
                     }
                     c.regs[5] = 0x6000;
                 })
@@ -816,7 +816,7 @@ fn bulk_rep_movs_and_stos_match_the_interpreter_with_overlaps() {
                 let src = 0x3000u32;
                 let dst = (src as i32 + gap) as u32;
                 let mut a = flat_cpu(0x1000, 0x8000);
-                (a.regs[6], a.regs[7], a.regs[1], a.regs[0]) = (src, dst, count, 0x1234_56a5);
+                (a.regs[6], a.regs[7], a.regs[1], a.regs[0]) = (src as u64, dst as u64, count as u64, 0x1234_56a5);
                 if df {
                     a.eflags |= x86::cpu::flags::DF;
                 }
@@ -858,7 +858,7 @@ fn an_overlapping_rep_movs_survives_a_page_fault_in_the_middle() {
                 let mut a = flat_cpu(0x1000, 0x8000);
                 (a.gdtr.base, a.gdtr.limit) = (0x1080, 0x17);
                 (a.idtr.base, a.idtr.limit) = (0x10c0, 0x7f);
-                (a.regs[6], a.regs[7], a.regs[1]) = ((dst as i32 - gap) as u32, dst, count);
+                (a.regs[6], a.regs[7], a.regs[1]) = ((dst - gap) as u32 as u64, dst as u64, count as u64);
                 if df {
                     a.eflags |= x86::cpu::flags::DF;
                 }
@@ -1067,7 +1067,7 @@ fn bit_tests_with_a_register_index_match_the_interpreter() {
             };
         }
         let mut a = flat_cpu(0x1000, 0x8000);
-        a.regs[..4].copy_from_slice(&vals);
+        a.regs[..4].copy_from_slice(&vals.map(u64::from));
         a.regs[6] = 0x3100;
         let mut b = a.clone();
         let mut bus_a = bus_with(0x1000, &code);
@@ -1110,7 +1110,7 @@ fn kernel_reads_of_the_pm_timer_stay_translated() {
     let stats = run_jit_with(&mut cpu, &mut bus, |j| j.set_pm_timer(Some((PORT, mul, add))), |_| {});
     let after = formula();
     let read = cpu.regs[3];
-    assert!(read.wrapping_sub(before) & 0xff_ffff <= after.wrapping_sub(before) & 0xff_ffff, "{before:#x} {read:#x} {after:#x}");
+    assert!(read.wrapping_sub(before as u64) & 0xff_ffff <= (after.wrapping_sub(before) & 0xff_ffff) as u64, "{before:#x} {read:#x} {after:#x}");
     assert_eq!(cpu.regs[0], 0xffff_ffff, "other ports still reach the bus");
     assert!(stats.interp_exits < 8, "XP's QueryPerformanceCounter reads the PM timer constantly: {stats:?}");
 }
@@ -1503,12 +1503,12 @@ fn random_programs_match_the_interpreter() {
             compare(&code, |c| {
                 for (i, v) in regs.iter().enumerate() {
                     if i != 4 {
-                        c.regs[i] = *v;
+                        c.regs[i] = *v as u64;
                     }
                 }
                 c.eflags |= flags;
                 c.cr4 |= x86::cpu::cr4::OSFXSR;
-                c.xmm.copy_from_slice(&xmm);
+                c.xmm[..8].copy_from_slice(&xmm);
             })
         });
         match result {
@@ -1565,7 +1565,7 @@ fn random_programs_with_forward_branches_match_the_interpreter() {
             compare(&out, |c| {
                 for (i, v) in regs.iter().enumerate() {
                     if i != 4 {
-                        c.regs[i] = *v;
+                        c.regs[i] = *v as u64;
                     }
                 }
                 c.eflags |= flags;
@@ -1610,6 +1610,18 @@ fn user_mode_code_matches_the_interpreter() {
 }
 
 #[test]
+fn long_mode_is_left_to_the_interpreter() {
+    let mut cpu = flat_cpu(0x1000, 0x8000);
+    assert!(supported(&cpu));
+    cpu.model = x86::cpuid::Model::Athlon64;
+    assert!(supported(&cpu));
+    cpu.long_mode = true;
+    assert!(!supported(&cpu), "compatibility mode");
+    cpu.segs[1].attr |= x86::cpu::attr::L;
+    assert!(!supported(&cpu), "64-bit mode");
+}
+
+#[test]
 fn user_mode_rdtsc_stays_translated_unless_cr4_tsd_is_set() {
     let code = [
         0xb8, 0x05, 0, 0, 0, // mov eax, 5
@@ -1639,7 +1651,7 @@ fn user_mode_rdtsc_stays_translated_unless_cr4_tsd_is_set() {
         } else {
             assert_eq!(jit.stats.translated_insns, 3, "RDTSC at CPL 3 should run translated up to the CLI");
             assert_eq!(cpu.regs[3], cpu.regs[0]);
-            let tsc = (cpu.regs[2] as u64) << 32 | cpu.regs[0] as u64;
+            let tsc = cpu.regs[2] << 32 | cpu.regs[0];
             assert!(before <= tsc && tsc <= cpu.read_tsc(), "the guest TSC must follow the host clock");
         }
     }
@@ -2081,7 +2093,7 @@ fn fuzz_paged(seed: u64, paged: fn(&mut Cpu, &mut FlatBus, bool)) {
         let mut a = flat_cpu(0x1000, 0x8000);
         for (i, v) in regs.iter().enumerate() {
             if i != 4 {
-                a.regs[i] = *v;
+                a.regs[i] = *v as u64;
             }
         }
         let mut b = a.clone();
@@ -2231,7 +2243,7 @@ fn random_mmx_programs_match_the_interpreter() {
         let mut a = flat_cpu(0x1000, 0x8000);
         for (i, v) in regs.iter().enumerate() {
             if i != 4 {
-                a.regs[i] = *v;
+                a.regs[i] = *v as u64;
             }
         }
         for (i, v) in mms.iter().enumerate() {
@@ -2289,7 +2301,7 @@ fn every_3dnow_operation_matches_the_interpreter_whatever_the_control_words_say(
             let mut a = flat_cpu(0x1000, 0x8000);
             a.model = x86::cpuid::Model::Athlon;
             (a.mxcsr, a.fpu.cw) = (mxcsr, cw);
-            (a.regs[1], a.regs[6]) = (rows.len() as u32, TABLE as u32);
+            (a.regs[1], a.regs[6]) = (rows.len() as u64, TABLE as u64);
             let mut b = a.clone();
             let mut buses = [bus_with(0x1000, &code), bus_with(0x1000, &code)];
             for bus in &mut buses {
@@ -2974,7 +2986,7 @@ fn fuzz_sse(seed: u64, rounds: usize, program: fn(&mut Rng, &mut Vec<u8>)) -> (u
         for i in 0..8 {
             a.xmm[i] = (0..4).fold(0u128, |v, k| v | (sse_value(&mut rng) as u128) << (32 * k));
             if i != 4 {
-                a.regs[i] = rng.next() >> rng.below(32);
+                a.regs[i] = (rng.next() >> rng.below(32)) as u64;
             }
         }
         let mut b = a.clone();
@@ -3343,8 +3355,8 @@ fn rdtsc_reads_the_host_clock_without_leaving_translated_code() {
     let before = cpu.read_tsc();
     let stats = run_jit(&mut cpu, &mut bus);
     let after = cpu.read_tsc();
-    let first = (cpu.regs[7] as u64) << 32 | cpu.regs[6] as u64;
-    let second = (cpu.regs[2] as u64) << 32 | cpu.regs[0] as u64;
+    let first = cpu.regs[7] << 32 | cpu.regs[6];
+    let second = cpu.regs[2] << 32 | cpu.regs[0];
     assert!(
         before <= first && first <= second && second <= after,
         "the guest TSC must agree with the host clock and never run backwards: {before} {first} {second} {after}"
@@ -3569,7 +3581,7 @@ fn apic_tpr_accesses_stay_in_the_vm() {
     let (mut cpu, mut bus) = apic_setup(&code);
     let (stats, _) = run_apic(&mut cpu, &mut bus);
     let sum: u32 = (1..=1000u32).map(|i| i & 0xff).sum();
-    assert_eq!(cpu.regs[2], sum, "XP's IRQL would come back wrong");
+    assert_eq!(cpu.regs[2], sum as u64, "XP's IRQL would come back wrong");
     assert_eq!(bus.tpr, 0x20);
     assert_eq!(cpu.regs[0], 0x5005_0014);
     assert_eq!(bus.other, [(APIC, None)]);
@@ -3596,7 +3608,7 @@ fn tpr_movs_with_absolute_addresses_match_the_apic() {
     let (mut cpu, mut bus) = apic_setup(&code);
     let (stats, _) = run_apic(&mut cpu, &mut bus);
     let sum: u32 = (1..=1000u32).map(|i| i & 0xff).sum();
-    assert_eq!(cpu.regs[2], 2 * sum, "XP's IRQL would come back wrong");
+    assert_eq!(cpu.regs[2], (2 * sum) as u64, "XP's IRQL would come back wrong");
     assert_eq!(bus.tpr, 0x20, "only the low byte of a TPR write counts");
     assert_eq!(cpu.regs[6], 0x20);
     assert!(bus.host_tpr_accesses <= 1, "every IRQL change would cost a VM exit: {} host accesses, {stats:?}", bus.host_tpr_accesses);
@@ -3817,7 +3829,7 @@ fn aperture_accesses_reach_the_gatt_pages_without_exits() {
     assert_eq!(&ram[0x31004..0x31008], &[0x44, 0x33, 0x22, 0x11]);
     assert_eq!(u32::from_le_bytes(ram[0x30008..0x3000c].try_into().unwrap()), 500_500);
     assert_eq!(&ram[0x30100..0x30200], &ram[0x2000..0x2100]);
-    assert_eq!(cpu.regs[2], u32::MAX, "an invalid GATT entry reads all ones");
+    assert_eq!(cpu.regs[2], u32::MAX as u64, "an invalid GATT entry reads all ones");
     assert!(stats.aperture_fills >= 2, "aperture pages exit on every access instead of mapping directly: {stats:?}");
     assert!(stats.mmio_exits <= 2, "only the invalid page may exit: {stats:?}");
 }
@@ -3846,7 +3858,7 @@ fn a_gtlb_flush_remaps_the_aperture() {
     assert_eq!(&ram[0x30000..0x30004], &[0xaa; 4]);
     assert_eq!(&ram[0x32000..0x32004], &[0xbb; 4]);
     assert_eq!(&ram[0x33000..0x33004], &[0xcc; 4], "a page that was invalid before the flush must map now");
-    assert_eq!((cpu.regs[0], cpu.regs[1]), (0xbbbb_bbbb, u32::MAX));
+    assert_eq!((cpu.regs[0], cpu.regs[1]), (0xbbbb_bbbb, u32::MAX as u64));
     assert!(stats.aperture_flushes >= 1 && stats.aperture_fills >= 3, "a GTLB flush left stale aperture mappings in place: {stats:?}");
 }
 
@@ -3887,7 +3899,7 @@ fn real_cpu(cs: u16, ip: u16) -> Cpu {
     cpu.reset();
     cpu.segs = [Segment::real(0); 6];
     cpu.segs[CS] = Segment { attr: Segment::real(cs).attr | attr::CODE, ..Segment::real(cs) };
-    cpu.eip = ip as u32;
+    cpu.eip = (ip as u32) as u64;
     cpu
 }
 
@@ -4095,7 +4107,7 @@ fn pm16_setup() -> (Cpu, Vec<(u32, Vec<u8>)>) {
     cpu.eflags = x86::cpu::flags::FIXED1;
     cpu.gdtr = x86::cpu::DescriptorTable { base: 0x500, limit: 0x1f };
     cpu.idtr = x86::cpu::DescriptorTable { base: 0x800, limit: 0x7ff };
-    let data = |sel: u16, base: u32, limit: u32| Segment { selector: sel, attr: attr::P | attr::S | attr::RW | attr::ACCESSED, base, limit };
+    let data = |sel: u16, base: u32, limit: u32| Segment { selector: sel, attr: attr::P | attr::S | attr::RW | attr::ACCESSED, base: base as u64, limit };
     cpu.segs = [Segment::default(); 6];
     cpu.segs[CS] = Segment { attr: data(0, 0, 0).attr | attr::CODE, ..data(0x08, 0x21230, 0xffff) };
     cpu.segs[DS] = data(0x10, 0x30010, 0xfff);
@@ -4406,7 +4418,7 @@ fn random_programs_match_the_interpreter_on_segmented_data() {
             let mut cpu = flat_cpu(0x1000, 0x8000);
             for (i, v) in regs.iter().enumerate() {
                 if i != 4 {
-                    cpu.regs[i] = *v;
+                    cpu.regs[i] = *v as u64;
                 }
             }
             cpu.eflags |= flags;
@@ -5225,11 +5237,11 @@ fn a_locked_instruction_keeps_later_loads_after_earlier_stores() {
         let code = program(locked);
         let cpu = |n: u32| {
             let mut c = flat_cpu(0x1000, 0x8000 + n * 0x1000);
-            c.regs[1] = ROUNDS;
+            c.regs[1] = ROUNDS as u64;
             c.regs[2] = 1;
-            c.regs[3] = 0x1_0000 + n * 0x100;
-            c.regs[7] = 0x1_1000 + n * 0x100;
-            c.regs[6] = 0x1_1000 + (1 - n) * 0x100;
+            c.regs[3] = (0x1_0000 + n * 0x100) as u64;
+            c.regs[7] = (0x1_1000 + n * 0x100) as u64;
+            c.regs[6] = (0x1_1000 + (1 - n) * 0x100) as u64;
             c
         };
         let ram = run_together(&[(0x1000, &code)], vec![cpu(0), cpu(1)]);
@@ -5288,7 +5300,7 @@ fn a_page_moves_away_from_a_cpu_that_writes_it(pte_flags: u8, cr4: u32, flush: &
         c.cr3 = 0x2_0000;
         c.cr4 |= cr4;
         c.cr0 |= cr0::PG | cr0::WP;
-        c.regs[1] = ROUNDS;
+        c.regs[1] = ROUNDS as u64;
         c.regs[2] = 1;
         c.regs[3] = 0x4_0000;
         c.regs[5] = 0x1_0000;
@@ -5340,10 +5352,10 @@ fn cpus_that_run_at_once_see_each_others_memory_as_x86_promises() {
     ];
     let cpu = |n: u32| {
         let mut c = flat_cpu(0x1000, 0x8000 + n * 0x1000);
-        c.regs[1] = ROUNDS;
+        c.regs[1] = ROUNDS as u64;
         c.regs[3] = 0x1_0000;
-        c.regs[7] = 0x1_1000 + n * 0x100;
-        c.regs[6] = 0x1_1000 + (1 - n) * 0x100;
+        c.regs[7] = (0x1_1000 + n * 0x100) as u64;
+        c.regs[6] = (0x1_1000 + (1 - n) * 0x100) as u64;
         c
     };
     let ram = run_together(&[(0x1000, &code)], vec![cpu(0), cpu(1)]);
@@ -5386,7 +5398,7 @@ fn a_cpu_runs_the_code_another_one_wrote() {
     assert_eq!(ROUNDS, 0xbb8);
     let function = [0xb8, 0, 0, 0, 0, 0xc3]; // mov eax, 0; ret
     let mut a = flat_cpu(0x1000, 0x8000);
-    a.regs[1] = ROUNDS;
+    a.regs[1] = ROUNDS as u64;
     a.regs[3] = 0x1_0000;
     let mut b = flat_cpu(0x4000, 0x9000);
     b.regs[6] = 0x1_0000;

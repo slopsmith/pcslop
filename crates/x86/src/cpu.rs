@@ -79,15 +79,16 @@ pub const GS: usize = 5;
 /// Hidden descriptor-cache part of a segment register.
 ///
 /// `attr` holds descriptor bits 40..=55: the access byte in bits 0..=7 and the
-/// AVL, L, D/B and G bits in bits 12..=15.
+/// AVL, L, D/B and G bits in bits 12..=15. Only FS and GS have a base above
+/// 4 GiB, and TR and LDTR in long mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 #[derive(snapshot::Snap)]
 pub struct Segment {
     pub selector: u16,
     pub attr: u16,
-    pub base: u32,
     pub limit: u32,
+    pub base: u64,
 }
 
 pub mod attr {
@@ -97,13 +98,15 @@ pub mod attr {
     pub const CODE: u16 = 1 << 3;
     pub const S: u16 = 1 << 4;
     pub const P: u16 = 1 << 7;
+    /// 64-bit code, in long mode.
+    pub const L: u16 = 1 << 13;
     pub const DB: u16 = 1 << 14;
     pub const G: u16 = 1 << 15;
 }
 
 impl Segment {
     pub const fn real(selector: u16) -> Self {
-        Segment { selector, attr: attr::P | attr::S | attr::RW | attr::ACCESSED, base: (selector as u32) << 4, limit: 0xffff }
+        Segment { selector, attr: attr::P | attr::S | attr::RW | attr::ACCESSED, base: (selector as u64) << 4, limit: 0xffff }
     }
 
     pub fn dpl(&self) -> u8 {
@@ -127,14 +130,14 @@ impl Segment {
 #[repr(C)]
 #[derive(snapshot::Snap)]
 pub struct DescriptorTable {
-    pub base: u32,
+    pub base: u64,
     pub limit: u16,
 }
 
 /// Cached x86 page translation. `tag` is the linear page number plus one, so 0 is empty.
 #[derive(Clone, Copy, Debug, Default, snapshot::Snap)]
 pub struct TlbEntry {
-    pub tag: u32,
+    pub tag: u64,
     pub phys: u32,
     pub perms: u8,
 }
@@ -154,7 +157,7 @@ pub enum FlushKind {
     All,
     /// A CR3 load with CR4.PGE set: global mappings stay.
     NonGlobal,
-    Page(u32),
+    Page(u64),
 }
 
 pub const TLB_SIZE: usize = 1024;
@@ -179,7 +182,7 @@ pub struct TlbOps {
     pub count: u64,
     pub all: bool,
     pub nonglobal: bool,
-    pub pages: Vec<u32>,
+    pub pages: Vec<u64>,
 }
 
 const TLB_OPS_PAGES: usize = 32;
@@ -221,7 +224,7 @@ impl Tlb {
         self.record(FlushKind::NonGlobal);
     }
 
-    pub fn flush_page(&mut self, lin: u32) {
+    pub fn flush_page(&mut self, lin: u64) {
         self.record(FlushKind::Page(lin & !0xfff));
         let e = &mut self.entries[(lin >> 12) as usize % TLB_SIZE];
         if e.tag == (lin >> 12) + 1 {
@@ -251,8 +254,10 @@ impl Monitor {
 #[repr(C)]
 #[derive(snapshot::Snap)]
 pub struct Cpu {
-    pub regs: [u32; 8],
-    pub eip: u32,
+    /// RAX to R15. Only the lower halves of the first eight exist outside long mode.
+    pub regs: [u64; 16],
+    /// RIP in 64-bit mode.
+    pub eip: u64,
     pub eflags: u32,
     pub segs: [Segment; 6],
     pub ldtr: Segment,
@@ -260,10 +265,10 @@ pub struct Cpu {
     pub gdtr: DescriptorTable,
     pub idtr: DescriptorTable,
     pub cr0: u32,
-    pub cr2: u32,
-    pub cr3: u32,
+    pub cr2: u64,
+    pub cr3: u64,
     pub cr4: u32,
-    pub dr: [u32; 8],
+    pub dr: [u64; 8],
     pub tsc: u64,
     /// With `tsc_mul` set, the TSC counts host clock ticks since `tsc_origin`,
     /// times `tsc_mul`, and `tsc` is the last value read: each read returns at
@@ -285,7 +290,7 @@ pub struct Cpu {
     pub monitor: Option<Monitor>,
     pub interrupt_shadow: bool,
     pub fpu: crate::fpu::Fpu,
-    pub xmm: [u128; 8],
+    pub xmm: [u128; 16],
     pub mxcsr: u32,
     /// Level of the FERR# output. A waiting x87 instruction sets it, instead
     /// of raising #MF, when an unmasked x87 exception is pending and CR0.NE is
@@ -308,6 +313,10 @@ pub struct Cpu {
     pub tsc_repeats: bool,
     /// IA32_EFER.NXE: page table entries can forbid execution.
     pub no_execute: bool,
+    /// IA32_EFER.LMA: long mode, whose code is 64-bit or compatible by CS.L.
+    pub long_mode: bool,
+    /// What SWAPGS exchanges GS's base with.
+    pub kernel_gs_base: u64,
     /// In system management mode.
     pub smm: bool,
     /// SMRAM base; a hardware reset sets it, firmware may relocate it.
@@ -323,7 +332,7 @@ impl Default for Cpu {
 impl Cpu {
     pub fn new() -> Self {
         let mut cpu = Cpu {
-            regs: [0; 8],
+            regs: [0; 16],
             eip: 0,
             eflags: 0,
             segs: [Segment::default(); 6],
@@ -350,7 +359,7 @@ impl Cpu {
             monitor: None,
             interrupt_shadow: false,
             fpu: crate::fpu::Fpu::default(),
-            xmm: [0; 8],
+            xmm: [0; 16],
             mxcsr: 0,
             ferr_pending: false,
             tlb: Tlb::default(),
@@ -358,6 +367,8 @@ impl Cpu {
             apic_id: 0,
             tsc_repeats: false,
             no_execute: false,
+            long_mode: false,
+            kernel_gs_base: 0,
             smm: false,
             smbase: crate::smm::SMBASE_RESET,
         };
@@ -377,8 +388,8 @@ impl Cpu {
 
     /// Puts the CPU in its power-on state (Intel SDM vol. 3, table 10-1).
     pub fn reset(&mut self) {
-        self.regs = [0; 8];
-        self.regs[EDX] = self.model.signature();
+        self.regs = [0; 16];
+        self.regs[EDX] = self.model.signature() as u64;
         self.eip = 0xfff0;
         self.eflags = flags::FIXED1;
         for seg in &mut self.segs {
@@ -404,10 +415,12 @@ impl Cpu {
         self.interrupt_shadow = false;
         self.tlb.flush();
         self.fpu = crate::fpu::Fpu::default();
-        self.xmm = [0; 8];
+        self.xmm = [0; 16];
         self.mxcsr = mxcsr::RESET;
         self.ferr_pending = false;
         self.no_execute = false;
+        self.long_mode = false;
+        self.kernel_gs_base = 0;
         self.smm = false;
         self.smbase = crate::smm::SMBASE_RESET;
     }
@@ -432,7 +445,7 @@ impl Cpu {
     /// Starts at the first byte of the page `base`, as a STARTUP message says.
     pub fn start_at(&mut self, base: u32) {
         self.segs[CS].selector = (base >> 4) as u16;
-        self.segs[CS].base = base;
+        self.segs[CS].base = base as u64;
         self.eip = 0;
     }
 
@@ -473,6 +486,11 @@ impl Cpu {
         self.eflags & flags::VM != 0
     }
 
+    /// Whether the CPU runs 64-bit code.
+    pub fn code64(&self) -> bool {
+        self.long_mode && self.segs[CS].attr & attr::L != 0
+    }
+
     pub fn cpl(&self) -> u8 {
         if !self.protected_mode() {
             0
@@ -509,9 +527,20 @@ impl Cpu {
     pub fn set_reg8(&mut self, r: usize, v: u8) {
         let slot = &mut self.regs[r & 3];
         if r < 4 {
-            *slot = (*slot & !0xff) | v as u32;
+            *slot = (*slot & !0xff) | v as u64;
         } else {
-            *slot = (*slot & !0xff00) | (v as u32) << 8;
+            *slot = (*slot & !0xff00) | (v as u64) << 8;
+        }
+    }
+
+    /// EAX to EDI.
+    pub fn regs32(&self) -> [u32; 8] {
+        std::array::from_fn(|i| self.regs[i] as u32)
+    }
+
+    pub fn set_regs32(&mut self, regs: [u32; 8]) {
+        for (slot, v) in self.regs.iter_mut().zip(regs) {
+            *slot = v as u64;
         }
     }
 
@@ -520,7 +549,7 @@ impl Cpu {
     }
 
     pub fn set_reg16(&mut self, r: usize, v: u16) {
-        self.regs[r] = (self.regs[r] & !0xffff) | v as u32;
+        self.regs[r] = (self.regs[r] & !0xffff) | v as u64;
     }
 }
 

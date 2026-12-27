@@ -16,17 +16,20 @@ pub(crate) enum StrOp {
 }
 
 impl<B: Bus> Ctx<'_, B> {
-    fn index(&self, r: usize) -> u32 {
-        if self.insn.addr32 { self.cpu.regs[r] } else { self.cpu.regs[r] & 0xffff }
+    fn index(&self, r: usize) -> u64 {
+        self.cpu.regs[r] & self.addr_mask()
     }
 
     fn advance(&mut self, r: usize, sz: u32) {
-        let delta = if self.cpu.flag(flags::DF) { sz.wrapping_neg() } else { sz };
-        if self.insn.addr32 {
-            self.cpu.regs[r] = self.cpu.regs[r].wrapping_add(delta);
-        } else {
-            let v = (self.cpu.regs[r] as u16).wrapping_add(delta as u16);
-            self.cpu.set_reg16(r, v);
+        let delta = if self.cpu.flag(flags::DF) { (sz as u64).wrapping_neg() } else { sz as u64 };
+        self.set_index(r, self.cpu.regs[r].wrapping_add(delta));
+    }
+
+    /// Sets as much of a register as the address size covers.
+    pub(super) fn set_index(&mut self, r: usize, v: u64) {
+        match self.addr_mask() {
+            0xffff => self.cpu.set_reg16(r, v as u16),
+            mask => self.cpu.regs[r] = v & mask,
         }
     }
 
@@ -73,13 +76,13 @@ impl<B: Bus> Ctx<'_, B> {
                 }
                 StrOp::Ins => {
                     self.probe_write(Loc::Mem(ES, self.index(EDI)), sz)?;
-                    let v = self.bus.io_read(self.cpu.reg16(EDX), sz as u8);
+                    let v = self.bus.io_read(self.cpu.reg16(EDX), sz as u8) as u64;
                     self.write_seg(ES, self.index(EDI), sz, v)?;
                     self.advance(EDI, sz);
                 }
                 StrOp::Outs => {
                     let v = self.read_seg(src_seg, self.index(ESI), sz)?;
-                    self.bus.io_write(self.cpu.reg16(EDX), sz as u8, v);
+                    self.bus.io_write(self.cpu.reg16(EDX), sz as u8, v as u32);
                     self.advance(ESI, sz);
                 }
             }
@@ -87,16 +90,20 @@ impl<B: Bus> Ctx<'_, B> {
                 return Ok(());
             }
             let count = self.index(ECX).wrapping_sub(1);
-            if self.insn.addr32 {
-                self.cpu.regs[ECX] = count;
-            } else {
-                self.cpu.set_reg16(ECX, count as u16);
-            }
+            self.set_index(ECX, count);
             if matches!(op, StrOp::Cmps | StrOp::Scas) {
                 let zf = self.cpu.flag(flags::ZF);
                 if (rep == Rep::Rep && !zf) || (rep == Rep::Repne && zf) {
                     return Ok(());
                 }
+            }
+            if count != 0 && self.cpu.flag(flags::TF) {
+                // A debugger steps through the repetitions one by one.
+                self.cpu.eip = self.start_eip;
+                if self.cpu.long_mode {
+                    self.cpu.eflags |= flags::RF;
+                }
+                return Ok(());
             }
         }
     }
