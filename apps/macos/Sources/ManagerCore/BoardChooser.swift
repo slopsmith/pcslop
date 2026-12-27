@@ -1,0 +1,69 @@
+// Moves a machine between boards while its user tries them out, so that going back brings back the parts that did not fit.
+public struct BoardChooser: Sendable {
+    public struct Change: Sendable, Hashable {
+        // Cards, ports and drives that the new board has no place for.
+        public var dropped: [String]
+        public var cpu: Bool
+        public var memory: Bool
+
+        public var isEmpty: Bool { dropped.isEmpty && !cpu && !memory }
+    }
+
+    // The parts as the user last set them, which every untouched move starts from.
+    private var chosen: HardwareConfig
+    private var moved: HardwareConfig
+    private var seen: [String: HardwareConfig] = [:]
+    public private(set) var change: Change?
+
+    public init(_ config: MachineConfig) {
+        chosen = config.hardware
+        moved = config.hardware
+        seen[chosen.board.model] = chosen
+    }
+
+    public mutating func move(_ config: inout MachineConfig, to next: HardwareCatalog.Board, in catalog: HardwareCatalog) {
+        let current = config.hardware
+        guard next.id != current.board.model else { return }
+        if current != moved {
+            chosen = current
+            seen[current.board.model] = current
+        }
+        let from = chosen
+        if var known = seen[next.id] {
+            let here = catalog.board(current.board.model)
+            known.drives = known.drives.filter { here?.drives.contains($0.key) == false }.merging(current.drives) { $1 }
+                .filter { next.drives.contains($0.key) }
+            if here?.options.contains("usbKeyboard") == true { known.usb = current.usb }
+            known.clock = current.clock
+            config.hardware = known
+            chosen = known
+            seen[next.id] = known
+        } else {
+            config.hardware = from
+            config.move(to: next)
+        }
+        moved = config.hardware
+        let change = Self.change(from: from, to: moved, in: catalog)
+        self.change = change.isEmpty ? nil : change
+    }
+
+    private static func change(from old: HardwareConfig, to new: HardwareConfig, in catalog: HardwareCatalog) -> Change {
+        var kept = new.slots.values.map(\.card)
+        let cards = old.slots.sorted { $0.key < $1.key }.map(\.value.card).filter { card in
+            guard let i = kept.firstIndex(of: card) else { return true }
+            kept.remove(at: i)
+            return false
+        }
+        let ports = old.serial.keys.filter { new.serial[$0] == nil }.sorted().map { $0.uppercased() }
+        let drives = old.drives.keys.filter { new.drives[$0] == nil }.sorted().map { bay in
+            catalog.drives.first { $0.id == bay }?.name ?? bay
+        }
+        let options = [
+            old.board.hpet == true && new.board.hpet != true ? "HPET" : nil,
+            old.board.smc == true && new.board.smc != true ? "Apple SMC" : nil,
+        ].compactMap { $0 }
+        return Change(
+            dropped: cards.map(catalog.cardName) + ports + drives + options, cpu: old.cpu?.model != new.cpu?.model || old.cpu?.count != new.cpu?.count,
+            memory: old.memory.reduce(0, +) != new.memory.reduce(0, +))
+    }
+}

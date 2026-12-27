@@ -51,6 +51,8 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
 
         public var displayCards: [String] { HardwareCatalog.displayCards.filter { slot(for: $0) != nil } }
 
+        // A real board always has drive A connected, because its BIOS stops at every start without it.
+        public var hasFixedFloppy: Bool { ownBIOS && drives.contains("floppy-a") }
         public var networkSlots: [Slot] { slots.filter { HardwareCatalog.isNetworkSlot($0.id) } }
         public var soundCards: [String] { slots.first { $0.id == "sound" }?.cards ?? [] }
     }
@@ -88,6 +90,10 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
 
 extension MachineConfig {
     public var cpuCount: Int { hardware.cpu?.count ?? 1 }
+
+    public func hasFloppyA(on board: HardwareCatalog.Board?) -> Bool {
+        hardware.drives["floppy-a"] != nil || board?.hasFixedFloppy == true
+    }
 
     public var displayCard: String {
         HardwareCatalog.displayCards.first { id in hardware.slots.values.contains { $0.card == id } } ?? CardID.stdvga

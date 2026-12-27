@@ -81,7 +81,7 @@ struct MachineDetail: View {
                         }
                         Button("Eject CD", systemImage: "eject") { Task { await session.changeCD(nil) } }
                             .disabled(session.cdrom == nil)
-                        if machine.config.hardware.drives["floppy-a"] != nil {
+                        if machine.config.hasFloppyA(on: Hardware.shared.catalog.board(machine.config.hardware.board.model)) {
                             Button("Change Floppy…", systemImage: "square.and.arrow.down.on.square") {
                                 if let image = FilePicker.open(kinds: FileKind.floppyImage) {
                                     Task { await session.changeFloppy(image.path) }
@@ -163,7 +163,7 @@ struct MachineDetail: View {
                 if h.drives["secondary-master"] != nil {
                     InfoRow("opticaldisc", "CD-ROM", fileName(session?.cdrom ?? c.image("secondary-master")) ?? "Empty")
                 }
-                if h.drives["floppy-a"] != nil {
+                if c.hasFloppyA(on: board) {
                     InfoRow("square.and.arrow.down.on.square", "Floppy", fileName(session?.floppy ?? c.image("floppy-a")) ?? "Empty")
                 }
                 if h.drives["floppy-b"] != nil {

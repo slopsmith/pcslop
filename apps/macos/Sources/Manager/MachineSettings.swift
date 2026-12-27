@@ -48,6 +48,9 @@ struct MachineSettings: View {
     // Text fields that hold a list keep their text here, so that typing a separator works.
     @State private var forwards: [String: String]
     @State private var extraArgs: String
+    @State private var boards: BoardChooser
+    private let savedBoard: String
+    @Environment(Library.self) private var library
     @AppStorage(Defaults.smcKey) private var smcKey = ""
 
     init(newMachine: Machine, save: @escaping (Machine) -> Void, discard: @escaping (Machine) -> Void) {
@@ -60,10 +63,16 @@ struct MachineSettings: View {
 
     private init(machine: Machine, save: @escaping (Machine) -> Void, discard: ((Machine) -> Void)?) {
         _machine = State(initialValue: machine)
-        _forwards = State(initialValue: machine.config.hardware.slots.compactMapValues { $0.network?.forward.joined(separator: " ") })
+        _forwards = State(initialValue: Self.forwards(of: machine.config))
         _extraArgs = State(initialValue: ShellWords.join(machine.config.host.args ?? []))
+        _boards = State(initialValue: BoardChooser(machine.config))
+        savedBoard = machine.config.hardware.board.model
         self.save = save
         self.discard = discard
+    }
+
+    private static func forwards(of config: MachineConfig) -> [String: String] {
+        config.hardware.slots.compactMapValues { $0.network?.forward.joined(separator: " ") }
     }
 
     private var catalog: HardwareCatalog { Hardware.shared.catalog }
@@ -215,7 +224,28 @@ struct MachineSettings: View {
     private var boardChoice: Binding<String> {
         Binding(
             get: { machine.config.hardware.board.model },
-            set: { id in if let next = catalog.board(id) { machine.config.move(to: next) } })
+            set: { id in
+                guard let next = catalog.board(id) else { return }
+                machine.config = edited.config
+                boards.move(&machine.config, to: next, in: catalog)
+                forwards = Self.forwards(of: machine.config)
+            })
+    }
+
+    private var boardChange: String? {
+        var parts: [String] = []
+        if let change = boards.change {
+            if !change.dropped.isEmpty { parts.append("Left out because it does not fit: \(change.dropped.formatted(.list(type: .and))).") }
+            if change.cpu {
+                let count = machine.config.cpuCount
+                parts.append("Processor changed to \(count > 1 ? "\(count) × " : "")\(catalog.cpuName(machine.config.hardware.cpu?.model ?? "")).")
+            }
+            if change.memory { parts.append("Memory changed to \(machine.config.memorySummary).") }
+        }
+        if machine.config.hardware.board.model != savedBoard, library.store.hasNVRAM(machine.id) {
+            parts.append("Saving clears the BIOS settings of the \(catalog.board(savedBoard)?.name ?? savedBoard).")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
     private func cpuCount(on board: HardwareCatalog.Board) -> Binding<Int> {
@@ -232,6 +262,9 @@ struct MachineSettings: View {
             Section {
                 Picker("Board", selection: boardChoice) {
                     ForEach(catalog.boards) { Text($0.name.firstUppercased).tag($0.id) }
+                }
+                if let boardChange {
+                    Label(boardChange, systemImage: "info.circle").font(.callout).foregroundStyle(.secondary)
                 }
                 if let board, !board.hasBIOS {
                     SettingsLink { Text("Add the board's BIOS…") }
@@ -645,8 +678,9 @@ struct MachineSettings: View {
             if board?.drives.contains("floppy-a") != false {
                 Section {
                     ForEach([("floppy-a", "A:"), ("floppy-b", "B:")], id: \.0) { bay, letter in
-                        Toggle("Floppy drive \(letter)", isOn: drive(bay, .floppy))
-                        if machine.config.hardware.drives[bay] != nil {
+                        let fixed = bay == "floppy-a" && board?.hasFixedFloppy == true
+                        if !fixed { Toggle("Floppy drive \(letter)", isOn: drive(bay, .floppy)) }
+                        if fixed || machine.config.hardware.drives[bay] != nil {
                             FileField(
                                 title: "Floppy disk \(letter)", path: image(bay, .floppy), placeholder: "Empty",
                                 kinds: FileKind.floppyImage, message: "Choose a floppy disk image.")

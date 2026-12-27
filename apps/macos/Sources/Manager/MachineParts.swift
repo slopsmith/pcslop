@@ -6,7 +6,7 @@ struct RunningControls: View {
     let machine: Machine
     let session: MachineSession
     @Environment(Library.self) private var library
-    private var hasFloppy: Bool { machine.config.hardware.drives["floppy-a"] != nil }
+    private var hasFloppy: Bool { machine.config.hasFloppyA(on: Hardware.shared.catalog.board(machine.config.hardware.board.model)) }
 
     var body: some View {
         DetailSection("Machine") {
