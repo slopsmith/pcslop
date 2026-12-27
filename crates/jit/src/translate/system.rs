@@ -401,6 +401,8 @@ impl Emit {
         if self.user || !insn.op32 {
             return Step::Unsupported;
         }
+        // x2 to x4 below are where x87 code keeps its state.
+        self.x87_leave();
         let (slow, outer) = (self.a.label(), self.a.label());
         let esp = guest_reg(4);
         let (new_esp, ss, base) = (Reg(2), Reg(3), Reg(4));

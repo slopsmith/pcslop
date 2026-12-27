@@ -3781,6 +3781,31 @@ fn iret_within_the_kernel_and_to_user_mode_matches_the_interpreter() {
 }
 
 #[test]
+fn x87_state_survives_an_iret_to_user_mode_in_the_same_block() {
+    let user = [0x40, 0x0f, 0x34]; // inc eax; sysenter
+    let mut kernel = vec![
+        0xd9, 0xe8, // fld1
+        0xd9, 0xeb, // fldpi
+        0x6a, 0x23, // push 0x23
+        0x68, 0x00, 0x80, 0, 0, // push 0x8000
+        0x68, 0x02, 0x02, 0, 0, // push 0x202 (IF)
+        0x6a, 0x1b, // push 0x1b
+        0x68, 0x00, 0x10, 0, 0,    // push 0x1000
+        0xcf, // iretd, to user mode
+    ];
+    kernel.resize(0x100, 0x90);
+    kernel.push(0xf4); // hlt
+    let (mut a, mut bus_a) = ring_test_machine(&user, &kernel);
+    let mut b = a.clone();
+    let mut bus_b = bus_with(0, &[]);
+    bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    assert_eq!(a.regs, b.regs);
+    assert_eq!(a.fpu, b.fpu);
+}
+
+#[test]
 fn x87_results_survive_a_store_into_the_running_code() {
     let code = [
         0xdd, 0x05, 0x00, 0x30, 0, 0, // fld qword [0x3000]
