@@ -834,7 +834,7 @@ impl Emit {
     fn shift(&mut self, insn: &Insn, w: Ow, count: Option<u32>) -> Step {
         let kind = insn.ext();
         if matches!(kind, 2 | 3) {
-            return Step::Unsupported;
+            return if count == Some(1) { self.rotate_carry(insn, w) } else { Step::Unsupported };
         }
         let count = count.map(|n| n & if w == Ow::Q { 63 } else { 31 });
         let Some((a, at)) = self.read_rm(insn, w, false) else { return Step::Unsupported };
@@ -852,6 +852,30 @@ impl Emit {
             self.shift_wide(kind, w, a, count);
         }
         self.write_rm(insn, w, at, T_RES);
+        Step::Next
+    }
+
+    /// RCL and RCR by one.
+    fn rotate_carry(&mut self, insn: &Insn, w: Ow) -> Step {
+        let (sz, top) = (w.size(), w.bits() - 1);
+        let Some((a, at)) = self.read_rm(insn, w, true) else { return Step::Unsupported };
+        self.a.cset(Size::W, T_D, Cond::Lo);
+        if insn.ext() == 2 {
+            self.a.ubfx(sz, T_B, a, top, 1);
+            self.a.add_shift(sz, T_RES, T_D, a, Shift::Lsl, 1);
+            self.a.ubfx(sz, T_C, T_RES, top, 1);
+            self.a.eor(Size::W, T_C, T_C, T_B);
+        } else {
+            self.a.ubfx(sz, T_B, a, 0, 1);
+            self.a.ubfx(sz, T_C, a, top, 1);
+            self.a.eor(Size::W, T_C, T_C, T_D);
+            self.a.ubfx(sz, T_RES, a, 1, top);
+            self.a.bfi(sz, T_RES, T_D, top, 1);
+        }
+        self.write_rm(insn, w, at, T_RES);
+        if self.needs(flags::NZCV) {
+            self.cf_of();
+        }
         Step::Next
     }
 
@@ -1201,7 +1225,7 @@ impl Emit {
     /// BT, BTS, BTR and BTC of 32 or 64 bits.
     fn bit_op(&mut self, insn: &Insn, kind: usize, from_reg: bool) -> Step {
         let w = Ow::full(insn);
-        if w == Ow::H && (from_reg || insn.mem.is_some()) {
+        if w == Ow::H && from_reg {
             return Step::Unsupported;
         }
         // The bit's offset would have to wrap before the segment's base is added.
@@ -2224,9 +2248,10 @@ impl Emit {
                 if insn.addr64 {
                     at |= (insn.imm2 as u64) << 32;
                 }
-                match insn.seg_override {
-                    Some(s) if s >= FS => return Step::Unsupported,
-                    _ => self.a.mov_imm(Size::X, T_ADDR, at),
+                self.a.mov_imm(Size::X, T_ADDR, at);
+                if let Some(seg) = insn.seg_override.filter(|s| *s >= FS) {
+                    let base = self.seg_base(seg);
+                    self.a.add(if insn.code64 { Size::X } else { Size::W }, T_ADDR, T_ADDR, base);
                 }
                 let m = Mem { base: T_ADDR, disp: 0 };
                 if op < 0xa2 {

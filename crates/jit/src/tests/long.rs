@@ -692,3 +692,24 @@ fn saving_and_restoring_mxcsr_stays_in_translated_code() {
     });
     assert!(stats.interp_exits < 20, "{stats:?}");
 }
+
+#[test]
+fn moves_between_rax_and_an_address_in_fs_or_gs_stay_in_translated_code() {
+    let code = [
+        0xb9, 0xe8, 0x03, 0, 0, // mov ecx, 1000
+        0x65, 0x48, 0xa1, 8, 0, 0, 0, 0, 0, 0, 0, // 5: movabs rax, [gs:8]
+        0x48, 0x01, 0xc8, // add rax, rcx
+        0x64, 0x48, 0xa3, 0x10, 0, 0, 0, 0, 0, 0, 0, // movabs [fs:0x10], rax
+        0x65, 0xa2, 0x20, 0, 0, 0, 0, 0, 0, 0, // movabs [gs:0x20], al
+        0xff, 0xc9, // dec ecx
+        0x75, 0xd9, // jnz 5
+        0xf4, // hlt
+    ];
+    let (_, stats, ..) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        (cpu.segs[FS].base, cpu.segs[GS].base) = (0x20000, HIGH + 0x21000);
+        bus.ram.as_mut_slice()[0x21008..0x21010].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        (cpu, bus)
+    });
+    assert!(stats.interp_exits < 20, "{stats:?}");
+}
