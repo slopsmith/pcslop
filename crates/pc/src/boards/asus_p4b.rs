@@ -44,6 +44,7 @@ pub(crate) const SPEC: Spec = Spec {
         boards::slot("pci6", "PCI 6", SlotKind::Pci),
     ],
     serial_ports: 2,
+    onboard_sound: true,
 };
 
 const HOST: usize = 0;

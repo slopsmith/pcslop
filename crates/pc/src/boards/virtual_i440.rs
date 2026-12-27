@@ -36,6 +36,7 @@ pub(crate) const FX: Spec = Spec {
     memory: MemorySlots::Any,
     slots: PCI_SLOTS,
     serial_ports: PORTS.len(),
+    onboard_sound: false,
 };
 pub(crate) const BX: Spec = Spec { id: "virtual-i440bx", short: "bx", name: "virtual 440BX", chipset: "Intel 440BX with AGP", slots: AGP_AND_PCI_SLOTS, ..FX };
 

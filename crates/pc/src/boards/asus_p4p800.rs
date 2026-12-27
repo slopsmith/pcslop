@@ -45,6 +45,7 @@ pub(crate) const SPEC: Spec = Spec {
         boards::slot("pci5", "PCI 5", SlotKind::Pci),
     ],
     serial_ports: 2,
+    onboard_sound: true,
 };
 
 /// The slots of a pair are in different channels, and a pair goes in first.

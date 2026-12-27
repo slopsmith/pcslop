@@ -43,6 +43,7 @@ pub(crate) const SPEC: Spec = Spec {
     memory: MemorySlots::Dimms { count: 2, smallest: 256, largest: 1024 },
     slots: &[boards::slot("graphics", "Built-in graphics", SlotKind::BuiltInX1600)],
     serial_ports: 0,
+    onboard_sound: true,
 };
 
 /// GPIO 10 is high while someone holds the power button, which starts the firmware's recovery mode.

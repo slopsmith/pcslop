@@ -44,6 +44,7 @@ pub(crate) const SPEC: Spec = Spec {
         boards::slot("pci2", "PCI 2", SlotKind::Pci),
     ],
     serial_ports: 2,
+    onboard_sound: true,
 };
 
 const GRAPHICS_BUS: u8 = 1;

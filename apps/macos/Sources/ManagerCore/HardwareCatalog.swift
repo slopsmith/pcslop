@@ -34,18 +34,22 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         public var memory: Memory
         public var slots: [Slot]
         public var serial: [String]
+        public var drives: [String]
         public var options: [String]
         public var ownBIOS: Bool
+        public var ownSound: Bool
         // Whether the board has an Apple SMC of its own.
         public var ownSMC: Bool
         public var hasBIOS: Bool
 
         // The first display card that fits: the chip on the board where it has one.
-        var defaultDisplay: String { HardwareCatalog.displayCards.first { slot(for: $0) != nil } ?? CardID.stdvga }
+        var defaultDisplay: String { displayCards.first ?? CardID.stdvga }
 
         public func slot(for card: String) -> String? {
             slots.first { $0.cards.contains(card) }?.id
         }
+
+        public var displayCards: [String] { HardwareCatalog.displayCards.filter { slot(for: $0) != nil } }
 
         public var networkSlots: [Slot] { slots.filter { HardwareCatalog.isNetworkSlot($0.id) } }
         public var soundCards: [String] { slots.first { $0.id == "sound" }?.cards ?? [] }
@@ -122,6 +126,8 @@ extension MachineConfig {
             hardware.slots["sound"] = SlotCard(card: card)
         }
         hardware.serial = hardware.serial.filter { board.serial.contains($0.key) }
+        hardware.drives = hardware.drives.filter { board.drives.contains($0.key) }
+        if !board.options.contains("usbKeyboard") { hardware.usb = nil }
         hardware.memory = board.memory.modules.map { Self.modules($0, slots: board.memory.slots, near: ramMiB) } ?? [ramMiB]
     }
 

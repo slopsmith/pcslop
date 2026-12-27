@@ -480,6 +480,7 @@ public struct Machine: Sendable, Hashable, Codable, Identifiable {
 
     public static func new(name: String = "New Machine", os: OSKind = .other) -> Machine {
         var machine = Machine(name: name, os: os)
+        machine.config.hardware.board.model = BoardID.bx
         machine.config.hardware.memory = [512]
         return machine
     }
@@ -491,6 +492,8 @@ public struct Machine: Sendable, Hashable, Codable, Identifiable {
         guard let named = disk ?? cd else { return nil }
         let name = named.deletingPathExtension().lastPathComponent
         var machine = Machine.new(name: name, os: OSKind(guessedFrom: name))
+        // The guest on a finished disk was most likely installed on a 440FX, QEMU's usual board.
+        if disk != nil { machine.config.hardware.board.model = BoardID.fx }
         machine.config.setImage("primary-master", .disk, disk?.path)
         machine.config.setImage("secondary-master", .cdrom, cd?.path)
         return machine

@@ -190,6 +190,7 @@ pub struct Spec {
     pub memory: MemorySlots,
     pub slots: &'static [Slot],
     pub serial_ports: usize,
+    pub onboard_sound: bool,
 }
 
 impl Spec {
@@ -201,6 +202,10 @@ impl Spec {
     /// A Mac, which has an SMC and takes the user's OSK for it.
     pub fn apple(&self) -> bool {
         self.has(SlotKind::BuiltInX1600)
+    }
+
+    pub fn has_floppy_controller(&self) -> bool {
+        !self.apple()
     }
 
     pub fn has(&self, kind: SlotKind) -> bool {

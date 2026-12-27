@@ -118,8 +118,8 @@ struct MachineSettings: View {
             }
             Section("Devices") {
                 row(.display)
-                row(.network)
-                row(.serial)
+                if board?.networkSlots.isEmpty != true { row(.network) }
+                if board?.serial.isEmpty != true { row(.serial) }
                 row(.sound)
                 row(.input)
                 if has("battery") { row(.power) }
@@ -254,7 +254,7 @@ struct MachineSettings: View {
                 if board?.ownBIOS == true {
                     Text("A real board runs its maker's BIOS and takes only parts that fit on it. Its first start stops in the BIOS setup; pcslop keeps the settings you save there until you clear the NVRAM or change the board. Windows installed on another board may not start on this one.")
                 } else {
-                    Text("Virtual boards take every part. Mac OS X needs the Core 2 Duo: it uses PAE, SSE3 and SSSE3.")
+                    Text("Virtual boards run SeaBIOS and take almost any processor. Mac OS X needs the Core 2 Duo: it uses PAE, SSE3 and SSSE3.")
                 }
             }
             if let modules = board?.memory.modules {
@@ -335,37 +335,29 @@ struct MachineSettings: View {
         Binding(
             get: { machine.config.displayCard },
             set: { card in
-                guard let board else { return }
-                if board.slot(for: card) != nil {
-                    machine.config.setDisplay(card, on: board)
-                } else if let other = catalog.boards.first(where: { $0.slot(for: card) != nil }) {
-                    machine.config.move(to: other)
-                    machine.config.setDisplay(card, on: other)
-                }
+                if let board { machine.config.setDisplay(card, on: board) }
             })
     }
 
     private var display: some View {
-        let cards = HardwareCatalog.displayCards.compactMap(catalog.card)
+        let cards = (board?.displayCards ?? []).compactMap(catalog.card)
         let missing = cards.filter { !Hardware.shared.mac.hasVideoBIOS(for: $0.id) }
         return Group {
             Section {
-                Picker("Graphics card", selection: displayChoice) {
-                    ForEach(cards) { card in
-                        Text(card.hasBIOS == nil ? card.name : "\(card.name), with 3D").tag(card.id)
-                            .disabled(missing.contains(card) && machine.config.displayCard != card.id)
-                    }
-                }
-                .pickerStyle(.radioGroup)
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(cards) { card in
-                        if missing.contains(card) {
-                            Text("The \(card.name) needs a copy of a real card's video BIOS in the ROM folder.")
-                        } else if board?.slot(for: card.id) == nil, let other = catalog.boards.first(where: { $0.slot(for: card.id) != nil }) {
-                            Text("The \(card.name) does not fit on this board, so choosing it moves the machine to the \(other.name).")
+                if cards.count == 1 {
+                    LabeledContent("Graphics card", value: cards[0].name)
+                } else {
+                    Picker("Graphics card", selection: displayChoice) {
+                        ForEach(cards) { card in
+                            Text(card.hasBIOS == nil ? card.name : "\(card.name), with 3D").tag(card.id)
+                                .disabled(missing.contains(card) && machine.config.displayCard != card.id)
                         }
                     }
+                    .pickerStyle(.radioGroup)
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(missing) { Text("The \($0.name) needs a copy of a real card's video BIOS in the ROM folder.") }
                     if !missing.isEmpty { SettingsLink { Text("Open Settings…") } }
                 }
             }
@@ -412,11 +404,7 @@ struct MachineSettings: View {
 
     private func move(_ slot: String, to next: String) {
         guard next != slot else { return }
-        var card = machine.config.hardware.slots.removeValue(forKey: slot)
-        if let cards = board?.slots.first(where: { $0.id == next })?.cards, let current = card?.card, !cards.contains(current) {
-            card?.card = cards.first ?? current
-        }
-        machine.config.hardware.slots[next] = card
+        machine.config.hardware.slots[next] = machine.config.hardware.slots.removeValue(forKey: slot)
         forwards[next] = forwards.removeValue(forKey: slot)
     }
 
@@ -427,7 +415,9 @@ struct MachineSettings: View {
         let here = board?.slots.first { $0.id == slot }
         return Section {
             Picker("Slot", selection: Binding(get: { slot }, set: { move(slot, to: $0) })) {
-                ForEach((board?.networkSlots ?? []).filter { $0.id == slot || machine.config.hardware.slots[$0.id] == nil }) {
+                ForEach((board?.networkSlots ?? []).filter {
+                    $0.id == slot || machine.config.hardware.slots[$0.id] == nil && $0.cards.contains(card.wrappedValue.card)
+                }) {
                     Text($0.name).tag($0.id)
                 }
             }
@@ -561,7 +551,7 @@ struct MachineSettings: View {
                     ForEach(cards, id: \.self) { Text(catalog.cardName($0)).tag($0) }
                 }
             } else {
-                LabeledContent("Sound card", value: "On the board")
+                LabeledContent("Sound card", value: board?.ownSound == true ? "On the board" : "None, only the PC speaker")
             }
             Toggle("Play through this Mac", isOn: Binding(
                 get: { machine.config.host.audio != .silent }, set: { machine.config.host.audio = $0 ? nil : .silent }))
@@ -582,11 +572,16 @@ struct MachineSettings: View {
                 Text("On a click, until the guest's tablet driver loads").tag(CaptureMode.auto)
             }
             .pickerStyle(.radioGroup)
-            Toggle("USB keyboard", isOn: Binding(
-                get: { machine.config.hardware.usb?.contains("keyboard") == true },
-                set: { machine.config.hardware.usb = $0 ? ["keyboard"] : nil }))
+            if has("usbKeyboard") {
+                Toggle("USB keyboard", isOn: Binding(
+                    get: { machine.config.hardware.usb?.contains("keyboard") == true },
+                    set: { machine.config.hardware.usb = $0 ? ["keyboard"] : nil }))
+            }
         } footer: {
-            Text("With a USB tablet driver, Windows follows the Mac's pointer without capturing it. Keys go to the USB keyboard while the guest uses it, and to the PS/2 keyboard otherwise; Mac OS X has no PS/2 driver.")
+            Text(
+                "With a USB tablet driver, Windows follows the Mac's pointer without capturing it."
+                    + (has("usbKeyboard")
+                        ? " Keys go to the USB keyboard while the guest uses it, and to the PS/2 keyboard otherwise; Mac OS X has no PS/2 driver." : ""))
         }
     }
 
@@ -647,17 +642,19 @@ struct MachineSettings: View {
             } footer: {
                 Text("Starting from a saved state uses the disk saved with it, so these disks stay as they were.")
             }
-            Section {
-                ForEach([("floppy-a", "A:"), ("floppy-b", "B:")], id: \.0) { bay, letter in
-                    Toggle("Floppy drive \(letter)", isOn: drive(bay, .floppy))
-                    if machine.config.hardware.drives[bay] != nil {
-                        FileField(
-                            title: "Floppy disk \(letter)", path: image(bay, .floppy), placeholder: "Empty",
-                            kinds: FileKind.floppyImage, message: "Choose a floppy disk image.")
+            if board?.drives.contains("floppy-a") != false {
+                Section {
+                    ForEach([("floppy-a", "A:"), ("floppy-b", "B:")], id: \.0) { bay, letter in
+                        Toggle("Floppy drive \(letter)", isOn: drive(bay, .floppy))
+                        if machine.config.hardware.drives[bay] != nil {
+                            FileField(
+                                title: "Floppy disk \(letter)", path: image(bay, .floppy), placeholder: "Empty",
+                                kinds: FileKind.floppyImage, message: "Choose a floppy disk image.")
+                        }
                     }
+                } footer: {
+                    Text("Raw images from 160 KB to 2.88 MB. A saved state keeps the drive, not the disk in it.")
                 }
-            } footer: {
-                Text("Raw images from 160 KB to 2.88 MB. A saved state keeps the drive, not the disk in it.")
             }
             if has("boot") {
                 Section {

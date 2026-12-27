@@ -708,6 +708,9 @@ pub fn build(value: &Value) -> Result<Machine, String> {
             .iter()
             .position(|b| b.id == id)
             .ok_or_else(|| format!("{key}: no such place; expected one of {}", list(BAYS.iter().map(|b| b.id))))?;
+        if BAYS[at].kind == DriveKind::Floppy && !spec.has_floppy_controller() {
+            return Err(format!("{key}: the {} has no floppy drives", spec.name));
+        }
         if BAYS[at].kind != d.kind {
             return Err(format!("{key}.type: only a {} works there", kind_id(BAYS[at].kind)));
         }
@@ -818,7 +821,12 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
             MemorySlots::Any => json!({ "slots": 1 }),
             MemorySlots::Dimms { count, .. } => json!({ "slots": count, "modules": spec.memory.modules() }),
         };
-        let options: &[&str] = if b.vendor_bios() { &[] } else { &["ide", "hpet", "smc", "battery", "boot"] };
+        let options: &[&str] = match b.vendor_bios() {
+            true if spec.apple() => &[],
+            true => &["usbKeyboard"],
+            false => &["ide", "hpet", "smc", "battery", "boot", "usbKeyboard"],
+        };
+        let drives: Vec<_> = BAYS.iter().filter(|b| b.kind != DriveKind::Floppy || spec.has_floppy_controller()).map(|b| b.id).collect();
         json!({
             "id": spec.id,
             "name": spec.name,
@@ -827,8 +835,10 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
             "memory": memory,
             "slots": slots,
             "serial": COM_PORTS[..spec.serial_ports],
+            "drives": drives,
             "options": options,
             "ownBIOS": b.vendor_bios(),
+            "ownSound": spec.onboard_sound,
             "ownSMC": spec.apple(),
             "hasBIOS": !b.vendor_bios() || pc::roms::find(roms, spec.roms).is_some(),
         })
@@ -1025,6 +1035,7 @@ mod tests {
         let imac = with(None, &["--board", "imac41"]).unwrap();
         assert!(imac.radeon == Some(RadeonChip::Rv530) && imac.nics.is_empty());
         assert!(with(None, &["--board", "imac41", "--gpu", "stdvga"]).is_err());
+        assert!(with(None, &["--board", "imac41", "--fda"]).is_err());
         assert!(with(None, &["--set", "hardware.board.model=asus-p4b"]).unwrap().board == BoardModel::AsusP4b);
     }
 
@@ -1046,6 +1057,10 @@ mod tests {
         assert_eq!(listed["boards"][1]["slots"][0]["cards"], json!(["radeon-9700-pro"]));
         let cards: Vec<_> = listed["cards"].as_array().unwrap().iter().filter_map(|c| Some((c["id"].as_str()?, c["hasBIOS"].as_bool()?))).collect();
         assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x1600", false)]);
+        assert_eq!((&p4b["drives"][0], &p4b["options"]), (&json!("floppy-a"), &json!(["usbKeyboard"])));
+        let imac = &listed["boards"][10];
+        assert_eq!((&imac["drives"], &imac["options"]), (&json!(["primary-master", "primary-slave", "secondary-master"]), &json!([])));
+        assert_eq!((&p4b["ownSound"], &listed["boards"][7]["ownSound"]), (&json!(true), &json!(false)), "the BP6 has only the PC speaker");
         assert_eq!((&p4b["ownBIOS"], &p4b["hasBIOS"]), (&json!(true), &json!(false)));
     }
 }

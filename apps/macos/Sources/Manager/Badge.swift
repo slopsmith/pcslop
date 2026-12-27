@@ -229,8 +229,8 @@ extension MachineConfig {
 
     func soundSummary(_ board: HardwareCatalog.Board?, _ catalog: HardwareCatalog) -> String {
         let card = hardware.slots["sound"].map { catalog.cardName($0.card) }
-        let name = card ?? (board?.ownBIOS == true ? "On the board" : "Off")
-        return host.audio == .silent && name != "Off" ? "\(name), silent" : name
+        let name = card ?? (board?.ownSound == true ? "On the board" : "PC speaker only")
+        return host.audio == .silent ? "\(name), silent" : name
     }
 
     var macHardwareSummary: String? {
