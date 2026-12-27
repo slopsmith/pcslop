@@ -903,15 +903,40 @@ fn lazy_fpu_switches_of_cr0_ts_stay_translated() {
 
 #[test]
 fn setting_cr0_ts_between_sse_instructions_of_one_block_faults_the_second() {
+    sse_after_setting_ts(&[0x0f, 0x29, 0x05, 0x00, 0x30, 0, 0]); // movaps [0x3000], xmm0
+}
+
+#[test]
+fn sse_arithmetic_faults_once_cr0_ts_is_set() {
+    sse_after_setting_ts(&[0x0f, 0x58, 0xc1]); // addps xmm0, xmm1
+    in_tier2(|| sse_after_setting_ts(&[0xeb, 0x00, 0x0f, 0x58, 0xc1])); // jmp to the next instruction first
+}
+
+#[test]
+fn sse_arithmetic_stays_translated_after_clts() {
+    let code = [
+        0x0f, 0x20, 0xc0, // mov eax, cr0
+        0x83, 0xc8, 0x08, // or eax, 8: TS
+        0x0f, 0x22, 0xc0, // mov cr0, eax
+        0x0f, 0x06, // clts
+        0x0f, 0x58, 0xc0, // addps xmm0, xmm0
+        0xf4, // hlt
+    ];
+    let stats = compare(&code, |c| c.cr4 |= x86::cpu::cr4::OSFXSR);
+    assert!(stats.interp_exits <= 1, "arithmetic after CLTS left translated code: {stats:?}");
+}
+
+/// Runs `sse`, which must raise #NM, after SSE code and a MOV CR0 that sets TS.
+fn sse_after_setting_ts(sse: &[u8]) {
     let mut code = vec![0u8; 0x100];
-    code[..20].copy_from_slice(&[
+    let set_ts = [
         0x0f, 0x28, 0xc1, // movaps xmm0, xmm1
         0x0f, 0x20, 0xc0, // mov eax, cr0
         0x83, 0xc8, 0x08, // or eax, 8: TS
         0x0f, 0x22, 0xc0, // mov cr0, eax
-        0x0f, 0x29, 0x05, 0x00, 0x30, 0, 0,    // movaps [0x3000], xmm0: #NM now
-        0xf4, // hlt
-    ]);
+    ];
+    let program = [&set_ts[..], sse, &[0x43, 0xf4]].concat(); // inc ebx; hlt
+    code[..program.len()].copy_from_slice(&program);
     code[0x40] = 0xf4;
     code[0x88..0x98].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0, 0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0]);
     code[0xf8..0x100].copy_from_slice(&[0x40, 0x10, 0x08, 0, 0, 0x8e, 0, 0]);

@@ -210,6 +210,14 @@ impl Emit {
         self.a.ubfx(Size::W, T_C, T_C, cr4::OSFXSR.trailing_zeros(), 1);
         self.a.and(Size::W, T_C, T_C, T_E);
         self.a.str(Width::W, T_C, STATE, state::SSE_OK as i32);
+        self.a.ldr(Width::W, T_D, STATE, state::AFP as i32);
+        self.a.and(Size::W, T_C, T_C, T_D);
+        self.a.ldr(Width::W, T_D, STATE, state::MXCSR as i32);
+        self.a.mvn(Size::W, T_D, T_D);
+        self.and_imm32(T_D, T_D, 0x1f80);
+        is_zero(self, T_D);
+        self.a.and(Size::W, T_C, T_C, T_D);
+        self.a.str(Width::W, T_C, STATE, state::SSE_FP_OK as i32);
         self.sse_checked = 0;
         self.mmx_known = None;
         self.cold_exit(slow, eip);
