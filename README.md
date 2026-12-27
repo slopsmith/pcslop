@@ -4,6 +4,7 @@ An x86-32 PC emulator for Apple Silicon Macs. The goal is to run Windows XP fast
 
 - [Architecture](docs/architecture.md)
 - [Machine files](docs/machine-format.md)
+- [Roadmap](docs/roadmap.md)
 - [References](docs/references.md)
 
 ## Download
