@@ -10,7 +10,7 @@ use x86::decode::Insn;
 use x86::trig::{self, Op as TrigOp};
 
 use super::{Emit, FpMode, T_A, T_ADDR, T_B, T_C, T_D, T_E, T_RES};
-use crate::runtime::{AF_AUX, PF_RESULT, STATE, guest_reg};
+use crate::runtime::{AF_AUX, STATE, guest_reg};
 use crate::state;
 
 const TOP: Reg = Reg(2);
@@ -78,6 +78,8 @@ pub(super) struct X87Block {
     any_value: bool,
     /// In a tier-2 region, what SW's TOP field and TAGS do not show yet.
     stack: Option<Stack>,
+    /// In a window of `long::x87`, whether W0..W3 are the guest's and saved.
+    pub wide: bool,
 }
 
 /// The x87 stack at a point of a tier-2 region, where TOP and TAGS stay as
@@ -368,6 +370,11 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
     })
 }
 
+/// Whether `insn` uses W0..W3.
+pub(super) fn needs_wide(insn: &Insn) -> bool {
+    matches!(classify(insn), Some(K::Trig(_) | K::Atan | K::Exp2m1 | K::Log2 | K::Log2p1))
+}
+
 /// The bytes of memory an x87 instruction accesses, and whether it writes them.
 fn mem_access(insn: &Insn) -> (u32, bool) {
     let (op, reg) = (insn.op & 7, insn.reg());
@@ -498,9 +505,14 @@ impl Emit {
                         self.and_imm(Size::W, T_A, S, 0x7fff);
                         let ok = self.a.logic_imm(Logic::Eor, Size::W, T_A, T_A, 0x7fff);
                         assert!(ok);
-                        self.a.cbz(Size::W, T_A, special);
-                        let insn = *insn;
-                        self.defer(move |e| e.fst_special(special, pop, bail, &insn, eip, seg));
+                        // Code behind the block has no boundary for a fault in its store.
+                        if self.window.is_some() {
+                            self.a.cbz(Size::W, T_A, bail);
+                        } else {
+                            self.a.cbz(Size::W, T_A, special);
+                            let insn = *insn;
+                            self.defer(move |e| e.fst_special(special, pop, bail, &insn, eip, seg));
+                        }
                     }
                     let v = self.st_val(0, bail);
                     self.a.fp1(true, 4, FB, v);
@@ -958,7 +970,7 @@ impl Emit {
                 self.clear_c1();
                 self.fset(0, FR);
             }
-            K::StswAx => self.a.bfi(Size::W, guest_reg(0), SW, 0, 16),
+            K::StswAx => self.a.bfi(if self.window.is_some() { Size::X } else { Size::W }, guest_reg(0), SW, 0, 16),
             K::StswMem => self.store(Width::H, SW),
             K::StcwMem => {
                 self.a.ldr(Width::W, T_A, STATE, state::FCW as i32);
@@ -972,7 +984,7 @@ impl Emit {
         if comi.is_some() {
             self.a.fcmp(true, false, FA, FB);
             self.a.axflag();
-            self.a.movz(Size::W, PF_RESULT, 1, 0);
+            self.a.movz(Size::W, self.pf_result(), 1, 0);
             self.a.movz(Size::W, AF_AUX, 0, 0);
         }
         self.a.b(done);
@@ -1463,8 +1475,12 @@ impl Emit {
             for at in [state::FSW, state::FNOTE, state::FDSEG] {
                 self.a.str(Width::W, ZR, STATE, at as i32);
             }
-            self.a.movz(Size::W, T_A, 1, 0);
-            self.a.str(Width::W, T_A, STATE, state::FINIT as i32);
+            if self.window.is_some() {
+                self.clear_pointers();
+            } else {
+                self.a.movz(Size::W, T_A, 1, 0);
+                self.a.str(Width::W, T_A, STATE, state::FINIT as i32);
+            }
             self.a.ldr(Width::W, T_B, STATE, state::FPCR_X87 as i32);
             self.a.cbz(Size::W, T_B, done);
             self.a.movz(Size::W, T_B, 2, 0);
@@ -1535,7 +1551,7 @@ impl Emit {
             return;
         }
         self.mm_drop();
-        self.x87 = X87Block { entered: true, ..X87Block::default() };
+        self.x87 = X87Block { entered: true, wide: self.x87.wide, ..X87Block::default() };
         self.a.ldr(Width::W, U, STATE, state::X87_OK as i32);
         self.a.cbz(Size::W, U, bail);
         self.a.ldr(Width::W, U, STATE, state::MM_USED as i32);
@@ -1625,7 +1641,7 @@ impl Emit {
         self.fp_mode = FpMode::Sse;
     }
 
-    fn restore_sse_fp(&mut self) {
+    pub(super) fn restore_sse_fp(&mut self) {
         let (clean, sse_fpcr) = (self.a.label(), self.a.label());
         self.a.ldr(Width::W, T_E, STATE, state::X87_TAINT as i32);
         self.a.cbz(Size::W, T_E, clean);
@@ -1892,6 +1908,14 @@ impl Emit {
         self.x87 = X87Block::default();
     }
 
+    /// Copies SW, if a register has it, to `spare` or back.
+    pub(super) fn copy_sw(&mut self, spare: Reg, back: bool) {
+        if self.x87.entered {
+            let (to, from) = if back { (SW, spare) } else { (spare, SW) };
+            self.a.mov(Size::W, to, from);
+        }
+    }
+
     /// Brings SW and TAGS up to date with `stack`.
     fn write_stack(&mut self, stack: Stack) {
         if stack.d != 0 {
@@ -2006,6 +2030,9 @@ impl Emit {
         self.a.str(Width::W, U, STATE, state::FTAGS as i32);
         if note.1 == 0 {
             return;
+        }
+        if self.window.is_some() {
+            return self.note_long(note);
         }
         self.a.mov_imm(Size::W, U, note.0 as u64);
         self.a.str(Width::W, U, STATE, state::FIP as i32);
@@ -2219,14 +2246,16 @@ impl Emit {
         self.x87.meta = true;
         self.x87.note = (eip, 1 << 31 | fop);
         if let Some(seg) = seg {
-            if self.seg.is_some() || seg >= 4 {
+            if self.window.is_some() {
+                self.note_long_operand(seg);
+            } else if self.seg.is_some() || seg >= 4 {
                 self.a.ldr(Width::W, U, STATE, state::seg_base(seg as usize) as i32);
                 self.a.sub(Size::W, U, T_ADDR, U);
                 self.a.str(Width::W, U, STATE, state::FDP as i32);
             } else {
                 self.a.str(Width::W, T_ADDR, STATE, state::FDP as i32);
             }
-            if self.x87.fds != 0x100 | seg as u32 {
+            if self.window.is_none() && self.x87.fds != 0x100 | seg as u32 {
                 self.x87.fds = 0x100 | seg as u32;
                 self.a.movz(Size::W, U, self.x87.fds, 0);
                 self.a.str(Width::W, U, STATE, state::FDSEG as i32);
@@ -2315,8 +2344,7 @@ impl Emit {
         self.clear_c1();
         self.fpush();
         self.x87_commit(eip, insn, seg);
-        self.a.mov_imm(Size::W, T_A, eip.wrapping_add(insn.len as u32) as u64);
-        self.goto_indirect(T_A);
+        self.end_after(eip, insn);
     }
 
     /// FLD m32 of a denormal, whose bits are in T_A: FB = its exact double,
@@ -2360,8 +2388,7 @@ impl Emit {
             self.fpop();
         }
         self.x87_commit(eip, insn, seg);
-        self.a.mov_imm(Size::W, T_A, eip.wrapping_add(insn.len as u32) as u64);
-        self.goto_indirect(T_A);
+        self.end_after(eip, insn);
     }
 
     /// The memory operand at T_ADDR as f64 in `dst`; leaves for NaNs,
@@ -2430,8 +2457,7 @@ impl Emit {
         self.arith(insn.reg(), a, b, bail);
         self.fset(dst, FR);
         self.x87_commit(eip, insn, None);
-        self.a.mov_imm(Size::W, T_A, eip.wrapping_add(insn.len as u32) as u64);
-        self.goto_indirect(T_A);
+        self.end_after(eip, insn);
     }
 
     fn arith(&mut self, reg: usize, a: V, b: V, bail: Label) {
@@ -2546,34 +2572,41 @@ impl Emit {
 }
 
 impl Emit {
-    /// FXSAVE and FXRSTOR in flat code. The interpreter takes unaligned or
+    /// FXSAVE and FXRSTOR in flat or 64-bit code. The interpreter takes unaligned or
     /// wrapping images, MMX state the host has yet to apply, and an FXRSTOR
     /// that changes FCW or MXCSR's control bits or leaves an x87 exception pending.
     pub(super) fn fxsave_fxrstor(&mut self, insn: &Insn, eip: u32) -> bool {
         let Some(m) = insn.mem else { return false };
-        self.x87_state_flush();
-        self.x87 = X87Block::default();
-        self.leave_x87_fp();
-        self.xmm_flush();
+        let window = self.window.is_some();
+        if !window {
+            self.x87_state_flush();
+            self.x87 = X87Block::default();
+            self.leave_x87_fp();
+            self.xmm_flush();
+        }
         self.mem_ea(insn, &m, 512, insn.reg() == 0);
         let slow = self.a.label();
-        self.a.ldr(Width::W, T_B, STATE, state::SSE_OK as i32);
+        self.a.ldr(Width::W, T_B, STATE, if window { state::long::SSE_OK } else { state::SSE_OK } as i32);
         self.a.cbz(Size::W, T_B, slow);
         self.and_imm(Size::W, T_B, T_ADDR, 15);
         self.a.cbnz(Size::W, T_B, slow);
-        self.a.add_imm(Size::X, T_B, T_ADDR, 511);
-        self.a.lsr_imm(Size::X, T_B, T_B, 32);
-        self.a.cbnz(Size::W, T_B, slow);
+        if !insn.code64 {
+            self.a.add_imm(Size::X, T_B, T_ADDR, 511);
+            self.a.lsr_imm(Size::X, T_B, T_B, 32);
+            self.a.cbnz(Size::W, T_B, slow);
+        }
         if insn.reg() == 0 {
-            self.fxsave(slow);
+            self.fxsave(slow, insn.op64);
         } else {
-            self.fxrstor(slow);
+            self.fxrstor(slow, insn.op64);
         }
         self.cold_exit(slow, eip);
         true
     }
 
-    fn fxsave(&mut self, slow: Label) {
+    /// The XMM registers of long mode are left to `long::x87`. With `op64`,
+    /// the pointers have 64 bits and no selectors.
+    fn fxsave(&mut self, slow: Label, op64: bool) {
         for at in [state::MM_USED, state::FINIT] {
             self.a.ldr(Width::W, T_B, STATE, at as i32);
             self.a.cbnz(Size::W, T_B, slow);
@@ -2594,8 +2627,12 @@ impl Emit {
         self.a.ldr(Width::W, r3, STATE, state::CS_SEL as i32);
         self.a.bind(no_note);
         self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 48);
-        self.a.ldr(Width::W, T_RES, STATE, state::FIP as i32);
-        self.a.add_shift(Size::X, T_RES, T_RES, r3, Shift::Lsl, 32);
+        if op64 {
+            self.a.ldr(Width::X, T_RES, STATE, state::FIP as i32);
+        } else {
+            self.a.ldr(Width::W, T_RES, STATE, state::FIP as i32);
+            self.a.add_shift(Size::X, T_RES, T_RES, r3, Shift::Lsl, 32);
+        }
         self.a.stp(Size::X, T_A, T_RES, T_ADDR, 0);
         let fds = self.a.label();
         self.a.ldr(Width::W, T_A, STATE, state::FDP as i32);
@@ -2616,7 +2653,11 @@ impl Emit {
         }
         self.a.b(slow);
         self.a.bind(fds);
-        self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 32);
+        if op64 {
+            self.a.ldr(Width::X, T_A, STATE, state::FDP as i32);
+        } else {
+            self.a.add_shift(Size::X, T_A, T_A, T_B, Shift::Lsl, 32);
+        }
         self.a.mrs(T_B, sysreg::FPSR);
         self.a.ldr(Width::W, T_C, STATE, state::FPSR as i32);
         self.a.orr(Size::W, T_B, T_B, T_C);
@@ -2663,13 +2704,16 @@ impl Emit {
             self.a.bind(done);
             self.a.stp(Size::X, T_A, T_B, T_ADDR, 32 + 16 * i as i32);
         }
+        if self.window.is_some() {
+            return;
+        }
         for n in 0..8 {
             self.a.ldr_q(W0, STATE, (state::XMM + 16 * n) as i32);
             self.a.str_q(W0, T_ADDR, 160 + 16 * n as i32);
         }
     }
 
-    fn fxrstor(&mut self, slow: Label) {
+    fn fxrstor(&mut self, slow: Label, op64: bool) {
         let (r3, r4, r5, r6) = (Reg(3), Reg(4), Reg(5), Reg(6));
         // An x87 exception pending before or after needs FERR# and the
         // x87_base/mmx_ok checks redone.
@@ -2703,12 +2747,19 @@ impl Emit {
         self.a.str(Width::W, T_B, STATE, state::FTAGS as i32);
         self.a.ubfx(Size::X, T_B, T_A, 48, 11);
         self.a.str(Width::W, T_B, STATE, state::FOP as i32);
-        self.a.str(Width::W, T_RES, STATE, state::FIP as i32);
-        self.a.ubfx(Size::X, T_B, T_RES, 32, 16);
-        self.a.str(Width::W, T_B, STATE, state::FCS as i32);
-        self.a.str(Width::W, r3, STATE, state::FDP as i32);
-        self.a.ubfx(Size::X, T_B, r3, 32, 16);
-        self.a.str(Width::W, T_B, STATE, state::FDS as i32);
+        for (from, pointer, sel) in [(T_RES, state::FIP, state::FCS), (r3, state::FDP, state::FDS)] {
+            if op64 {
+                self.a.str(Width::X, from, STATE, pointer as i32);
+                self.a.str(Width::W, ZR, STATE, sel as i32);
+                continue;
+            }
+            self.a.str(Width::W, from, STATE, pointer as i32);
+            if self.window.is_some() {
+                self.a.str(Width::W, ZR, STATE, pointer as i32 + 4);
+            }
+            self.a.ubfx(Size::X, T_B, from, 32, 16);
+            self.a.str(Width::W, T_B, STATE, sel as i32);
+        }
         for at in [state::FNOTE, state::FDSEG, state::FINIT, state::FP64_VALID, state::FP80_STALE, state::MM_USED] {
             self.a.str(Width::W, ZR, STATE, at as i32);
         }
@@ -2721,6 +2772,9 @@ impl Emit {
             self.a.str_at(Width::X, r5, T_C, state::MM as i32);
             self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 1);
             self.a.str_at(Width::H, r6, T_C, state::FSE as i32);
+        }
+        if self.window.is_some() {
+            return;
         }
         for n in 0..8 {
             self.a.ldr_q(W0, T_ADDR, 160 + 16 * n as i32);

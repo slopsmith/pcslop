@@ -49,6 +49,10 @@ fn user(cpu: &mut Cpu) {
 /// Runs both until HLT and compares them. Returns the statistics and how many
 /// instructions the interpreter and translated code ran.
 pub(super) fn both(make: impl Fn() -> (Cpu, FlatBus)) -> (Cpu, Stats, u64, u64) {
+    both_named("", make)
+}
+
+fn both_named(what: &str, make: impl Fn() -> (Cpu, FlatBus)) -> (Cpu, Stats, u64, u64) {
     let (mut a, mut bus_a) = make();
     let (mut b, mut bus_b) = make();
     let mut steps = 0;
@@ -60,13 +64,13 @@ pub(super) fn both(make: impl Fn() -> (Cpu, FlatBus)) -> (Cpu, Stats, u64, u64) 
     let mut translated = 0;
     let stats = run_jit_with(&mut b, &mut bus_b, |_| {}, |j| translated = j.instructions());
     assert!(b.halted, "did not halt: rip {:#x}", b.eip);
-    assert_eq!(a.regs, b.regs, "registers");
+    assert_eq!(a.regs, b.regs, "{what} registers");
     assert_eq!(a.eip, b.eip);
-    assert_eq!(a.eflags & ARITH_MASK, b.eflags & ARITH_MASK, "flags {:#x} vs {:#x}", a.eflags, b.eflags);
+    assert_eq!(a.eflags & ARITH_MASK, b.eflags & ARITH_MASK, "{what} flags {:#x} vs {:#x}", a.eflags, b.eflags);
     assert_eq!((a.segs, a.kernel_gs_base, a.cr3), (b.segs, b.kernel_gs_base, b.cr3));
-    assert_eq!((a.xmm, a.mxcsr), (b.xmm, b.mxcsr));
-    assert_eq!(format!("{:x?}", a.fpu), format!("{:x?}", b.fpu));
-    assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "memory differs");
+    assert_eq!((a.xmm, a.mxcsr), (b.xmm, b.mxcsr), "{what}");
+    assert_eq!(format!("{:x?}", a.fpu), format!("{:x?}", b.fpu), "{what}");
+    assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "{what}: memory differs at {:x?}", (0..RAM).filter(|&i| bus_a.ram.as_slice()[i] != bus_b.ram.as_slice()[i]).take(40).collect::<Vec<_>>());
     (b, stats, steps, translated)
 }
 
@@ -448,4 +452,216 @@ fn a_vcpu_goes_in_and_out_of_long_mode() {
         }
         assert_eq!(cpu.regs[0], 1_000_001 * 1_000_000 + 5_000_000);
     }
+}
+
+/// `insn`, whose operand at an address below 64 KiB has the form `[disp32]`
+/// of 32-bit code, with one of the forms of 64-bit code for it.
+fn in_64_bit_form(rng: &mut Rng, insn: &[u8], out: &mut Vec<u8>) {
+    let at = if insn[0] == 0x0f { 2 } else { 1 };
+    if insn.len() < at + 5 || insn[at] & 0xc7 != 5 {
+        return out.extend(insn);
+    }
+    let (reg, addr) = (insn[at] & 0x38, u32::from_le_bytes(insn[at + 1..at + 5].try_into().unwrap()));
+    let op = &insn[..at];
+    let (prefix, form, disp): (&[u8], &[u8], u32) = match rng.below(6) {
+        0 => (&[0x41], &[0x81], addr),                   // [r9 + disp32]
+        1 => (&[0x43], &[0x84, 0xec], addr - 0x1200),    // [r12 + r13 * 8 + disp32]
+        2 => (&[0x65], &[0x04, 0x25], addr - 0x2800),    // [gs:disp32]
+        3 => (&[0x64], &[0x04, 0x25], addr - 0x2900),    // [fs:disp32]
+        4 => (&[0x67, 0x41], &[0x82], addr + 0x1_0000), // [r10d + disp32]
+        _ => (&[], &[0x04, 0x25], addr),
+    };
+    out.extend(prefix);
+    out.extend(op);
+    out.extend([form[0] | reg]);
+    out.extend(&form[1..]);
+    out.extend(disp.to_le_bytes());
+}
+
+/// An instruction that uses registers which x87 code borrows, or moves the whole state.
+fn random_neighbour(rng: &mut Rng, out: &mut Vec<u8>) {
+    match rng.below(7) {
+        0 => out.extend([0x4d, 0x01, modrm_rr(rng.below(8) as u8 & 3, 6 + rng.below(2) as u8)]), // add r14, r8
+        1 => out.extend([0x45, 0x0f, 0x58, modrm_rr(rng.below(8) as u8, rng.below(8) as u8)]),    // addps xmm8, xmm9
+        2 => out.extend([0x0f, 0x58, modrm_rr(rng.below(8) as u8, rng.below(8) as u8)]),
+        3 | 4 => {
+            if rng.below(2) == 0 {
+                out.push(0x48);
+            }
+            // fxsave or fxrstor [0x3800]
+            out.extend([0x0f, 0xae, [0x04, 0x0c][rng.below(3) as usize / 2], 0x25, 0, 0x38, 0, 0]);
+        }
+        5 => out.extend([0xeb, 0x00]),
+        _ => out.extend([0x41, 0x39, 0xf3]), // cmp r11d, esi
+    }
+}
+
+/// A program of x87, MMX and other instructions with a random state. With `faults`, it keeps
+/// unmapping its data, and the page fault handler saves the x87 state and maps it again.
+fn x87_program(seed: u64, code64: bool, faults: bool) -> (Cpu, FlatBus) {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut code = Vec::new();
+    let mut insn = Vec::new();
+    for k in 0..34 {
+        insn.clear();
+        match rng.below(8) {
+            _ if k < 4 => mem_abs(&mut insn, 0xdd, 0, 0x3000 + 8 * k),
+            0 => random_mmx(&mut rng, &mut insn),
+            1 if code64 => random_neighbour(&mut rng, &mut insn),
+            2 if faults => insn.extend([0x48, 0x83, 0x24, 0x25, 0x18, 0x30, 1, 0, 0, 0x0f, 0x01, 0x3c, 0x25, 0, 0x30, 0, 0]),
+            _ => random_x87(&mut rng, &mut insn),
+        }
+        if code64 && insn.len() < 10 { in_64_bit_form(&mut rng, &insn, &mut code) } else { code.extend(&insn) }
+    }
+    // Over the flags that a page fault pushed: translated code leaves out those nobody reads.
+    code.extend([0x50; 6]);
+    code.push(0xf4);
+    let (mut cpu, mut bus) = machine(&code);
+    let floats = |rng: &mut Rng| (0..4).fold(0, |v, _| v << 32 | ((rng.below(2001) as f32 - 1000.0) / 7.0).to_bits() as u128);
+    let m = bus.ram.as_mut_slice();
+    m[0x3000..0x3600].copy_from_slice(&x87_memory(&mut rng));
+    // An image for FXRSTOR, with the defaults in FCW and MXCSR.
+    let image: Vec<u8> = (0..512).map(|_| rng.next() as u8).collect();
+    m[0x3800..0x3a00].copy_from_slice(&image);
+    for x in m[0x38a0..0x39a0].chunks_mut(16) {
+        x.copy_from_slice(&floats(&mut rng).to_le_bytes());
+    }
+    m[0x3800..0x3804].copy_from_slice(&[0x7f, 3, 0, image[3] & 0x7f]);
+    m[0x3818..0x381c].copy_from_slice(&[0x80 | image[24] & 0x3f, 0x1f, 0, 0]);
+    for r in [0, 1, 2, 3, 5, 6, 7, 8, 11, 14, 15] {
+        cpu.regs[r] = (rng.next() as u64) << 32 | rng.next() as u64;
+    }
+    (cpu.regs[9], cpu.regs[10], cpu.regs[12], cpu.regs[13]) = (0, 0x7_ffff_0000, 0x1000, 0x40);
+    for x in &mut cpu.xmm {
+        *x = floats(&mut rng);
+    }
+    cpu.fpu.cw = [0x37f, 0x27f, 0x07f, 0xc7f, 0x77f, 0xb7f][rng.below(6) as usize];
+    if rng.below(4) == 0 {
+        cpu.mxcsr |= 0x3f;
+    }
+    (cpu.segs[FS].base, cpu.segs[GS].base) = (0x2900, 0x2800);
+    if faults {
+        let handler = [
+            0x48, 0x83, 0x0c, 0x25, 0x18, 0x30, 1, 0, 7, // or qword [0x13018], 7
+            0x0f, 0xae, 0x04, 0x25, 0, 0x50, 0, 0, // fxsave [0x5000]
+            0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+            0x48, 0xcf, // iretq
+        ];
+        m[HANDLER..HANDLER + handler.len()].copy_from_slice(&handler);
+        m[0x310e0..0x310ec].copy_from_slice(&[0, 0x20, 8, 0, 0, 0x8e, 0, 0, 0, 0x80, 0xff, 0xff]);
+        load_gdt(&mut cpu, &mut bus);
+        (cpu.idtr.base, cpu.idtr.limit) = (HIGH + 0x31000, 0xfff);
+    }
+    if !code64 {
+        user(&mut cpu);
+        cpu.segs[CS].attr = cpu.segs[CS].attr & !attr::L | attr::DB;
+        for r in &mut cpu.regs[..8] {
+            *r &= 0xffff_ffff;
+        }
+        // HLT faults here, and the handler halts.
+        let m = bus.ram.as_mut_slice();
+        m[HANDLER] = 0xf4;
+        m[0x310d0..0x310dc].copy_from_slice(&[0, 0x20, 8, 0, 0, 0x8e, 0, 0, 0, 0x80, 0xff, 0xff]);
+        m[0x32004..0x3200c].copy_from_slice(&(HIGH + 0x9000).to_le_bytes());
+        load_gdt(&mut cpu, &mut bus);
+        (cpu.idtr.base, cpu.idtr.limit) = (HIGH + 0x31000, 0xfff);
+        (cpu.tr.base, cpu.tr.limit) = (HIGH + 0x32000, 0x67);
+    }
+    (cpu, bus)
+}
+
+#[test]
+fn random_x87_and_mmx_programs_of_64_bit_code_match_the_interpreter() {
+    let (mut exits, mut insns) = (0, 0);
+    for seed in 0..600 {
+        let (_, stats, steps, _) = both_named(&format!("seed {seed}"), || x87_program(seed, true, false));
+        (exits, insns) = (exits + stats.interp_exits, insns + steps);
+    }
+    assert!(exits * 4 < insns, "{exits} interpreter exits for {insns} instructions");
+}
+
+#[test]
+fn random_x87_and_mmx_programs_of_compatibility_mode_match_the_interpreter() {
+    let (mut exits, mut insns) = (0, 0);
+    for seed in 0..300 {
+        let (_, stats, steps, _) = both_named(&format!("seed {seed}"), || x87_program(seed, false, false));
+        (exits, insns) = (exits + stats.interp_exits, insns + steps);
+    }
+    assert!(exits * 4 < insns, "{exits} interpreter exits for {insns} instructions");
+}
+
+#[test]
+fn x87_and_mmx_programs_of_64_bit_code_survive_page_faults() {
+    for seed in 0..400 {
+        both_named(&format!("seed {seed}"), || x87_program(seed, true, true));
+    }
+}
+
+#[test]
+fn switching_the_x87_and_sse_state_of_processes_stays_in_translated_code() {
+    let code = [
+        0xb9, 0xe8, 0x03, 0, 0, // mov ecx, 1000
+        0x48, 0x0f, 0xae, 0x04, 0x25, 0, 0, 2, 0, // 5: fxsave64 [0x20000]
+        0xdb, 0xe2, // fnclex
+        0x0f, 0x77, // emms
+        0xdb, 0x04, 0x25, 0, 4, 2, 0, // fild dword [0x20400]
+        0x0f, 0xae, 0x04, 0x25, 0, 2, 2, 0, // fxsave [0x20200]
+        0x48, 0x0f, 0xae, 0x0c, 0x25, 0, 0, 2, 0, // fxrstor64 [0x20000]
+        0x9b, // fwait
+        0x0f, 0xae, 0x0c, 0x25, 0, 2, 2, 0, // fxrstor [0x20200]
+        0xd9, 0xc0, // fld st0
+        0xdd, 0xd9, // fstp st1
+        0xff, 0xc9, // dec ecx
+        0x75, 0xca, // jnz 5
+        0xf4, // hlt
+    ];
+    let (_, stats, steps, _) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        bus.ram.as_mut_slice()[0x20400] = 42;
+        for (i, x) in cpu.xmm.iter_mut().enumerate() {
+            *x = 0x3f80_0000_4000_0000 + i as u128;
+        }
+        (cpu, bus)
+    });
+    assert_eq!(steps, 12_002);
+    assert!(stats.interp_exits < 20, "{stats:?}");
+}
+
+#[test]
+fn fcomi_that_raises_an_unmasked_exception_leaves_the_flags() {
+    let code = [
+        0xd9, 0x2c, 0x25, 0, 4, 2, 0, // fldcw [0x20400]
+        0x48, 0x83, 0x24, 0x25, 0, 5, 2, 0, 0, // and qword [0x20500], 0
+        0xdb, 0xf4, // fcomi st4
+        0x9c, // pushfq
+        0xf4, // hlt
+    ];
+    both(|| {
+        let (cpu, mut bus) = machine(&code);
+        bus.ram.as_mut_slice()[0x20400] = 0x40;
+        (cpu, bus)
+    });
+}
+
+#[test]
+fn a_task_switched_x87_unit_faults_before_anything_is_saved() {
+    let mut code = vec![0xb9, 0x64, 0, 0, 0]; // mov ecx, 100
+    for insn in [&[0xd9u8, 0xe8][..], &[0x0f, 0xef, 0xc0], &[0x48, 0x0f, 0xae, 0x04, 0x25, 0, 0, 2, 0], &[0x48, 0x0f, 0xae, 0x0c, 0x25, 0, 0, 2, 0], &[0x9b]] {
+        code.extend([0x0f, 0x20, 0xc0, 0x83, 0xc8, 0x0a, 0x0f, 0x22, 0xc0]); // mov rax, cr0; or eax, TS | MP; mov cr0, rax
+        code.extend(insn);
+    }
+    code.extend([0xff, 0xc9, 0x75]); // dec ecx; jnz 5
+    code.push((5 - (code.len() as i32 + 1)) as i8 as u8);
+    code.push(0xf4);
+    let (cpu, ..) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        let m = bus.ram.as_mut_slice();
+        m[HANDLER..HANDLER + 7].copy_from_slice(&[0x48, 0xff, 0xc3, 0x0f, 0x06, 0x48, 0xcf]); // inc rbx; clts; iretq
+        m[0x31070..0x3107c].copy_from_slice(&[0, 0x20, 8, 0, 0, 0x8e, 0, 0, 0, 0x80, 0xff, 0xff]);
+        load_gdt(&mut cpu, &mut bus);
+        (cpu.idtr.base, cpu.idtr.limit) = (HIGH + 0x31000, 0xfff);
+        cpu.regs[3] = 0;
+        (cpu, bus)
+    });
+    assert_eq!(cpu.regs[3], 500);
 }

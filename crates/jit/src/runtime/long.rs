@@ -101,7 +101,16 @@ fn store_guest(a: &mut Asm, nzcv_from_spsr: Option<Reg>) {
     a.str(Width::W, PF_RESULT, STATE, state::PF_RESULT as i32);
     a.str(Width::W, AF_AUX, STATE, state::AF_AUX as i32);
     a.str(Width::X, ICOUNT, STATE, state::ICOUNT as i32);
+    // As in the other runtime, x87 code has the MXCSR flags saved.
+    let (live, merge) = (a.label(), a.label());
+    a.ldr(Width::W, r(2), STATE, state::X87_TAINT as i32);
+    a.cbz(Size::W, r(2), live);
+    a.ldr(Width::W, r(2), STATE, state::FPSR_SAVED as i32);
+    a.str(Width::W, ZR, STATE, state::FPSR_SAVED as i32);
+    a.b(merge);
+    a.bind(live);
     a.mrs(r(2), sysreg::FPSR);
+    a.bind(merge);
     a.ldr(Width::W, r(3), STATE, state::FPSR as i32);
     a.orr(Size::W, r(3), r(3), r(2));
     a.str(Width::W, r(3), STATE, state::FPSR as i32);

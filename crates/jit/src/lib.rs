@@ -76,6 +76,8 @@ struct BlockInfo {
     insns: u32,
     interp_after: Option<u32>,
     x87: Box<[(u32, translate::X87Snap)]>,
+    /// See `Compiled::stubs`.
+    stubs: Box<[(u32, u32)]>,
     /// Executions checked against the interpreter in verify mode.
     verified: u32,
     /// Chain sites as (code word, target EIP), all on the block's page.
@@ -1134,7 +1136,7 @@ impl Jit {
             s.ftags = ((((tags & 0xff) * 0x101) << top) >> 8) & 0xff;
             s.fsw = sw;
             if snap.note.1 != 0 {
-                s.fip = snap.note.0;
+                s.fip = snap.note.0 as u64;
                 s.fnote = snap.note.1;
             }
         }
@@ -1339,27 +1341,9 @@ impl Jit {
             s.walk_flags = f;
             s.walk_cr3 = cpu.cr3 as u32 & !0x1f;
         }
+        load_fpu(s, cpu, afp);
+        (s.fip, s.fdp) = (s.fip as u32 as u64, s.fdp as u32 as u64);
         let ts_em = x86::cpu::cr0::TS | x86::cpu::cr0::EM;
-        s.mm = std::array::from_fn(|i| cpu.fpu.mm(i));
-        s.mmx_ok = (cpu.cr0 & ts_em == 0 && cpu.fpu.sw & x86::fpu::sw::ES == 0) as u32;
-        s.afp = afp as u32;
-        s.mm_used = 0;
-        s.fp64_valid = 0;
-        s.fp80_stale = 0;
-        let f = &cpu.fpu;
-        s.fse = std::array::from_fn(|i| f.regs[i].se);
-        s.fcw = f.cw as u32;
-        s.fsw = f.sw as u32;
-        s.ftags = f.tags as u32;
-        let base = cpu.cr0 & ts_em == 0 && f.sw & x86::fpu::sw::ES == 0;
-        s.x87_base = base as u32;
-        s.x87_ok = state::x87_ok(base, f.cw) as u32;
-        s.fip = f.fip as u32;
-        s.fdp = f.fdp as u32;
-        (s.fop, s.fcs, s.fds) = (f.fop as u32, f.fcs as u32, f.fds as u32);
-        s.fnote = 0;
-        s.finit = 0;
-        s.fdseg = 0;
         let sse_ok = cpu.cr0 & ts_em == 0 && cpu.cr4 & x86::cpu::cr4::OSFXSR != 0;
         s.sse_ok = sse_ok as u32;
         s.xmm.copy_from_slice(&cpu.xmm[..8]);
@@ -1534,41 +1518,7 @@ impl Jit {
         cpu.tsc = s.tsc_last;
         cpu.mxcsr = s.mxcsr | state::mxcsr_flags(s.fpsr);
         s.fpsr = 0;
-        let f = &mut cpu.fpu;
-        for i in 0..8 {
-            f.regs[i] = if s.fp80_stale & 1 << i != 0 {
-                x86::fpu::F80::from_f64(f64::from_bits(s.fp64[i]))
-            } else {
-                x86::fpu::F80 { mant: s.mm[i], se: s.fse[i] }
-            };
-        }
-        f.cw = s.fcw as u16;
-        f.sw = s.fsw as u16;
-        (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (s.fip as u64, s.fcs as u16, s.fop as u16, s.fdp as u64, s.fds as u16);
-        if std::mem::take(&mut s.finit) != 0 {
-            (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (0, 0, 0, 0, 0);
-        }
-        f.tags = s.ftags as u8;
-        if s.fnote != 0 {
-            f.fop = s.fnote as u16 & 0x7ff;
-            f.fip = s.fip as u64;
-            f.fcs = cpu.segs[CS].selector;
-        }
-        if s.fdseg != 0 {
-            f.fdp = s.fdp as u64;
-            f.fds = cpu.segs[(s.fdseg & 7) as usize].selector;
-        }
-        (s.fip, s.fcs, s.fop, s.fdp, s.fds) = (f.fip as u32, f.fcs as u32, f.fop as u32, f.fdp as u32, f.fds as u32);
-        (s.fnote, s.fdseg) = (0, 0);
-        let used = s.mm_used;
-        for i in 0..8 {
-            if used & 1 << i != 0 {
-                cpu.fpu.set_mm(i, s.mm[i]);
-            }
-        }
-        if used & 0x100 != 0 {
-            cpu.fpu.enter_mmx();
-        }
+        store_fpu(s, cpu);
     }
 
     /// Takes in the INVLPGs and MOV CR3s that translated code did.
@@ -2337,6 +2287,7 @@ impl Jit {
             insns: compiled.insns as u32,
             interp_after: compiled.interp_after.map(|n| n as u32),
             x87: compiled.x87.into(),
+            stubs: compiled.stubs.into(),
             verified,
             chains: compiled.chains.into(),
             returns: compiled.returns.into(),
@@ -3285,6 +3236,9 @@ impl Jit {
                 .rip_at(elr)
                 .unwrap_or_else(|| panic!("translated code faulted outside the x86 address space: FAR {far:#x} ELR {elr:#x} ESR {esr:#x}"));
             self.stats.wrapped_accesses += 1;
+            if self.leave_window(elr) {
+                return None;
+            }
             self.deopt_at_fault(elr);
             return self.interpret_at_fault(cpu, bus, eip);
         }
@@ -3320,6 +3274,9 @@ impl Jit {
                     self.disarm_apic();
                 }
                 if write && self.is_code_page(page) {
+                    if self.leave_window(elr) {
+                        return None;
+                    }
                     // The store may rewrite the running block, so finish it in the
                     // interpreter and continue from fresh translations.
                     let eip = self.rip_at(elr).expect("fault outside any translated block");
@@ -3347,11 +3304,14 @@ impl Jit {
                 self.state().resume = resume::RETRY;
             }
             Err(_) => {
+                // The first byte that faults and the kind of access are the instruction's to tell.
+                cpu.cr2 = cr2;
+                if self.leave_window(elr) {
+                    return None;
+                }
                 self.stats.page_faults += 1;
                 let eip = self.rip_at(elr).expect("fault outside any translated block");
                 self.deopt_at_fault(elr);
-                // The first byte that faults and the kind of access are the instruction's to tell.
-                cpu.cr2 = cr2;
                 self.set_eip(eip);
                 self.store_state(cpu);
                 if self.long {
@@ -3482,6 +3442,10 @@ impl Jit {
         if !string && !any {
             return Ok(None);
         }
+        if let Some(stub) = self.window_stub(pc) {
+            self.vcpu.set_reg(reg::PC, stub)?;
+            return Ok(Some(None));
+        }
         if self.long {
             self.take_long_regs(eip)?;
         } else {
@@ -3582,6 +3546,67 @@ impl Jit {
 impl Drop for Jit {
     fn drop(&mut self) {
         self.shared.unplug(self.cpu);
+    }
+}
+
+/// Loads the x87 and MMX state.
+fn load_fpu(s: &mut State, cpu: &Cpu, afp: bool) {
+    let f = &cpu.fpu;
+    let base = cpu.cr0 & (x86::cpu::cr0::TS | x86::cpu::cr0::EM) == 0 && f.sw & x86::fpu::sw::ES == 0;
+    s.mm = std::array::from_fn(|i| f.mm(i));
+    s.mmx_ok = base as u32;
+    s.afp = afp as u32;
+    s.mm_used = 0;
+    s.fp64_valid = 0;
+    s.fp80_stale = 0;
+    s.fse = std::array::from_fn(|i| f.regs[i].se);
+    s.fcw = f.cw as u32;
+    s.fsw = f.sw as u32;
+    s.ftags = f.tags as u32;
+    s.x87_base = base as u32;
+    s.x87_ok = state::x87_ok(base, f.cw) as u32;
+    (s.fip, s.fdp) = (f.fip, f.fdp);
+    (s.fop, s.fcs, s.fds) = (f.fop as u32, f.fcs as u32, f.fds as u32);
+    s.fnote = 0;
+    s.finit = 0;
+    s.fdseg = 0;
+}
+
+fn store_fpu(s: &mut State, cpu: &mut Cpu) {
+    let f = &mut cpu.fpu;
+    for i in 0..8 {
+        f.regs[i] = if s.fp80_stale & 1 << i != 0 {
+            x86::fpu::F80::from_f64(f64::from_bits(s.fp64[i]))
+        } else {
+            x86::fpu::F80 { mant: s.mm[i], se: s.fse[i] }
+        };
+    }
+    f.cw = s.fcw as u16;
+    f.sw = s.fsw as u16;
+    (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (s.fip, s.fcs as u16, s.fop as u16, s.fdp, s.fds as u16);
+    if std::mem::take(&mut s.finit) != 0 {
+        (f.fip, f.fcs, f.fop, f.fdp, f.fds) = (0, 0, 0, 0, 0);
+    }
+    f.tags = s.ftags as u8;
+    if s.fnote != 0 {
+        f.fop = s.fnote as u16 & 0x7ff;
+        f.fip = s.fip;
+        f.fcs = cpu.segs[CS].selector;
+    }
+    if s.fdseg != 0 {
+        f.fdp = s.fdp;
+        f.fds = cpu.segs[(s.fdseg & 7) as usize].selector;
+    }
+    (s.fip, s.fcs, s.fop, s.fdp, s.fds) = (f.fip, f.fcs as u32, f.fop as u32, f.fdp, f.fds as u32);
+    (s.fnote, s.fdseg) = (0, 0);
+    let used = s.mm_used;
+    for i in 0..8 {
+        if used & 1 << i != 0 {
+            cpu.fpu.set_mm(i, s.mm[i]);
+        }
+    }
+    if used & 0x100 != 0 {
+        cpu.fpu.enter_mmx();
     }
 }
 

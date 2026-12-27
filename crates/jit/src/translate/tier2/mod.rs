@@ -75,6 +75,7 @@ pub fn compile_region(
         seg: None,
         mseg: None,
         linear: false,
+        window: None,
     };
     if std::env::var_os("PCSLOP_TIER2_DUMP").is_some() {
         eprintln!("{f}");
@@ -86,6 +87,7 @@ pub fn compile_region(
     let code = e.a.try_finish()?;
     let returns = e.returns.iter().map(|&w| (w, code[w as usize])).collect();
     Some(Compiled {
+        stubs: Vec::new(),
         code,
         boundaries: lowered.boundaries,
         insns: lowered.insns,

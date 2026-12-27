@@ -22,7 +22,7 @@ pub fn is_sse(insn: &Insn) -> bool {
 }
 
 impl Emit {
-    fn vmov(&mut self, d: V, s: V) {
+    pub(super) fn vmov(&mut self, d: V, s: V) {
         if d != s {
             self.a.vec3(true, false, 2, 0b00011, d, s, s);
         }

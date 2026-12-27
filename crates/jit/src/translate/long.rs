@@ -14,6 +14,9 @@ use crate::runtime::{Entries, STATE};
 use crate::state::{self, long, reason};
 
 mod sse;
+mod x87;
+
+pub use x87::Window;
 
 const MAX_INSNS: usize = 64;
 
@@ -133,6 +136,9 @@ struct Emit {
     cold: Vec<(usize, Cold)>,
     /// `state::long::SSE_OK` and `SSE_FP_OK` checks already done (bits 0 and 1).
     sse_checked: u8,
+    /// The translator that `x87` borrows, and where the open window starts.
+    flat: Option<Box<super::Emit>>,
+    window: Option<usize>,
 }
 
 pub fn canonical(v: u64) -> bool {
@@ -160,7 +166,12 @@ fn effect(insn: &Insn) -> flags::Effect {
     if insn.op64 && matches!(insn.op, 0xc1) {
         plain.imm = (insn.imm & 63).min(1);
     }
-    flags::effect(&plain)
+    let e = flags::effect(&plain);
+    if matches!(insn.op, 0xdb | 0xdf) {
+        // FCOMI leaves the flags alone when it raises an unmasked exception.
+        return Effect { writes: 0, may: e.writes, ..e };
+    }
+    e
 }
 
 fn sext8(v: u32) -> i64 {
@@ -211,6 +222,8 @@ impl Emit {
             chains: Vec::new(),
             cold: Vec::new(),
             sse_checked: 0,
+            flat: None,
+            window: None,
         }
     }
 
@@ -281,6 +294,7 @@ impl Emit {
         self.a.truncate(start);
         self.chains.retain(|&(w, _)| (w as usize) < start);
         self.cold.retain(|c| c.0 < start);
+        self.truncate_windows(start);
     }
 
     fn goto_dispatch(&mut self, rip: u64) {
@@ -437,7 +451,7 @@ impl Emit {
             self.a.add(if insn.code64 { Size::X } else { Size::W }, T_ADDR, T_ADDR, base);
             return Some(Mem { base: T_ADDR, disp: 0 });
         }
-        let gpr = |n: u8| guest_reg(n as usize);
+        let (base, index) = (self.address_reg(m.base, T_F), self.address_reg(m.index, T_A));
         let plain = match (m.base, m.index) {
             (RIP, _) => {
                 self.a.mov_imm(Size::X, T_ADDR, self.next.wrapping_add(disp as u64));
@@ -455,13 +469,13 @@ impl Emit {
                 self.a.mov_imm(Size::X, T_ADDR, disp as u64);
                 Mem { base: T_ADDR, disp: 0 }
             }
-            (b, NO_REG) => Mem { base: gpr(b), disp },
-            (NO_REG, i) => {
-                self.a.lsl_imm(Size::X, T_ADDR, gpr(i), m.scale as u32);
+            (_, NO_REG) => Mem { base, disp },
+            (NO_REG, _) => {
+                self.a.lsl_imm(Size::X, T_ADDR, index, m.scale as u32);
                 Mem { base: T_ADDR, disp }
             }
-            (b, i) => {
-                self.a.add_shift(Size::X, T_ADDR, gpr(b), gpr(i), Shift::Lsl, m.scale as u32);
+            _ => {
+                self.a.add_shift(Size::X, T_ADDR, base, index, Shift::Lsl, m.scale as u32);
                 Mem { base: T_ADDR, disp }
             }
         };
@@ -473,18 +487,18 @@ impl Emit {
 
     /// The effective address of `m` into `rd` in 32 bits, without a segment.
     fn ea32(&mut self, insn: &Insn, m: &MemOperand, rd: Reg) {
-        let gpr = |n: u8| guest_reg(n as usize);
+        let (base, index) = (self.address_reg(m.base, T_F), self.address_reg(m.index, T_A));
         let disp = sext32(m.disp);
         match (m.base, m.index) {
             (RIP, _) if insn.code64 => self.a.mov_imm(Size::W, rd, self.next.wrapping_add(disp as u64) as u32 as u64),
             (NO_REG, NO_REG) => self.a.mov_imm(Size::W, rd, disp as u32 as u64),
-            (b, NO_REG) => self.add_const(Size::W, rd, gpr(b), disp),
-            (NO_REG, i) => {
-                self.a.lsl_imm(Size::W, rd, gpr(i), m.scale as u32);
+            (_, NO_REG) => self.add_const(Size::W, rd, base, disp),
+            (NO_REG, _) => {
+                self.a.lsl_imm(Size::W, rd, index, m.scale as u32);
                 self.add_const(Size::W, rd, rd, disp);
             }
-            (b, i) => {
-                self.a.add_shift(Size::W, rd, gpr(b), gpr(i), Shift::Lsl, m.scale as u32);
+            _ => {
+                self.a.add_shift(Size::W, rd, base, index, Shift::Lsl, m.scale as u32);
                 self.add_const(Size::W, rd, rd, disp);
             }
         }
@@ -1964,7 +1978,8 @@ impl Emit {
         Step::End
     }
 
-    fn insn(&mut self, insn: &Insn) -> Step {
+    /// Translates `insn`, whose code starts at word `start`.
+    fn insn(&mut self, insn: &Insn, start: usize) -> Step {
         let (op, w) = (insn.op, Ow::of(insn));
         // Writes through CS fault.
         if !insn.code64 && insn.seg_override == Some(1) && (insn.mem.is_some() || matches!(op, 0xa0..=0xa3)) {
@@ -1972,6 +1987,9 @@ impl Emit {
         }
         if sse::is_sse(insn) {
             return self.sse(insn);
+        }
+        if self.windowed(insn) {
+            return self.x87(insn, start);
         }
         if insn.lock && !lockable(insn) {
             return Step::Unsupported;
@@ -2437,6 +2455,11 @@ impl Emit {
             0x1a3 | 0x1ab | 0x1b3 | 0x1bb => return self.bit_op(insn, (op as usize >> 3) & 3, true),
             0x1ba if insn.ext() >= 4 => return self.bit_op(insn, insn.ext() - 4, false),
             0x1a4 | 0x1a5 | 0x1ac | 0x1ad => return self.double_shift(insn),
+            0x9b => {
+                let slow = self.bail();
+                self.a.ldr(Width::W, T_A, STATE, state::X87_BASE as i32);
+                self.a.cbz(Size::W, T_A, slow);
+            }
             0x1ae if insn.mem.is_none() && matches!(insn.modrm, 0xe8 | 0xf0 | 0xf8) => self.a.dmb(0xb),
             0x1b0 | 0x1b1 => {
                 let Some((a, at)) = self.read_rm(insn, w, false) else { return Step::Unsupported };
@@ -2603,7 +2626,7 @@ pub fn translatable(insn: &Insn, rip: u64, user: bool, rt: &Entries) -> bool {
     let p = Params { rip, isa: Isa::Mmx, block_va: 0, rt_va: 0, rt, chain: false, user, code64: insn.code64, self_check: false };
     let mut e = Emit::new(&p);
     e.next = e.wrap(rip.wrapping_add(insn.len as u64));
-    !matches!(e.insn(insn), Step::Unsupported)
+    !matches!(e.insn(insn, 0), Step::Unsupported)
 }
 
 /// The end of `insn` at `pc`, if all of it lies on `page`.
@@ -2710,6 +2733,10 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
             missing |= b.is_none();
             b
         });
+        let crosses = insn.is_some_and(|insn| end_on(page, pc, &insn).is_none());
+        if crosses || !insn.is_some_and(|insn| !sse::is_sse(&insn) && e.windowed(&insn)) {
+            e.close_window();
+        }
         let start = e.a.pos();
         let Some(insn) = insn else {
             code_end = code_end.max(pc.wrapping_add(15));
@@ -2736,7 +2763,6 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
         e.stored = false;
         e.need = need.get(insns).copied().unwrap_or(flags::ALL);
         e.in_shadow = shadow.is_some();
-        let crosses = end_on(page, pc, &insn).is_none();
         if crosses {
             if let Some((start, at, n, nb)) = shadow {
                 boundaries.truncate(nb + 1);
@@ -2757,7 +2783,7 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
         } else {
             code_end = code_end.max(pc.wrapping_add(insn.len as u64));
         }
-        let mut step = e.insn(&insn);
+        let mut step = e.insn(&insn, start);
         if shadow.is_some() && !matches!(step, Step::Next | Step::Branch | Step::End) {
             step = Step::Unsupported;
         }
@@ -2782,6 +2808,9 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
         }
         insns += 1;
         pc = end;
+        if shadow.is_some() || crosses || insns >= max_insns || !e.on_page(pc) || (p.self_check && e.stored) {
+            e.close_window();
+        }
         if shadow.is_some() || (p.self_check && e.stored) {
             // Interrupts, or a check of the code the store may have changed.
             e.goto_dispatch(pc);
@@ -2810,6 +2839,7 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
     }
     count_sites.retain(|&(_, n)| n <= insns);
     e.emit_cold();
+    let stubs = e.finish_windows();
     if p.self_check {
         e.a.bind(check);
         let len = (code_end.wrapping_sub(p.rip)).min(0x1000 - (p.rip & 0xfff));
@@ -2830,6 +2860,7 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
     Some(Compiled {
         code,
         returns: Vec::new(),
+        stubs,
         boundaries,
         insns,
         chains: e.chains,

@@ -187,8 +187,8 @@ pub struct State {
     /// `x87_base`, all x87 exceptions masked and precision 53 or 64 bits:
     /// translated x87 code may run.
     pub x87_ok: u32,
-    pub fip: u32,
-    pub fdp: u32,
+    pub fip: u64,
+    pub fdp: u64,
     pub fop: u32,
     pub fcs: u32,
     pub fds: u32,
@@ -336,7 +336,10 @@ pub struct Long {
     pub iret_sels: u32,
     pub iret_descs: [u64; 2],
     pub gdt: u64,
+    /// R8..R15 and, below, XMM12..15 while x87 code has their registers.
+    pub kept: [u64; 8],
     pub xmm: [u128; 16],
+    pub kept_v: [u128; 4],
     pub idt: u64,
     pub tss: u64,
 }
@@ -370,6 +373,8 @@ pub mod long {
     pub const IRET_DESCS: usize = AT + offset_of!(Long, iret_descs);
     pub const GDT: usize = AT + offset_of!(Long, gdt);
     pub const XMM: usize = AT + offset_of!(Long, xmm);
+    pub const KEPT: usize = AT + offset_of!(Long, kept);
+    pub const KEPT_V: usize = AT + offset_of!(Long, kept_v);
     pub const IDT: usize = AT + offset_of!(Long, idt);
     pub const TSS: usize = AT + offset_of!(Long, tss);
 }

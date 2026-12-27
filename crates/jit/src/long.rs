@@ -9,7 +9,7 @@ use x86::bus::Bus;
 use x86::cpu::{CS, Cpu, DS, ES, FS, GS, SS, Segment, attr, cr0, cr4, flags};
 use x86::{interp, msr};
 
-use super::{BLOCK_BYTES, BlockInfo, Ctx, FxHasher, Jit, VERIFY_RUNS, probe_code};
+use super::{BLOCK_BYTES, BlockInfo, Ctx, FxHasher, Jit, VERIFY_RUNS, load_fpu, probe_code, store_fpu};
 use crate::layout::{self, Space};
 use crate::runtime::long::{EPOCHS, HASH_SHIFT, KEY_CODE32, KEY_USER, TAG_CODE32, TAG_EPOCH, TAG_GLOBAL, TAG_USER};
 use crate::state::{self, switched, walk};
@@ -126,6 +126,7 @@ impl Jit {
             if fpcr != self.fpcr {
                 self.fpcr = fpcr;
                 self.vcpu.set_reg(reg::FPCR, fpcr).expect("FPCR write");
+                self.state().fpcr_mode = (fpcr & state::FPCR_MODE_MASK) as u32;
             }
         }
         let (vm_fill, afp, iret) = (self.vm_fill, self.afp, self.iret);
@@ -164,6 +165,7 @@ impl Jit {
         s.pf_in_vm = pf_in_vm as u32;
         s.mxcsr = cpu.mxcsr;
         s.fpsr = 0;
+        load_fpu(s, cpu, afp);
         for (slot, seg) in
             [(&mut s.es_sel, ES), (&mut s.cs_sel, CS), (&mut s.ss_sel, SS), (&mut s.ds_sel, DS), (&mut s.fs_sel, FS), (&mut s.gs_sel, GS)]
         {
@@ -214,6 +216,7 @@ impl Jit {
         cpu.tsc = s.tsc_last;
         cpu.mxcsr = s.mxcsr | state::mxcsr_flags(s.fpsr);
         s.fpsr = 0;
+        store_fpu(s, cpu);
     }
 
     /// Takes in what translated code and delivered page faults did to the
@@ -391,6 +394,7 @@ impl Jit {
             insns: compiled.insns as u32,
             interp_after: compiled.interp_after.map(|n| n as u32),
             x87: Box::default(),
+            stubs: compiled.stubs.into(),
             verified: if trusted { VERIFY_RUNS } else { 0 },
             chains: compiled.chains.into(),
             returns: Box::default(),
@@ -403,6 +407,23 @@ impl Jit {
         if !self_check {
             self.add_code_page(bus, key, phys);
         }
+    }
+
+    /// Where to go on when the block cannot at `pc`, in an instruction of a
+    /// window of `translate::long::x87`.
+    pub(super) fn window_stub(&self, pc: u64) -> Option<u64> {
+        let (_, b) = self.block_at(pc)?;
+        let word = ((pc - b.va) / 4) as u32;
+        let &(start, _) = b.boundaries.iter().rev().find(|(w, _)| *w <= word)?;
+        b.stubs.iter().find(|s| s.0 == start).map(|s| b.va + 4 * s.1 as u64)
+    }
+
+    /// Makes the VM go on at the stub for a fault at `elr`, if there is one.
+    pub(super) fn leave_window(&mut self, elr: u64) -> bool {
+        let Some(stub) = self.window_stub(elr) else { return false };
+        self.vcpu.set_sys_reg(sysreg::ELR_EL1, stub).expect("ELR write");
+        self.state().resume = state::resume::RETRY;
+        true
     }
 
     /// Reads the guest state out of the vCPU's registers, which stopped in the

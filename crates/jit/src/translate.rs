@@ -125,6 +125,9 @@ pub struct Compiled {
     /// Branches predicted returns land on (ARM word index, instruction word).
     /// They go on in this code, so they must be patched out along with it.
     pub returns: Vec<(u32, u32)>,
+    /// The first word of an instruction in a `long::Window`, and of the code
+    /// that leaves the block at its start.
+    pub stubs: Vec<(u32, u32)>,
     /// The block contains a REP string instruction or RDTSC, which PCSLOP_JIT_VERIFY
     /// cannot replay to the same result.
     pub unverifiable: bool,
@@ -214,6 +217,8 @@ struct Emit {
     cold: Vec<(usize, x87::X87Block, XmmCache, Cold)>,
     /// Each instruction's first code word and how much cold code preceded it.
     starts: Vec<(usize, usize)>,
+    /// Set when this translates x87 and MMX instructions of 64-bit code.
+    window: Option<long::Window>,
 }
 
 /// Code that wants FPSR and FPCR its own way.
@@ -285,6 +290,45 @@ fn x86_cond(cc: u16) -> Option<Cond> {
 }
 
 impl Emit {
+    /// A translator whose block and runtime are nowhere in particular.
+    fn new(a: Asm, user: bool, smp: bool, seg: Option<Seg>) -> Emit {
+        Emit {
+            a,
+            space: Space::Low32,
+            block_va: 0,
+            dispatch_va: 0x1000,
+            exit_va: 0x2000,
+            unstale_va: 0x3000,
+            desc_read_va: 0x4000,
+            page: None,
+            chains: Vec::new(),
+            user,
+            stored: false,
+            need: flags::ALL,
+            x87: x87::X87Block::default(),
+            fp_mode: FpMode::Unknown,
+            sse_checked: 0,
+            mmx_known: None,
+            xmm: XmmCache::default(),
+            superblock: false,
+            sti_shadow: false,
+            fold: None,
+            fold_ok: false,
+            at: 0,
+            lp: X87Loop::default(),
+            counters: None,
+            exits: Vec::new(),
+            returns: Vec::new(),
+            cold: Vec::new(),
+            starts: Vec::new(),
+            smp,
+            seg,
+            mseg: None,
+            linear: false,
+            window: None,
+        }
+    }
+
     fn lin(&self, eip: u32) -> u32 {
         eip.wrapping_add(self.seg.map_or(0, |s| s.cs_base))
     }
@@ -516,6 +560,15 @@ impl Emit {
         }
     }
 
+    /// Ends the block in cold code after `insn` at `eip`.
+    fn end_after(&mut self, eip: u32, insn: &Insn) {
+        if self.window.is_some() {
+            return self.leave_window(eip, insn.len);
+        }
+        self.a.mov_imm(Size::W, T_A, eip.wrapping_add(insn.len as u32) as u64);
+        self.goto_indirect(T_A);
+    }
+
     /// Leaves for the interpreter at `eip` from `slow`, in cold code.
     fn cold_exit(&mut self, slow: Label, eip: u32) {
         self.defer(move |e| {
@@ -562,6 +615,12 @@ impl Emit {
             Some(&(_, n)) => self.cold.truncate(n),
             None => self.cold.retain(|c| c.0 < start),
         }
+    }
+
+    /// Knows nothing of the x87, MMX and SSE state from here on.
+    fn forget_x87(&mut self) {
+        (self.x87, self.xmm) = (Default::default(), Default::default());
+        (self.fp_mode, self.sse_checked, self.mmx_known) = (FpMode::Unknown, 0, None);
     }
 
     /// Drops the code from an STI on and leaves the STI to the interpreter,
@@ -614,14 +673,21 @@ impl Emit {
 
     /// Bit 0 of `dst` becomes 1 when the last result's low byte has odd parity,
     /// that is when PF is clear. NZCV holds guest flags, so this avoids it.
+    fn pf_result(&self) -> Reg {
+        if self.window.is_some() { runtime::long::PF_RESULT } else { PF_RESULT }
+    }
+
     fn parity_odd(&mut self, dst: Reg) {
-        self.a.ubfx(Size::W, dst, PF_RESULT, 0, 8);
+        self.a.ubfx(Size::W, dst, self.pf_result(), 0, 8);
         for sh in [4, 2, 1] {
             self.a.logic_shift(a64::Logic::Eor, false, Size::W, dst, dst, dst, Shift::Lsr, sh);
         }
     }
 
     fn exit_interp(&mut self, eip: u32) {
+        if self.window.is_some() {
+            return self.leave_window(eip, 0);
+        }
         self.x87_flush();
         self.a.mov_imm(Size::W, r(0), eip as u64);
         self.a.movz(Size::W, r(1), reason::INTERP, 0);
@@ -729,6 +795,9 @@ impl Emit {
     /// The linear address of `m` into T_ADDR for an access of `size` bytes, which
     /// segmented code checks here rather than in `load` and `store`.
     fn mem_ea(&mut self, insn: &Insn, m: &MemOperand, size: u32, write: bool) {
+        if self.window.is_some() {
+            return;
+        }
         self.ea(insn, m);
         self.linearize(size, write);
     }
@@ -2826,7 +2895,13 @@ impl Emit {
 
     fn mm_flush(&mut self) {
         for n in 0..8 {
-            if self.xmm.mm_dirty & 1 << n != 0 {
+            if self.xmm.mm_dirty & 1 << n == 0 {
+                continue;
+            }
+            if self.window.is_some() {
+                self.a.fmov_xd(T_A, V(8 + n as u8));
+                self.a.str(Width::X, T_A, STATE, Self::mm_off(n));
+            } else {
                 self.a.str_d(V(8 + n as u8), STATE, Self::mm_off(n));
             }
         }
@@ -2863,9 +2938,13 @@ impl Emit {
         self.a.ldr(Width::W, T_B, STATE, state::MMX_OK as i32);
         self.a.cbz(Size::W, T_B, slow);
         self.a.ldr(Width::W, T_B, STATE, state::FP80_STALE as i32);
-        self.a.cbz(Size::W, T_B, ok);
-        let off = self.branch_offset(self.unstale_va);
-        self.a.bl_offset(off);
+        if self.window.is_some() {
+            self.a.cbnz(Size::W, T_B, slow);
+        } else {
+            self.a.cbz(Size::W, T_B, ok);
+            let off = self.branch_offset(self.unstale_va);
+            self.a.bl_offset(off);
+        }
         self.cold_exit(slow, eip);
         self.a.bind(ok);
         self.mmx_known = Some(0);
@@ -2896,16 +2975,7 @@ impl Emit {
         const VB: V = V(17);
         let (op, reg, rm) = (insn.op, insn.reg(), insn.rm());
         let three = simd_three;
-        let supported = matches!(op, 0x16e | 0x17e | 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x1d4 | 0x1fb)
-            || matches!(op, 0x170 | 0x1c4 | 0x1d1..=0x1d3 | 0x1e1 | 0x1e2 | 0x1f1..=0x1f4 | 0x1f6 | 0x200..=0x20b | 0x21c..=0x21e | 0x30f)
-            || (matches!(op, 0x1c5 | 0x1d7) && insn.mem.is_none())
-            || (op == 0x1e7 && insn.mem.is_some())
-            || three(op).is_some()
-            || (op == 0x10f && three_d_now::assigned(insn))
-            || matches!(op, 0x160..=0x163 | 0x167..=0x16b | 0x1e4 | 0x1e5 | 0x1f5)
-            || (matches!(op, 0x171 | 0x172) && matches!(reg, 2 | 4 | 6) && insn.mem.is_none())
-            || (op == 0x173 && matches!(reg, 2 | 6) && insn.mem.is_none());
-        if !supported {
+        if !mmx_supported(insn) {
             return false;
         }
         self.mmx_enter(eip);
@@ -3212,6 +3282,20 @@ impl Emit {
     }
 }
 
+/// Whether `Emit::mmx` translates `insn`.
+fn mmx_supported(insn: &Insn) -> bool {
+    let (op, reg) = (insn.op, insn.reg());
+    matches!(op, 0x16e | 0x17e | 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x1d4 | 0x1fb)
+        || matches!(op, 0x170 | 0x1c4 | 0x1d1..=0x1d3 | 0x1e1 | 0x1e2 | 0x1f1..=0x1f4 | 0x1f6 | 0x200..=0x20b | 0x21c..=0x21e | 0x30f)
+        || (matches!(op, 0x1c5 | 0x1d7) && insn.mem.is_none())
+        || (op == 0x1e7 && insn.mem.is_some())
+        || simd_three(op).is_some()
+        || (op == 0x10f && three_d_now::assigned(insn))
+        || matches!(op, 0x160..=0x163 | 0x167..=0x16b | 0x1e4 | 0x1e5 | 0x1f5)
+        || (matches!(op, 0x171 | 0x172) && matches!(reg, 2 | 4 | 6) && insn.mem.is_none())
+        || (op == 0x173 && matches!(reg, 2 | 6) && insn.mem.is_none())
+}
+
 /// The NEON three-same op (U bit, size, opcode) for an MMX or SSE2 integer opcode.
 fn simd_three(op: u16) -> Option<(bool, u32, u32)> {
     Some(match op {
@@ -3274,40 +3358,7 @@ fn is_recent(insn: &Insn) -> bool {
 /// cannot. Only an instruction that straddles the page end reads the next page.
 /// Whether the translator handles this instruction rather than exiting to the interpreter.
 pub fn translatable(insn: &Insn, pc: u32, user: bool, smp: bool, seg: Option<Seg>) -> bool {
-    let mut e = Emit {
-        a: Asm::new(),
-        space: Space::Low32,
-        block_va: 0,
-        dispatch_va: 0x1000,
-        exit_va: 0x2000,
-        unstale_va: 0x3000,
-        desc_read_va: 0x4000,
-        page: None,
-        chains: Vec::new(),
-        user,
-        stored: false,
-        need: flags::ALL,
-        x87: x87::X87Block::default(),
-        fp_mode: FpMode::Unknown,
-        sse_checked: 0,
-        mmx_known: None,
-        xmm: XmmCache::default(),
-        superblock: false,
-        sti_shadow: false,
-        fold: None,
-        fold_ok: false,
-        at: 0,
-        lp: X87Loop::default(),
-        counters: None,
-        exits: Vec::new(),
-        returns: Vec::new(),
-        cold: Vec::new(),
-        starts: Vec::new(),
-        smp,
-        seg,
-        mseg: None,
-        linear: false,
-    };
+    let mut e = Emit::new(Asm::new(), user, smp, seg);
     !x86::interp::bad_lock(insn) && !matches!(e.insn(&without_idle_rep(*insn), pc), Step::Unsupported)
 }
 
@@ -3527,6 +3578,7 @@ fn compile_pass(
         seg,
         mseg: None,
         linear: false,
+        window: None,
     };
     let superblock = chain;
     e.fold_ok = !self_check && seg.is_none();
@@ -3726,6 +3778,6 @@ fn compile_pass(
     }
     let x87_loop = !e.lp.counts.is_empty();
     let compiled =
-        Compiled { code, boundaries, insns, chains: e.chains, returns: Vec::new(), unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
+        Compiled { code, boundaries, insns, chains: e.chains, returns: Vec::new(), stubs: Vec::new(), unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
     Some((compiled, e.lp.seen))
 }
