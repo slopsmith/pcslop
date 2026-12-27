@@ -73,7 +73,7 @@ pub fn compile_region(
     let lowered = back::lower(&mut e, &f, fallback)?;
     e.emit_cold();
     e.a.bind(fallback);
-    let code = e.a.finish();
+    let code = e.a.try_finish()?;
     let returns = e.returns.iter().map(|&w| (w, code[w as usize])).collect();
     Some(Compiled {
         code,

@@ -2953,6 +2953,16 @@ fn fcmov_on_every_condition_runs_translated() {
 }
 
 #[test]
+fn a_block_of_long_x87_sequences_splits_where_its_branches_no_longer_reach() {
+    let mut code = vec![0xd9, 0xe8]; // fld1
+    code.extend([0xd9, 0xfe, 0xd9, 0xff].repeat(40)); // fsin; fcos
+    mem_abs(&mut code, 0xdd, 3, 0x3000);
+    code.push(0xf4);
+    let stats = compare(&code, |c| c.fpu.cw = 0x27f);
+    assert!(stats.interp_exits <= 1, "left translated code: {stats:?}");
+}
+
+#[test]
 fn random_x87_programs_match_the_interpreter() {
     let mut rng = Rng(0x87_87);
     let (mut exits, mut insns) = (0, 0);

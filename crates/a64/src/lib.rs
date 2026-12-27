@@ -248,6 +248,19 @@ impl Asm {
         self.emit(word);
     }
 
+    /// `finish`, or None when a branch does not reach its label.
+    pub fn try_finish(self) -> Option<Vec<u32>> {
+        let reaches = |&(at, l, ref fix): &(usize, Label, Fix)| {
+            let bits = match fix {
+                Fix::Imm26 => 25,
+                Fix::Imm19 | Fix::Adr => 18,
+                Fix::Imm14 => 13,
+            };
+            self.labels[l.0].is_none_or(|target| (-(1i64 << bits)..1 << bits).contains(&(target as i64 - at as i64)))
+        };
+        self.fixups.iter().all(reaches).then(|| self.finish())
+    }
+
     /// Resolves label references and returns the code. Panics on unbound
     /// labels or out-of-range branches.
     pub fn finish(mut self) -> Vec<u32> {

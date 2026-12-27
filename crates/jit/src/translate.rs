@@ -3342,13 +3342,20 @@ pub fn compile(
 ) -> Compiled {
     let superblock = chain;
     let need = if self_check { Vec::new() } else { flag_needs(eip, isa, &mut byte, user, exact_flags, superblock, seg) };
-    let mut pass = |head| compile_pass(eip, isa, &mut byte, block_va, rt_va, rt, chain, user, self_check, &need, head, counters, seg);
-    let (mut out, mut seen) = pass(None);
+    let mut pass =
+        |head, max_insns| compile_pass(eip, isa, &mut byte, block_va, rt_va, rt, chain, user, self_check, &need, head, max_insns, counters, seg);
+    let mut max_insns = MAX_INSNS;
+    let (mut out, mut seen) = loop {
+        match pass(None, max_insns) {
+            Some(done) => break done,
+            None => max_insns /= 2,
+        }
+    };
     // A loop of x87 code: translate it again assuming at its start the x87
     // state its back edge has, until the back edge matches.
     for _ in 0..3 {
         let Some(back) = seen.filter(|_| chain && !self_check) else { break };
-        let (code, again) = pass(Some(back.loop_head()));
+        let Some((code, again)) = pass(Some(back.loop_head()), max_insns) else { break };
         if code.x87_loop {
             out = code;
             break;
@@ -3358,6 +3365,8 @@ pub fn compile(
     out
 }
 
+/// One translation of up to `max_insns` instructions, or None when the code
+/// is too long for its branches.
 #[allow(clippy::too_many_arguments)]
 fn compile_pass(
     eip: u32,
@@ -3371,9 +3380,10 @@ fn compile_pass(
     self_check: bool,
     need: &[u8],
     head: Option<x87::X87Block>,
+    max_insns: usize,
     counters: Option<u64>,
     seg: Option<Seg>,
-) -> (Compiled, Option<x87::X87Block>) {
+) -> Option<(Compiled, Option<x87::X87Block>)> {
     let base = seg.map_or(0, |s| s.cs_base);
     let lin = |pc: u32| pc.wrapping_add(base);
     let mut e = Emit {
@@ -3533,7 +3543,7 @@ fn compile_pass(
                 sti_x87 = x87_before;
                 insns += 1;
                 pc = pc.wrapping_add(insn.len as u32);
-                if insns >= MAX_INSNS || !on_page(pc) {
+                if insns >= max_insns || !on_page(pc) {
                     e.x87 = sti_x87;
                     e.back_to_sti(sti.unwrap(), &mut pc, &mut insns, &mut boundaries);
                     break;
@@ -3548,7 +3558,7 @@ fn compile_pass(
             Step::Next => {
                 insns += 1;
                 pc = pc.wrapping_add(insn.len as u32);
-                if insns >= MAX_INSNS || !on_page(pc) {
+                if insns >= max_insns || !on_page(pc) {
                     e.goto(pc);
                     break;
                 }
@@ -3558,7 +3568,7 @@ fn compile_pass(
                 pc = end;
                 count_sites.push((e.a.pos(), insns));
                 e.a.nop();
-                if insns >= MAX_INSNS || !on_page(pc) {
+                if insns >= max_insns || !on_page(pc) {
                     e.goto(pc);
                     break;
                 }
@@ -3595,7 +3605,7 @@ fn compile_pass(
         e.x87 = x87::X87Block::default();
         e.exit_with(eip, reason::STALE);
     }
-    let mut code = e.a.finish();
+    let mut code = e.a.try_finish()?;
     let segment = |k: usize| count_sites.get(k + 1).map_or(insns, |&(_, n)| n) - count_sites[k].1;
     let sites = count_sites.iter().enumerate().map(|(k, &(word, _))| (word, segment(k)));
     for (word, n) in sites.chain(e.lp.counts.iter().map(|&w| (w, segment(0)))) {
@@ -3606,5 +3616,5 @@ fn compile_pass(
     let x87_loop = !e.lp.counts.is_empty();
     let compiled =
         Compiled { code, boundaries, insns, chains: e.chains, returns: Vec::new(), unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
-    (compiled, e.lp.seen)
+    Some((compiled, e.lp.seen))
 }
