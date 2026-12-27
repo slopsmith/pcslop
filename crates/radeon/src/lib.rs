@@ -680,7 +680,7 @@ impl Radeon {
 
     /// GEN_INT_STATUS: the latched vertical blank and the software interrupt.
     fn gen_int_status(&self) -> u32 {
-        let vblank = if self.frame() > self.vblank_acked[1] { VSYNC_INT | CRTC_VBLANK_STAT } else { 0 };
+        let vblank = if self.frame() > self.vblank_irq_acked() { VSYNC_INT | CRTC_VBLANK_STAT } else { 0 };
         self.int_status | vblank & self.vblank_source()
     }
 
@@ -694,7 +694,7 @@ impl Radeon {
 
     /// Level of the card's INTA line.
     pub fn irq(&self) -> bool {
-        irq_level(self.int_status, self.irq_enable(), self.vblank_acked[1], self.frame())
+        irq_level(self.int_status, self.irq_enable(), self.vblank_irq_acked(), self.frame())
     }
 
     /// When the next vertical blank interrupt is due, if one is enabled and not pending.

@@ -91,7 +91,7 @@ impl Status {
         self.gpu_busy.store(gpu || fences, Release);
         let a = self.int_status.swap(r.int_status, Relaxed) != r.int_status;
         let b = self.int_cntl.swap(r.irq_enable(), Relaxed) != r.irq_enable();
-        let c = self.vblank_acked.swap(r.vblank_acked[1], Relaxed) != r.vblank_acked[1];
+        let c = self.vblank_acked.swap(r.vblank_irq_acked(), Relaxed) != r.vblank_irq_acked();
         a || b || c
     }
 

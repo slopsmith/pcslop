@@ -69,6 +69,48 @@ fn a_vertical_blank_interrupts_until_acknowledged() {
     assert!(r.irq());
 }
 
+/// The vertical sync that comes back in through trigger A, as Vista's driver sets both CRTCs up.
+fn arm_triggers(r: &mut Radeon) {
+    for head in [0, SECOND] {
+        write(r, D1CRTC_TRIGA_CNTL + head, TRIGA_CLEAR | 0x1_0000 | TRIGA_VSYNCA_PIN);
+        write(r, D1CRTC_INTERRUPT_CONTROL + head, TRIGA_INT_MSK);
+    }
+}
+
+#[test]
+fn the_vertical_sync_interrupts_through_trigger_a_until_both_crtcs_clear_it() {
+    let mut r = card();
+    r.set_time(9 * FRAME_NS);
+    arm_triggers(&mut r);
+    assert!(!r.irq());
+    assert!(r.next_irq_ns().is_some());
+    r.set_time(10 * FRAME_NS);
+    assert!(r.irq());
+    assert_eq!(r.mmio_read(GEN_INT_STATUS, 4) & CRTC_VBLANK_STAT, CRTC_VBLANK_STAT);
+    assert_eq!(r.mmio_read(DISP_INTERRUPT_STATUS, 4), CRTC1_TRIGA_INTERRUPT | CRTC2_TRIGA_INTERRUPT);
+    for (head, left) in [(SECOND, CRTC1_TRIGA_INTERRUPT), (0, 0)] {
+        let v = r.mmio_read(D1CRTC_TRIGA_CNTL + head, 4);
+        assert_ne!(v & TRIGA_OCCURRED, 0);
+        write(&mut r, D1CRTC_TRIGA_CNTL + head, v | TRIGA_CLEAR);
+        assert_eq!(r.mmio_read(DISP_INTERRUPT_STATUS, 4), left);
+        assert_eq!(r.irq(), left != 0);
+    }
+    r.set_time(11 * FRAME_NS);
+    assert!(r.irq());
+}
+
+#[test]
+fn a_trigger_without_a_sync_or_an_edge_never_interrupts() {
+    for cntl in [TRIGA_VSYNCA_PIN, 0x1_0000] {
+        let mut r = card();
+        write(&mut r, D1CRTC_TRIGA_CNTL, TRIGA_CLEAR | cntl);
+        write(&mut r, D1CRTC_INTERRUPT_CONTROL, TRIGA_INT_MSK);
+        r.set_time(10 * FRAME_NS);
+        assert_eq!(r.mmio_read(DISP_INTERRUPT_STATUS, 4), 0);
+        assert!(!r.irq());
+    }
+}
+
 fn i2c(r: &mut Radeon, line: u32, bytes: &[u8], receive: u32) -> u32 {
     write(r, DC_I2C_STATUS1, DC_I2C_EVENTS);
     write(r, DC_I2C_RESET, 1);

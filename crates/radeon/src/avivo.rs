@@ -25,6 +25,13 @@ const PLL_LOCKED: u32 = 3 << 20;
 const D1CRTC_H_TOTAL: u32 = 0x6000;
 const D1CRTC_V_TOTAL: u32 = 0x6020;
 const D1CRTC_V_BLANK_START_END: u32 = 0x6024;
+const D1CRTC_TRIGA_CNTL: u32 = 0x6060;
+const TRIGA_SOURCE_SELECT: u32 = 0xf;
+const TRIGA_VSYNCA_PIN: u32 = 7;
+const TRIGA_OCCURRED: u32 = 1 << 11;
+/// RISING_EDGE_DETECT_CNTL and FALLING_EDGE_DETECT_CNTL.
+const TRIGA_EDGES: u32 = 3 << 12 | 3 << 16;
+const TRIGA_CLEAR: u32 = 1 << 31;
 const D1CRTC_CONTROL: u32 = 0x6080;
 const MASTER_EN: u32 = 1 << 0;
 const CURRENT_MASTER_EN: u32 = 1 << 16;
@@ -36,6 +43,8 @@ const V_BLANK: u32 = 1 << 0;
 const V_ACTIVE: u32 = 1 << 1;
 const D1CRTC_STATUS_POSITION: u32 = 0x60a0;
 const D1CRTC_STATUS_FRAME_COUNT: u32 = 0x60a4;
+const D1CRTC_INTERRUPT_CONTROL: u32 = 0x60dc;
+const TRIGA_INT_MSK: u32 = 1 << 24;
 const D1GRPH_ENABLE: u32 = 0x6100;
 const D1GRPH_CONTROL: u32 = 0x6104;
 const D1GRPH_LUT_SEL: u32 = 0x6108;
@@ -96,6 +105,8 @@ const DDC_DATA: u32 = 1 << 8;
 const DISP_INTERRUPT_STATUS: u32 = 0x7edc;
 const LB_D1_VBLANK_INTERRUPT: u32 = 1 << 4;
 const LB_D2_VBLANK_INTERRUPT: u32 = 1 << 5;
+const CRTC1_TRIGA_INTERRUPT: u32 = 1 << 9;
+const CRTC2_TRIGA_INTERRUPT: u32 = 1 << 14;
 
 /// The DDC line of the VGA connector on DAC A, where the monitor is, counting from 0.
 const MONITOR_DDC: u32 = 0;
@@ -110,11 +121,13 @@ pub(crate) struct Avivo {
     i2c_events: u32,
     /// Frame in which each CRTC's surface address was written last.
     flip_frame: [u64; 2],
+    /// Frame in which each CRTC's trigger A was cleared last.
+    trigger_cleared: [u64; 2],
 }
 
 impl Default for Avivo {
     fn default() -> Self {
-        Avivo { lut: vec![0; 512], seq: 0, i2c_events: 0, flip_frame: [u64::MAX; 2] }
+        Avivo { lut: vec![0; 512], seq: 0, i2c_events: 0, flip_frame: [u64::MAX; 2], trigger_cleared: [0; 2] }
     }
 }
 
@@ -228,13 +241,38 @@ impl Radeon {
         self.frame() > self.vblank_acked[1]
     }
 
+    /// Whether the vertical sync sets off `head`'s trigger A.
+    fn trigger_armed(&self, head: usize) -> bool {
+        let cntl = self.reg(D1CRTC_TRIGA_CNTL + head as u32 * SECOND);
+        let running = self.reg(D1CRTC_CONTROL) & MASTER_EN != 0;
+        running && cntl & TRIGA_SOURCE_SELECT == TRIGA_VSYNCA_PIN && cntl & TRIGA_EDGES != 0
+    }
+
+    fn trigger_occurred(&self, head: usize) -> bool {
+        self.trigger_armed(head) && self.frame() > self.avivo.trigger_cleared[head]
+    }
+
+    fn trigger_interrupts(&self, head: usize) -> bool {
+        self.trigger_armed(head) && self.reg(D1CRTC_INTERRUPT_CONTROL + head as u32 * SECOND) & TRIGA_INT_MSK != 0
+    }
+
+    /// The last frame whose interrupts software has acknowledged at every enabled source.
+    pub(crate) fn vblank_irq_acked(&self) -> u64 {
+        if self.chip == Chip::R300 {
+            return self.vblank_acked[1];
+        }
+        let vblank = (self.reg(DXMODE_INT_MASK) & (D1_VBLANK_INT | D2_VBLANK_INT) != 0).then_some(self.vblank_acked[1]);
+        let triggers = (0..2).filter(|&h| self.trigger_interrupts(h)).map(|h| self.avivo.trigger_cleared[h]);
+        vblank.into_iter().chain(triggers).min().unwrap_or(self.vblank_acked[1])
+    }
+
     /// GEN_INT_CNTL with the CRTCs' own interrupt enables folded into its vertical blank bit.
     pub(crate) fn irq_enable(&self) -> u32 {
         let cntl = self.reg(GEN_INT_CNTL);
         match self.chip {
             Chip::R300 => cntl,
             Chip::Rv530 => {
-                let vblank = self.reg(DXMODE_INT_MASK) & (D1_VBLANK_INT | D2_VBLANK_INT) != 0;
+                let vblank = self.reg(DXMODE_INT_MASK) & (D1_VBLANK_INT | D2_VBLANK_INT) != 0 || (0..2).any(|h| self.trigger_interrupts(h));
                 cntl & !(CRTC_VBLANK_STAT | VSYNC_INT) | (vblank as u32 * CRTC_VBLANK_STAT)
             }
         }
@@ -251,6 +289,7 @@ impl Radeon {
         let occurred = self.vblank_occurred();
         let (base, head) = split(reg);
         Some(match base {
+            D1CRTC_TRIGA_CNTL => v & !(TRIGA_CLEAR | TRIGA_OCCURRED) | (self.trigger_occurred(head) as u32 * TRIGA_OCCURRED),
             D1CRTC_CONTROL => v & !CURRENT_MASTER_EN | ((v & MASTER_EN) * CURRENT_MASTER_EN),
             D1CRTC_BLANK_CONTROL => v & !CURRENT_BLANK | ((v & BLANK_DATA_EN != 0) as u32 * CURRENT_BLANK),
             D1CRTC_STATUS => if self.avivo_in_vblank() { V_BLANK } else { V_ACTIVE },
@@ -284,10 +323,13 @@ impl Radeon {
                 }
                 (scl as u32 * DDC_CLK) | (sda as u32 * DDC_DATA)
             }
-            DISP_INTERRUPT_STATUS if occurred => {
-                ((mask & D1_VBLANK_INT != 0) as u32 * LB_D1_VBLANK_INTERRUPT) | ((mask & D2_VBLANK_INT != 0) as u32 * LB_D2_VBLANK_INTERRUPT)
+            DISP_INTERRUPT_STATUS => {
+                let trigger = |h| self.trigger_interrupts(h) && self.trigger_occurred(h);
+                ((occurred && mask & D1_VBLANK_INT != 0) as u32 * LB_D1_VBLANK_INTERRUPT)
+                    | ((occurred && mask & D2_VBLANK_INT != 0) as u32 * LB_D2_VBLANK_INTERRUPT)
+                    | (trigger(0) as u32 * CRTC1_TRIGA_INTERRUPT)
+                    | (trigger(1) as u32 * CRTC2_TRIGA_INTERRUPT)
             }
-            DISP_INTERRUPT_STATUS => 0,
             _ => v,
         })
     }
@@ -331,6 +373,7 @@ impl Radeon {
         let (base, head) = split(reg);
         match base {
             D1GRPH_PRIMARY_SURFACE_ADDRESS => self.avivo.flip_frame[head] = self.frame(),
+            D1CRTC_TRIGA_CNTL if v & TRIGA_CLEAR != 0 => self.avivo.trigger_cleared[head] = self.frame(),
             D1MODE_VBLANK_STATUS if v & VBLANK_ACK != 0 => self.vblank_acked[1] = self.frame(),
             DC_LUT_RW_INDEX => self.avivo.seq = 0,
             DC_LUT_SEQ_COLOR => {
