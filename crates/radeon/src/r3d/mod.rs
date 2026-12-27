@@ -17,6 +17,8 @@ pub(crate) mod metal;
 #[path = "metal_none.rs"]
 pub(crate) mod metal;
 #[cfg(target_os = "macos")]
+mod metal_2d;
+#[cfg(target_os = "macos")]
 mod metal_tex;
 mod msl;
 mod pvs;
@@ -370,6 +372,7 @@ impl Radeon {
     /// Draws the 3D engine's pixels with Metal from now on, if this Mac can.
     pub fn use_metal(&mut self) -> bool {
         self.metal = metal::MetalR3d::new(self.vga.vram_mut()).map(Box::new);
+        self.engine.blitter = crate::engine::Blitter::from_env();
         self.metal.is_some()
     }
 

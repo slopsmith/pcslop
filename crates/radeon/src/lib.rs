@@ -200,7 +200,7 @@ impl Radeon {
         self.pll = [0; 64];
         self.int_status = 0;
         self.cp = cp::Cp::default();
-        self.engine = engine::Engine::default();
+        self.engine.reset();
         self.i2c = i2c::I2cEngine::default();
         self.r3d = r3d::ThreeD::default();
         for r in [DEFAULT_SC_BOTTOM_RIGHT, SC_BOTTOM_RIGHT] {

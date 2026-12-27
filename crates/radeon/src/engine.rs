@@ -16,12 +16,49 @@
 
 use std::time::{Duration, Instant};
 
+mod blit;
+
+pub(crate) use blit::{Blit, Data, rop3};
+use blit::{Compare, Source, pixel_mask, uses_pat, uses_src};
+
 use crate::cp::op;
 use crate::mem::BusMemory;
 use crate::regs::*;
 use crate::Radeon;
 
 const COORD_MAX: i32 = 8192;
+
+/// What Metal takes over: roughly the time to encode an operation, the CPU
+/// time from which on one goes to Metal though nothing it touches is in use
+/// there, and what waiting for the GPU costs, in nanoseconds.
+const ENCODE_NS: u64 = 2_500;
+const LARGE_NS: u64 = 60_000;
+const WAIT_NS: u64 = 300_000;
+
+/// Who runs 2D operations while the 3D engine draws with Metal.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Blitter {
+    /// The CPU, unless that means waiting for draws or takes long.
+    #[default]
+    Auto,
+    /// The CPU, after waiting for every draw.
+    Cpu,
+    /// Metal, whatever it can do.
+    Metal,
+    /// The CPU, pixel by pixel.
+    #[cfg(test)]
+    Pixels,
+}
+
+impl Blitter {
+    pub fn from_env() -> Self {
+        match std::env::var("PCSLOP_2D").as_deref() {
+            Ok("cpu") => Blitter::Cpu,
+            Ok("metal") => Blitter::Metal,
+            _ => Blitter::Auto,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, snapshot::Snap)]
 pub(crate) struct Surface {
@@ -73,9 +110,15 @@ pub(crate) struct Engine {
     pub src_type_hi: bool,
     /// Entries from LOAD_PALETTE, already in the destination format.
     pub palette: Vec<u32>,
+    #[snap(skip)]
+    pub blitter: Blitter,
     /// Operations Metal took.
     #[snap(skip)]
-    pub metal_ops: u64,
+    metal_ops: u64,
+    /// Time lost by encoding operations the CPU does faster since the last
+    /// 3D draw, and how many draws there had been.
+    #[snap(skip)]
+    debt: (u64, u64),
     #[snap(skip)]
     pub stats: [KindStats; KINDS.len()],
 }
@@ -97,34 +140,6 @@ impl<'a> Cursor<'a> {
         let end = (start + n).min(self.body.len());
         self.i = end;
         &self.body[start..end]
-    }
-}
-
-enum Test {
-    Always,
-    Equal(u32),
-    NotEqual(u32),
-}
-
-impl Test {
-    fn holds(&self, v: u32) -> bool {
-        match *self {
-            Test::Always => true,
-            Test::Equal(r) => v == r,
-            Test::NotEqual(r) => v != r,
-        }
-    }
-}
-
-struct Compare {
-    src: Option<Test>,
-    dst: Option<Test>,
-    mask: u32,
-}
-
-impl Compare {
-    fn skips(&self, s: u32, d: u32) -> bool {
-        self.src.as_ref().is_some_and(|t| t.holds(s & self.mask)) || self.dst.as_ref().is_some_and(|t| t.holds(d & self.mask))
     }
 }
 
@@ -160,46 +175,8 @@ pub(crate) struct KindStats {
     busy: Duration,
 }
 
-/// Source pixels for one operation.
-enum Src<'a> {
-    None,
-    /// A rectangle of `bpp`-byte pixels, `stride` pixels per row.
-    Pixels {
-        data: &'a [u8],
-        stride: usize,
-    },
-    /// One bit per pixel; `row_bits` apart, starting at bit 0 of the rectangle.
-    Mono {
-        data: &'a [u32],
-        row_bits: usize,
-        lsb_first: bool,
-    },
-}
-
 fn sext16(v: u32) -> i32 {
     v as u16 as i16 as i32
-}
-
-/// The Windows ROP3 of pattern, source and destination, bit by bit.
-pub(crate) fn rop3(rop: u8, p: u32, s: u32, d: u32) -> u32 {
-    let mut r = 0;
-    for i in 0..8 {
-        if rop >> i & 1 != 0 {
-            let pm = if i & 4 != 0 { p } else { !p };
-            let sm = if i & 2 != 0 { s } else { !s };
-            let dm = if i & 1 != 0 { d } else { !d };
-            r |= pm & sm & dm;
-        }
-    }
-    r
-}
-
-fn uses_src(rop: u8) -> bool {
-    (rop >> 2 ^ rop) & 0x33 != 0
-}
-
-fn uses_pat(rop: u8) -> bool {
-    (rop >> 4 ^ rop) & 0x0f != 0
 }
 
 /// Bytes per pixel of a GMC/DP_DATATYPE destination type.
@@ -212,15 +189,30 @@ pub(crate) fn bytes_per_pixel(datatype: u32) -> Option<usize> {
     }
 }
 
-fn pixel_mask(bpp: usize) -> u32 {
-    if bpp >= 4 { u32::MAX } else { (1 << (8 * bpp)) - 1 }
-}
+impl Engine {
+    pub fn reset(&mut self) {
+        *self = Engine { blitter: self.blitter, ..Default::default() };
+    }
 
-fn mono_bit(data: &[u32], bit: usize, lsb_first: bool) -> bool {
-    let word = data.get(bit / 32).copied().unwrap_or(0);
-    let i = bit % 32;
-    let shift = if lsb_first { i } else { (i & !7) | (7 - (i & 7)) };
-    word >> shift & 1 != 0
+    #[cfg(test)]
+    pub fn metal_ops(&self) -> u64 {
+        self.metal_ops
+    }
+
+    /// Whether an operation that would have to wait for `draws` queued draws
+    /// should follow them on Metal. A run of small operations after the last
+    /// draw is better off waiting once.
+    fn stay_on_metal(&mut self, draws: u64, cpu_ns: u64) -> bool {
+        if self.debt.1 != draws {
+            self.debt = (0, draws);
+        }
+        self.debt.0 += ENCODE_NS.saturating_sub(cpu_ns);
+        let stay = self.debt.0 < WAIT_NS;
+        if !stay {
+            self.debt.0 = 0;
+        }
+        stay
+    }
 }
 
 impl Radeon {
@@ -260,7 +252,7 @@ impl Radeon {
     /// What a blit from `src_source` 2 or without a source is.
     fn blit_kind(&self) -> Kind {
         let bpp = bytes_per_pixel(self.datatype()).unwrap_or(4);
-        let plain = self.write_mask(bpp) == pixel_mask(bpp) && self.colour_compare().is_none();
+        let plain = self.write_mask(bpp) == pixel_mask(bpp) && self.colour_compare() == Compare::default();
         let solid = matches!((self.datatype() >> 8) & 0xf, 13 | 14);
         let in_vram = |s: Surface| self.surface_vram(s.offset).is_some();
         match self.rop() {
@@ -412,7 +404,7 @@ impl Radeon {
             if uses_src(r.rop()) && r.src_source() == 2 {
                 r.copy_from_vram(rect, src, mem);
             } else {
-                r.draw(rect, Src::None, mem);
+                r.draw(rect, Source::default(), mem);
             }
         });
     }
@@ -449,8 +441,8 @@ impl Radeon {
     fn draw_host_blit(&mut self, hb: HostBlit, mem: &mut dyn BusMemory) {
         let w = hb.rect.w as usize;
         let ty = self.src_type();
+        let bpp = bytes_per_pixel(self.datatype()).unwrap_or(4);
         if ty == 5 {
-            let bpp = bytes_per_pixel(self.datatype()).unwrap_or(4);
             let bytes: Vec<u8> = hb
                 .data
                 .iter()
@@ -458,14 +450,14 @@ impl Radeon {
                 .take(w * hb.rect.h as usize)
                 .flat_map(|i| self.engine.palette.get(i as usize).copied().unwrap_or(0).to_le_bytes().into_iter().take(bpp))
                 .collect();
-            self.draw(hb.rect, Src::Pixels { data: &bytes, stride: w }, mem);
+            self.draw(hb.rect, Source { data: Data::Bytes(&bytes), pitch: w * bpp, ..Source::default() }, mem);
         } else if ty < 3 {
             let row_bits = if self.src_source() == 4 { w.div_ceil(8) * 8 } else { w };
             let lsb_first = self.datatype() & 1 << 30 != 0;
-            self.draw(hb.rect, Src::Mono { data: &hb.data, row_bits, lsb_first }, mem);
+            self.draw(hb.rect, self.mono(&hb.data, row_bits, lsb_first), mem);
         } else if ty == 3 {
             let bytes: Vec<u8> = hb.data.iter().flat_map(|d| d.to_le_bytes()).collect();
-            self.draw(hb.rect, Src::Pixels { data: &bytes, stride: w }, mem);
+            self.draw(hb.rect, Source { data: Data::Bytes(&bytes), pitch: w * bpp, ..Source::default() }, mem);
         }
     }
 
@@ -476,83 +468,34 @@ impl Radeon {
     }
 
     fn copy_from_vram(&mut self, rect: Rect, (sx, sy): (i32, i32), mem: &mut dyn BusMemory) {
-        self.gpu_sync();
         let Some(bpp) = bytes_per_pixel(self.datatype()) else {
             return;
         };
-        let src = self.engine.src;
-        let pitch = src.pitch as usize;
-        let (w, h) = (rect.w as usize, rect.h as usize);
-        let swap = self.src_swap();
-        if swap == 0 && self.simple_copy(rect, (sx, sy), bpp) {
-            return;
+        let Surface { offset, pitch } = self.engine.src;
+        let pitch = pitch as usize;
+        let source = Source { pitch, x: sx, y: sy, swap: self.src_swap(), ..Source::default() };
+        if self.surface_vram(offset).is_some() {
+            let base = self.vram_of(offset);
+            return self.draw(rect, Source { data: Data::Vram(base), ..source }, mem);
         }
-        let staged = match self.surface_vram(src.offset) {
-            Some(_) => None,
-            None => {
-                let first = sy.max(0) as usize;
-                let mut buf = vec![0; h * pitch];
-                self.mc_read(mem, src.offset.wrapping_add((first * pitch) as u32), &mut buf);
-                Some((first, buf))
-            }
-        };
-        let (data, base): (&[u8], usize) = match &staged {
-            Some((first, buf)) => (buf, 0usize.wrapping_sub(first * pitch)),
-            None => (self.vram(), self.vram_of(src.offset)),
-        };
-        let mut pixels = vec![0u8; w * h * bpp];
-        for j in 0..h {
-            let row = sy + j as i32;
-            if row < 0 {
-                continue;
-            }
-            for i in 0..w {
-                let col = sx + i as i32;
-                if col < 0 {
-                    continue;
-                }
-                let a = base.wrapping_add(row as usize * pitch + col as usize * bpp);
-                for (b, p) in pixels[(j * w + i) * bpp..][..bpp].iter_mut().enumerate() {
-                    *p = data.get(a.wrapping_add(b) ^ swap).copied().unwrap_or(0);
-                }
-            }
+        let Some(clip) = self.clip(rect) else { return };
+        let (x, y) = (sx + clip.x - rect.x, sy + clip.y - rect.y);
+        // Whole dwords, so that swapped bytes stay in the copy.
+        let (left, top) = (x.max(0) & !3, y.max(0));
+        let (right, bottom) = (x + clip.w, y + clip.h);
+        let mut bytes = Vec::new();
+        if right > left && bottom > top {
+            let start = top as usize * pitch + left as usize * bpp;
+            let end = (bottom - 1) as usize * pitch + right as usize * bpp;
+            bytes.resize((end - start).next_multiple_of(4), 0);
+            self.mc_read(mem, offset.wrapping_add(start as u32), &mut bytes);
         }
-        self.draw(rect, Src::Pixels { data: &pixels, stride: w }, mem);
+        self.draw(rect, Source { data: Data::Bytes(&bytes), x: sx - left, y: sy - top, ..source }, mem);
     }
 
-    /// The common SRCCOPY with every plane written, done a row at a time.
-    fn simple_copy(&mut self, rect: Rect, (sx, sy): (i32, i32), bpp: usize) -> bool {
-        if self.rop() != 0xcc || self.write_mask(bpp) != pixel_mask(bpp) || self.colour_compare().is_some() {
-            return false;
-        }
-        let Some(clip) = self.clip(rect) else {
-            return true;
-        };
-        let (dx0, dy0) = (clip.x, clip.y);
-        let (sx0, sy0) = (sx + (clip.x - rect.x), sy + (clip.y - rect.y));
-        if sx0 < 0 || sy0 < 0 {
-            return false;
-        }
-        let (src, dst) = (self.engine.src, self.engine.dst);
-        let (Some(sbase), Some(dbase)) = (self.surface_vram(src.offset), self.surface_vram(dst.offset)) else {
-            return false;
-        };
-        let (sp, dp) = (src.pitch as usize, dst.pitch as usize);
-        let row_bytes = clip.w as usize * bpp;
-        let last = |base: usize, pitch: usize, x: i32, y: i32| base + (y as usize + clip.h as usize - 1) * pitch + x as usize * bpp + row_bytes;
-        if last(sbase, sp, sx0, sy0) > self.vram_size() || last(dbase, dp, dx0, dy0) > self.vram_size() {
-            return false;
-        }
-        let vram = self.guest_vram();
-        let rows: Box<dyn Iterator<Item = usize>> =
-            if dbase + dy0 as usize * dp > sbase + sy0 as usize * sp { Box::new((0..clip.h as usize).rev()) } else { Box::new(0..clip.h as usize) };
-        for j in rows {
-            let s = sbase + (sy0 as usize + j) * sp + sx0 as usize * bpp;
-            let d = dbase + (dy0 as usize + j) * dp + dx0 as usize * bpp;
-            vram.copy_within(s..s + row_bytes, d);
-        }
-        self.engine.ops += 1;
-        true
+    fn mono<'a>(&self, data: &'a [u32], row_bits: usize, lsb_first: bool) -> Source<'a> {
+        let (fg, bg) = (self.reg(DP_SRC_FRGD_CLR), self.reg(DP_SRC_BKGD_CLR));
+        Source { data: Data::Bits(data), pitch: row_bits, lsb_first, transparent: self.src_type() == 1, fg, bg, ..Source::default() }
     }
 
     fn write_mask(&self, bpp: usize) -> u32 {
@@ -561,23 +504,16 @@ impl Radeon {
 
     /// CLR_CMP_CNTL's source and destination compares. A pixel whose compare
     /// holds is left alone, which is how X's transparent blits use it.
-    fn colour_compare(&self) -> Option<Compare> {
+    fn colour_compare(&self) -> Compare {
         let cntl = self.reg(CLR_CMP_CNTL);
         let mask = self.reg(CLR_CMP_MASK);
-        let test = |f: u32, reg: u32| match f & 7 {
-            1 => Some(Test::Always),
-            4 => Some(Test::Equal(self.reg(reg) & mask)),
-            5 => Some(Test::NotEqual(self.reg(reg) & mask)),
-            _ => None,
+        let test = |on: bool, f: u32, reg: u32| match f & 7 {
+            f @ (1 | 4 | 5) if on => (f, self.reg(reg) & mask),
+            _ => (0, 0),
         };
-        let (use_src, use_dst) = match (cntl >> 24) & 3 {
-            0 => (false, true),
-            1 => (true, false),
-            _ => (true, true),
-        };
-        let src = test(cntl, CLR_CMP_CLR_SRC).filter(|_| use_src);
-        let dst = test(cntl >> 8, CLR_CMP_CLR_DST).filter(|_| use_dst);
-        (src.is_some() || dst.is_some()).then_some(Compare { src, dst, mask })
+        let which = (cntl >> 24) & 3;
+        let (src, dst) = (test(which != 0, cntl, CLR_CMP_CLR_SRC), test(which != 1, cntl >> 8, CLR_CMP_CLR_DST));
+        if src.0 | dst.0 == 0 { Compare::default() } else { Compare { src, dst, mask } }
     }
 
     /// `rect` cut to the scissor and the engine's coordinate range.
@@ -615,112 +551,104 @@ impl Radeon {
     }
 
     /// Writes `rect` through the scissor with the current ROP, brush and
-    /// write mask, taking source pixels from `src`.
-    fn draw(&mut self, rect: Rect, src: Src, mem: &mut dyn BusMemory) {
-        self.gpu_sync();
+    /// write mask. `src` places its pixels relative to `rect`.
+    fn draw(&mut self, rect: Rect, mut src: Source, mem: &mut dyn BusMemory) {
         let Some(bpp) = bytes_per_pixel(self.datatype()) else {
             return;
         };
         let Some(clip) = self.clip(rect) else { return };
         self.engine.ops += 1;
         let rop = self.rop();
-        let pmask = pixel_mask(bpp);
-        let mask = self.write_mask(bpp);
-        let compare = self.colour_compare();
+        src.x += clip.x - rect.x;
+        src.y += clip.y - rect.y;
+        if !uses_src(rop) {
+            src = Source::default();
+        }
+        let mut pattern = [0; 64];
+        let mut pattern_on = u64::MAX;
+        if uses_pat(rop) {
+            if matches!((self.datatype() >> 8) & 0xf, 13 | 14) {
+                pattern = [self.reg(DP_BRUSH_FRGD_CLR); 64];
+            } else {
+                for (i, p) in pattern.iter_mut().enumerate() {
+                    match self.pattern(clip.x + i as i32 % 8, clip.y + i as i32 / 8, bpp) {
+                        Some(v) => *p = v,
+                        None => pattern_on &= !(1 << i),
+                    }
+                }
+            }
+        }
         let dst = self.engine.dst;
-        let pitch = dst.pitch as usize;
         let in_vram = self.surface_vram(dst.offset);
-        let base = in_vram.unwrap_or(0);
-        let need_pat = uses_pat(rop);
-        let need_src = uses_src(rop);
-        let mono = self.src_type();
-        let (sfg, sbg) = (self.reg(DP_SRC_FRGD_CLR), self.reg(DP_SRC_BKGD_CLR));
-        let solid = matches!((self.datatype() >> 8) & 0xf, 13 | 14);
-        if solid && !need_src && rop == 0xf0 && mask == pmask && in_vram.is_some() && self.fill_fast(clip, base, pitch, bpp) {
+        let b = Blit {
+            clip,
+            dst_base: in_vram.unwrap_or(0),
+            dst_pitch: dst.pitch as usize,
+            vram_len: self.vram_size(),
+            bpp,
+            src,
+            rop,
+            mask: self.write_mask(bpp),
+            compare: self.colour_compare(),
+            pattern: &pattern,
+            pattern_on,
+        };
+        if in_vram.is_none() {
+            return self.draw_on_bus(&b, dst.offset, mem);
+        }
+        if self.blit_with_metal(&b) {
+            self.vga.touch();
             return;
         }
-        let pats: Vec<Option<u32>> = match (need_pat, solid) {
-            (false, _) => vec![Some(0)],
-            (true, true) => vec![Some(self.reg(DP_BRUSH_FRGD_CLR))],
-            (true, false) => (0..64).map(|i| self.pattern(clip.x + (i % 8), clip.y + (i / 8), bpp)).collect(),
-        };
-        let first_row = clip.y as usize * pitch;
-        let mut staged = match in_vram {
-            Some(_) => None,
-            None => {
-                let mut buf = vec![0; clip.h as usize * pitch];
-                self.mc_read(mem, dst.offset.wrapping_add(first_row as u32), &mut buf);
-                Some(buf)
-            }
-        };
-        let (vram, base): (&mut [u8], usize) = match &mut staged {
-            Some(buf) => (buf, 0usize.wrapping_sub(first_row)),
-            None => (self.guest_vram(), base),
-        };
-        for j in 0..clip.h {
-            let y = clip.y + j;
-            let row = (y - rect.y) as usize;
-            for i in 0..clip.w {
-                let x = clip.x + i;
-                let col = (x - rect.x) as usize;
-                let k = if pats.len() == 64 { ((j & 7) * 8 + (i & 7)) as usize } else { 0 };
-                let Some(p) = pats[k] else { continue };
-                let s = if need_src {
-                    match &src {
-                        Src::None => 0,
-                        Src::Pixels { data, stride } => {
-                            let k = (row * stride + col) * bpp;
-                            match data.get(k..k + bpp) {
-                                Some(b) => b.iter().rev().fold(0, |v, &b| v << 8 | b as u32),
-                                None => 0,
-                            }
-                        }
-                        Src::Mono { data, row_bits, lsb_first } => {
-                            if mono_bit(data, row * row_bits + col, *lsb_first) {
-                                sfg
-                            } else if mono == 1 {
-                                continue;
-                            } else {
-                                sbg
-                            }
-                        }
-                    }
-                } else {
-                    0
-                };
-                let a = base.wrapping_add(y as usize * pitch + x as usize * bpp);
-                let Some(px) = vram.get_mut(a..a.wrapping_add(bpp)) else {
-                    continue;
-                };
-                let d = px.iter().rev().fold(0, |v, &b| v << 8 | b as u32);
-                if let Some(c) = &compare
-                    && c.skips(s, d)
-                {
-                    continue;
-                }
-                let r = (rop3(rop, p, s, d) & mask) | (d & !mask);
-                px.copy_from_slice(&r.to_le_bytes()[..bpp]);
-            }
-        }
-        if let Some(buf) = staged {
-            self.mc_write(mem, dst.offset.wrapping_add(first_row as u32), &buf);
+        match self.engine.blitter {
+            #[cfg(test)]
+            Blitter::Pixels => b.mix(self.guest_vram()),
+            _ => b.run(self.guest_vram()),
         }
     }
 
-    fn fill_fast(&mut self, clip: Rect, base: usize, pitch: usize, bpp: usize) -> bool {
-        let end = base + (clip.y + clip.h - 1) as usize * pitch + (clip.x + clip.w) as usize * bpp;
-        if end > self.vram_size() {
-            return false;
+    fn draw_on_bus(&mut self, b: &Blit, offset: u32, mem: &mut dyn BusMemory) {
+        let read = b.src_range();
+        if self.engine.blitter == Blitter::Cpu || self.metal.as_mut().is_some_and(|m| m.conflicts(None, read)) {
+            self.gpu_sync();
         }
-        let colour = self.reg(DP_BRUSH_FRGD_CLR).to_le_bytes();
-        let vram = self.guest_vram();
-        for y in clip.y..clip.y + clip.h {
-            let a = base + y as usize * pitch + clip.x as usize * bpp;
-            for px in vram[a..a + clip.w as usize * bpp].chunks_exact_mut(bpp) {
-                px.copy_from_slice(&colour[..bpp]);
+        let start = offset.wrapping_add(b.bus_start() as u32);
+        let dst = b.run_on_bus(self.vram(), |dst| self.mc_fetch(mem, start, dst));
+        for row in b.bus_rows() {
+            self.mc_write(mem, start.wrapping_add(row.start as u32), &dst[row]);
+        }
+    }
+
+    /// Has Metal run `b` behind the draws queued so far, if that beats the
+    /// CPU. Otherwise false, once the CPU can touch the VRAM `b` does.
+    fn blit_with_metal(&mut self, b: &Blit) -> bool {
+        let in_stream = self.cp_running();
+        // The memory controller looks pages up on the CPU, so the table must not change behind it.
+        let table = self.gart_table().is_some_and(|(s, e)| b.dst_range().0 < e && s < b.dst_range().1);
+        let Some(m) = self.metal.as_mut() else { return false };
+        let e = &mut self.engine;
+        let (conflict, wanted) = match e.blitter {
+            Blitter::Auto => {
+                let conflict = m.conflicts(Some(b.dst_range()), b.src_range());
+                let cost = b.cpu_ns();
+                // Outside the ring nothing would submit the work.
+                let wanted = in_stream && if conflict { e.stay_on_metal(m.stats().0, cost) } else { cost > LARGE_NS };
+                (conflict, wanted)
             }
+            Blitter::Metal => (true, true),
+            _ => (true, false),
+        };
+        if wanted && !table && b.rows_apart() && m.blit(b) {
+            m.vram_written();
+            e.metal_ops += 1;
+            return true;
         }
-        true
+        if conflict {
+            self.gpu_sync();
+        } else {
+            m.vram_written();
+        }
+        false
     }
 
     /// A line from `from` to `to` without its last pixel, as the engine draws
@@ -753,7 +681,7 @@ impl Radeon {
             if let Some(c) = colour {
                 self.regs[DP_BRUSH_FRGD_CLR as usize / 4] = c;
                 self.regs[DP_DATATYPE as usize / 4] = (saved_type & !0xf00) | 13 << 8;
-                self.draw(Rect { x, y, w: 1, h: 1 }, Src::None, mem);
+                self.draw(Rect { x, y, w: 1, h: 1 }, Source::default(), mem);
             }
             let e2 = 2 * err;
             if e2 >= dy {
@@ -867,7 +795,7 @@ impl Radeon {
         let rect = Rect { x: sext16(pos), y: sext16(pos >> 16), w: (size & 0xffff) as i32, h: (size >> 16 & 0xffff) as i32 };
         let lsb_first = self.datatype() & 1 << 30 != 0;
         self.counted(Kind::Mono, rect.w as i64 * rect.h as i64, |r| {
-            r.draw(rect, Src::Mono { data: &body[2..], row_bits: rect.w as usize, lsb_first }, mem);
+            r.draw(rect, r.mono(&body[2..], rect.w.max(0) as usize, lsb_first), mem);
         });
     }
 

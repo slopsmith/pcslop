@@ -101,6 +101,16 @@ impl Radeon {
         (p[PCIE_TX_GART_CNTL] & GART_EN != 0).then(|| p[PCIE_TX_GART_START_LO] & !0xfff..=p[PCIE_TX_GART_END_LO] | 0xfff)
     }
 
+    /// The VRAM that holds the PCI Express GART's entries.
+    pub(crate) fn gart_table(&self) -> Option<(usize, usize)> {
+        if self.chip != crate::Chip::Rv530 {
+            return None;
+        }
+        let pages = self.gart_range()?;
+        let start = self.vram_of(self.indirect.pcie[PCIE_TX_GART_BASE]);
+        Some((start, start + ((pages.end().wrapping_sub(*pages.start()) >> 12) as usize + 1) * 4))
+    }
+
     pub(crate) fn rv530_place(&self, addr: u32) -> Place {
         let (fb, fb_end) = location(self.rv530_fb_location());
         if (fb..=fb_end).contains(&addr) {

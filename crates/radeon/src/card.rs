@@ -586,15 +586,20 @@ fn interactive_qos() {
 #[cfg(not(target_os = "macos"))]
 fn interactive_qos() {}
 
-/// Hands the shown picture to the presenter once no Metal work still writes it.
-fn present(g: &mut Radeon, st: &Status, picture: &mut Vec<u32>) {
+/// How long a picture waits for a pause in the ring's work before the worker
+/// waits for the GPU instead, so a guest that never pauses still shows.
+const PRESENT_WAIT: Duration = Duration::from_millis(33);
+
+/// Hands the shown picture to the presenter once no Metal work still writes
+/// it, or after waiting for that if `wait` says so.
+fn present(g: &mut Radeon, st: &Status, picture: &mut Vec<u32>, wait: bool) {
     if g.take_flip_landed() {
         st.present_wanted.store(true, Release);
     }
     if !st.present_wanted.load(Acquire) {
         return;
     }
-    let Some(frame) = g.render_unless_drawing(picture, false) else { return };
+    let Some(frame) = g.render_unless_drawing(picture, wait) else { return };
     st.present_wanted.store(false, Release);
     if let Some((w, h)) = frame
         && let Some(p) = st.presenter.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
@@ -621,6 +626,7 @@ fn worker(core: &Mutex<Radeon>, st: &Status, mut bus: Box<dyn BusMemory + Send>,
     let mut fence_since: Option<Instant> = None;
     let mut picture = Vec::new();
     let mut retired = 0;
+    let mut unshown: Option<Instant> = None;
     while !st.stop.load(Acquire) {
         let target = st.submitted.load(SeqCst);
         if target != st.done.load(Relaxed) {
@@ -646,6 +652,12 @@ fn worker(core: &Mutex<Radeon>, st: &Status, mut bus: Box<dyn BusMemory + Send>,
                 }
                 g = lock(core, st);
             }
+            if !st.present_wanted.load(Acquire) {
+                unshown = None;
+            } else if unshown.get_or_insert_with(Instant::now).elapsed() >= PRESENT_WAIT {
+                present(&mut g, st, &mut picture, true);
+                unshown = None;
+            }
             drop(g);
             {
                 let _l = st.idle_lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -659,7 +671,7 @@ fn worker(core: &Mutex<Radeon>, st: &Status, mut bus: Box<dyn BusMemory + Send>,
             let mut g = lock(core, st);
             g.gpu_poll(bus);
             publish(&mut g);
-            present(&mut g, st, &mut picture);
+            present(&mut g, st, &mut picture, false);
             let fenced = st.fences.load(Acquire);
             if !fenced || g.fences.retired != retired {
                 retired = g.fences.retired;
@@ -681,7 +693,7 @@ fn worker(core: &Mutex<Radeon>, st: &Status, mut bus: Box<dyn BusMemory + Send>,
             continue;
         }
         if st.present_wanted.load(Acquire) {
-            present(&mut lock(core, st), st, &mut picture);
+            present(&mut lock(core, st), st, &mut picture, false);
         }
         let since = *idle_since.get_or_insert_with(Instant::now);
         if since.elapsed() < SPIN {

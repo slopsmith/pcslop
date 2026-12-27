@@ -60,7 +60,25 @@ impl Radeon {
         Place::Bus(addr)
     }
 
+    /// Reads what the draws and blits queued so far leave at `addr`.
     pub(crate) fn mc_read(&mut self, mem: &mut dyn BusMemory, addr: u32, buf: &mut [u8]) {
+        if self.metal.as_ref().is_some_and(|m| m.busy())
+            && let Place::Vram(off) = self.mc_place(mem, addr)
+        {
+            self.settle(None, Some((off, off + buf.len())));
+        }
+        self.mc_fetch(mem, addr, buf);
+    }
+
+    /// Waits for Metal if queued work writes one of these ranges of VRAM or reads the one in `write`.
+    fn settle(&mut self, write: Option<(usize, usize)>, read: Option<(usize, usize)>) {
+        if self.metal.as_mut().is_some_and(|m| m.conflicts(write, read)) {
+            self.gpu_sync();
+        }
+    }
+
+    /// `mc_read` without waiting for queued work.
+    pub(crate) fn mc_fetch(&self, mem: &mut dyn BusMemory, addr: u32, buf: &mut [u8]) {
         let mut done = 0;
         while done < buf.len() {
             let a = addr.wrapping_add(done as u32);
@@ -87,6 +105,7 @@ impl Radeon {
             let chunk = &buf[done..done + n];
             match self.mc_place(mem, a) {
                 Place::Vram(off) => {
+                    self.settle(Some((off, off + n)), None);
                     self.vram_written();
                     let vram = self.guest_vram();
                     for (i, &b) in chunk.iter().enumerate() {

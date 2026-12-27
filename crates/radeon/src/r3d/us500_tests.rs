@@ -42,7 +42,7 @@ fn mov(kind: u32, s: u32, dst: u32) -> [u32; 6] {
     alu(kind, 0, 0, [s, 0, 0], [XYZ, ONE, ZEROS], [A_W, A_ONE, A_ZERO], dst)
 }
 
-fn emit(s: u32) -> [u32; 6] {
+pub(super) fn emit(s: u32) -> [u32; 6] {
     mov(OUT | OMASK | END, s, 0)
 }
 
@@ -51,7 +51,7 @@ fn flow(inst2: u32, inst3: u32) -> [u32; 6] {
 }
 
 impl Gpu {
-    fn r500() -> Self {
+    pub(super) fn r500() -> Self {
         let mut g = Gpu::of(Chip::Rv530);
         g.w(0x70, 0x04 | 1 << 23);
         g.w(0x74, 0xf7ff_f000);
@@ -67,7 +67,7 @@ impl Gpu {
         g
     }
 
-    fn program(&mut self, code: &[[u32; 6]]) {
+    pub(super) fn program(&mut self, code: &[[u32; 6]]) {
         self.w(GA_US_VECTOR_INDEX, 0);
         for w in code.iter().flatten() {
             self.w(GA_US_VECTOR_DATA, *w);
@@ -229,7 +229,7 @@ fn the_rasterizer_hands_over_the_position_and_the_back_face() {
     assert_eq!((p[0], p[1], q[0], q[1]), (6.0, 9.0, 7.0, 2.0));
 }
 
-fn texture(g: &mut Gpu) {
+pub(super) fn texture(g: &mut Gpu) {
     for i in 0..16 {
         g.put(TEXTURE as usize + (i / 4) * 32 + (i % 4) * 4, 0xff00_0000 | (i as u32 * 16) << 16);
     }
@@ -240,7 +240,7 @@ fn texture(g: &mut Gpu) {
     g.w(TX_ENABLE, 1);
 }
 
-fn sample(op: u32, unscaled: bool) -> [u32; 6] {
+pub(super) fn sample(op: u32, unscaled: bool) -> [u32; 6] {
     let swizzle = 1 << 2 | 2 << 4 | 3 << 6;
     let addr = swizzle << 8 | (1 | swizzle << 8) << 16;
     [TEX | WMASK, op << 22 | (unscaled as u32) << 27, addr, addr & 0xffff | (addr & 0xffff) << 16, 0, 0]

@@ -22,6 +22,14 @@ impl MetalR3d {
         false
     }
 
+    pub fn conflicts(&mut self, _write: Option<(usize, usize)>, _read: Option<(usize, usize)>) -> bool {
+        false
+    }
+
+    pub fn blit(&mut self, _b: &crate::engine::Blit) -> bool {
+        false
+    }
+
     pub fn kick(&mut self) -> u64 {
         0
     }

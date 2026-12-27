@@ -300,3 +300,30 @@ fn a_gmc_write_makes_the_next_host_blit_run_forwards() {
     w(&mut r, HOST_DATA_LAST, 0x4444_3333);
     assert_eq!([(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, y)| px(&r, 2, x, y)), [0x1111, 0x2222, 0x3333, 0x4444]);
 }
+
+#[test]
+fn a_copy_onto_itself_with_another_pitch_reads_the_whole_source_first() {
+    let (mut r, dt) = engine(6);
+    numbered(&mut r, 4, 64, 16);
+    let source: Vec<u32> = (0..8).flat_map(|y| (0..16).map(move |x| (x, y))).map(|(x, y)| px(&r, 4, x, y)).collect();
+    w(&mut r, DP_GUI_MASTER_CNTL, dt | GMC_DST_PITCH_OFFSET_CNTL | NO_BRUSH | SRC_COLOR | FROM_VRAM | 0xcc << 16);
+    w(&mut r, DST_PITCH_OFFSET, 2 << 22 | 0xf000_0000 >> 10);
+    w(&mut r, SRC_Y_X, 0);
+    w(&mut r, DST_Y_X, 1 << 16);
+    w(&mut r, DST_HEIGHT_WIDTH, 8 << 16 | 16);
+    let got: Vec<u32> = (0..8).flat_map(|y| (0..16).map(move |x| 128 * (y + 1) + 4 * x)).map(|a| u32::from_le_bytes(r.vram()[a..a + 4].try_into().unwrap())).collect();
+    assert_eq!(got, source);
+}
+
+#[test]
+fn solid_fills_leave_pixels_whose_destination_compare_holds() {
+    let (mut r, dt) = engine(6);
+    set_px(&mut r, 4, 1, 0, 7);
+    w(&mut r, DP_GUI_MASTER_CNTL, dt | SOLID | 0xf0 << 16);
+    w(&mut r, CLR_CMP_CNTL, 4 << 8);
+    w(&mut r, CLR_CMP_CLR_DST, 7);
+    w(&mut r, DP_BRUSH_FRGD_CLR, 9);
+    w(&mut r, DST_Y_X, 0);
+    w(&mut r, DST_WIDTH_HEIGHT, 3 << 16 | 1);
+    assert_eq!([0, 1, 2].map(|x| px(&r, 4, x, 0)), [9, 7, 9]);
+}

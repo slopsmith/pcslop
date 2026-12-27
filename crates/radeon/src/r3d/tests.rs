@@ -153,6 +153,9 @@ fn quad(x0: f32, y0: f32, x1: f32, y1: f32, c: [f32; 4]) -> [[f32; 8]; 4] {
 
 #[path = "us500_tests.rs"]
 mod r500;
+#[cfg(target_os = "macos")]
+#[path = "blit_tests.rs"]
+mod blits;
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -1107,7 +1110,7 @@ mod against_metal {
         }
     }
 
-    fn texture(g: &mut Gpu, format: u32, size: u32, levels: u32, filter: u32, texels: &[u8]) {
+    pub(super) fn texture(g: &mut Gpu, format: u32, size: u32, levels: u32, filter: u32, texels: &[u8]) {
         for (i, b) in texels.iter().enumerate() {
             g.r.vram_mut()[TEXTURE as usize + i] = *b;
         }
@@ -1131,7 +1134,7 @@ mod against_metal {
         g.fragment(&[modulate], 1);
     }
 
-    fn draw_uv(g: &mut Gpu, pts: [(f32, f32, f32, f32); 4]) {
+    pub(super) fn draw_uv(g: &mut Gpu, pts: [(f32, f32, f32, f32); 4]) {
         let verts: Vec<f32> = pts.iter().flat_map(|&(x, y, s, t)| [x, y, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, s, t]).collect();
         let mut p = vec![pkt3(0x35, 1 + verts.len()), 13 | 3 << 4 | 4 << 16];
         p.extend(verts.iter().map(|&v| f(v)));

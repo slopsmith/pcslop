@@ -150,3 +150,11 @@ with `scripts/make-bench-cpu-state [STATE_DIR]`, which needs
 the CD to the text `boot:` prompt, breaks into the initramfs to start a root
 shell on COM1, waits for the desktop to go idle and saves. A state only loads into builds
 with the same device layout, so rebuild it after device changes.
+
+## 2D and 3D mixes (`gpu2d`)
+
+`bench/gpu2d/build.sh` (needs zig) builds `target/gpu2d/gpu2d.iso`. Run
+`D:\gpu2d.exe` in an XP with Catalyst: it prints operations per second to
+COM1 for GDI fills, scrolls, uploads and text, and for Direct3D frames with
+uploads, screen copies and read-backs in them. Each test sits between a
+`begin` and an `end` line, so a script can take `status` counters around it.

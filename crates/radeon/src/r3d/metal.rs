@@ -27,7 +27,7 @@ use std::ptr::NonNull;
 
 /// Pixel stack registers a draw may interpolate; more go to the CPU.
 const MAX_SLOTS: usize = 24;
-const ARENA_SIZE: usize = 32 << 20;
+pub(super) const ARENA_SIZE: usize = 32 << 20;
 /// Command buffers in flight at most. Each holds an arena, so this bounds
 /// the memory a GPU that falls behind the guest can tie up; past it, a kick
 /// waits for the oldest one, as a driver's ring would fill up on the card.
@@ -39,7 +39,7 @@ const SUBMIT_AFTER: std::time::Duration = std::time::Duration::from_micros(50);
 /// Pipelines kept at most. Each compiled variant costs the driver about a
 /// megabyte; past this the cache starts over.
 const MAX_PIPELINES: usize = 1024;
-const ALIGN: usize = 256;
+pub(super) const ALIGN: usize = 256;
 /// Occlusion counters: draws count passed pixels into the current one, and
 /// each ZB_ZPASS_ADDR write starts a new one so later draws stay out of it.
 const ZPASS_SLOTS: usize = 1 << 16;
@@ -105,9 +105,9 @@ struct Uniforms {
     poly: [f32; 4],
 }
 
-type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+pub(super) type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub(crate) type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
-type ComputePipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+pub(super) type ComputePipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 const FILL_MSL: &str = r#"
 #include <metal_stdlib>
@@ -132,18 +132,20 @@ struct FillArgs {
     value: u32,
 }
 
-struct Arena {
-    buf: Buffer,
-    used: usize,
+pub(super) struct Arena {
+    pub(super) buf: Buffer,
+    pub(super) used: usize,
     /// VRAM ranges the command buffer using this arena writes.
-    dirty: Vec<(usize, usize)>,
+    pub(super) dirty: Vec<(usize, usize)>,
+    /// VRAM ranges it reads, other than the ones it also writes.
+    pub(super) reads: Vec<(usize, usize)>,
     /// Textures its draws sample, kept alive until it finishes.
     keep: Vec<MetalTexture>,
 }
 
 impl Arena {
     /// Copies `data` in and returns its offset, or None when full.
-    fn put(&mut self, data: &[u8]) -> Option<usize> {
+    pub(super) fn put(&mut self, data: &[u8]) -> Option<usize> {
         let at = self.used.next_multiple_of(ALIGN);
         if at + data.len() > ARENA_SIZE {
             return None;
@@ -154,6 +156,21 @@ impl Arena {
         }
         self.used = at + data.len();
         Some(at)
+    }
+
+    pub(super) fn note_write(&mut self, range: (usize, usize)) {
+        note(&mut self.dirty, range);
+    }
+
+    pub(super) fn note_read(&mut self, range: (usize, usize)) {
+        note(&mut self.reads, range);
+    }
+}
+
+/// Adds `range` to `set` unless one of the newest entries covers it.
+fn note(set: &mut Vec<(usize, usize)>, range: (usize, usize)) {
+    if !set.iter().rev().take(8).any(|r| r.0 <= range.0 && range.1 <= r.1) {
+        set.push(range);
     }
 }
 
@@ -169,20 +186,33 @@ struct Query {
 /// A committed command buffer, the arena it reads, and its serial number.
 type Inflight = (Retained<ProtocolObject<dyn MTLCommandBuffer>>, Arena, u64);
 
-struct Batch {
-    cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+pub(super) struct Batch {
+    pub(super) cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     enc: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
-    arena: Arena,
+    /// The 2D operations' encoder. At most one of the two encoders is open.
+    pub(super) compute: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    pub(super) arena: Arena,
     /// VRAM ranges the open encoder writes; a draw that samples one of them
     /// starts a new encoder so it sees the finished pixels.
     written: Vec<(usize, usize)>,
     opened: std::time::Instant,
 }
 
+impl Batch {
+    pub(super) fn end_encoders(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        if let Some(enc) = self.compute.take() {
+            enc.endEncoding();
+        }
+    }
+}
+
 pub(crate) struct MetalR3d {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    pub(super) device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    vram: Buffer,
+    pub(super) vram: Buffer,
     vram_len: usize,
     counter: Buffer,
     /// The counter slot draws add to, and every slot since the occlusion
@@ -200,9 +230,12 @@ pub(crate) struct MetalR3d {
     samplers: [Retained<ProtocolObject<dyn MTLFunction>>; 2],
     /// Built on first use; None inside if it failed.
     fill_pipeline: Option<Option<ComputePipeline>>,
-    batch: Option<Batch>,
+    pub(super) kernels: Option<Option<super::metal_2d::Kernels>>,
+    /// Holds the source of a 2D copy onto itself.
+    pub(super) scratch: Option<Buffer>,
+    pub(super) batch: Option<Batch>,
     /// Committed command buffers, oldest first, with their serial numbers.
-    inflight: std::collections::VecDeque<Inflight>,
+    pub(super) inflight: std::collections::VecDeque<Inflight>,
     committed: u64,
     completed: u64,
     free: Vec<Arena>,
@@ -239,7 +272,7 @@ fn bytes_of<T>(v: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), size_of::<T>()) }
 }
 
-fn words_of(v: &[u32]) -> &[u8] {
+pub(super) fn words_of(v: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) }
 }
 
@@ -291,6 +324,8 @@ impl MetalR3d {
             pipelines: HashMap::new(),
             samplers,
             fill_pipeline: None,
+            kernels: None,
+            scratch: None,
             batch: None,
             inflight: Default::default(),
             committed: 0,
@@ -405,14 +440,14 @@ impl MetalR3d {
             return Some(a);
         }
         let buf = self.device.newBufferWithLength_options(ARENA_SIZE, MTLResourceOptions::StorageModeShared)?;
-        Some(Arena { buf, used: 0, dirty: Vec::new(), keep: Vec::new() })
+        Some(Arena { buf, used: 0, dirty: Vec::new(), reads: Vec::new(), keep: Vec::new() })
     }
 
-    fn open(&mut self) -> Option<&mut Batch> {
+    pub(super) fn open(&mut self) -> Option<&mut Batch> {
         if self.batch.is_none() {
             let cmd = self.queue.commandBuffer()?;
             let arena = self.arena()?;
-            self.batch = Some(Batch { cmd, enc: None, arena, written: Vec::new(), opened: std::time::Instant::now() });
+            self.batch = Some(Batch { cmd, enc: None, compute: None, arena, written: Vec::new(), opened: std::time::Instant::now() });
         }
         self.batch.as_mut()
     }
@@ -423,6 +458,7 @@ impl MetalR3d {
             pass.setRenderTargetWidth(TARGET);
             pass.setRenderTargetHeight(TARGET);
             pass.setDefaultRasterSampleCount(1);
+            batch.end_encoders();
             batch.enc = Some(batch.cmd.renderCommandEncoderWithDescriptor(&pass)?);
             batch.written.clear();
         }
@@ -502,7 +538,7 @@ impl MetalR3d {
                 (d.offset + y0 as usize * d.pitch * bpp, d.offset + (y1 as usize + 1) * d.pitch * bpp)
             }))
             .collect();
-        let (images, samplers) = self.texture_images(r, &mut u);
+        let (images, samplers, sampled) = self.texture_images(r, &mut u);
         let consts = r.us.msl_consts();
         let need = vertex_bytes + size_of::<Uniforms>() + 8 * (images.len() + samplers.len()) + size_of_val(&consts[..]) + 7 * ALIGN;
         if self.batch.as_ref().is_some_and(|b| b.arena.used + need > ARENA_SIZE) {
@@ -523,11 +559,8 @@ impl MetalR3d {
             enc.endEncoding();
         }
         let Some(enc) = Self::encoder(batch) else { return };
-        for &w in &writes {
-            if batch.arena.dirty.last() != Some(&w) {
-                batch.arena.dirty.push(w);
-            }
-        }
+        writes.iter().for_each(|&w| batch.arena.note_write(w));
+        sampled.iter().chain(vertex_reads).for_each(|&r| batch.arena.note_read(r));
         batch.written.extend(writes);
         let arena = batch.arena.buf.clone();
         enc.setRenderPipelineState(pipeline);
@@ -554,11 +587,17 @@ impl MetalR3d {
         enc.setScissorRect(MTLScissorRect { x: x0 as usize, y: y0 as usize, width: (x1 - x0 + 1) as usize, height: (y1 - y0 + 1) as usize });
         enc.setDepthClipMode(MTLDepthClipMode::Clamp);
         if emit(&enc, &mut batch.arena).is_some() {
-            let due = batch.opened.elapsed() >= SUBMIT_AFTER;
             self.draws += 1;
-            if due && self.completed_inner() + (MAX_INFLIGHT as u64 / 2) > self.committed {
-                self.kick();
-            }
+            self.submit_when_due();
+        }
+    }
+
+    /// Submits the open command buffer once it has collected for a while,
+    /// if few enough others wait.
+    pub(super) fn submit_when_due(&mut self) {
+        let due = self.batch.as_ref().is_some_and(|b| b.opened.elapsed() >= SUBMIT_AFTER);
+        if due && self.completed_inner() + (MAX_INFLIGHT as u64 / 2) > self.committed {
+            self.kick();
         }
     }
 
@@ -655,10 +694,10 @@ impl MetalR3d {
 
     /// Points the descriptors of `r`'s textures at their images and
     /// samplers, and returns the images and sampler handles the draw's
-    /// tables list. Copies of VRAM that queued draws still write wait for
+    /// tables list, and the VRAM ranges the GPU samples in place. Copies of VRAM that queued draws still write wait for
     /// them first.
-    fn texture_images(&mut self, r: &Raster, u: &mut Uniforms) -> (Vec<MetalTexture>, Vec<u64>) {
-        let (mut images, mut samplers) = (Vec::new(), Vec::new());
+    fn texture_images(&mut self, r: &Raster, u: &mut Uniforms) -> (Vec<MetalTexture>, Vec<u64>, Vec<(usize, usize)>) {
+        let (mut images, mut samplers, mut sampled) = (Vec::new(), Vec::new(), Vec::new());
         for (i, t) in r.textures.iter().enumerate() {
             let Some(t) = t else { continue };
             let Some(plan) = metal_tex::plan(t, self.vram_len, self.native_textures) else { continue };
@@ -674,6 +713,9 @@ impl MetalR3d {
             let vram = unsafe { std::slice::from_raw_parts(self.vram.contents().as_ptr().cast::<u8>(), self.vram_len) };
             self.textures.manual += plan.manual as u64;
             let Some(imgs) = self.textures.images(&self.device, &self.vram, vram, t, &plan.key) else { continue };
+            if let (metal_tex::Origin::Vram(base), metal_tex::Image::Alias) = (plan.key.origin, plan.key.image) {
+                sampled.push((base, base + plan.key.span));
+            }
             let d = &mut u.tex[i];
             d.first = images.len() as u32;
             d.layers = plan.key.layers;
@@ -685,7 +727,7 @@ impl MetalR3d {
             samplers.push(resource_id(near.gpuResourceID()));
             samplers.push(resource_id(lin.gpuResourceID()));
         }
-        (images, samplers)
+        (images, samplers, sampled)
     }
 
     /// Notes that VRAM may have changed outside the Metal pipeline.
@@ -782,11 +824,9 @@ impl MetalR3d {
         let Some(pipeline) = self.fill_pipeline() else { return false };
         let vram = self.vram.clone();
         let Some(batch) = self.open() else { return false };
-        if let Some(enc) = batch.enc.take() {
-            enc.endEncoding();
-        }
+        batch.end_encoders();
         let Some(enc) = batch.cmd.computeCommandEncoder() else { return false };
-        batch.arena.dirty.push((f.offset, f.offset + (f.rows.max(1) - 1) * f.stride + f.width));
+        batch.arena.note_write((f.offset, f.offset + (f.rows.max(1) - 1) * f.stride + f.width));
         let args = FillArgs { offset: f.offset as u32, stride: f.stride as u32, bpp: bpp as u32, value };
         enc.setComputePipelineState(&pipeline);
         unsafe {
@@ -853,9 +893,7 @@ impl MetalR3d {
     /// serial number of the last command buffer submitted.
     fn kick_inner(&mut self) -> u64 {
         if let Some(mut b) = self.batch.take() {
-            if let Some(enc) = b.enc.take() {
-                enc.endEncoding();
-            }
+            b.end_encoders();
             b.cmd.encodeSignalEvent_value(ProtocolObject::from_ref(&*self.finished), self.committed + 1);
             b.cmd.commit();
             self.committed += 1;
@@ -876,6 +914,7 @@ impl MetalR3d {
         }
         arena.used = 0;
         arena.dirty.clear();
+        arena.reads.clear();
         arena.keep.clear();
         let (start, end) = (cmd.GPUStartTime(), cmd.GPUEndTime());
         if end > start && start > 0.0 {
