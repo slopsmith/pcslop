@@ -9,7 +9,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Project | License | Can we copy code? | What we want from it |
 | --- | --- | --- | --- |
 | [SeaBIOS](https://github.com/coreboot/seabios) | LGPL-3.0 | Not copied; we run it as a separate ROM | Firmware we boot. `src/fw/paravirt.c` (fw_cfg), `src/fw/pciinit.c`, `src/hw/` show which devices it expects |
-| [QEMU](https://gitlab.com/qemu-project/qemu) | GPL-2.0 (some files GPL-2.0+, LGPL, BSD) | Yes, with attribution; check each file's header | `hw/i386`, `hw/isa`, `hw/ide`, `hw/display/vga*`, `hw/display/ati*` (Rage 128 and RV100, GPL-2.0+), `hw/nvram/fw_cfg.c`; `target/i386/tcg` as the baseline we compete with; `target/arm/hvf` for HVF usage |
+| [QEMU](https://gitlab.com/qemu-project/qemu) | GPL-2.0 (some files GPL-2.0+, LGPL, BSD) | Yes, with attribution; check each file's header | `hw/i386`, `hw/isa`, `hw/ide`, `hw/display/vga*`, `hw/display/ati*` (Rage 128 and RV100, GPL-2.0+), `hw/nvram/fw_cfg.c`; `target/i386/tcg` as the baseline we compete with, and run by `scripts/amd64-test` to compare results; `target/arm/hvf` for HVF usage |
 | [Bochs](https://github.com/bochs-emu/Bochs) | LGPL-2.1+ | Yes, with attribution | The most readable x86 semantics reference: `bochs/cpu/` (flags, exceptions, task switches, x87) |
 | [86Box](https://github.com/86Box/86Box) | GPL-2.0+ | Yes, with attribution | Period-accurate chipset and device models (i440FX, PIIX, period VGA cards) |
 | [box64](https://github.com/ptitSeb/box64) | MIT | Yes, with attribution | x86 → ARM64 dynarec: flag handling, x87/SSE on NEON (`src/dynarec/arm64`) |
@@ -56,6 +56,8 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Chipset | [coreboot 4.19](https://coreboot.org) `src/northbridge/intel/i945` and `src/southbridge/intel/i82801gx`, by the coreboot developers | GPL-2.0-only, so facts only and no code: the order of the 945's memory setup and registers that the datasheets leave out |
 | Chipset | Intel 82815 GMCH (290688) | The Sony VAIO PCV-RX360DS's host bridge |
 | Chipset | VIA VT8363 (KT133), VT8363A (KT133A) and VT82C686A datasheets | The A7V133's bridges. The 686B is close to the 686A |
+| CPU | AMD64 Architecture Programmer's Manual [volume 2](https://kib.kiev.ua/x86docs/AMD/AMD64/24593_APM_v2-r3.11.pdf) (24593) and [volume 3](https://kib.kiev.ua/x86docs/AMD/AMD64/24594_APM_v3-r3.11.pdf) (24594), revision 3.11 | Long mode: paging, interrupts, system calls, and what each instruction does in 64-bit code |
+| CPU | AMD [Revision Guide for the Athlon 64 and Opteron](https://kib.kiev.ua/x86docs/AMD/AMD64/25759.pdf) (25759) | CPUID signatures and features of the K8's revisions, for `athlon64` |
 | Chipset | AMD [BIOS and Kernel Developer's Guide for the K8](https://ftp.icm.edu.pl/packages/NetBSD/misc/cegger/hw_manuals/amd/bkdg_k8_pub_26094.pdf) (26094, revision 3.30) | The GA-K8N51GMF's processor: northbridge functions, HyperTransport, MSRs |
 | Chipset | coreboot `src/southbridge/nvidia/ck804` and `mcp55`, by the coreboot developers | GPL-2.0, facts only and no code: what the MCP51's relatives do |
 | Chipset | Linux 2.6.24 `drivers/i2c/busses/i2c-nforce2.c`, by Hans-Frieder Vogt, Thomas Leibold and Patrick Dreker | GPL-2.0+. The MCP51's SMBus controller |

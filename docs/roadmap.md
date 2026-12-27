@@ -30,7 +30,7 @@ FireWire, Ethernet, AirPort and the camera are still missing: neither the firmwa
 
 Socket 754 with an nForce 410 and a GeForce 6100, Award BIOS F9 (512 KiB). A Radeon in the PCIe slot replaces the GeForce, which we do not emulate. See [architecture.md](architecture.md#gigabyte-ga-k8n51gmf). It brought:
 
-- An AMD K8 with its built-in memory controller and HyperTransport. A Sempron without AMD64 keeps it within 32-bit
+- An AMD K8 with its built-in memory controller and HyperTransport. A Sempron without AMD64 keeps it within 32-bit, and an Athlon 64 runs [64-bit guests](amd64.md) in the interpreter
 - The nForce 410: IDE, SATA, SMBus, sound and power management
 - An OHCI controller
 
