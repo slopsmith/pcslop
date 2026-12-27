@@ -2871,6 +2871,57 @@ fn fpatan_matches_the_interpreter_without_leaving_translated_code() {
 }
 
 #[test]
+fn f2xm1_fyl2x_and_fscale_match_the_interpreter_without_leaving_translated_code() {
+    let run = |op: u8, below: f64, top: f64, name: &str| {
+        let mut code = vec![];
+        mem_abs(&mut code, 0xdd, 0, 0x3000);
+        mem_abs(&mut code, 0xdd, 0, 0x3008);
+        code.extend([0xd9, op]);
+        code.extend([0x40; 16]);
+        mem_abs(&mut code, 0xdd, 3, 0x3010);
+        code.extend([0xdf, 0xe0, 0xf4]); // fnstsw ax; hlt
+        let data: Vec<u8> = [below, top].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let name = format!("{name} of {top:e} and {below:e}");
+        (compare_x87(&code, &data, &name).interp_exits, name)
+    };
+    let stays = |(exits, name): (u64, String)| assert_eq!(exits, 1, "{name} should stay translated");
+    let mut rng = Rng(0xf2f1);
+    let mut unit = || (rng.next() as f64 / u32::MAX as f64) * 2.0 - 1.0;
+    let mut powers = vec![0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 0.5 + f64::EPSILON, -0.5 - f64::EPSILON, 1.0e-16, -3.0e-9];
+    powers.extend((0..150).map(|_| unit()));
+    for x in powers {
+        stays(run(0xf0, 1.0, x, "f2xm1"));
+    }
+    let mut logs = vec![1.0, 2.0, 0.5, 1.0e300, 1.0e-300, f64::MIN_POSITIVE, 1.0 + f64::EPSILON, 1.0 - f64::EPSILON, 0.7, std::f64::consts::SQRT_2];
+    logs.extend((0..150).map(|_| (unit() * 40.0).exp()));
+    for x in logs {
+        for y in [1.0, -0.3, 0.0] {
+            stays(run(0xf1, y, x, "fyl2x"));
+        }
+    }
+    for n in [0.0, 1.0, -1.0, 0.99, -0.99, 7.5, -7.5, 1000.0, -1000.0] {
+        for x in [1.0, -0.75, 3.0e5, 0.0, -0.0] {
+            stays(run(0xfd, n, x, "fscale"));
+        }
+    }
+    for (op, below, top) in [
+        (0xf0, 1.0, 1.5),
+        (0xf0, 1.0, -2.0),
+        (0xf0, 1.0, 1.0e-30),
+        (0xf1, 1.0, 0.0),
+        (0xf1, 1.0, -2.0),
+        (0xf1, 1.0e308, 1.0e-300),
+        (0xf1, 1.0e-300, 1.0 + f64::EPSILON),
+        (0xfd, 1024.0, 1.0),
+        (0xfd, -1023.0, 1.0),
+        (0xfd, 1.0e18, 1.0),
+        (0xfd, -1.0e300, 2.0),
+    ] {
+        run(op, below, top, "edge case");
+    }
+}
+
+#[test]
 fn trig_of_tiny_angles_stays_translated() {
     for &x in &[1.0e-9f64, -3.0e-15, 7.0e-300, -2.0e-20] {
         for op in [0xfe, 0xff, 0xf2, 0xfb] {

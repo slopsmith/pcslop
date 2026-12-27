@@ -217,6 +217,12 @@ pub(super) enum K {
     Trig(TrigOp),
     /// FPATAN: ST(1) = atan2(ST(1), ST(0)), popping.
     Atan,
+    /// F2XM1: 2^ST(0) - 1.
+    Exp2m1,
+    /// FYL2X: ST(1) * log2(ST(0)), popping.
+    Log2,
+    /// FSCALE: ST(0) * 2^trunc(ST(1)).
+    Scale,
     Rndint,
     StswAx,
     StswMem,
@@ -299,6 +305,9 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
         (1, 0xf2) => K::Trig(TrigOp::Tan),
         (1, 0xfb) => K::Trig(TrigOp::SinCos),
         (1, 0xf3) => K::Atan,
+        (1, 0xf0) => K::Exp2m1,
+        (1, 0xf1) => K::Log2,
+        (1, 0xfd) => K::Scale,
         (1, 0xfc) => K::Rndint,
         (3, 0xe8..=0xf7) => K::Comi { i, pop: false },
         (7, 0xe8..=0xf7) => K::Comi { i, pop: true },
@@ -325,7 +334,7 @@ impl Emit {
             seg = Some(insn.seg_override.unwrap_or(m.default_seg));
         }
         self.x87_enter(bail);
-        if matches!(k, K::Arith { .. } | K::ArithMem { .. } | K::Sqrt | K::Trig(_) | K::Atan | K::Prem | K::StMem { double: false, .. }) {
+        if matches!(k, K::Arith { .. } | K::ArithMem { .. } | K::Sqrt | K::Trig(_) | K::Atan | K::Exp2m1 | K::Log2 | K::Prem | K::StMem { double: false, .. }) {
             self.x87_fpcr();
         }
         let before = self.x87;
@@ -789,6 +798,55 @@ impl Emit {
                 self.fset(1, FR);
                 self.fpop();
             }
+            K::Exp2m1 => {
+                self.x87_need(0, true, bail);
+                self.check_rc_nearest(bail);
+                let x = self.st_rounded(0, bail);
+                self.clear_c1();
+                self.exp2m1(x, bail);
+                self.fset(0, FR);
+            }
+            K::Log2 => {
+                self.x87_need(0, true, bail);
+                self.x87_need(1, true, bail);
+                self.check_rc_nearest(bail);
+                let x = self.st_rounded(0, bail);
+                let y = self.st_rounded(1, bail);
+                self.log2(x, bail);
+                self.a.fp1(true, 0, FB, FR);
+                self.a.fp2(true, 0, FR, y, FB);
+                self.check_result(FR, Some((FB, Some(y))), bail);
+                self.clear_c1();
+                self.set_pe();
+                self.fset(1, FR);
+                self.fpop();
+            }
+            K::Scale => {
+                self.x87_need(0, true, bail);
+                self.x87_need(1, true, bail);
+                let x = self.st_val(0, bail);
+                let n = self.st_val(1, bail);
+                let zero = self.a.label();
+                self.a.fp1(true, 0, FR, x);
+                self.a.fmov_xd(T_C, x);
+                self.a.ubfx(Size::X, T_B, T_C, 52, 11);
+                self.a.cbz(Size::X, T_B, zero);
+                self.a.fcvtzs(true, Size::W, T_A, n);
+                self.a.sxtw(T_A, T_A);
+                self.a.add(Size::X, T_B, T_B, T_A);
+                // The new exponent must stay in 1..=2046.
+                self.a.sub_imm(Size::X, T_E, T_B, 1);
+                self.a.lsr_imm(Size::X, T_E, T_E, 11);
+                self.a.cbnz(Size::X, T_E, bail);
+                self.a.add_imm(Size::X, T_E, T_B, 1);
+                self.a.lsr_imm(Size::X, T_E, T_E, 11);
+                self.a.cbnz(Size::X, T_E, bail);
+                self.a.add_shift(Size::X, T_C, T_C, T_A, Shift::Lsl, 52);
+                self.a.fmov_dx(FR, T_C);
+                self.a.bind(zero);
+                self.clear_c1();
+                self.fset(0, FR);
+            }
             K::Rndint => {
                 self.x87_need(0, true, bail);
                 let a = self.st_val(0, bail);
@@ -851,6 +909,142 @@ impl Emit {
     fn fconst(&mut self, v: V, bits: u64) {
         self.a.mov_imm(Size::X, T_C, bits);
         self.a.fmov_dx(v, T_C);
+    }
+
+    fn set_pe(&mut self) {
+        let ok = self.a.logic_imm(Logic::Orr, Size::W, SW, SW, 1 << PE_SHIFT);
+        assert!(ok);
+    }
+
+    /// FR = `x86::trig::exp2m1(x)` by the same operations in order; ±0 is
+    /// exact and leaves PE alone, as in the interpreter.
+    fn exp2m1(&mut self, x: V, bail: Label) {
+        let (nonzero, out, positive, reduced, small) = (self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label());
+        self.a.fmov_xd(T_A, x);
+        self.a.lsl_imm(Size::X, T_B, T_A, 1);
+        self.a.cbnz(Size::X, T_B, nonzero);
+        self.a.fp1(true, 0, FR, x);
+        self.a.b(out);
+        self.a.bind(nonzero);
+        self.a.lsr_imm(Size::X, T_B, T_B, 1);
+        self.a.lsr_imm(Size::X, T_E, T_B, 52);
+        self.a.sub_imm(Size::W, T_E, T_E, trig::EXP2M1_MIN_EXP as u32);
+        self.a.tbnz(T_E, 31, bail);
+        self.a.mov_imm(Size::X, T_C, 1.0f64.to_bits());
+        self.a.sub(Size::X, T_E, T_C, T_B);
+        self.a.tbnz(T_E, 63, bail);
+
+        self.a.mov_imm(Size::X, T_C, 0.5f64.to_bits());
+        self.a.sub(Size::X, T_E, T_C, T_B);
+        self.a.tbz(T_E, 63, small);
+        self.fconst(E2, 1.0f64.to_bits());
+        self.a.tbz(T_A, 63, positive);
+        self.a.fp2(true, 2, FS, x, E2);
+        self.fconst(FB, (-1.0f64).to_bits());
+        self.fconst(FA, 0.5f64.to_bits());
+        self.a.b(reduced);
+        self.a.bind(positive);
+        self.a.fp2(true, 3, FS, x, E2);
+        self.fconst(FB, 0.5f64.to_bits());
+        self.fconst(FA, 2.0f64.to_bits());
+        self.a.b(reduced);
+        self.a.bind(small);
+        self.a.fp1(true, 0, FS, x);
+        self.a.fmov_dx(FB, ZR);
+        self.fconst(FA, 1.0f64.to_bits());
+        self.a.bind(reduced);
+
+        self.fconst(E2, trig::LN_2);
+        self.a.fp2(true, 0, FS, FS, E2);
+        self.fconst(E2, 0.5f64.to_bits());
+        self.a.fp2(true, 0, W0, E2, FS);
+        self.a.fp2(true, 0, W1, FS, W0);
+        self.fconst(W2, trig::EXPM1_Q[4]);
+        let q = trig::EXPM1_Q;
+        for c in [q[3], q[2], q[1], q[0], 1.0f64.to_bits()] {
+            self.fconst(E2, c);
+            self.a.fmadd_d(false, W2, W1, W2, E2);
+        }
+        self.fconst(E2, 3.0f64.to_bits());
+        self.a.fmadd_d(true, W3, W2, W0, E2);
+        self.fconst(E2, 6.0f64.to_bits());
+        self.a.fmadd_d(true, E1, FS, W3, E2);
+        self.a.fp2(true, 3, W2, W2, W3);
+        self.a.fp2(true, 1, W2, W2, E1);
+        self.a.fp2(true, 0, W2, W1, W2);
+        self.a.fp1(true, 2, W1, W1);
+        self.a.fmadd_d(false, W2, FS, W2, W1);
+        self.a.fp2(true, 2, FR, FS, FB);
+        self.a.fp2(true, 3, FR, FR, W2);
+        self.a.fp2(true, 0, FR, FA, FR);
+        self.set_pe();
+        self.a.bind(out);
+    }
+
+    /// FR = `x86::trig::log2(x)` by the same operations in order.
+    fn log2(&mut self, x: V, bail: Label) {
+        self.a.fmov_xd(T_A, x);
+        self.a.lsr_imm(Size::X, T_B, T_A, 52);
+        self.a.sub_imm(Size::W, T_C, T_B, 1);
+        self.a.tbnz(T_C, 31, bail);
+        self.a.mov_imm(Size::W, T_C, 0x7ff);
+        self.a.sub(Size::W, T_C, T_B, T_C);
+        self.a.tbz(T_C, 31, bail);
+
+        self.a.mov_imm(Size::X, T_C, 1.0f64.to_bits() - trig::SQRT_HALF_HI);
+        self.a.add(Size::X, T_A, T_A, T_C);
+        self.a.lsr_imm(Size::X, T_B, T_A, 52);
+        self.a.sub_imm(Size::W, T_B, T_B, 1023);
+        self.a.scvtf(true, Size::W, FA, T_B);
+        self.and_imm(Size::X, T_A, T_A, (1 << 52) - 1);
+        self.a.mov_imm(Size::X, T_C, trig::SQRT_HALF_HI);
+        self.a.add(Size::X, T_A, T_A, T_C);
+        self.a.fmov_dx(FB, T_A);
+        self.fconst(E2, 1.0f64.to_bits());
+        self.a.fp2(true, 3, FB, FB, E2);
+
+        self.fconst(E2, 0.5f64.to_bits());
+        self.a.fp2(true, 0, W0, E2, FB);
+        self.a.fp2(true, 0, W0, W0, FB);
+        self.fconst(E2, 2.0f64.to_bits());
+        self.a.fp2(true, 2, W1, E2, FB);
+        self.a.fp2(true, 1, W1, FB, W1);
+        self.a.fp2(true, 0, W2, W1, W1);
+        self.a.fp2(true, 0, W3, W2, W2);
+        let lg = trig::LG;
+        self.fconst(FS, lg[5]);
+        for c in [lg[3], lg[1]] {
+            self.fconst(E2, c);
+            self.a.fmadd_d(false, FS, W3, FS, E2);
+        }
+        self.fconst(FR, lg[6]);
+        for c in [lg[4], lg[2], lg[0]] {
+            self.fconst(E2, c);
+            self.a.fmadd_d(false, FR, W3, FR, E2);
+        }
+        self.a.fp2(true, 0, FS, W3, FS);
+        self.a.fmadd_d(false, FS, W2, FR, FS);
+        self.a.fp2(true, 2, FS, FS, W0);
+        self.a.fp2(true, 0, FS, W1, FS);
+
+        self.a.fp2(true, 3, W1, FB, W0);
+        self.a.fmov_xd(T_A, W1);
+        self.and_imm(Size::X, T_A, T_A, !0xffff_ffff);
+        self.a.fmov_dx(W1, T_A);
+        self.a.fp2(true, 3, E1, FB, W1);
+        self.a.fp2(true, 3, E1, E1, W0);
+        self.a.fp2(true, 2, E1, E1, FS);
+        self.fconst(W2, trig::IVLN2_HI);
+        self.a.fp2(true, 0, W3, W1, W2);
+        self.a.fp2(true, 0, FS, E1, W2);
+        self.a.fp2(true, 2, E1, E1, W1);
+        self.fconst(E2, trig::IVLN2_LO);
+        self.a.fmadd_d(false, FS, E1, E2, FS);
+        self.a.fp2(true, 2, FR, FA, W3);
+        self.a.fp2(true, 3, E1, FA, FR);
+        self.a.fp2(true, 2, E1, E1, W3);
+        self.a.fp2(true, 2, E1, FS, E1);
+        self.a.fp2(true, 2, FR, E1, FR);
     }
 
     /// FR = `x86::trig::eval(x, op).0` and FS the value to push, by the same
