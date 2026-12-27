@@ -176,6 +176,13 @@ pub(super) enum K {
     LdConst {
         mant: u64,
     },
+    /// FLDL2T, FLDL2E, FLDPI, FLDLG2 and FLDLN2, which no double holds: the
+    /// value nearest to the constant, and whether that lies above it.
+    LdWide {
+        se: u16,
+        mant: u64,
+        above: bool,
+    },
     Arith {
         reg: usize,
         i: usize,
@@ -215,6 +222,13 @@ pub(super) enum K {
     StswMem,
     StcwMem,
     Ldcw,
+}
+
+/// What `Emit::to_f64` does with a value between two doubles.
+#[derive(Clone, Copy)]
+enum Wide {
+    Round,
+    To(Label),
 }
 
 pub(super) fn classify(insn: &Insn) -> Option<K> {
@@ -273,6 +287,11 @@ pub(super) fn classify(insn: &Insn) -> Option<K> {
         (2 | 3, 0xc0..=0xdf) => K::Cmov { cc: [2, 4, 6, 10][reg & 3] | (op == 3) as u16, i },
         (3, 0xe2) => K::Clex,
         (1, 0xe8) => K::LdConst { mant: 1 << 63 },
+        (1, 0xe9) => K::LdWide { se: 0x4000, mant: 0xd49a_784b_cd1b_8afe, above: false },
+        (1, 0xea) => K::LdWide { se: 0x3fff, mant: 0xb8aa_3b29_5c17_f0bc, above: true },
+        (1, 0xeb) => K::LdWide { se: 0x4000, mant: 0xc90f_daa2_2168_c235, above: true },
+        (1, 0xec) => K::LdWide { se: 0x3ffd, mant: 0x9a20_9a84_fbcf_f799, above: true },
+        (1, 0xed) => K::LdWide { se: 0x3ffe, mant: 0xb172_17f7_d1cf_79ac, above: true },
         (1, 0xee) => K::LdConst { mant: 0 },
         (1, 0xfa) => K::Sqrt,
         (1, 0xfe) => K::Trig(TrigOp::Sin),
@@ -392,12 +411,12 @@ impl Emit {
                     self.a.ldr(Width::W, T_A, STATE, state::FCW as i32);
                     self.a.ubfx(Size::W, T_A, T_A, 10, 2);
                     self.a.cbnz(Size::W, T_A, directed);
-                    self.to_f64(bail, false);
+                    self.to_f64(bail, Wide::Round);
                     self.and_imm(Size::X, T_B, M, 0x7ff);
                     self.flag_nonzero_to_pe(T_B);
                     self.a.b(stored);
                     self.a.bind(directed);
-                    self.to_f64(bail, true);
+                    self.to_f64(bail, Wide::To(bail));
                     self.a.bind(stored);
                     self.store(Width::X, T_C);
                 } else if double {
@@ -624,11 +643,34 @@ impl Emit {
                 self.clear_c1();
                 self.fpush_val(FB);
             }
+            K::LdWide { se, mant, above } => {
+                self.x87_need(7, false, bail);
+                self.a.ldr(Width::W, T_B, STATE, state::FCW as i32);
+                self.a.mov_imm(Size::X, M, mant);
+                if above {
+                    // Rounding down and toward zero, the modes with RC's low bit set.
+                    self.a.ubfx(Size::W, T_B, T_B, 10, 1);
+                    self.a.sub(Size::X, M, M, T_B);
+                } else {
+                    self.a.ubfx(Size::W, T_C, T_B, 11, 1);
+                    self.a.ubfx(Size::W, T_B, T_B, 10, 1);
+                    self.a.bic(Size::W, T_B, T_C, T_B);
+                    self.a.add(Size::X, M, M, T_B);
+                }
+                self.a.mov_imm(Size::W, S, se as u64);
+                self.clear_c1();
+                self.fpush();
+            }
             K::Arith { reg, i, dst, pop } => {
                 self.x87_need(0, true, bail);
                 self.x87_need(i, true, bail);
-                let a = self.st_val(0, bail);
-                let b = self.st_val(i, bail);
+                let kept = if i == 0 || pop && dst == i { None } else { Some(if dst == 0 { i } else { 0 }) };
+                let wide = self.a.label();
+                if let Some(kept) = kept {
+                    let insn = *insn;
+                    self.defer(move |e| e.arith_wide(wide, kept, bail, &insn, eip));
+                }
+                let [a, b] = [0, i].map(|n| if kept == Some(n) { self.st_val_or(n, wide, bail) } else { self.st_rounded(n, bail) });
                 self.arith(reg, a, b, bail);
                 self.fset(dst, FR);
                 if pop {
@@ -638,7 +680,7 @@ impl Emit {
             K::ArithMem { reg, src } => {
                 self.x87_need(0, true, bail);
                 self.load_src(src, FB, bail);
-                let a = self.st_val(0, bail);
+                let a = self.st_rounded(0, bail);
                 self.arith(reg, a, FB, bail);
                 self.fset(0, FR);
             }
@@ -714,7 +756,7 @@ impl Emit {
             }
             K::Sqrt => {
                 self.x87_need(0, true, bail);
-                let a = self.st_val(0, bail);
+                let a = self.st_rounded(0, bail);
                 self.a.fp1(true, 3, FR, a);
                 self.check_result(FR, None, bail);
                 self.track_inexact(SQRT, a, a);
@@ -728,7 +770,7 @@ impl Emit {
                     self.x87_need(7, false, bail);
                 }
                 self.check_rc_nearest(bail);
-                let a = self.st_val(0, bail);
+                let a = self.st_rounded(0, bail);
                 self.and_imm(Size::W, SW, SW, !(C1 | C2) as u64);
                 self.trig(op, a, bail);
                 self.fset(0, FR);
@@ -740,8 +782,8 @@ impl Emit {
                 self.x87_need(0, true, bail);
                 self.x87_need(1, true, bail);
                 self.check_rc_nearest(bail);
-                let x = self.st_val(0, bail);
-                let y = self.st_val(1, bail);
+                let x = self.st_rounded(0, bail);
+                let y = self.st_rounded(1, bail);
                 self.clear_c1();
                 self.atan2(y, x, bail);
                 self.fset(1, FR);
@@ -1371,6 +1413,22 @@ impl Emit {
     /// The V register holding ST(i) as an exact f64, loading it if needed;
     /// leaves unless the value is zero or a normal f64.
     pub(super) fn st_val(&mut self, i: usize, bail: Label) -> V {
+        self.st_load(i, Wide::To(bail), bail)
+    }
+
+    /// `st_val`, going to `wide` for a value between two doubles.
+    fn st_val_or(&mut self, i: usize, wide: Label, bail: Label) -> V {
+        self.st_load(i, Wide::To(wide), bail)
+    }
+
+    /// ST(i) rounded to the nearest f64, as arithmetic reads it. Only for an
+    /// instruction that overwrites or pops ST(i): its register no longer
+    /// stands for the whole value.
+    fn st_rounded(&mut self, i: usize, bail: Label) -> V {
+        self.st_load(i, Wide::Round, bail)
+    }
+
+    fn st_load(&mut self, i: usize, wide: Wide, bail: Label) -> V {
         let r = self.slot(i);
         if self.x87.cached & 1 << r == 0 {
             let (convert, done) = (self.a.label(), self.a.label());
@@ -1383,7 +1441,7 @@ impl Emit {
             self.defer(move |e| {
                 e.a.bind(convert);
                 e.fget(i, M, S);
-                e.to_f64(bail, true);
+                e.to_f64(bail, wide);
                 e.a.fmov_dx(cv(r), T_C);
                 e.a.b(done);
             });
@@ -1723,6 +1781,9 @@ impl Emit {
         let bit = 1u8 << self.slot(0);
         self.x87.full &= !bit;
         self.x87.empty |= bit;
+        if self.x87.dirty & bit == 0 {
+            self.x87.cached &= !bit;
+        }
         self.x87.d = (self.x87.d + 1) & 7;
     }
 
@@ -1765,9 +1826,9 @@ impl Emit {
     }
 
     /// The f64 bits of the 80-bit M and S into T_C, rounded to nearest as in
-    /// `F80::to_f64`; leaves unless zero or normal in f64 range (and exact, with `exact`).
+    /// `F80::to_f64`; leaves unless zero or normal in f64 range.
     #[allow(clippy::wrong_self_convention)]
-    fn to_f64(&mut self, bail: Label, exact: bool) {
+    fn to_f64(&mut self, bail: Label, wide: Wide) {
         let (slow, done) = (self.a.label(), self.a.label());
         self.and_imm(Size::W, T_A, S, 0x7fff);
         self.a.mov_imm(Size::W, T_C, 0x3c01);
@@ -1777,12 +1838,12 @@ impl Emit {
         self.a.lsr_imm(Size::W, T_C, T_C, 11);
         self.a.cbnz(Size::W, T_C, slow);
         self.a.tbz(M, 63, bail);
-        if exact {
+        if let Wide::To(inexact) = wide {
             self.and_imm(Size::X, T_C, M, 0x7ff);
-            self.a.cbnz(Size::X, T_C, bail);
+            self.a.cbnz(Size::X, T_C, inexact);
         }
         self.a.lsr_imm(Size::X, T_C, M, 11);
-        if !exact {
+        if matches!(wide, Wide::Round) {
             self.and_imm(Size::X, T_A, M, 0x7ff);
             self.and_imm(Size::X, T_E, T_C, 1);
             self.a.add(Size::X, T_A, T_A, T_E);
@@ -1792,7 +1853,7 @@ impl Emit {
         self.and_imm(Size::X, T_C, T_C, (1 << 52) - 1);
         self.a.add_imm(Size::W, T_B, T_B, 1);
         self.a.logic_shift(Logic::Orr, false, Size::X, T_C, T_C, T_B, Shift::Lsl, 52);
-        if !exact {
+        if matches!(wide, Wide::Round) {
             self.a.add(Size::X, T_C, T_C, T_A);
         }
         self.a.lsr_imm(Size::W, T_E, S, 15);
@@ -1945,6 +2006,23 @@ impl Emit {
     }
 
     /// `a` op `b`, or the reverse, by the ModRM operation; result in FR.
+    /// Arithmetic whose operand ST(`kept`) survives and lies between two
+    /// doubles. Ends the block after it, leaving that register uncached.
+    fn arith_wide(&mut self, at: Label, kept: usize, bail: Label, insn: &Insn, eip: u32) {
+        self.a.bind(at);
+        self.fget(kept, M, S);
+        self.to_f64(bail, Wide::Round);
+        self.a.fmov_dx(FB, T_C);
+        let dst = (insn.modrm & 7) as usize - kept;
+        let v = self.st_rounded(dst, bail);
+        let (a, b) = if kept == 0 { (FB, v) } else { (v, FB) };
+        self.arith(insn.reg(), a, b, bail);
+        self.fset(dst, FR);
+        self.x87_commit(eip, insn, None);
+        self.a.mov_imm(Size::W, T_A, eip.wrapping_add(insn.len as u32) as u64);
+        self.goto_indirect(T_A);
+    }
+
     fn arith(&mut self, reg: usize, a: V, b: V, bail: Label) {
         let (x, y) = if reg == 5 || reg == 7 { (b, a) } else { (a, b) };
         let op = match reg {

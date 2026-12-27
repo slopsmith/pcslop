@@ -2669,7 +2669,7 @@ fn random_x87(rng: &mut Rng, out: &mut Vec<u8>) {
         7 => out.extend([0xd9, 0xc8 | i]),
         8 => out.extend([0xd9, 0xc0 | i]),
         9 => out.extend([0xdd, [0xd0, 0xd8][rng.below(2) as usize] | i]),
-        10 => out.extend([0xd9, [0xe0, 0xe1, 0xee, 0xe8, 0xfa, 0xfc, 0xe4, 0xe5, 0xf8][rng.below(9) as usize]]),
+        10 => out.extend([0xd9, [0xe0, 0xe1, 0xe8 + (k as u8).min(6), 0xe8 + (i & 3), 0xfa, 0xfc, 0xe4, 0xe5, 0xf8][rng.below(9) as usize]]),
         11 => out.extend([0xd8, 0xd0 | i]),
         12 => out.extend([0xd8, 0xd8 | i]),
         13 => out.extend([[0xde, 0xd9], [0xda, 0xe9]][rng.below(2) as usize]),
@@ -2960,6 +2960,32 @@ fn a_block_of_long_x87_sequences_splits_where_its_branches_no_longer_reach() {
     code.push(0xf4);
     let stats = compare(&code, |c| c.fpu.cw = 0x27f);
     assert!(stats.interp_exits <= 1, "left translated code: {stats:?}");
+}
+
+#[test]
+fn arithmetic_on_constants_wider_than_a_double_stays_translated() {
+    let mut code = vec![0xd9, 0xe8]; // fld1
+    for (k, constant) in (0xe9..=0xedu8).enumerate() {
+        let slot = 0x3000 + 0x40 * k as u32;
+        code.extend([0xd9, constant, 0xd8, 0xc9]); // fldXX; fmul st0, st1
+        mem_abs(&mut code, 0xdd, 3, slot);
+        code.extend([0xd9, constant, 0xd8, 0xe9]); // fldXX; fsubr st0, st1
+        mem_abs(&mut code, 0xdd, 3, slot + 8);
+        code.extend([0xd9, constant, 0xd9, 0xc1]); // fldXX; fld st1
+        code.extend([0xd8, 0xc1, 0xdc, 0xc1, 0xde, 0xc9]); // fadd st0, st1; fadd st1, st0; fmulp
+        mem_abs(&mut code, 0xdd, 3, slot + 16);
+        code.extend([0xd9, constant]);
+        mem_abs(&mut code, 0xdb, 7, slot + 24); // fstp tbyte
+        mem_abs(&mut code, 0xdb, 5, slot + 24);
+        mem_abs(&mut code, 0xd8, 0, slot); // fadd dword
+        code.extend([0xd9, 0xfa]); // fsqrt
+        mem_abs(&mut code, 0xdd, 3, slot + 40);
+    }
+    code.push(0xf4);
+    for cw in [0x37f, 0x27f, 0x07f, 0x77f, 0xb7f, 0xf7f] {
+        let stats = compare(&code, |c| c.fpu.cw = cw);
+        assert!(stats.interp_exits <= 1, "control word {cw:x}: left translated code: {stats:?}");
+    }
 }
 
 #[test]
