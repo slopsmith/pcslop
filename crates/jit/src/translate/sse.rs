@@ -599,8 +599,9 @@ impl Emit {
         }
     }
 
-    /// Writes every newer XMM register back, on the path being emitted.
+    /// Writes every newer XMM and MMX register back, on the path being emitted.
     pub(super) fn xmm_flush(&mut self) {
+        self.mm_flush();
         for n in 0..8 {
             if self.xmm.dirty & 1 << n != 0 {
                 self.a.str_q(V(n as u8), STATE, xmm(n));

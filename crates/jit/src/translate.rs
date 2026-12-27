@@ -223,11 +223,14 @@ enum FpMode {
 type Cold = Box<dyn FnOnce(&mut Emit)>;
 
 /// XMM registers held in V0..V7 on the straight-line path, and which of
-/// them are newer than the state.
+/// them are newer than the state. MMX registers have V8..V15, which hold x87
+/// values in x87 code.
 #[derive(Clone, Copy, Default)]
 pub(super) struct XmmCache {
     pub cached: u8,
     pub dirty: u8,
+    pub mm_cached: u8,
+    pub mm_dirty: u8,
 }
 
 /// A block that jumps back to its own start with x87 values in registers.
@@ -2792,21 +2795,50 @@ impl Emit {
         (state::MM + 8 * n) as i32
     }
 
-    /// The `rm` MMX operand into `dst` (64 bits, or the low 32 when `half`).
-    fn mm_src_v(&mut self, insn: &Insn, dst: V, half: bool) -> bool {
-        match insn.mem {
-            Some(m) => {
-                if !self.ea(insn, &m) {
-                    return false;
-                }
-                // Through a general register: SIMD loads from MMIO give the
-                // host no syndrome to emulate them with.
-                self.a.ldr(if half { Width::W } else { Width::X }, T_A, T_ADDR, 0);
-                self.a.fmov_dx(dst, T_A);
-            }
-            None => self.a.ldr_d(dst, STATE, Self::mm_off(insn.rm())),
+    /// The host register holding MMX register `n` for the rest of the straight-line path.
+    fn mreg(&mut self, n: usize) -> V {
+        let v = V(8 + n as u8);
+        if self.xmm.mm_cached & 1 << n == 0 {
+            self.a.ldr_d(v, STATE, Self::mm_off(n));
+            self.xmm.mm_cached |= 1 << n;
         }
-        true
+        v
+    }
+
+    /// The host register of MMX register `n`, which the caller overwrites.
+    fn mreg_written(&mut self, n: usize) -> V {
+        self.xmm.mm_cached |= 1 << n;
+        self.xmm.mm_dirty |= 1 << n;
+        V(8 + n as u8)
+    }
+
+    fn mm_flush(&mut self) {
+        for n in 0..8 {
+            if self.xmm.mm_dirty & 1 << n != 0 {
+                self.a.str_d(V(8 + n as u8), STATE, Self::mm_off(n));
+            }
+        }
+    }
+
+    /// Writes the MMX registers back and frees V8..V15, before x87 code or
+    /// anything that changes the state's copies.
+    fn mm_drop(&mut self) {
+        self.mm_flush();
+        (self.xmm.mm_cached, self.xmm.mm_dirty) = (0, 0);
+    }
+
+    /// The register with the `rm` MMX operand: its own, or `tmp` loaded from
+    /// memory (64 bits, or the low 32 when `half`).
+    fn mm_src(&mut self, insn: &Insn, tmp: V, half: bool) -> Option<V> {
+        let Some(m) = insn.mem else { return Some(self.mreg(insn.rm())) };
+        if !self.ea(insn, &m) {
+            return None;
+        }
+        // Through a general register: SIMD loads from MMIO give the
+        // host no syndrome to emulate them with.
+        self.a.ldr(if half { Width::W } else { Width::X }, T_A, T_ADDR, 0);
+        self.a.fmov_dx(tmp, T_A);
+        Some(tmp)
     }
 
     /// MMX instructions; at run time they leave faulting cases (CR0.EM/TS, a
@@ -2829,6 +2861,7 @@ impl Emit {
         }
         let mut known = self.mmx_known.unwrap_or(0);
         if self.mmx_known.is_none() {
+            self.mm_drop();
             let (ok, slow) = (self.a.label(), self.a.label());
             self.a.ldr(Width::W, T_B, STATE, state::MMX_OK as i32);
             self.a.cbz(Size::W, T_B, slow);
@@ -2849,147 +2882,122 @@ impl Emit {
             }
             self.enter_three_d_now();
         }
-        let mut written = None;
-        match op {
+        let written = match op {
             0x16e => {
-                match insn.mem {
+                let src = match insn.mem {
                     Some(m) => {
                         if !self.ea(insn, &m) {
                             return false;
                         }
                         self.a.ldr(Width::W, T_A, T_ADDR, 0);
+                        T_A
                     }
-                    None => self.a.mov(Size::W, T_A, guest_reg(rm)),
-                }
-                self.a.str(Width::X, T_A, STATE, Self::mm_off(reg));
-                written = Some(reg);
+                    None => guest_reg(rm),
+                };
+                let d = self.mreg_written(reg);
+                self.a.fmov_sw(d, src);
+                Some(reg)
             }
             0x17e => {
-                self.a.ldr(Width::X, T_A, STATE, Self::mm_off(reg));
+                let v = self.mreg(reg);
                 match insn.mem {
                     Some(m) => {
                         if !self.ea(insn, &m) {
                             return false;
                         }
+                        self.a.fmov_ws(T_A, v);
                         self.store(Width::W, T_A);
                     }
-                    None => self.a.mov(Size::W, guest_reg(rm), T_A),
+                    None => self.a.fmov_ws(guest_reg(rm), v),
                 }
+                None
             }
             0x16f => {
-                if !self.mm_src_v(insn, VA, false) {
-                    return false;
-                }
-                self.a.str_d(VA, STATE, Self::mm_off(reg));
-                written = Some(reg);
+                let Some(v) = self.mm_src(insn, VA, false) else { return false };
+                let d = self.mreg_written(reg);
+                self.a.fp1(true, 0, d, v);
+                Some(reg)
             }
             0x17f => {
-                self.a.ldr_d(VA, STATE, Self::mm_off(reg));
+                let v = self.mreg(reg);
                 match insn.mem {
                     Some(m) => {
                         if !self.ea(insn, &m) {
                             return false;
                         }
-                        self.a.fmov_xd(T_A, VA);
+                        self.a.fmov_xd(T_A, v);
                         self.a.str(Width::X, T_A, T_ADDR, 0);
+                        None
                     }
                     None => {
-                        self.a.str_d(VA, STATE, Self::mm_off(rm));
-                        written = Some(rm);
+                        let d = self.mreg_written(rm);
+                        self.a.fp1(true, 0, d, v);
+                        Some(rm)
                     }
                 }
             }
-            0x1db | 0x1df | 0x1eb | 0x1ef | 0x1d4 | 0x1fb => {
-                if !self.mm_src_v(insn, VB, false) {
-                    return false;
-                }
-                self.a.fmov_xd(T_A, VB);
-                self.a.ldr(Width::X, T_C, STATE, Self::mm_off(reg));
-                match op {
-                    0x1db => self.a.and(Size::X, T_C, T_C, T_A),
-                    0x1df => self.a.bic(Size::X, T_C, T_A, T_C),
-                    0x1eb => self.a.orr(Size::X, T_C, T_C, T_A),
-                    0x1d4 => self.a.add(Size::X, T_C, T_C, T_A),
-                    0x1fb => self.a.sub(Size::X, T_C, T_C, T_A),
-                    _ => self.a.eor(Size::X, T_C, T_C, T_A),
-                }
-                self.a.str(Width::X, T_C, STATE, Self::mm_off(reg));
-                written = Some(reg);
-            }
-            0x171 | 0x172 => {
-                let esize = if op == 0x171 { 16 } else { 32 };
+            0x171..=0x173 => {
+                let (q, esize) = [(false, 16), (false, 32), (true, 64)][op as usize - 0x171];
                 let n = insn.imm & 0xff;
-                self.a.ldr_d(VA, STATE, Self::mm_off(rm));
+                let v = self.mreg(rm);
                 match reg {
-                    6 if n >= esize => self.a.vec3(false, true, 0, 0b00011, VA, VA, VA),
-                    6 if n > 0 => self.a.shl_v(false, esize, VA, VA, n),
-                    2 if n >= esize => self.a.vec3(false, true, 0, 0b00011, VA, VA, VA),
-                    2 if n > 0 => self.a.shr_v(false, false, esize, VA, VA, n),
-                    4 if n > 0 => self.a.shr_v(false, true, esize, VA, VA, n.min(esize)),
+                    2 | 6 if n >= esize => self.a.vec3(false, true, 0, 0b00011, v, v, v),
+                    6 if n > 0 => self.a.shl_v(q, esize, v, v, n),
+                    2 if n > 0 => self.a.shr_v(q, false, esize, v, v, n),
+                    4 if n > 0 => self.a.shr_v(q, true, esize, v, v, n.min(esize)),
                     _ => {}
                 }
-                self.a.str_d(VA, STATE, Self::mm_off(rm));
-                written = Some(rm);
-            }
-            0x173 => {
-                let n = insn.imm & 0xff;
-                self.a.ldr(Width::X, T_A, STATE, Self::mm_off(rm));
-                if n >= 64 {
-                    self.a.mov(Size::X, T_A, ZR);
-                } else if n > 0 {
-                    if reg == 6 {
-                        self.a.lsl_imm(Size::X, T_A, T_A, n);
-                    } else {
-                        self.a.lsr_imm(Size::X, T_A, T_A, n);
-                    }
-                }
-                self.a.str(Width::X, T_A, STATE, Self::mm_off(rm));
-                written = Some(rm);
+                self.mreg_written(rm);
+                Some(rm)
             }
             0x10f => {
-                self.a.ldr_d(VA, STATE, Self::mm_off(reg));
-                if !self.mm_src_v(insn, VB, false) {
-                    return false;
-                }
+                let Some(b) = self.mm_src(insn, VB, false) else { return false };
+                let d = self.mreg(reg);
+                self.a.fp1(true, 0, VA, d);
+                self.a.fp1(true, 0, VB, b);
                 self.three_d_now(insn.imm as u8, VA, VB);
-                self.a.str_d(VA, STATE, Self::mm_off(reg));
-                written = Some(reg);
+                self.a.fp1(true, 0, d, VA);
+                self.mreg_written(reg);
+                Some(reg)
             }
             _ => {
-                let low_half = matches!(op, 0x160..=0x162);
-                self.a.ldr_d(VA, STATE, Self::mm_off(reg));
-                if !self.mm_src_v(insn, VB, low_half) {
-                    return false;
-                }
+                let Some(b) = self.mm_src(insn, VB, matches!(op, 0x160..=0x162)) else { return false };
+                let d = self.mreg(reg);
                 match op {
-                    0x160..=0x162 => self.a.zip(false, (op - 0x160) as u32, false, VA, VA, VB),
-                    0x168..=0x16a => self.a.zip(false, (op - 0x168) as u32, true, VA, VA, VB),
+                    0x1db => self.a.vec3(false, false, 0, 0b00011, d, d, b),
+                    0x1df => self.a.vec3(false, false, 1, 0b00011, d, b, d),
+                    0x1eb => self.a.vec3(false, false, 2, 0b00011, d, d, b),
+                    0x1ef => self.a.vec3(false, true, 0, 0b00011, d, d, b),
+                    0x1d4 => self.a.vec3(true, false, 3, 0b10000, d, d, b),
+                    0x1fb => self.a.vec3(true, true, 3, 0b10000, d, d, b),
+                    0x160..=0x162 => self.a.zip(false, (op - 0x160) as u32, false, d, d, b),
+                    0x168..=0x16a => self.a.zip(false, (op - 0x168) as u32, true, d, d, b),
                     0x163 | 0x167 | 0x16b => {
-                        self.a.ins_d1(VA, VB);
+                        self.a.ins_d1(d, b);
                         let (kind, size) = match op {
                             0x163 => (Narrow::Sqxtn, 0),
                             0x167 => (Narrow::Sqxtun, 0),
                             _ => (Narrow::Sqxtn, 1),
                         };
-                        self.a.narrow(kind, size, VA, VA);
+                        self.a.narrow(kind, size, d, d);
                     }
                     0x1e4 | 0x1e5 => {
-                        self.a.mull(op == 0x1e5, 1, VA, VA, VB);
-                        self.a.shrn(16, VA, VA, 16);
+                        self.a.mull(op == 0x1e5, 1, VA, d, b);
+                        self.a.shrn(16, d, VA, 16);
                     }
                     0x1f5 => {
-                        self.a.mull(true, 1, VA, VA, VB);
-                        self.a.vec3(true, false, 2, 0b10111, VA, VA, VA);
+                        self.a.mull(true, 1, VA, d, b);
+                        self.a.vec3(true, false, 2, 0b10111, d, VA, VA);
                     }
                     _ => {
                         let (u, size, opcode) = three(op).expect("checked above");
-                        self.a.vec3(false, u, size, opcode, VA, VA, VB);
+                        self.a.vec3(false, u, size, opcode, d, d, b);
                     }
                 }
-                self.a.str_d(VA, STATE, Self::mm_off(reg));
-                written = Some(reg);
+                self.mreg_written(reg);
+                Some(reg)
             }
-        }
+        };
         let bits = 1u16 << 8 | written.map_or(0, |n| 1u16 << n);
         if bits & !known != 0 {
             self.a.ldr(Width::W, T_B, STATE, state::MM_USED as i32);

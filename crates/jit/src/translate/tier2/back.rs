@@ -365,7 +365,7 @@ impl<'a> BlockLower<'a> {
         let at = self.e.a.pos() as u32;
         self.boundaries.push((at, eip));
         if let Some((dirty, stack)) = self.x87_here() {
-            self.x87_snaps.push((at, Snap { dirty, xmm: 0, meta: true, note: (0, 0), stack: Some(stack) }));
+            self.x87_snaps.push((at, Snap { dirty, xmm: 0, mm: 0, meta: true, note: (0, 0), stack: Some(stack) }));
         }
     }
 

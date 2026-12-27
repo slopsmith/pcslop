@@ -2477,6 +2477,28 @@ fn random_mmx_programs_match_the_interpreter() {
     }
 }
 
+#[test]
+fn mmx_results_survive_a_store_into_the_running_code() {
+    let mut code = Vec::new();
+    code.extend([0x0f, 0x6e, 0xc8]); // movd mm1, eax
+    code.extend([0x0f, 0x6e, 0xd3]); // movd mm2, ebx
+    code.extend([0x0f, 0xfc, 0xca]); // paddb mm1, mm2
+    code.extend([0x0f, 0x62, 0xd1]); // punpckldq mm2, mm1
+    let after = 0x1000 + code.len() as u32 + 7;
+    code.extend([0xc6, 0x05]); // mov byte [after], 0x90
+    code.extend(after.to_le_bytes());
+    code.extend([0x90, 0x90]);
+    code.extend([0x0f, 0xef, 0xca, 0xf4]); // pxor mm1, mm2; hlt
+    let mut a = flat_cpu(0x1000, 0x8000);
+    (a.regs[0], a.regs[3]) = (0x1234_5678, 0x9abc_def0);
+    let mut b = a.clone();
+    let mut buses = [bus_with(0x1000, &code), bus_with(0x1000, &code)];
+    run_interp(&mut a, &mut buses[0]);
+    let stats = run_jit(&mut b, &mut buses[1]);
+    assert!(stats.smc_invalidations > 0, "the store did not hit the running block: {stats:?}");
+    assert_eq!(a.fpu, b.fpu);
+}
+
 const THREE_D_NOW: [u8; 24] = [
     0x0c, 0x0d, 0x1c, 0x1d, 0x8a, 0x8e, 0x90, 0x94, 0x96, 0x97, 0x9a, 0x9e, 0xa0, 0xa4, 0xa6, 0xa7, 0xaa, 0xae, 0xb0, 0xb4, 0xb6, 0xb7, 0xbb, 0xbf,
 ];

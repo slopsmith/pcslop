@@ -108,6 +108,8 @@ pub struct Snap {
     pub dirty: u8,
     /// XMM registers whose V0..V7 copy is newer than the state.
     pub xmm: u8,
+    /// MMX registers whose V8..V15 copy is newer than the state.
+    pub mm: u8,
     pub meta: bool,
     pub note: (u32, u32),
     /// Set when x3 and x4 are behind, in tier-2 regions.
@@ -116,7 +118,7 @@ pub struct Snap {
 
 impl X87Block {
     pub(super) fn snap(&self) -> Option<Snap> {
-        (self.entered && (self.dirty != 0 || self.meta)).then_some(Snap { dirty: self.dirty, xmm: 0, meta: self.meta, note: self.note, stack: self.stack })
+        (self.entered && (self.dirty != 0 || self.meta)).then_some(Snap { dirty: self.dirty, xmm: 0, mm: 0, meta: self.meta, note: self.note, stack: self.stack })
     }
 
     /// The state at a point of a tier-2 region that leaves it: the `dirty`
@@ -1328,6 +1330,7 @@ impl Emit {
     pub(super) fn fpu_reset(&mut self, eip: u32, init: bool) {
         self.fp_mode = FpMode::Unknown;
         self.mmx_known = None;
+        self.mm_drop();
         self.x87_flush();
         self.x87 = X87Block::default();
         let ok = self.a.label();
@@ -1434,6 +1437,7 @@ impl Emit {
             }
             return;
         }
+        self.mm_drop();
         self.x87 = X87Block { entered: true, ..X87Block::default() };
         self.a.ldr(Width::W, U, STATE, state::X87_OK as i32);
         self.a.cbz(Size::W, U, bail);
@@ -1740,17 +1744,25 @@ impl Emit {
     /// Emits `f` as if the x87 cache were already flushed.
     pub(super) fn flushed(&mut self, f: impl FnOnce(&mut Self)) {
         let entered = std::mem::replace(&mut self.x87.entered, false);
-        let dirty = std::mem::replace(&mut self.xmm.dirty, 0);
+        let xmm = self.xmm;
+        (self.xmm.dirty, self.xmm.mm_dirty) = (0, 0);
         f(self);
         self.x87.entered = entered;
-        self.xmm.dirty = dirty;
+        self.xmm = xmm;
     }
 
     /// What the host must recover from registers at this instruction boundary.
     pub(super) fn boundary_snap(&self) -> Option<Snap> {
         match self.x87.snap() {
-            Some(s) => Some(Snap { xmm: self.xmm.dirty, ..s }),
-            None => (self.xmm.dirty != 0).then_some(Snap { dirty: 0, xmm: self.xmm.dirty, meta: false, note: (0, 0), stack: None }),
+            Some(s) => Some(Snap { xmm: self.xmm.dirty, mm: self.xmm.mm_dirty, ..s }),
+            None => (self.xmm.dirty | self.xmm.mm_dirty != 0).then_some(Snap {
+                dirty: 0,
+                xmm: self.xmm.dirty,
+                mm: self.xmm.mm_dirty,
+                meta: false,
+                note: (0, 0),
+                stack: None,
+            }),
         }
     }
 

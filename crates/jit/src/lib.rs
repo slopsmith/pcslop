@@ -885,6 +885,9 @@ impl Jit {
                 let v = self.vcpu.simd_reg(n as u32)?;
                 self.state().xmm[n] = v;
             }
+            if snap.mm & 1 << n != 0 {
+                self.state().mm[n] = self.vcpu.simd_reg(8 + n as u32)? as u64;
+            }
         }
         let top = xregs[0] as usize & 7;
         for r in 0..8 {
