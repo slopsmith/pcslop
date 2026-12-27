@@ -36,11 +36,19 @@ Socket 754 with an nForce 410 and a GeForce 6100, Award BIOS F9 (512 KiB). A Rad
 
 The nForce network controller is missing.
 
+## Cards
+
+Most boards take the same few cards, so new ones reach more machines than another board does. In order:
+
+1. **3dfx Voodoo 2:** Glide games on the P3B-F, the BP6 and every other board with PCI slots. A 3D-only card whose picture replaces the main card's.
+2. **Sound Blaster Live! (PCI):** real sound for the P3B-F and the BP6, which have only the PC speaker. A Sound Blaster AWE64 for DOS games comes after ISA slots.
+3. **GeForce 3 or 4:** a second GPU family, about as much work as the Radeon 9700 Pro was.
+
 ## Later or on the side
 
 - **Tyan Tiger MP:** two Athlon MPs on an AMD-760MP. Reuses the K7 and the SMP work, so it is small and fits between any two steps.
 - **ThinkPad T60:** close to the iMac4,1, with coreboot as a reference. Needs an embedded controller.
-- **Mac Pro 1,1:** Intel 5000X and a Radeon X1900 XT. Its Xeons are 64-bit, which the guest would not see.
+- **Mac Pro 1,1:** Intel 5000X and a Radeon X1900 XT. Its Xeons are 64-bit, so it waits for AMD64 support.
 
 ## Material
 
