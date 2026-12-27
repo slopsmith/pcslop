@@ -22,7 +22,7 @@ use crate::pci_bus::PciBus;
 use crate::roms::Rom;
 use crate::rtc::Rtc;
 use crate::smbus;
-use crate::storage::Ide;
+use crate::storage::{Drives, Ide};
 use crate::super_io::ParallelPort;
 use crate::uart::Uart;
 use crate::usb_host::UsbHost;
@@ -103,9 +103,6 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     ];
     d.add_pci(&mut core, south(vt82c686::ISA), vt82c686::isa_bridge(), |f| IsaBridge::new(f, SOUTH_BRIDGE_DEVICE, reset));
     let ide = d.add_pci(&mut core, south(vt82c686::IDE), vt82c686::ide(), Ide::new);
-    if cfg.cdrom_drive {
-        d.get_mut(ide).ide.attach_cdrom(1, 0, None);
-    }
     let usb = d.add_pci(&mut core, south(vt82c686::USB), vt82c686::usb(), |f| UsbHost::new(f, cfg.usb_keyboard).with_legacy_support());
     d.add_pci(&mut core, south(vt82c686::USB2), vt82c686::usb(), |f| UsbHost::empty(f).with_legacy_support());
     let pm = d.add_pci(&mut core, south(vt82c686::PM), vt82c686::power_management(), |f| PowerManagement::new(f, ISA));
@@ -145,13 +142,12 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         serial,
         keyboard,
         battery: None,
-        ide,
+        drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
         pm: pm.index(),
         display,
         sound: None,
         nics: Vec::new(),
-        cdrom_drive: cfg.cdrom_drive,
         watchdog: false,
     };
     let mut board = Board::assemble(BoardModel::AsusA7V133, d, core, parts, SLOTS, None);

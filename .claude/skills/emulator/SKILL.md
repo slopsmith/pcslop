@@ -94,7 +94,8 @@ scripts/vm stop xp
   - **ASUS A7V133:** `--board a7v133` (`--cpu athlon` for the Athlon before the XP). `key f1` on the first start, too, and Windows needs a PIC HAL as well.
   - **ASUS P4P800:** `--board p4p800` (`--cpu p4-400` for the slower bus, `--cpu p4-ht` for Hyper-Threading, which Windows needs a multiprocessor installation for). The first start stops at "CMOS Settings Wrong": `key f2` loads the defaults. The BIOS draws in graphics mode, so `screen` and `wait-text` do not see it; about 12 s after the start is late enough. Boots XP with the APIC HAL.
   - **Sony VAIO PCV-RX360DS:** `--board rx360ds`. `key f1` on the first start. At most 2x256 MB, and Windows needs a PIC HAL.
-  - **Traces for BIOS work:** `PCSLOP_PORT_TRACE` (ports nobody answers), `PCSLOP_SMM_TRACE`, `PCSLOP_SMBUS_TRACE`, `PCSLOP_FLASH_TRACE`, `PCSLOP_CMOS_TRACE`, each `=1`. `status` shows the last POST code and whether the CPU is in SMM.
+  - **AOpen i945GTm-VHL:** `--board i945gtm`, always with two CPUs. `key f1` on the first start. `--hda` is a SATA disk and `--cdrom` a parallel ATA drive. Boots XP with the ACPI multiprocessor HAL and turns off by itself. XP has no driver for its HD Audio codec.
+  - **Traces for BIOS work:** `PCSLOP_PORT_TRACE` (ports nobody answers), `PCSLOP_SMM_TRACE`, `PCSLOP_SMBUS_TRACE`, `PCSLOP_FLASH_TRACE`, `PCSLOP_CMOS_TRACE`, `PCSLOP_MCH_TRACE` (the 945's memory-mapped registers), each `=1`. `status` shows the last POST code and whether the CPU is in SMM.
 - **Firmware:** `references/seabios` and `references/seavgabios` are Nix out-links. After changing the SeaBIOS part of `flake.nix`, run `nix build .#packages.x86_64-linux.seabios --out-link references/seabios` (or `seavgabios`). That needs the flake changes committed in jj (`jj new` first).
 
 ## Measure and debug

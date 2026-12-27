@@ -18,6 +18,10 @@ use x86::interp::{Exit, step};
 /// How long a CPU that waits for others sleeps at most.
 const IDLE: Duration = Duration::from_millis(100);
 
+/// Instructions the interpreter runs before it looks whether another CPU
+/// waits for the board: a wait of about a microsecond, as long as a port access.
+pub const STEPS_TO_SHARE: u32 = 32;
+
 /// How long a CPU waits for one that it started at most.
 const START_LIMIT: Duration = Duration::from_millis(20);
 
@@ -564,7 +568,10 @@ fn run_slice(a: &mut Another, jit: &mut Option<Jit>, bus: &mut CpuBus, interpret
             outcome = e;
         }
     } else {
-        for _ in 0..1024 {
+        for n in 1..=1024 {
+            if n % STEPS_TO_SHARE == 0 {
+                bus.give_way();
+            }
             outcome = step(cpu, bus);
             if outcome != Exit::Continue {
                 break;
@@ -577,7 +584,7 @@ fn run_slice(a: &mut Another, jit: &mut Option<Jit>, bus: &mut CpuBus, interpret
     }
     match outcome {
         Exit::Continue => Ok(None),
-        Exit::Halted => Ok(Some(Duration::from_nanos(bus.next_event_ns()).min(IDLE))),
+        Exit::Halted => Ok(Some(Duration::from_nanos(bus.next_event_ns()).min(IDLE).min(cpu.monitor_wait()))),
         Exit::Shutdown => {
             eprintln!("triple fault on CPU {}; resetting", cpu.apic_id);
             crate::dump(cpu);

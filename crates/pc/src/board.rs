@@ -1,6 +1,7 @@
 //! A board with its parts in place: the CPU's view of it, and the host's.
 
 use std::io::Write;
+use std::sync::Arc;
 
 use x86::bus::{Bus, LegacyMemory};
 
@@ -18,7 +19,7 @@ use crate::pci::{self, Bdf, ConfigSpace};
 use crate::pm::PowerManagement;
 use crate::rtc::Rtc;
 use crate::seabios::{self, BootDevice, SeaBios};
-use crate::storage::Ide;
+use crate::storage::Drives;
 use crate::uart::{self, Uart};
 use crate::usb_host::UsbHost;
 use crate::interrupts::Signals;
@@ -48,14 +49,13 @@ pub(crate) struct Parts {
     pub serial: Handle<SerialPorts>,
     pub keyboard: Handle<I8042>,
     pub battery: Option<Battery>,
-    pub ide: Handle<Ide>,
+    pub drives: Drives,
     pub usb: Handle<UsbHost>,
     /// Index of the device with the ACPI PM timer.
     pub pm: usize,
     pub display: Handle<Display>,
     pub sound: Option<Handle<Audio>>,
     pub nics: Vec<Handle<nic::Card>>,
-    pub cdrom_drive: bool,
     /// The board resets a CPU that halted for good.
     pub watchdog: bool,
 }
@@ -73,6 +73,8 @@ pub(crate) enum Sound {
     Slot(Bdf),
     /// The south bridge's own AC'97 function, with its interrupt pin.
     Onboard { at: Bdf, pin: u8, model: Ac97Model },
+    /// The south bridge's own HD Audio function, with its configuration space.
+    OnboardHda { at: Bdf, config: fn() -> ConfigSpace },
     /// Only the PC speaker.
     None,
 }
@@ -129,6 +131,9 @@ impl Board {
     pub(crate) fn assemble(model: BoardModel, devices: Devices, core: Core, parts: Parts, slots: Slots, seabios: Option<SeaBios>) -> Board {
         let rom_sha256 = roms::sha256(&core.rom);
         let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None, lan: None };
+        if let Some(at) = b.parts.drives.cdrom {
+            b.devices.get_mut(at.ide).ide.attach_cdrom(at.channel, at.slot, None);
+        }
         b.remap();
         b
     }
@@ -161,7 +166,7 @@ impl Board {
             Sound::Slot(at) => (at, 1, model.unwrap_or_default()),
             Sound::Onboard { at, pin, model: own } if model.is_none_or(|m| m == own) => (at, pin, own),
             Sound::Onboard { .. } => return Err(format!("the {} has another AC'97 controller built in", self.model.spec().name)),
-            Sound::None => return Err(format!("the {} has no place for an AC'97 controller", self.model.spec().name)),
+            Sound::OnboardHda { .. } | Sound::None => return Err(format!("the {} has no place for an AC'97 controller", self.model.spec().name)),
         };
         let device = match model {
             Ac97Model::Ich => ac97::PCI_DEVICE,
@@ -203,26 +208,34 @@ impl Board {
 
     /// Whether the board has a sound chip of its own.
     pub fn has_onboard_sound(&self) -> bool {
-        matches!(self.slots.sound, Sound::Onboard { .. })
+        matches!(self.slots.sound, Sound::Onboard { .. } | Sound::OnboardHda { .. })
     }
 
-    /// Adds an ICH7 HD Audio controller that plays into `out`.
+    /// Connects the board's own sound chip to `out`.
+    pub fn connect_onboard_sound(&mut self, out: Box<dyn sound::AudioOut>) -> Result<(), String> {
+        match self.slots.sound {
+            Sound::OnboardHda { .. } => self.add_hda(out),
+            _ => self.add_ac97(None, out),
+        }
+    }
+
+    /// Adds an ICH7 HD Audio controller that plays into `out`, or connects the
+    /// one that the board has built in.
     pub fn add_hda(&mut self, out: Box<dyn sound::AudioOut>) -> Result<(), String> {
-        let Sound::Slot(at) = self.slots.sound else {
-            return Err(format!("the {} has no HD Audio", self.model.spec().name));
+        let at = match self.slots.sound {
+            Sound::Slot(at) => at,
+            Sound::OnboardHda { at, config } => {
+                self.connect_sound(at, config(), audio::Card::Hda(hda::Hda::new(out)));
+                return Ok(());
+            }
+            _ => return Err(format!("the {} has no HD Audio", self.model.spec().name)),
         };
         self.change_layout(|l| l.hda = true);
-        let mut c = ConfigSpace::new(hda::PCI_VENDOR, hda::PCI_DEVICE, hda::PCI_CLASS_CODE, hda::PCI_REVISION, 0x00);
+        let mut c = audio::hda_config(hda::PCI_REVISION);
         // The Core Duo Mac mini's controller carries its codec's ID as subsystem,
         // which Linux's quirk tables key on.
         c.set32(0x2c, hda::codec::VENDOR_ID.rotate_left(16));
-        c.add_bar(0, pci::BarKind::Mem, hda::MMIO_LEN);
         c.add_msi(0x60);
-        c.writable[0x04] |= 0x04;
-        c.data[pci::INTERRUPT_PIN] = 1;
-        c.data[hda::PCI_HDCTL] = 1;
-        c.writable[hda::PCI_HDCTL] = 1;
-        c.writable[hda::PCI_TCSEL] = 7;
         self.add_sound(at, c, audio::Card::Hda(hda::Hda::new(out)));
         Ok(())
     }
@@ -252,7 +265,11 @@ impl Board {
     /// now on. `wake` gets this board's thread to call `tick` soon, which
     /// then completes them.
     pub fn start_ide_thread(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
-        self.devices.get_mut(self.parts.ide).ide.start_worker(wake);
+        let wake: Arc<dyn Fn() + Send + Sync> = wake.into();
+        for &c in &self.parts.drives.controllers {
+            let wake = wake.clone();
+            self.devices.get_mut(c).ide.start_worker(Box::new(move || wake()));
+        }
     }
 
     /// Runs the Radeon's command processor on a thread of its own from now
@@ -505,7 +522,8 @@ impl Board {
 
     /// The disks' data port accesses and DMA bytes.
     pub fn disk_transfer_counts(&self) -> (u64, u64) {
-        self.devices.get(self.parts.ide).ide.transfer_counts()
+        let counts = self.parts.drives.controllers.iter().map(|&c| self.devices.get(c).ide.transfer_counts());
+        counts.fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1))
     }
 
     /// Starts the guest's clock at `local_seconds`, as `rtc::parse_date` counts them.
@@ -607,17 +625,25 @@ impl Board {
         self.core.shadowed_rom()
     }
 
-    fn finish_ide(&mut self) {
-        self.devices.get_mut(self.parts.ide).finish(&mut self.core);
+    /// The RAM that only system management mode reaches, which translated code must not see.
+    pub fn hidden_ram(&self) -> std::ops::Range<u32> {
+        self.core.hidden_ram()
     }
 
-    /// Puts an ISO image in the CD-ROM drive on the secondary master before
-    /// the machine starts. The guest sees a disc that was there at power-on,
-    /// not a medium change: the ABIT BP6 BIOS doesn't boot from a drive that
-    /// says it is empty first.
+    fn finish_ide(&mut self) {
+        for &c in &self.parts.drives.controllers {
+            self.devices.get_mut(c).finish(&mut self.core);
+        }
+    }
+
+    /// Puts an ISO image in the CD-ROM drive before the machine starts. The
+    /// guest sees a disc that was there at power-on, not a medium change: the
+    /// ABIT BP6 BIOS doesn't boot from a drive that says it is empty first.
     pub fn attach_cdrom(&mut self, path: &str) -> std::io::Result<()> {
         self.change_cdrom(Some(path))?;
-        self.devices.get_mut(self.parts.ide).ide.reset();
+        if let Some(at) = self.parts.drives.cdrom {
+            self.devices.get_mut(at.ide).ide.reset();
+        }
         Ok(())
     }
 
@@ -625,15 +651,15 @@ impl Board {
     /// The guest sees a medium change, as if someone swapped the disc, even
     /// if it had locked the tray.
     pub fn change_cdrom(&mut self, path: Option<&str>) -> std::io::Result<()> {
-        if !self.parts.cdrom_drive {
+        let Some(at) = self.parts.drives.cdrom else {
             return if path.is_none() { Ok(()) } else { Err(std::io::Error::other("the machine has no CD-ROM drive")) };
-        }
+        };
         let medium = match path {
             Some(p) => Some(Box::new(ide::FileBackend::open(p, true)?) as Box<dyn ide::BlockBackend>),
             None => None,
         };
         self.finish_ide();
-        self.devices.get_mut(self.parts.ide).ide.attach_cdrom(1, 0, medium);
+        self.devices.get_mut(at.ide).ide.attach_cdrom(at.channel, at.slot, medium);
         self.cdrom = path.map(str::to_string);
         Ok(())
     }
@@ -695,13 +721,14 @@ impl Board {
         self.seabios.as_ref().map(|s| s.enable_boot_menu(&mut self.devices, wait_ms)).is_some()
     }
 
-    /// Attaches a raw disk image as the primary master.
+    /// Attaches a raw disk image as the first hard disk.
     pub fn attach_disk(&mut self, path: &str) -> std::io::Result<()> {
         self.attach_disk_at(path, 0)
     }
 
-    /// Attaches a raw disk image as the primary master (`slot` 0) or slave (1).
-    pub fn attach_disk_at(&mut self, path: &str, slot: usize) -> std::io::Result<()> {
+    /// Attaches a raw disk image as hard disk `n`, counted from 0: the primary
+    /// master or slave, or the first or second Serial ATA disk.
+    pub fn attach_disk_at(&mut self, path: &str, n: usize) -> std::io::Result<()> {
         let mut b = ide::FileBackend::open(path, false)?;
         let mut mbr = [0u8; 512];
         let len = ide::BlockBackend::len(&b);
@@ -709,22 +736,26 @@ impl Board {
             ide::BlockBackend::read_at(&mut b, 0, &mut mbr)?;
         }
         if self.seabios.is_some() {
-            seabios::describe_disk(self.devices.get_mut(self.parts.rtc), slot, &mbr, len);
+            seabios::describe_disk(self.devices.get_mut(self.parts.rtc), n, &mbr, len);
         }
         self.finish_ide();
-        self.devices.get_mut(self.parts.ide).ide.attach_disk(0, slot, Box::new(b));
+        let at = self.parts.drives.disks[n];
+        self.devices.get_mut(at.ide).ide.attach_disk(at.channel, at.slot, Box::new(b));
         Ok(())
     }
 
     /// Takes out the hard disk, for a snapshot that had none.
     pub fn remove_disk(&mut self) {
-        self.devices.get_mut(self.parts.ide).ide.detach(0, 0);
+        let at = self.parts.drives.disks[0];
+        self.devices.get_mut(at.ide).ide.detach(at.channel, at.slot);
     }
 
     /// Writes buffered disk data to the image files.
     pub fn flush_disks(&mut self) -> std::io::Result<()> {
         self.finish_ide();
-        self.devices.get_mut(self.parts.ide).ide.flush()?;
+        for &c in &self.parts.drives.controllers {
+            self.devices.get_mut(c).ide.flush()?;
+        }
         self.devices.get_mut(self.parts.floppies).fdc.flush()
     }
 
@@ -737,7 +768,7 @@ impl Board {
 
     fn read_slow(&mut self, addr: u32) -> u8 {
         let core = &mut self.core;
-        let addr = core.a20.mask(addr);
+        let addr = core.mask_a20(addr);
         if (LEGACY_START..LEGACY_END).contains(&addr) {
             if addr < 0xc_0000 {
                 if core.smram_at(addr).read_ram {
@@ -746,6 +777,9 @@ impl Board {
                 return self.devices.get_mut(self.parts.display).with_vga(|v| v.mem_read8(addr));
             }
             return if core.shadow_at(addr).read_ram { core.mem.ram[addr as usize] } else { core.legacy_rom_byte(addr) };
+        }
+        if core.hides(addr) {
+            return 0xff;
         }
         if let Some(at) = core.ram_offset(addr) {
             return core.mem.ram[at];
@@ -758,7 +792,7 @@ impl Board {
 
     fn write_slow(&mut self, addr: u32, v: u8) {
         let core = &mut self.core;
-        let addr = core.a20.mask(addr);
+        let addr = core.mask_a20(addr);
         core.mem.watch.note_write(addr);
         if (LEGACY_START..LEGACY_END).contains(&addr) {
             if addr < 0xc_0000 {
@@ -777,6 +811,9 @@ impl Board {
         if addr >= core.rom_base() {
             return core.rom_write(addr, v);
         }
+        if core.hides(addr) {
+            return;
+        }
         match core.ram_offset(addr) {
             Some(at) => core.mem.ram[at] = v,
             None => self.mmio_write(addr, 1, v as u32),
@@ -793,6 +830,9 @@ impl Board {
         let clock = &core.clock;
         if let Some(v) = core.irq.read(addr & !3, || clock.now_ns()) {
             return (v >> (8 * (addr & 3))) & floating(size);
+        }
+        if let Some((f, off)) = core.pci.mapped(addr) {
+            return self.function_read(f, off, size);
         }
         match self.map.mem(addr) {
             Some(c) => self.devices.at_mut(c.dev as usize).mmio_read(Mmio { off: addr - c.base, region: c.region, size }, core),
@@ -816,6 +856,9 @@ impl Board {
         if self.apic_write(addr, v, size) {
             return;
         }
+        if let Some((f, off)) = self.core.pci.mapped(addr) {
+            return self.function_write(f, off, size, v);
+        }
         if let Some(c) = self.map.mem(addr) {
             self.devices.at_mut(c.dev as usize).mmio_write(Mmio { off: addr - c.base, region: c.region, size }, v, &mut self.core);
             self.sync_changed_irqs();
@@ -829,8 +872,12 @@ impl Board {
 
     fn config_write(&mut self, port: u16, size: u8, v: u32) {
         let off = (self.core.pci.addr & 0xfc) as usize + (port - CONFIG_DATA) as usize;
-        if let Some(f) = self.core.pci.selected() {
-            self.core.pci.cfg_mut(f).write(off, size as usize, v);
+        self.function_write(self.core.pci.selected(), off, size, v);
+    }
+
+    fn function_write(&mut self, f: Option<usize>, off: usize, size: u8, v: u32) {
+        if let Some(f) = f {
+            self.core.pci.write_config(f, off, size as usize, v);
             if let Some(dev) = self.core.pci.owner(f) {
                 self.devices.at_mut(dev).config_written(&mut self.core);
             }
@@ -841,10 +888,11 @@ impl Board {
 
     fn config_read(&self, port: u16, size: u8) -> u32 {
         let off = (self.core.pci.addr & 0xfc) as usize + (port - CONFIG_DATA) as usize;
-        match self.core.pci.selected() {
-            Some(f) => self.core.pci.cfg(f).read(off, size as usize),
-            None => floating(size),
-        }
+        self.function_read(self.core.pci.selected(), off, size)
+    }
+
+    fn function_read(&self, f: Option<usize>, off: usize, size: u8) -> u32 {
+        f.map_or(floating(size), |f| self.core.pci.read_config(f, off, size as usize))
     }
 
     fn port_access(c: Claim, port: u16, size: u8) -> Io {

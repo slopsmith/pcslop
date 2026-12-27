@@ -48,7 +48,7 @@ impl Machine {
 
 /// Identifies the layout of what the board's shared resources save. Each device adds its own schema.
 const CORE_SCHEMA: u64 = snapshot::mix(
-    snapshot::fnv(b"board core v4"),
+    snapshot::fnv(b"board core v5"),
     &[
         crate::pci::ConfigSpace::SCHEMA,
         crate::pic::Pic::SCHEMA,
@@ -66,6 +66,7 @@ fn save_core(core: &Core, w: &mut Writer) {
     w.u64(core.pci.functions().len() as u64);
     for f in core.pci.functions() {
         w.put(&f.cfg);
+        w.blob(&f.extended);
     }
     w.put(&core.irq.pci_irqs);
     w.put(&core.irq.sci);
@@ -98,6 +99,11 @@ fn load_core(core: &mut Core, r: &mut Reader<'_>) -> Result<()> {
     }
     for f in core.pci.functions_mut() {
         r.get(&mut f.cfg)?;
+        let extended = r.blob()?;
+        if extended.len() != f.extended.len() {
+            return Err(Error::new("the snapshot has another PCI Express function"));
+        }
+        f.extended.copy_from_slice(extended);
     }
     r.get(&mut core.irq.pci_irqs)?;
     r.get(&mut core.irq.sci)?;

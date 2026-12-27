@@ -202,7 +202,7 @@ const CARDS: [(&str, &str, Card); 7] = [
 impl Card {
     fn fits(self, slot: SlotKind, board: &Spec) -> bool {
         match self {
-            Card::StdVga => slot == if board.has(SlotKind::Video) { SlotKind::Video } else { SlotKind::Agp },
+            Card::StdVga => slot == board.display_slot().kind,
             Card::Radeon => slot == SlotKind::Agp,
             Card::Sound(_) => slot == SlotKind::Sound,
             Card::Nic(model) => slot == SlotKind::Pci || slot == SlotKind::Lan && model == pc::nic::Model::Rtl8139,
@@ -419,7 +419,7 @@ fn set(root: &mut Value, key: &str, value: Value) -> Result<(), String> {
 
 /// The machine that no options at all describe, on `board`.
 fn defaults(board: &Spec, memory_mib: u32) -> Value {
-    let display = if board.has(SlotKind::Video) { "video" } else { "agp" };
+    let display = board.display_slot().id;
     let network = board.nic_slots().next().map_or("pci1", |s| s.id);
     let mut hardware = json!({
         "board": { "model": board.id },
@@ -492,8 +492,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         unplug(r, |c| matches!(c, Card::StdVga | Card::Radeon));
         let (slot, card) = match gpu.as_str() {
             "radeon" => ("agp", Card::Radeon),
-            _ if board.has(SlotKind::Video) => ("video", Card::StdVga),
-            _ => ("agp", Card::StdVga),
+            _ => (board.display_slot().id, Card::StdVga),
         };
         set(r, &format!("hardware.slots.{slot}"), json!({ "card": card_id(card) }))?;
     }

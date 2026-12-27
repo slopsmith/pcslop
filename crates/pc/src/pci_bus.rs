@@ -4,6 +4,9 @@
 use crate::pci::{Bdf, CAP_MSI, ConfigSpace, INTERRUPT_PIN, SECONDARY_BUS};
 
 const ENABLE: u32 = 0x8000_0000;
+/// Bytes that the CONFIG_ADDRESS ports reach.
+const CONFIG_LEN: usize = 0x100;
+pub(crate) const EXTENDED_LEN: usize = 0x1000 - CONFIG_LEN;
 
 pub(crate) struct Function {
     pub at: Bdf,
@@ -13,6 +16,8 @@ pub(crate) struct Function {
     has_msi: bool,
     /// The chipset hides the function's configuration space.
     pub hidden: bool,
+    /// The configuration space from 0x100 on, empty on a function that has none.
+    pub extended: Vec<u8>,
     /// Whether the interrupt was raised when last looked at, for MSI's edges.
     msi_raised: bool,
 }
@@ -35,6 +40,11 @@ pub(crate) struct PciBus {
     bridges: Vec<(u8, usize)>,
     /// The CONFIG_ADDRESS register.
     pub addr: u32,
+    /// Where the chipset maps the configuration space of every function, and how many bytes.
+    pub window: Option<(u32, u32)>,
+    /// The PIRQ line, in four bits each, that chipset registers give to INTA# to
+    /// INTD# of a device on bus 0. They go before the board's wiring.
+    pub routes: Vec<(u8, u16)>,
     wiring: Wiring,
 }
 
@@ -48,12 +58,12 @@ pub(crate) struct Lines {
 
 impl PciBus {
     pub fn new(wiring: Wiring) -> PciBus {
-        PciBus { functions: Vec::new(), bridges: Vec::new(), addr: 0, wiring }
+        PciBus { functions: Vec::new(), bridges: Vec::new(), addr: 0, window: None, routes: Vec::new(), wiring }
     }
 
     pub fn add(&mut self, at: Bdf, cfg: ConfigSpace, owner: Option<usize>) -> usize {
         let has_msi = cfg.capability(CAP_MSI).is_some();
-        self.functions.push(Function { at, cfg, owner, has_msi, hidden: false, msi_raised: false });
+        self.functions.push(Function { at, cfg, owner, has_msi, hidden: false, extended: Vec::new(), msi_raised: false });
         self.functions.len() - 1
     }
 
@@ -94,12 +104,41 @@ impl PciBus {
         if self.addr & ENABLE == 0 {
             return None;
         }
-        let bus = match (self.addr >> 16) as u8 {
+        self.numbered(self.addr >> 8)
+    }
+
+    /// The function whose bus number as the guest has it, device and function make up `id`.
+    fn numbered(&self, id: u32) -> Option<usize> {
+        let bus = match (id >> 8) as u8 {
             0 => 0,
             n => self.bridges.iter().find(|(_, f)| self.cfg(*f).data[SECONDARY_BUS] == n)?.0,
         };
-        let at = Bdf::new(bus, (self.addr >> 11) as u8 & 0x1f, (self.addr >> 8) as u8 & 7);
+        let at = Bdf::new(bus, (id >> 3) as u8 & 0x1f, id as u8 & 7);
         self.functions.iter().position(|f| f.at == at && !f.hidden)
+    }
+
+    /// The function and offset that the memory address `addr` leads to, if it is in the window.
+    #[inline]
+    pub fn mapped(&self, addr: u32) -> Option<(Option<usize>, usize)> {
+        let (base, len) = self.window?;
+        let off = addr.wrapping_sub(base);
+        (off < len).then(|| (self.numbered(off >> 12), off as usize & 0xfff))
+    }
+
+    pub fn read_config(&self, f: usize, off: usize, size: usize) -> u32 {
+        let f = &self.functions[f];
+        match off.checked_sub(CONFIG_LEN) {
+            None => f.cfg.read(off, size),
+            Some(off) => (0..size).fold(0, |v, i| v | (f.extended.get(off + i).copied().unwrap_or(0) as u32) << (8 * i)),
+        }
+    }
+
+    pub fn write_config(&mut self, f: usize, off: usize, size: usize, v: u32) {
+        let f = &mut self.functions[f];
+        match off.checked_sub(CONFIG_LEN) {
+            None => f.cfg.write(off, size, v),
+            Some(off) => f.extended.iter_mut().skip(off).take(size).enumerate().for_each(|(i, b)| *b = (v >> (8 * i)) as u8),
+        }
     }
 
     /// Hides the configuration space of the function at `at`, or shows it again.
@@ -114,12 +153,17 @@ impl PciBus {
     fn pirq(&self, at: Bdf, pin: u8) -> usize {
         let (mut at, mut pin) = (at, pin);
         loop {
+            if let Some(&(_, route)) = self.routes.iter().find(|&&(dev, _)| at.bus == 0 && at.dev == dev) {
+                return (route >> (4 * (pin - 1)) & 7) as usize;
+            }
             if let Some(pirq) = (self.wiring.pirq)(at, pin) {
                 return pirq;
             }
             pin = (pin - 1 + at.dev) % 4 + 1;
             let bridge = self.bridges.iter().find(|(bus, _)| *bus == at.bus).expect("a board wires every pin on bus 0").1;
             at = self.functions[bridge].at;
+            // PCI Express root ports are functions of one device, and each one starts at another pin.
+            pin = (pin - 1 + at.func) % 4 + 1;
         }
     }
 
@@ -195,6 +239,29 @@ mod tests {
             let lines = b.interrupt_lines(|_| true);
             assert_eq!((lines.pirqs, lines.irqs), (1 << pirq, 0x100 << pirq), "{at:?} pin {pin}");
         }
+    }
+
+    #[test]
+    fn chipset_routes_go_before_the_wiring_and_each_root_port_rotates_the_pins() {
+        let mut b = bus();
+        b.add_bridge(Bdf::new(0, 0x1c, 1), function(0), 3);
+        b.add(Bdf::new(3, 0, 0), function(1), Some(0));
+        b.routes = vec![(0x1c, 0x7065)];
+        assert_eq!(b.interrupt_lines(|_| true).pirqs, 1 << 6);
+    }
+
+    #[test]
+    fn the_window_reaches_every_function_and_its_extended_registers() {
+        let mut b = bus();
+        b.cfg_mut(1).data[SECONDARY_BUS] = 4;
+        b.functions_mut()[2].extended = vec![0; EXTENDED_LEN];
+        b.window = Some((0xe000_0000, 0x1000_0000));
+        assert_eq!(b.mapped(0xdfff_ffff), None);
+        assert_eq!(b.mapped(0xe000_8002), Some((Some(1), 2)));
+        assert_eq!(b.mapped(0xe041_0104), Some((Some(2), 0x104)));
+        assert_eq!(b.mapped(0xe050_0000), Some((None, 0)));
+        b.write_config(2, 0x104, 4, 0x1234_5678);
+        assert_eq!((b.read_config(2, 0x106, 2), b.read_config(1, 0x104, 4)), (0x1234, 0));
     }
 
     #[test]

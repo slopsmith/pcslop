@@ -96,6 +96,11 @@ impl Ide {
         self.ch[channel].attach_disk(slot, b);
     }
 
+    /// Whether the slot has a drive.
+    pub fn attached(&self, channel: usize, slot: usize) -> bool {
+        self.ch[channel].dev[slot].present()
+    }
+
     /// Leaves the slot without a drive.
     pub fn detach(&mut self, channel: usize, slot: usize) {
         self.ch[channel].detach(slot);

@@ -7,6 +7,7 @@ use crate::display::Gpu;
 use crate::roms::Rom;
 use crate::smc;
 
+mod aopen_i945gtm_vhl;
 mod as99127f;
 mod asus_a7v133;
 mod abit_bp6;
@@ -82,11 +83,15 @@ pub enum BoardModel {
     SonyPcvRx360ds,
     /// An ABIT BP6: Intel 440BX and PIIX4E, two Socket 370s, running ABIT's own BIOS.
     AbitBp6,
+    /// An AOpen i945GTm-VHL: Intel 945GT and ICH7-M DH, Socket M, running AOpen's own BIOS.
+    AopenI945GTmVhl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotKind {
     Agp,
+    /// A PCI Express x16 slot for a graphics card.
+    PciExpress,
     Pci,
     /// A network chip built into the board, whose cable is all there is to choose.
     Lan,
@@ -189,6 +194,13 @@ impl Spec {
         self.slots.iter().any(|s| s.kind == kind)
     }
 
+    /// The place for the display adapter.
+    pub fn display_slot(&self) -> &Slot {
+        let kinds = [SlotKind::Video, SlotKind::Agp, SlotKind::PciExpress];
+        let slot = kinds.into_iter().find_map(|k| self.slots.iter().find(|s| s.kind == k));
+        slot.expect("every board has a place for a display adapter")
+    }
+
     /// The places for network cards, in the order that [`Board::attach_nic`] counts.
     pub fn nic_slots(&self) -> impl Iterator<Item = &Slot> {
         self.slots.iter().filter(|s| matches!(s.kind, SlotKind::Pci | SlotKind::Lan))
@@ -201,7 +213,7 @@ impl Spec {
 }
 
 impl BoardModel {
-    pub const ALL: [BoardModel; 8] = [
+    pub const ALL: [BoardModel; 9] = [
         BoardModel::VirtualI440fx,
         BoardModel::VirtualI440bx,
         BoardModel::AsusP3bF,
@@ -210,6 +222,7 @@ impl BoardModel {
         BoardModel::AsusP4P800,
         BoardModel::SonyPcvRx360ds,
         BoardModel::AbitBp6,
+        BoardModel::AopenI945GTmVhl,
     ];
 
     pub fn spec(self) -> &'static Spec {
@@ -222,6 +235,7 @@ impl BoardModel {
             BoardModel::AsusP4P800 => &asus_p4p800::SPEC,
             BoardModel::SonyPcvRx360ds => &sony_pcv_rx360ds::SPEC,
             BoardModel::AbitBp6 => &abit_bp6::SPEC,
+            BoardModel::AopenI945GTmVhl => &aopen_i945gtm_vhl::SPEC,
         }
     }
 
@@ -274,5 +288,6 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         BoardModel::AsusP4P800 => asus_p4p800::build(cfg),
         BoardModel::SonyPcvRx360ds => sony_pcv_rx360ds::build(cfg),
         BoardModel::AbitBp6 => Ok(abit_bp6::build(cfg)),
+        BoardModel::AopenI945GTmVhl => aopen_i945gtm_vhl::build(cfg),
     }
 }

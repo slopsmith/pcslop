@@ -1,6 +1,7 @@
 //! What the CPUs of one guest share: the VM with its RAM, and which physical
 //! pages hold code that some CPU translated. See docs/architecture.md, "Several CPUs".
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -40,6 +41,7 @@ struct Slot {
 struct Inner {
     fb: Option<Framebuffer>,
     shadowed_rom: [Option<bool>; 16],
+    hidden_ram: Range<u32>,
     /// The CPUs that translated code on each physical page, a bit for each.
     /// The page is mapped read-only on every CPU.
     code_pages: HashMap<u32, u32>,
@@ -78,7 +80,7 @@ impl SharedVm {
             ram: ram as usize,
             ram_len,
             cpus: (0..cpus).map(|_| slot()).collect(),
-            inner: Mutex::new(Inner { fb: None, shadowed_rom: [None; 16], code_pages: HashMap::default() }),
+            inner: Mutex::new(Inner { fb: None, shadowed_rom: [None; 16], hidden_ram: 0..0, code_pages: HashMap::default() }),
         })
     }
 
@@ -284,6 +286,24 @@ impl SharedVm {
                 unsafe { self.vm.map((self.ram + ipa) as *mut u8, ipa as u64, 0x4000, flags)? };
             }
             inner.shadowed_rom[i] = want;
+        }
+        Ok(())
+    }
+
+    /// Leaves accesses to the RAM in `hide`, which a chipset keeps for system
+    /// management mode, to the bus. `hide` has to be aligned to 16 KiB and
+    /// replaces what the last call hid.
+    pub fn set_hidden_ram(&self, hide: Range<u32>) -> hvf::Result<()> {
+        let mut inner = self.inner();
+        if hide == inner.hidden_ram {
+            return Ok(());
+        }
+        let old = std::mem::replace(&mut inner.hidden_ram, hide.clone());
+        if !old.is_empty() {
+            unsafe { self.vm.map((self.ram + old.start as usize) as *mut u8, old.start as u64, old.len(), mem::READ | mem::WRITE)? };
+        }
+        if !hide.is_empty() {
+            self.vm.unmap(hide.start as u64, hide.len())?;
         }
         Ok(())
     }

@@ -20,7 +20,7 @@ use crate::pm::{self, PowerManagement};
 use crate::rtc::Rtc;
 use crate::seabios::SeaBios;
 use crate::smc::Smc;
-use crate::storage::Ide;
+use crate::storage::{Drives, Ide};
 use crate::uart::{PORTS, Uart};
 use crate::usb_host::UsbHost;
 use x86::cpuid::Model;
@@ -98,9 +98,6 @@ pub(crate) fn build(cfg: Config) -> Board {
     d.add(DebugPort(Box::new(std::io::stdout())));
 
     let ide = d.add_pci(&mut core, Bdf::new(0, piix, 1), pci::ide(cfg.ide), Ide::new);
-    if cfg.cdrom_drive {
-        d.get_mut(ide).ide.attach_cdrom(1, 0, None);
-    }
     let usb = d.add_pci(&mut core, Bdf::new(0, piix, 2), pci::piix3_uhci(), |f| UsbHost::new(f, cfg.usb_keyboard));
     let pm = d.add_pci(&mut core, Bdf::new(0, piix, 3), pm::config_space(), PowerManagement::new);
     if agp {
@@ -129,13 +126,12 @@ pub(crate) fn build(cfg: Config) -> Board {
         serial,
         keyboard,
         battery: Some(Battery { device: power, pm }),
-        ide,
+        drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
         pm: pm.index(),
         display,
         sound: None,
         nics: Vec::new(),
-        cdrom_drive: cfg.cdrom_drive,
         watchdog: false,
     };
     Board::assemble(cfg.board, d, core, parts, SLOTS, Some(seabios))

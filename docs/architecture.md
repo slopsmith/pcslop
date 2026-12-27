@@ -214,6 +214,19 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **Network** (`Board::add_onboard_lan`): an RTL8139 that is always on the PCI bus. Without a card in the machine's `lan` slot it has no cable in it.
 - **Sound** (`crates/ac97/src/codec.rs`): the ICH2's AC'97 controller with a Crystal CS4299, whose subsystem IDs the BIOS fills in.
 
+### AOpen i945GTm-VHL
+
+`--board i945gtm` is a desktop board for the Core Duo, with an Intel 945GT (82945GT GMCH, ICH7-M DH) and DDR2 memory, running AOpen's Award BIOS 1.05 unmodified. Hard disks are on Serial ATA and the CD-ROM drive is on the one parallel ATA channel. The VGA sits in the PCI Express x16 slot. The chipset's own graphics, the network chips and FireWire are left out.
+
+- **PCI Express** (`pci_bus.rs`): PCIEXBAR puts the configuration space of all functions, 4 KB each, into a window in memory. The six root ports of the ICH7 have nothing on their links.
+- **Memory controller** (`chipset/i945.rs`): the BIOS looks for the edges of the data strobes by moving the receive enable signal in small steps, so the MCH works out from the delay registers what the strobes look like at that moment. `PCSLOP_MCH_TRACE=1` logs its registers.
+- **TSEG:** 1 MiB at the top of RAM holds the SMM handler, and only code in SMM reaches it. `SharedVm::set_hidden_ram` unmaps it, so that translated code goes to the bus. SMM also ignores the A20 gate: the BIOS takes SMIs while A20 is masked.
+- **SMM save area** (`x86::smm`): the BIOS wants revision 3.0007h and reads from the I/O state field which port access raised the SMI.
+- **Chipset configuration registers** (`chipset/ich7.rs`): a block of memory that switches functions of the hub off, routes their interrupts and turns the HPET on.
+- **Disk channels** (`storage.rs`): a channel answers at the usual ports, at its BARs or not at all, as its configuration registers say.
+- **Sound:** HD Audio with the Mac mini's STAC9221 in place of the board's Realtek ALC882.
+- **Not there:** SATA's combined mode and AHCI, the lock bit of SMRAM, and XD and VMX in the CPU.
+
 `PCSLOP_PORT_TRACE=1` logs every access to a port that no device answers, which shows what the BIOS of a new board still looks for.
 
 ## Save states
@@ -267,7 +280,7 @@ These are the starting decisions for phase 3.
 
 ## Several CPUs
 
-`--cpus N` (`hardware.cpu.count`) gives the virtual boards up to eight CPUs. SeaBIOS starts them and describes them in the MP table, and the MADT and DSDT list them. The BP6 has two sockets, and a Hyper-Threading CPU on the P4P800 counts as two CPUs.
+`--cpus N` (`hardware.cpu.count`) gives the virtual boards up to eight CPUs. SeaBIOS starts them and describes them in the MP table, and the MADT and DSDT list them. The BP6 has two sockets, and a Hyper-Threading CPU on the P4P800 or a Core Duo on the i945GTm-VHL counts as two CPUs.
 
 - **A thread and a JIT for each.** CPU 0 runs in the emulation loop, which also looks after the devices. Every other CPU has a thread (`crates/pcslop/src/cpus.rs`) with its own `Jit`: vCPU, translated code, shadow page tables and CPU state, at its own place above 4 GiB. All of them are vCPUs of one VM (`jit::SharedVm`), so RAM is mapped once. Nothing is shared between code caches: a kernel function is translated once for each CPU that runs it.
 - **The board belongs to one CPU at a time.** A CPU holds the board from each VM exit to the next entry (`Bus::release` and `Bus::acquire`), in the order in which they asked. Guest memory accesses in translated code do not need it, so CPUs only wait for each other over devices, page faults and translation. `Board::select_cpu` picks whose local APIC answers.
@@ -275,6 +288,7 @@ These are the starting decisions for phase 3.
 - **LOCK and XCHG** become LSE atomics (`translate/locked.rs`), with a compare-and-swap loop for ADC, SBB and NEG. ARM faults on an atomic access that crosses 16 bytes; the interpreter then runs it while every other CPU is stopped (`SharedVm::stop_others`). The page walkers set Accessed and Dirty with a compare-and-swap, since another CPU may be changing the entry.
 - **Code that another CPU writes.** `SharedVm` knows which pages hold code and on which CPUs. Before a CPU reads a page to translate it, all others are stopped and write-protect it. A write to it then faults, and every CPU with code from it drops that code at its next block boundary, which is earlier than x86 promises: there the other CPU has to serialise first.
 - **Messages between CPUs.** An interrupt for another CPU sets `State::pending` there, which translated code checks at every backward jump, and wakes the thread if it sleeps in HLT. INIT and STARTUP go through `Board::take_signals`.
+- **MONITOR and MWAIT.** Nothing tells a sleeping CPU that another one wrote the line it monitors, so it compares the line with what it held, every 10 µs at first and every 320 µs later on.
 - **Time-stamp counters** share one origin. With one CPU each RDTSC returns at least one more than the last; with several it may repeat a value, since the host clock ticks only every 42 ns and CPUs that ran ahead of it would disagree.
 - **Stopping them.** Save states, resets and `pause` take every CPU's state first (`OtherCpus::with`), so a snapshot has all of them between instructions.
 - **Not there:** NMI messages are ignored, and the 8259 interrupts only CPU 0. `PCSLOP_JIT_VERIFY` works with one CPU only.

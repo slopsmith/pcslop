@@ -2,6 +2,7 @@
 //! interrupt controllers, the PCI bus, the ISA DMA controllers and the lines
 //! that reset the machine.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -195,6 +196,8 @@ pub(crate) struct Core {
     /// The ROM is a flash chip that firmware can write.
     pub flash: Option<Flash>,
     pub smram: Smram,
+    /// The RAM (TSEG) that only code in system management mode reaches. Empty if there is none.
+    pub tseg: Range<u32>,
     /// The ranks while firmware that sizes memory keeps them apart. Otherwise RAM is in one piece from 0 on.
     pub ranks: Option<Vec<Rank>>,
     /// The CPUs in system management mode, a bit for each.
@@ -212,7 +215,7 @@ pub(crate) struct Core {
     shadow: [Shadow; 16],
     /// As the CPU has it, which goes first.
     legacy: LegacyMemory,
-    /// What `shadowed_rom` says changed.
+    /// What `shadowed_rom` or `hidden_ram` says changed.
     remapped: bool,
     /// The AGP aperture while it decodes.
     pub aperture: Option<Aperture>,
@@ -257,6 +260,7 @@ impl Core {
             rom,
             flash: None,
             smram: Smram::default(),
+            tseg: 0..0,
             ranks: None,
             smm: 0,
             smi: false,
@@ -285,6 +289,13 @@ impl Core {
     pub fn set_shadow(&mut self, shadow: [Shadow; 16]) {
         self.remapped |= self.shadow != shadow;
         self.shadow = shadow;
+    }
+
+    /// Follows the chipset's registers for SMRAM below 1 MiB and in `tseg`.
+    pub fn set_smram(&mut self, smram: Smram, tseg: Range<u32>) {
+        let old = self.hidden_ram();
+        (self.smram, self.tseg) = (smram, tseg);
+        self.remapped |= self.hidden_ram() != old;
     }
 
     pub fn set_legacy_memory(&mut self, m: LegacyMemory) {
@@ -361,7 +372,31 @@ impl Core {
     #[inline]
     pub fn plain_ram(&self, addr: u32, len: u32) -> bool {
         let end = addr as u64 + len as u64;
-        self.a20.enabled() && self.ranks.is_none() && end <= self.mem.ram.len() as u64 && (end <= LEGACY_START as u64 || addr >= LEGACY_END)
+        (self.a20.enabled() || self.in_smm())
+            && self.ranks.is_none()
+            && end <= self.mem.ram.len() as u64
+            && (end <= LEGACY_START as u64 || addr >= LEGACY_END)
+            && (addr >= self.tseg.end || end <= self.tseg.start as u64 || self.reaches_tseg())
+    }
+
+    /// The address that `addr` leaves the CPU as. SMRAM has to work whatever
+    /// the interrupted code did with A20, so SMM ignores the gate.
+    pub fn mask_a20(&self, addr: u32) -> u32 {
+        if self.in_smm() { addr } else { self.a20.mask(addr) }
+    }
+
+    fn reaches_tseg(&self) -> bool {
+        self.smram.open || self.in_smm()
+    }
+
+    /// The RAM that nothing outside system management mode reaches at the moment.
+    pub fn hidden_ram(&self) -> Range<u32> {
+        if self.smram.open { 0..0 } else { self.tseg.clone() }
+    }
+
+    /// Whether `addr` is in TSEG and out of reach for the CPU the board is serving.
+    pub fn hides(&self, addr: u32) -> bool {
+        self.tseg.contains(&addr) && !self.reaches_tseg()
     }
 
     /// The offset in `Memory::ram` that the host bridge decodes `addr` to.

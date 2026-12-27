@@ -55,7 +55,7 @@ impl ConfigSpace {
         self.set_mask32(0x30, !(size - 1) | 1);
     }
 
-    fn command(&self) -> u16 {
+    pub fn command(&self) -> u16 {
         self.read(0x04, 2) as u16
     }
 
@@ -171,12 +171,14 @@ impl ConfigSpace {
 
 const STATUS: usize = 0x06;
 const STATUS_CAP_LIST: u8 = 0x10;
-const CAP_PTR: usize = 0x34;
+pub const CAP_PTR: usize = 0x34;
 pub const CAP_PM: u8 = 0x01;
 pub const CAP_AGP: u8 = 0x02;
 pub const CAP_MSI: u8 = 0x05;
 pub const CAP_VENDOR: u8 = 0x09;
 pub const CAP_DEBUG_PORT: u8 = 0x0a;
+pub const CAP_SUBSYSTEM: u8 = 0x0d;
+pub const CAP_PCI_EXPRESS: u8 = 0x10;
 const MSI_ENABLE: u8 = 0x01;
 const MSI_64BIT: u8 = 0x80;
 
@@ -297,6 +299,41 @@ pub fn i440bx_agp_bridge() -> ConfigSpace {
     }
     c.data[BRIDGE_CONTROL] = 0x80;
     c.writable[BRIDGE_CONTROL] = 0x0f;
+    c
+}
+
+/// Makes `c` a PCI Express card on a link of 16 lanes, with its capability at `off`.
+pub fn add_express_endpoint(c: &mut ConfigSpace, off: usize) {
+    const ENDPOINT_V1: u16 = 0x0001;
+    const GEN1_X16: u16 = 0x0101;
+    c.add_capability(off, CAP_PCI_EXPRESS);
+    c.set16(off + 2, ENDPOINT_V1);
+    c.set32(off + 0xc, GEN1_X16 as u32);
+    c.set16(off + 0x12, GEN1_X16);
+    c.lock(off, 0x14);
+    c.set_mask32(off + 8, 0x0000_7fff);
+    c.writable[off + 0x10] = 0xcb;
+}
+
+/// An Intel PCI Express root port without its capabilities.
+pub fn express_bridge(device: u16, revision: u8) -> ConfigSpace {
+    let mut c = i440bx_agp_bridge();
+    c.set16(0x02, device);
+    c.data[0x08] = revision;
+    c.set16(0x06, 0);
+    c.writable[0x04] = 0x47;
+    c.writable[0x05] = 0x05;
+    c.writable[0x0c] = 0xff;
+    c.writable[0x3c] = 0xff;
+    c.set16(0x1c, 0);
+    c.set16(0x1e, 0);
+    for off in [0x20, 0x24] {
+        c.set32(off, if off == 0x24 { 0x0001_0001 } else { 0 });
+        c.set_mask32(off, 0xfff0_fff0);
+    }
+    c.set16(BRIDGE_CONTROL, 0);
+    c.writable[BRIDGE_CONTROL] = 0x5f;
+    c.writable[0x40..0x100].fill(0xff);
     c
 }
 

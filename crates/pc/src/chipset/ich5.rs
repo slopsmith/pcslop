@@ -40,6 +40,7 @@ pub(crate) const ICH5: Hub = Hub {
     ],
     // GPE0_STS, SMI_STS, ALT_GP_SMI_STS, DEVACT_STS, TCO1_STS and TCO2_STS.
     write_one_to_clear: |off| matches!(off, 0x28..=0x2b | 0x34..=0x37 | 0x3a..=0x3b | 0x44..=0x45 | 0x64..=0x67),
+    registers: ich2::ICH2_REGISTERS,
 };
 
 pub(crate) const fn on_hub(func: u8) -> Bdf {

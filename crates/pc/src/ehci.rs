@@ -270,8 +270,7 @@ impl Device for Ehci {
         self.follow_ownership(core);
     }
 
-    fn reset(&mut self, core: &mut Core) {
-        *core.pci.cfg_mut(self.function) = config_space();
+    fn reset(&mut self, _core: &mut Core) {
         *self = Ehci::new(self.function);
     }
 

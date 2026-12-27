@@ -10,7 +10,7 @@ use snapshot::{Reader, Result, Snap, Writer};
 use crate::chipset::vt82c686;
 use crate::core::{Core, RamDma};
 use crate::device::{Claims, Device, Io, Mmio};
-use crate::pci::{BarKind, CAP_PM, ConfigSpace};
+use crate::pci::{BarKind, CAP_PM, ConfigSpace, INTERRUPT_PIN};
 use crate::pci_bus::PciBus;
 
 /// The board clock in a form another thread can read.
@@ -199,6 +199,18 @@ pub(crate) fn add_memory_bars(c: &mut ConfigSpace) {
     c.set16(0x52, 0xc9c2);
     c.writable[0x54] = 0x03;
     c.writable[0x55] = 0x01;
+}
+
+/// The ICH7's HD Audio function without its subsystem ID and capabilities.
+pub(crate) fn hda_config(revision: u8) -> ConfigSpace {
+    let mut c = ConfigSpace::new(hda::PCI_VENDOR, hda::PCI_DEVICE, hda::PCI_CLASS_CODE, revision, 0x00);
+    c.add_bar(0, BarKind::Mem, hda::MMIO_LEN);
+    c.writable[0x04] |= 0x04;
+    c.data[INTERRUPT_PIN] = 1;
+    c.data[hda::PCI_HDCTL] = 1;
+    c.writable[hda::PCI_HDCTL] = 1;
+    c.writable[hda::PCI_TCSEL] = 7;
+    c
 }
 
 impl Audio {

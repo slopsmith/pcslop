@@ -731,6 +731,17 @@ fn bp6_config() -> Config {
     Config { board: BoardModel::AbitBp6, cpu: x86::cpuid::Model::Celeron, cpus: 2, ..p4b_config() }
 }
 
+fn i945gtm_config() -> Config {
+    Config {
+        board: BoardModel::AopenI945GTmVhl,
+        cpu: x86::cpuid::Model::CoreDuo,
+        cpus: 2,
+        memory: vec![256, 256],
+        bios: vec![0xff; 0x8_0000],
+        ..p4b_config()
+    }
+}
+
 fn function_config(b: &mut Board, func: u32, off: u32, v: u32) {
     b.io_write(0xcf8, 4, 0x8000_0000 | 0x1f << 11 | func << 8 | off & 0xfc);
     b.io_write(0xcfc, 4, v);
@@ -935,6 +946,62 @@ fn a_hyper_threading_cpu_on_the_p4p800_is_two_cpus() {
     b.core.smi = true;
     assert_eq!(b.take_wakes(), 0b10);
     assert_eq!(b.core.irq.smi, 0b11, "SMI# reaches both threads");
+}
+
+#[test]
+fn the_i945gtm_has_one_dual_core_cpu_and_no_agp() {
+    let gpu = Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false };
+    for misfit in [Config { cpus: 1, ..i945gtm_config() }, Config { cpus: 4, ..i945gtm_config() }, Config { gpu, ..i945gtm_config() }] {
+        assert!(Board::new(misfit).is_err());
+    }
+}
+
+#[test]
+fn the_ich7s_disk_channels_answer_where_their_registers_put_them() {
+    const SIGNATURE: (u32, u32) = (0x14, 0xeb);
+    let mut b = Board::new(i945gtm_config()).unwrap();
+    let ide = 1 << 8;
+    let cylinder = |b: &mut Board, base: u16| {
+        b.io_write(base + 6, 1, 0xa0);
+        (b.io_read(base + 4, 1), b.io_read(base + 5, 1))
+    };
+    assert_ne!(cylinder(&mut b, 0x1f0), SIGNATURE);
+    config_write(&mut b, 0, 0x1f, ide | 0x40, 0x8000);
+    config_write(&mut b, 0, 0x1f, ide | 0x04, 1);
+    assert_eq!(cylinder(&mut b, 0x1f0), SIGNATURE);
+    config_write(&mut b, 0, 0x1f, ide | 0x10, 0xe000);
+    config_write(&mut b, 0, 0x1f, ide | 0x08, 0x0100);
+    assert_eq!(cylinder(&mut b, 0xe000), SIGNATURE);
+    assert_ne!(cylinder(&mut b, 0x1f0), SIGNATURE);
+}
+
+#[test]
+fn the_i945gtms_hd_audio_is_there_without_a_sound_card() {
+    let mut b = Board::new(i945gtm_config()).unwrap();
+    assert_eq!(config_read(&mut b, 0, 0x1b, 0), 0x27d8_8086);
+    assert!(b.add_ac97(None, Box::new(ac97::NullOut)).is_err());
+    assert!(b.add_hda(Box::new(sound::NullOut)).is_ok());
+}
+
+#[test]
+fn the_ich7_switches_its_hpet_on_and_picks_the_address() {
+    let mut b = Board::new(i945gtm_config()).unwrap();
+    config_write(&mut b, 0, 0x1f, 0xf0, 0xfed1_c001);
+    assert_eq!(b.read32(0xfed0_0000), u32::MAX);
+    b.write32(0xfed1_f404, 0x81);
+    assert_eq!(b.read32(0xfed0_0000), u32::MAX);
+    assert_eq!(b.read32(0xfed0_1000) >> 16, 0x8086);
+}
+
+#[test]
+fn tseg_is_only_there_in_system_management_mode() {
+    let mut b = Board::new(i945gtm_config()).unwrap();
+    b.write32(0x1ff0_0000, 0x1234_5678);
+    config_write(&mut b, 0, 0, 0x9c, 0x0001_0a20);
+    assert_eq!(b.hidden_ram(), 0x1ff0_0000..0x2000_0000);
+    assert_eq!(b.read32(0x1ff0_0000), u32::MAX);
+    b.set_smm(true);
+    assert_eq!(b.read32(0x1ff0_0000), 0x1234_5678);
 }
 
 #[test]

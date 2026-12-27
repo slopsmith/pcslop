@@ -210,6 +210,28 @@ fn spd_ddr(rank_bytes: u32, ranks: u8) -> [u8; 128] {
     with_checksum(s)
 }
 
+/// An unbuffered PC2-5300 CL5 DDR2 DIMM of x8 chips with four banks and 1024 columns (JEDEC SPD for DDR2, revision 1.2).
+fn spd_ddr2(rank_bytes: u32, ranks: u8) -> [u8; 128] {
+    let row_bits = (rank_bytes / (4 * 8 * 1024)).trailing_zeros() as u8;
+    // Bit 7 is 512 MiB, and the bits from 0 on are 1 GiB and more.
+    let density = ((rank_bytes / (128 * MIB)).trailing_zeros() + 5) % 8;
+    let refresh_cycles = match rank_bytes / MIB {
+        ..=256 => 0x4b,
+        512 => 0x69,
+        _ => 0x7f,
+    };
+    let mut s = [0u8; 128];
+    #[rustfmt::skip]
+    let head = [
+        0x80, 0x08, 0x08, row_bits, 10, 0x60 | (ranks - 1), 0x40, 0x00, 0x05, 0x30, 0x45, 0x00, 0x82, 0x08, 0x00, 0x00, 0x0c, 0x04, 0x38, 0x01, 0x02,
+        0x00, 0x07, 0x3d, 0x50, 0x50, 0x60, 0x3c, 0x1e, 0x3c, 0x2d, 1 << density, 0x20, 0x27, 0x10, 0x17, 0x3c, 0x1e, 0x1e, 0x00, 0x00,
+        0x3c, refresh_cycles, 0x80, 0x18, 0x22,
+    ];
+    s[..head.len()].copy_from_slice(&head);
+    s[62] = 0x12;
+    with_checksum(s)
+}
+
 fn with_checksum(mut s: [u8; 128]) -> [u8; 128] {
     s[63] = s[..63].iter().fold(0u8, |a, &b| a.wrapping_add(b));
     s
@@ -224,6 +246,12 @@ pub(crate) fn dimms(memory: &[u32]) -> Vec<(u8, Box<dyn Chip>)> {
 /// slots by their place on the SMBus.
 pub(crate) fn ddr_dimms(memory: &[u32], order: &[u8]) -> Vec<(u8, Box<dyn Chip>)> {
     eeproms(memory, spd_ddr, order)
+}
+
+/// The SPD EEPROMs of DDR2 modules of `memory` MiB each. `order` lists the
+/// slots by their place on the SMBus.
+pub(crate) fn ddr2_dimms(memory: &[u32], order: &[u8]) -> Vec<(u8, Box<dyn Chip>)> {
+    eeproms(memory, spd_ddr2, order)
 }
 
 fn eeproms(memory: &[u32], spd: fn(u32, u8) -> [u8; 128], order: &[u8]) -> Vec<(u8, Box<dyn Chip>)> {

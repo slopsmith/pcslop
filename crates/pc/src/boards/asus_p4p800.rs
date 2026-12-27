@@ -22,7 +22,7 @@ use crate::pci_bus::PciBus;
 use crate::roms::Rom;
 use crate::rtc::Rtc;
 use crate::smbus::{self, Chip};
-use crate::storage::Ide;
+use crate::storage::{Drives, Ide};
 use crate::super_io::{self, ParallelPort, SuperIo};
 use crate::uart::Uart;
 use crate::usb_host::UsbHost;
@@ -89,6 +89,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     const SATA: usize = 5;
     const SMBUS: usize = 6;
     const FIRST_UHCI: usize = 7;
+    const EHCI: usize = FIRST_UHCI + ich5::UHCI.len();
     let fsb = match cfg.cpu {
         Model::Pentium4Fsb400 => Fsb::Mt400,
         Model::Pentium4Ht => Fsb::Mt800,
@@ -99,13 +100,11 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let mut reset: Vec<ich2::ResetConfig> =
         vec![(LPC, ich5::lpc), (HUB_BRIDGE, ich5::hub_bridge), (IDE, ich5::ide), (SATA, ich5::sata), (SMBUS, ich5::smbus)];
     reset.extend((FIRST_UHCI..).zip(ich5::UHCI));
+    reset.push((EHCI, ehci::config_space));
     d.add_pci(&mut core, ich5::on_hub(ich5::LPC), ich5::lpc(), |f| Lpc::new(&ICH5, f, reset));
     let agp_bridge = core.pci.add_bridge(Bdf::new(0, AGP_BRIDGE_DEVICE, 0), i865::agp_bridge(), AGP_BUS);
     let hub_bridge = core.pci.add_bridge(Bdf::new(0, ich2::HUB_BRIDGE_DEVICE, 0), ich5::hub_bridge(), PCI_BUS);
     let ide = d.add_pci(&mut core, ich5::on_hub(ich5::IDE), ich5::ide(), Ide::new);
-    if cfg.cdrom_drive {
-        d.get_mut(ide).ide.attach_cdrom(1, 0, None);
-    }
     let sata = core.pci.add(ich5::on_hub(ich5::SATA), ich5::sata(), None);
     assert_eq!((AGP_BRIDGE, HUB_BRIDGE, SATA), (agp_bridge, hub_bridge, sata));
     d.add_pci(&mut core, ich5::on_hub(ich5::SMBUS), ich5::smbus(), |f| Smbus::new(f, chips(fsb, &cfg.memory)));
@@ -146,13 +145,12 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         serial,
         keyboard,
         battery: None,
-        ide,
+        drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
         pm: pm.index(),
         display,
         sound: None,
         nics: Vec::new(),
-        cdrom_drive: cfg.cdrom_drive,
         // The firmware halts after it reprograms the clock generator, whose watchdog then resets the board.
         watchdog: true,
     };

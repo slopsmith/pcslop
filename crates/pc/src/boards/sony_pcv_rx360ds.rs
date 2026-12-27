@@ -21,7 +21,7 @@ use crate::pci_bus::PciBus;
 use crate::roms::Rom;
 use crate::rtc::Rtc;
 use crate::smbus::{self, Chip};
-use crate::storage::Ide;
+use crate::storage::{Drives, Ide};
 use crate::super_io::{self, ParallelPort, SuperIo};
 use crate::uart::Uart;
 use crate::usb_host::UsbHost;
@@ -88,9 +88,6 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         vec![(LPC, ich2::lpc), (2, ich2::ide), (3, ich2::usb1), (4, ich2::smbus), (5, ich2::usb2), (6, ich2::hub_bridge)];
     d.add_pci(&mut core, hub(ich2::LPC), ich2::lpc(), |f| Lpc::new(&ich2::ICH2, f, reset));
     let ide = d.add_pci(&mut core, hub(ich2::IDE), ich2::ide(), Ide::new);
-    if cfg.cdrom_drive {
-        d.get_mut(ide).ide.attach_cdrom(1, 0, None);
-    }
     let usb = d.add_pci(&mut core, hub(ich2::USB1), ich2::usb1(), |f| UsbHost::new(f, cfg.usb_keyboard).with_legacy_support());
     d.add_pci(&mut core, hub(ich2::SMBUS), ich2::smbus(), |f| Smbus::new(f, chips(&cfg.memory)));
     d.add_pci(&mut core, hub(ich2::USB2), ich2::usb2(), |f| UsbHost::empty(f).with_legacy_support());
@@ -128,13 +125,12 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         serial,
         keyboard,
         battery: None,
-        ide,
+        drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
         pm: pm.index(),
         display,
         sound: None,
         nics: Vec::new(),
-        cdrom_drive: cfg.cdrom_drive,
         watchdog: false,
     };
     let mut board = Board::assemble(BoardModel::SonyPcvRx360ds, d, core, parts, SLOTS, None);

@@ -3292,6 +3292,28 @@ fn shadowed_rom_chunks_are_read_without_exits() {
     assert_eq!(stats.mmio_exits, 2, "only the unmapped chunk and the write-protected one may reach the bus: {stats:?}");
 }
 
+#[test]
+fn hidden_ram_leaves_accesses_to_the_bus_until_it_is_shown_again() {
+    let code = [
+        0x89, 0x0d, 0x00, 0x00, 0x10, 0x00, // mov [0x100000], ecx
+        0xa1, 0x00, 0x40, 0x10, 0x00, // mov eax, [0x104000]
+        0xf4,
+    ];
+    let mmio = |hide: &'static dyn Fn(&crate::shared::SharedVm)| {
+        let mut cpu = flat_cpu(0x1000, 0x8000);
+        let mut bus = bus_with(0x1000, &code);
+        run_jit_with(&mut cpu, &mut bus, |j| hide(&j.shared), |_| {}).mmio_exits
+    };
+    assert_eq!(mmio(&|s| s.set_hidden_ram(0x10_0000..0x10_4000).unwrap()), 1);
+    assert_eq!(
+        mmio(&|s| {
+            s.set_hidden_ram(0x10_0000..0x10_8000).unwrap();
+            s.set_hidden_ram(0..0).unwrap();
+        }),
+        0
+    );
+}
+
 const APIC: u32 = 0xfee0_0000;
 
 struct ApicBus {

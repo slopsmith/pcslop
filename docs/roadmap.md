@@ -4,27 +4,9 @@ What comes next for boards and graphics cards, in order. Finished boards are in 
 
 The main goal is the **iMac4,1** (early 2006). Its Core Duo is a 32-bit CPU, its chipset is a laptop version of a common PC one, and its Radeon X1600 is related to the Radeon 9700 Pro we already have. The steps before it bring in its parts one at a time, on a board with an ordinary BIOS.
 
-## 1. A desktop board for the Core Duo
+## 1. Radeon X1600
 
-| Board | Chipset | BIOS |
-| --- | --- | --- |
-| AOpen i945GTm-VHL (first choice) | 945GT, ICH7-M DH, Winbond W83627THF | Award, 1.05, 512 KiB |
-| ASUS N4L-VM DH | 945GM, ICH7-M DH | AMI, 0907, 1 MiB |
-
-The AOpen has the same Super I/O chip as the P4P800, and most of our boards run an Award BIOS already.
-
-New work:
-
-- Core Duo CPU model (CPUID, MSRs), two cores in one package
-- 945 north bridge with its memory controller setup
-- PCI Express: memory-mapped configuration space, root ports, MSI
-- ICH7 beyond its IDE controller: SATA, USB 2.0, HD Audio, power management
-
-The board's own Intel graphics stay off or are limited to VGA.
-
-## 2. Radeon X1600
-
-The card goes into the PCIe slot of that board and is tested with Windows XP and Linux before any Mac needs it.
+The card goes into the PCIe slot of the [AOpen i945GTm-VHL](architecture.md#aopen-i945gtm-vhl), which has the iMac's CPU and chipset, and is tested with Windows XP and Linux before any Mac needs it.
 
 - 3D engine: Shader Model 3, on top of our R300 code
 - A new display engine
@@ -33,7 +15,7 @@ The card goes into the PCIe slot of that board and is tested with Windows XP and
 
 It should also give Leopard hardware acceleration: the 10.5 disc has an OpenGL driver for the 9700 only for PowerPC.
 
-## 3. iMac4,1
+## 2. iMac4,1
 
 Apple's iMac EFI Firmware Update 1.1 contains a complete 2 MiB flash image, `LOCKED_IM41_0055_08B.fd`, with a reset vector, ATI's EFI graphics driver and the video BIOS for the X1600 (`1002:71c5`).
 
@@ -46,7 +28,7 @@ New work:
 
 The SMC key stays out of every repository.
 
-## 4. Gigabyte GA-K8N51GMF
+## 3. Gigabyte GA-K8N51GMF
 
 Socket 754 with an nForce 410 and a GeForce 6100, Award BIOS F9 (512 KiB). A Radeon in the PCIe slot replaces the GeForce, which we do not emulate.
 
@@ -69,8 +51,6 @@ Hashes are SHA-256. The files are not in this repository.
 
 | What | Source | Hash |
 | --- | --- | --- |
-| AOpen i945GTm-VHL BIOS 1.05, `IBA15.BIN` | [The Retro Web](https://theretroweb.com/motherboards/s/aopen-i945gtm-vhl) | `5a3b333463c28865dcb74f9dd40a45f5e138c090ebd410bfc88f071cd441fe18` |
-| ASUS N4L-VM DH BIOS 0907 | [The Retro Web](https://theretroweb.com/motherboards/s/asus-n4l-vm-dh) | `96ad11affd6fdcddc1b7405746be2623fdec5524da6f074bc7a5c8db41c43c79` |
 | iMac4,1 firmware IM41.0055.B08 | [Apple](https://support.apple.com/en-ca/106744) | `d6846a84bc5f8dc31afc381d8a14000c928b5af92613e933fbe74e469c516d1c` |
 | GA-K8N51GMF BIOS F9 | [The Retro Web](https://theretroweb.com/motherboards/s/gigabyte-ga-k8n51gmf) | `d7997eab70cc61e6dc266bdb5c9511d8a8b4848815eff3f79a8e853454b06ea2` |
 | Mobile Intel 945 datasheet, 309219-006 | [RS](https://docs.rs-online.com/9980/0900766b80d8bc46.pdf) | `fdeda88761cd4c6b855770ed965771c226b09a9c8f434f7ae71e904aab355e3f` |

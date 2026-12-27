@@ -50,15 +50,15 @@ Later sources win: the file, then its `host.args`, then the command line's optio
 
 | Key | Value |
 | --- | --- |
-| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `abit-bp6`, `asus-a7v133`, `asus-p4b`, `asus-p4p800` or `sony-pcv-rx360ds` |
+| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `abit-bp6`, `asus-a7v133`, `asus-p4b`, `asus-p4p800`, `sony-pcv-rx360ds` or `aopen-i945gtm-vhl` |
 | `board.ide` | `piix3` (default) or `ich7` |
 | `board.hpet`, `board.smc` | `true` adds an HPET or an Apple SMC. The SMC's key is not in the file: it comes from `PCSLOP_SMC_OSK` or `--smc-osk` |
 | `board.battery` | `"host"` mirrors the Mac's battery, `"none"` (default), or `{ "percent": 40, "ac": true }` |
 | `board.boot` | `order`, a list of drives such as `["secondary-master", "primary-master"]`, and `menu`, which offers SeaBIOS's boot menu |
-| `cpu` | `model`: `pentium2`, `pentium3`, `pentium3-133`, `pentium4`, `pentium4-400`, `pentium4-ht`, `core2`, `athlon` or `athlon-xp`, and `count`, how many of them: 1 to 8 on the virtual boards, 1 or 2 on the BP6 and 1 on the others. A `pentium4-ht` is one of them but two CPUs to the guest. Without it, the board's usual CPU |
+| `cpu` | `model`: `pentium2`, `pentium3`, `pentium3-133`, `pentium4`, `pentium4-400`, `pentium4-ht`, `core-duo`, `core2`, `athlon` or `athlon-xp`, and `count`, how many of them: 1 to 8 on the virtual boards, 1 or 2 on the BP6 and 1 on the others. A `pentium4-ht` or `core-duo` is one of them but two CPUs to the guest. Without it, the board's usual CPU |
 | `memory` | The size of each memory module in MiB. Virtual boards take one of any size |
 | `slots` | A card for each slot, below |
-| `drives` | `floppy-a`, `floppy-b` (`"type": "floppy"`), `primary-master`, `primary-slave` (`"disk"`), `secondary-master` (`"cdrom"`), each with an `image`. Floppy and CD-ROM drives may be empty |
+| `drives` | `floppy-a`, `floppy-b` (`"type": "floppy"`), `primary-master`, `primary-slave` (`"disk"`), `secondary-master` (`"cdrom"`), each with an `image`. Floppy and CD-ROM drives may be empty. On the `aopen-i945gtm-vhl` the disks are on Serial ATA ports 0 and 2 and the CD-ROM drive is the parallel ATA master |
 | `serial` | `com1` to `com4`: `{ "type": "none" }`, `"stderr"`, `"file"` with a `path`, or `"tcp"` with an `address` to dial |
 | `usb` | `["keyboard"]` plugs in a USB keyboard |
 | `clock.start` | Local date and time at which the guest's clock starts, such as `1999-12-31T23:59` |
@@ -69,7 +69,8 @@ A slot holds `{ "card": ... }`:
 
 | Slot | Cards |
 | --- | --- |
-| `agp` (440BX and the real boards) | `radeon-9700-pro`, and on the real boards `stdvga` |
+| `agp` (440BX and the real boards but the `aopen-i945gtm-vhl`) | `radeon-9700-pro`, and on the real boards `stdvga` |
+| `pcie1` (`aopen-i945gtm-vhl`) | `stdvga` |
 | `video` (virtual boards) | `stdvga` |
 | `sound` (virtual boards) | `ac97-ich`, `ac97-ich2`, `hda-ich7` |
 | `lan` (the network chip of the `sony-pcv-rx360ds`) | `rtl8139` |

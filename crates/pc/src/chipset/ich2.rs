@@ -21,8 +21,6 @@ pub(crate) const HUB_BRIDGE_DEVICE: u8 = 0x1e;
 
 const PMBASE: usize = 0x40;
 const ACPI_CNTL: usize = 0x44;
-/// ACPI_CNTL: ACPI_EN, PMBASE decodes.
-const ACPI_EN: u8 = 1 << 4;
 /// The interrupt the SCI goes to, by ACPI_CNTL bits 2:0. Above 15 it is an I/O APIC input.
 fn sci_irq(acpi_cntl: u8) -> u8 {
     match acpi_cntl & 7 {
@@ -32,11 +30,8 @@ fn sci_irq(acpi_cntl: u8) -> u8 {
     }
 }
 
-const GPIOBASE: usize = 0x58;
 const PIRQA_ROUT: usize = 0x60;
 const PIRQE_ROUT: usize = 0x68;
-/// The upper byte of GEN_STS, with FREQ_STRAP, which the battery keeps over resets.
-const CPU_STRAPS: usize = 0xd5;
 const FREQ_STRAP: u8 = 0x0f;
 const FUNC_DIS: usize = 0xf2;
 
@@ -70,13 +65,27 @@ pub(crate) struct Hub {
     pub gpio: &'static [(usize, u32)],
     /// Power management status bytes that software clears by writing ones.
     pub write_one_to_clear: fn(u16) -> bool,
+    pub registers: Registers,
 }
+
+/// Where the LPC bridge has the registers that moved over the generations.
+pub(crate) struct Registers {
+    /// ACPI_CNTL: ACPI_EN, PMBASE decodes.
+    pub acpi_en: u8,
+    pub gpio_base: usize,
+    pub gpio_cntl: usize,
+    /// The upper byte of GEN_STS, with FREQ_STRAP, which the battery keeps over resets.
+    pub cpu_straps: Option<usize>,
+}
+
+pub(crate) const ICH2_REGISTERS: Registers = Registers { acpi_en: 1 << 4, gpio_base: 0x58, gpio_cntl: 0x5c, cpu_straps: Some(0xd5) };
 
 pub(crate) const ICH2: Hub = Hub {
     func_dis: &[(1, on_hub(1)), (2, on_hub(2)), (3, on_hub(3)), (4, on_hub(4)), (5, on_hub(5)), (6, on_hub(6))],
     gpio: &[(0x00, 0x1a00_3180), (0x04, 0x0000_ffff), (gpio::LEVEL, 0x1f1f_0000), (0x14, 0x0663_0000)],
     // GPE0_STS, GPE1_STS, SMI_STS, DEVACT_STS, TCO1_STS and TCO2_STS.
     write_one_to_clear: |off| matches!(off, 0x28..=0x29 | 0x2c..=0x2d | 0x34..=0x37 | 0x44..=0x45 | 0x64..=0x67),
+    registers: ICH2_REGISTERS,
 };
 
 const fn on_hub(func: u8) -> Bdf {
@@ -91,8 +100,8 @@ pub(crate) fn lpc() -> ConfigSpace {
     c.lock(0x04, 2);
     c.set32(PMBASE, 1);
     c.set_mask32(PMBASE, 0x0000_ff80);
-    c.set32(GPIOBASE, 1);
-    c.set_mask32(GPIOBASE, 0x0000_ffc0);
+    c.set32(ICH2_REGISTERS.gpio_base, 1);
+    c.set_mask32(ICH2_REGISTERS.gpio_base, 0x0000_ffc0);
     c.data[PIRQA_ROUT..PIRQA_ROUT + 4].fill(0x80);
     c.data[PIRQE_ROUT..PIRQE_ROUT + 4].fill(0x80);
     c.data[0x64] = 0x10;
@@ -200,11 +209,13 @@ impl Device for Lpc {
     }
 
     fn reset(&mut self, core: &mut Core) {
-        let strap = core.pci.cfg(self.function).data[CPU_STRAPS] & FREQ_STRAP;
+        let strap = self.hub.registers.cpu_straps.map(|at| (at, core.pci.cfg(self.function).data[at] & FREQ_STRAP));
         for &(f, config) in &self.reset {
             *core.pci.cfg_mut(f) = config();
         }
-        core.pci.cfg_mut(self.function).data[CPU_STRAPS] = strap;
+        if let Some((at, strap)) = strap {
+            core.pci.cfg_mut(self.function).data[at] = strap;
+        }
         self.follow_registers(core);
     }
 
@@ -256,7 +267,7 @@ impl PowerManagement {
     fn base(&self, pci: &PciBus) -> Option<u16> {
         let lpc = pci.cfg(self.function);
         let base = lpc.read(PMBASE, 2) as u16 & 0xff80;
-        (lpc.data[ACPI_CNTL] & ACPI_EN != 0 && base != 0).then_some(base)
+        (lpc.data[ACPI_CNTL] & self.hub.registers.acpi_en != 0 && base != 0).then_some(base)
     }
 
     fn reg32(&self, off: u16) -> u32 {
@@ -422,7 +433,6 @@ impl Device for PowerManagement {
     }
 }
 
-const GPIO_CNTL: usize = 0x5c;
 const GPIO_EN: u8 = 1 << 4;
 const GPIO_LEN: u16 = 64;
 
@@ -456,8 +466,8 @@ impl Device for Gpio {
 
     fn claims(&self, pci: &PciBus, c: &mut Claims) {
         let lpc = pci.cfg(self.function);
-        let base = lpc.read(GPIOBASE, 2) as u16 & 0xffc0;
-        c.movable_ports(0, (lpc.data[GPIO_CNTL] & GPIO_EN != 0 && base != 0).then_some(base), GPIO_LEN);
+        let base = lpc.read(self.hub.registers.gpio_base, 2) as u16 & 0xffc0;
+        c.movable_ports(0, (lpc.data[self.hub.registers.gpio_cntl] & GPIO_EN != 0 && base != 0).then_some(base), GPIO_LEN);
     }
 
     fn io_read8(&mut self, at: Io, _core: &mut Core) -> u8 {

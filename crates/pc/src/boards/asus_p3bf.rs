@@ -22,7 +22,7 @@ use crate::pci_bus::PciBus;
 use crate::roms::Rom;
 use crate::rtc::Rtc;
 use crate::smbus::{self, Chip};
-use crate::storage::Ide;
+use crate::storage::{Drives, Ide};
 use crate::super_io::{self, ParallelPort, SuperIo};
 use crate::uart::Uart;
 use crate::usb_host::UsbHost;
@@ -86,9 +86,6 @@ pub(crate) fn build(cfg: Config) -> Board {
         vec![(ISA, piix4::isa_bridge), (IDE, piix4::ide), (USB, piix4::usb), (PM, piix4::power_management)];
     d.add_pci(&mut core, south(piix4::ISA), piix4::isa_bridge(), |_| piix4::IsaBridge::new(reset));
     let ide = d.add_pci(&mut core, south(piix4::IDE), piix4::ide(), Ide::new);
-    if cfg.cdrom_drive {
-        d.get_mut(ide).ide.attach_cdrom(1, 0, None);
-    }
     let usb = d.add_pci(&mut core, south(piix4::USB), piix4::usb(), |f| UsbHost::new(f, cfg.usb_keyboard).with_legacy_support());
     let pm = d.add_pci(&mut core, south(piix4::PM), piix4::power_management(), piix4::PowerManagement::new);
     d.add(piix4::Smbus::new(PM, chips(cfg.cpu, &cfg.memory)));
@@ -123,13 +120,12 @@ pub(crate) fn build(cfg: Config) -> Board {
         serial,
         keyboard,
         battery: None,
-        ide,
+        drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
         pm: pm.index(),
         display,
         sound: None,
         nics: Vec::new(),
-        cdrom_drive: cfg.cdrom_drive,
         watchdog: false,
     };
     let mut board = Board::assemble(BoardModel::AsusP3bF, d, core, parts, SLOTS, None);

@@ -478,7 +478,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let added = match args.machine.sound {
         Some(machine::SoundCard::Ac97(model)) => board.add_ac97(Some(model), Box::new(audio_out)),
         Some(machine::SoundCard::Hda) => board.add_hda(Box::new(audio_out)),
-        None if board.has_onboard_sound() => board.add_ac97(None, Box::new(audio_out)),
+        None if board.has_onboard_sound() => board.connect_onboard_sound(Box::new(audio_out)),
         None => {
             _speaker_only = Some(audio_out);
             Ok(())
@@ -671,7 +671,10 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             let t = Instant::now();
             let fb = board.framebuffer();
             j.set_pm_timer(board.pm_timer());
-            let r = unsafe { j.shared().set_framebuffer(fb) }.and_then(|_| j.shared().set_shadowed_rom(board.shadowed_rom())).and_then(|_| j.run(&mut cpu, &mut board));
+            let r = unsafe { j.shared().set_framebuffer(fb) }
+                .and_then(|_| j.shared().set_shadowed_rom(board.shadowed_rom()))
+                .and_then(|_| j.shared().set_hidden_ram(board.hidden_ram()))
+                .and_then(|_| j.run(&mut cpu, &mut board));
             time.jit += t.elapsed();
             match r {
                 Ok(jit::RunExit::Kicked) => {}
@@ -688,7 +691,10 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         } else {
             let t = Instant::now();
             let mode = jit::mode(&cpu) as usize;
-            for _ in 0..1024 {
+            for n in 1..=1024 {
+                if n % cpus::STEPS_TO_SHARE == 0 {
+                    board.give_way();
+                }
                 let e = step(&mut cpu, &mut board);
                 if e != Exit::Continue {
                     outcome = Some(e);
@@ -709,9 +715,12 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                     others.reset(&mut board, &cpu);
                     continue;
                 }
-                let wait = board.next_event_ns().min(1_000_000);
+                let mut wait = Duration::from_nanos(board.next_event_ns().min(1_000_000));
+                if args.machine.cpus > 1 {
+                    wait = wait.min(cpu.monitor_wait());
+                }
                 let t = Instant::now();
-                board.sleep(Duration::from_nanos(wait));
+                board.sleep(wait);
                 time.halted += t.elapsed();
             }
             Some(Exit::Shutdown) => {
