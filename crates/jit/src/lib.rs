@@ -2864,8 +2864,12 @@ impl Jit {
         let pf = self.vcpu.reg(reg::X0 + 27)? as u32;
         let af = self.vcpu.reg(reg::X0 + 18)? as u32;
         let icount = self.vcpu.reg(reg::X0 + 17)?;
+        let fpsr = self.vcpu.reg(reg::FPSR)? as u32;
+        self.vcpu.set_reg(reg::FPSR, 0)?;
         {
             let s = self.state();
+            // As `store_guest`: x87 and 3DNow! code leaves flags in FPSR that MXCSR never shows.
+            s.fpsr |= if s.x87_taint != 0 { s.fpsr_saved } else { fpsr };
             s.regs = regs;
             s.eip = eip;
             s.nzcv = nzcv;
