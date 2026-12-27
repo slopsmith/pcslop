@@ -197,6 +197,15 @@ fn a_software_interrupt_from_the_ring_wakes_the_board_and_raises_inta() {
 }
 
 #[test]
+fn the_x1600_rearms_its_msi_once_for_each_write() {
+    let mut ram = Ram::new();
+    let mut c = Card::new(Chip::Rv530, vec![0x55, 0xaa]);
+    assert!(!c.take_msi_rearm());
+    c.mmio_write(MSI_REARM_EN, 4, MSI_REARM, &mut ram);
+    assert_eq!((c.take_msi_rearm(), c.take_msi_rearm()), (true, false));
+}
+
+#[test]
 fn a_save_runs_the_posted_ring_first() {
     let mut ram = Ram::new();
     let (mut c, _) = threaded_card(&mut ram);

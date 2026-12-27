@@ -308,10 +308,12 @@ Tested on the AOpen board:
 - **Windows XP SP3** first shows a picture through its VGA driver. Catalyst 10.2 installs as "Radeon X1600/X1650 Series"; dxdiag's Direct3D 7, 8 and 9 tests draw correctly, all with Metal.
 - **Shader Model 3:** a test program of 26 small shaders that read their result back matches the values Direct3D specifies. It covers flow control, derivatives, vertex textures, instancing, the face and position registers, half-float blending, depth textures and block compression.
 
-On the [GA-K8N51GMF](architecture.md#gigabyte-ga-k8n51gmf) **Windows Vista SP2** binds its in-box "Radeon X1600 Series (Microsoft Corporation - WDDM)" driver. It works like [the 9700's](#windows-vistas-wddm-driver), with two differences:
+On the [GA-K8N51GMF](architecture.md#gigabyte-ga-k8n51gmf) **Windows Vista SP2** binds its in-box "Radeon X1600 Series (Microsoft Corporation - WDDM)" driver. It works like [the 9700's](#windows-vistas-wddm-driver), Aero included, with these differences:
 
 - **A GART that ends at 4 GiB.** The driver maps `D0000000` to `FFFFFFFF` and writes the end, 1:00000000, to `PCIE_TX_GART_END_HI` and `END_LO`. Linux and Catalyst end lower and leave `END_HI` at 0.
 - **A second ring** at `0x1F80`-`0x1FA8`, undocumented, with its own interrupt (`GEN_INT_CNTL` bit 27). The driver only sends it 48 dwords at start-up and does not wait for them. We do not run it.
+- **The vertical sync interrupt comes from a CRTC trigger.** The driver leaves the vertical blank interrupt off. It sets trigger A to the VSYNCA pin (`D1CRTC_TRIGA_CNTL`, 0x6060) and enables its interrupt in `D1CRTC_INTERRUPT_CONTROL` (0x60DC). Page flips complete on it, so without it every flip times out and Windows resets the driver until it stops with 0x116.
+- **MSI re-arm.** A message goes out when the interrupt line rises. When a fence and a vertical sync overlap, the line stays high, and the driver writes 1 to 0x0160 after each interrupt to get another message.
 
 On the [iMac4,1](architecture.md#apple-imac41) the chip is built in, and Apple's firmware brings its EFI driver and video BIOS:
 

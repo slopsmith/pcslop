@@ -164,6 +164,10 @@ impl Display {
         if r.irq() != before || r.take_irq_change() {
             core.irq.pci_changed = true;
         }
+        if r.take_msi_rearm() {
+            core.pci.rearm_msi(self.function);
+            core.irq.pci_changed = true;
+        }
     }
 
     /// Keeps the Radeon's view of its BARs and configuration space current.

@@ -145,6 +145,8 @@ pub struct Radeon {
     defer_ring: bool,
     #[snap(skip)]
     ring_kicked: bool,
+    #[snap(skip)]
+    msi_rearmed: bool,
     /// What the worker thread shares without the lock, for status reads.
     #[snap(skip)]
     status: std::sync::Arc<card::Status>,
@@ -186,6 +188,7 @@ impl Radeon {
             fences: r3d::Fences::default(),
             defer_ring: false,
             ring_kicked: false,
+            msi_rearmed: false,
             status: Default::default(),
         };
         r.reset();
@@ -550,6 +553,7 @@ impl Radeon {
                 }
                 return;
             }
+            MSI_REARM_EN if !r300 => self.msi_rearmed |= v & mask & MSI_REARM != 0,
             PALETTE_DATA | PALETTE_30_DATA if r300 => {
                 let rgb = if reg == PALETTE_DATA {
                     [(new >> 16) as u8, (new >> 8) as u8, new as u8]

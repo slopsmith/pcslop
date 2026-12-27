@@ -147,6 +147,7 @@ pub struct Card {
     vram: *mut u8,
     rom: Vec<u8>,
     tracing: bool,
+    msi_rearmed: bool,
     /// Live display refreshes skipped in a row because the card was busy.
     pub(crate) skipped: u32,
 }
@@ -168,7 +169,7 @@ impl Card {
         let vram = r.vram_mut().as_mut_ptr();
         let st = r.status.clone();
         st.publish(&mut r);
-        Card { chip, core: Arc::new(Mutex::new(r)), st, worker: None, vram, rom, tracing: false, skipped: 0 }
+        Card { chip, core: Arc::new(Mutex::new(r)), st, worker: None, vram, rom, tracing: false, msi_rearmed: false, skipped: 0 }
     }
 
     fn lock(&self) -> MutexGuard<'_, Radeon> {
@@ -298,6 +299,11 @@ impl Card {
         let enabled = self.st.int_cntl.load(Relaxed) & (CRTC_VBLANK_STAT | VSYNC_INT) != 0;
         let next = (self.st.now_ns.load(Relaxed) / FRAME_NS + 1) * FRAME_NS;
         (enabled && !self.irq()).then_some(next)
+    }
+
+    /// True once after the driver re-armed the card's MSI.
+    pub fn take_msi_rearm(&mut self) -> bool {
+        std::mem::take(&mut self.msi_rearmed)
     }
 
     /// True once after the worker thread changed the interrupt line's inputs.
@@ -515,11 +521,13 @@ impl Card {
         let mut g = self.lock();
         g.access(src, off, size, Some(v), mem);
         let kicked = std::mem::take(&mut g.ring_kicked);
+        let rearmed = std::mem::take(&mut g.msi_rearmed);
         if kicked {
             self.st.wptr.store(g.reg(CP_RB_WPTR), Release);
         }
         self.st.publish(&mut g);
         drop(g);
+        self.msi_rearmed |= rearmed;
         if kicked {
             self.submit();
         } else if self.st.gpu_busy.load(Acquire) {

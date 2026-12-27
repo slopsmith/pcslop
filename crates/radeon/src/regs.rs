@@ -34,6 +34,10 @@ pub const MEM_VGA_WP_SEL: u32 = 0x0038;
 pub const MEM_VGA_RP_SEL: u32 = 0x003c;
 pub const GEN_INT_CNTL: u32 = 0x0040;
 pub const GEN_INT_STATUS: u32 = 0x0044;
+/// RADEON_MSI_REARM_EN in Linux's radeon driver: writing the bit sends another MSI if an
+/// interrupt is still pending.
+pub const MSI_REARM_EN: u32 = 0x0160;
+pub const MSI_REARM: u32 = 1 << 0;
 pub const VSYNC_INT: u32 = 1 << 2;
 pub const CRTC_GEN_CNTL: u32 = 0x0050;
 pub const CRTC_DBL_SCAN_EN: u32 = 1 << 0;

@@ -206,6 +206,11 @@ impl PciBus {
         out
     }
 
+    /// Lets `function` send its MSI again although its interrupt stayed raised.
+    pub fn rearm_msi(&mut self, function: usize) {
+        self.functions[function].msi_raised = false;
+    }
+
     /// Collects the interrupts of the functions whose owner `raised` says
     /// holds its line. PCI interrupts are level-triggered and may share an IRQ.
     pub fn interrupt_lines(&mut self, raised: impl Fn(usize) -> bool) -> Lines {
@@ -265,6 +270,21 @@ mod tests {
         b.add_bridge(Bdf::new(0, 1, 0), function(0), 1);
         b.add_bridge(Bdf::new(1, 2, 0), function(0), 2);
         b
+    }
+
+    #[test]
+    fn a_raised_msi_is_sent_once_until_it_is_rearmed() {
+        let mut b = bus();
+        let mut c = function(1);
+        c.add_msi(0x60);
+        c.write(0x64, 4, 0xfee0_1000);
+        c.write(0x6c, 2, 0x4041);
+        c.write(0x62, 2, 1);
+        let f = b.add(Bdf::new(0, 3, 0), c, Some(0));
+        let sent = |b: &mut PciBus| b.interrupt_lines(|_| true).msis.len();
+        assert_eq!((sent(&mut b), sent(&mut b)), (1, 0));
+        b.rearm_msi(f);
+        assert_eq!((sent(&mut b), sent(&mut b)), (1, 0));
     }
 
     #[test]
