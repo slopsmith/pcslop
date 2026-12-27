@@ -54,11 +54,14 @@ struct MachineTests {
     @Test func theRadeonNeedsAVideoBIOSFromTheFolderOrAFile() {
         var config = MachineConfig()
         config.hardware.slots = ["agp": SlotCard(card: CardID.radeon)]
-        #expect(config.problems(on: .init(fileExists: { _ in true })).count == 1)
-        #expect(config.problems(on: .init(radeonROM: "", fileExists: { _ in true })).count == 1)
-        #expect(config.problems(on: .init(radeonROM: "/gone.rom", fileExists: { _ in false })).count == 1)
-        #expect(config.problems(on: .init(radeonROM: "/r.rom", fileExists: { _ in true })).isEmpty)
-        #expect(config.problems(on: .init(hasRadeonROM: true, fileExists: { _ in true })).isEmpty)
+        var catalog = HardwareCatalog.empty
+        catalog.cards = HardwareCatalogTests.catalog.cards
+        #expect(config.problems(on: .init(catalog: catalog, fileExists: { _ in true })).count == 1)
+        #expect(config.problems(on: .init(radeonROM: "", catalog: catalog, fileExists: { _ in true })).count == 1)
+        #expect(config.problems(on: .init(radeonROM: "/gone.rom", catalog: catalog, fileExists: { _ in false })).count == 1)
+        #expect(config.problems(on: .init(radeonROM: "/r.rom", catalog: catalog, fileExists: { _ in true })).isEmpty)
+        config.hardware.slots = ["pcie1": SlotCard(card: CardID.x1600)]
+        #expect(config.hasRadeon && config.problems(on: .init(catalog: catalog, fileExists: { _ in true })).isEmpty)
         #expect(MachineConfig().problems(on: .init(radeonROM: "/gone.rom", fileExists: { _ in false })).isEmpty)
     }
 
@@ -96,7 +99,8 @@ struct HardwareCatalogTests {
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga"]}, {"id": "lan", "name": "Built-in LAN", "cards": ["rtl8139"]},
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci"]}],
                "serial": ["com1", "com2"], "options": [], "ownBIOS": true, "hasBIOS": true}],
-             "cpus": [], "cards": [], "drives": [], "hasRadeonBIOS": false}
+             "cpus": [], "cards": [{"id": "stdvga", "name": "Standard VGA"}, {"id": "radeon-9700-pro", "name": "ATI Radeon 9700 Pro", "hasBIOS": false},
+                       {"id": "radeon-x1600", "name": "ATI Radeon X1600", "hasBIOS": true}], "drives": []}
             """.utf8))
 
     @Test func movingToARealBoardKeepsWhatFits() throws {

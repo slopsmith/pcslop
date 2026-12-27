@@ -1,5 +1,5 @@
 use super::regs::*;
-use crate::Radeon;
+use crate::{Chip, Radeon};
 use crate::mem::BusMemory;
 use crate::regs::*;
 
@@ -55,7 +55,11 @@ struct Gpu {
 
 impl Gpu {
     fn new() -> Self {
-        let mut g = Gpu { r: Radeon::new(vec![0x55, 0xaa]), ram: Ram(vec![0; 1 << 20]) };
+        Self::of(Chip::R300)
+    }
+
+    fn of(chip: Chip) -> Self {
+        let mut g = Gpu { r: Radeon::new(chip, vec![0x55, 0xaa]), ram: Ram(vec![0; 1 << 20]) };
         g.w(MC_FB_LOCATION, 0xf7ff_f000);
         g.w(MC_AGP_LOCATION, 0xffff_fff0);
         g.w(GB_TILE_CONFIG, 0x10017);
@@ -146,6 +150,9 @@ fn v(x: f32, y: f32, c: [f32; 4]) -> [f32; 8] {
 fn quad(x0: f32, y0: f32, x1: f32, y1: f32, c: [f32; 4]) -> [[f32; 8]; 4] {
     [v(x0, y0, c), v(x1, y0, c), v(x1, y1, c), v(x0, y1, c)]
 }
+
+#[path = "us500_tests.rs"]
+mod r500;
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -390,6 +397,33 @@ fn blits_reach_system_memory_through_the_pci_gart() {
     let dst = 1 << 22 | 0xfc00_0000 >> 10;
     g.r.execute(&mut g.ram, &[pkt3(0x9b, 6), 0x52cc_36f3, src, dst, 0, 0, 1 << 16 | 1]);
     assert_eq!(u32::from_le_bytes(g.ram.0[page as usize..][..4].try_into().unwrap()), 0x1234_5678);
+}
+
+#[test]
+fn a_colour_buffer_behind_the_pci_gart_gets_only_the_drawn_pixels() {
+    for metal in [false, true] {
+        let mut g = Gpu::new();
+        if metal && !g.r.use_metal() {
+            continue;
+        }
+        g.ram.0[0x5000..0x7000].fill(0x11);
+        g.w(AIC_PT_BASE, 0x1000);
+        g.w(AIC_LO_ADDR, 0x4000_0000);
+        g.w(AIC_HI_ADDR, 0x4000_ffff);
+        g.w(AIC_CNTL, PCIGART_TRANSLATE_EN);
+        g.ram.0[0x1000..0x1008].copy_from_slice(&[0x01, 0x60, 0, 0, 0x01, 0x50, 0, 0]);
+        g.w(RB3D_COLOROFFSET0, 0x4000_0000);
+        g.w(RB3D_COLORPITCH0, 64 | 6 << 21);
+        g.w(SC_SCISSOR1, (SC + 63) | (SC + 31) << 13);
+        g.draw(13, &quad(4.0, 15.0, 6.0, 17.0, RED));
+        let px = |x: usize, y: usize| {
+            let at = [0x6000, 0x5000][y / 16] + (y % 16 * 64 + x) * 4;
+            u32::from_le_bytes(g.ram.0[at..at + 4].try_into().unwrap())
+        };
+        let red = 0xffff_0000;
+        assert_eq!([px(3, 15), px(4, 15), px(5, 16), px(6, 16)], [0x1111_1111, red, red, 0x1111_1111], "metal {metal}");
+        assert_eq!((0..32).flat_map(|y| (0..64).map(move |x| (x, y))).filter(|&(x, y)| px(x, y) == red).count(), 4);
+    }
 }
 
 #[test]
@@ -1683,27 +1717,29 @@ fn the_zmask_is_ignored_without_fast_fill() {
 #[test]
 fn pipeline_key_ignores_instruction_slots_the_program_does_not_run() {
     use super::metal::pipeline_key;
+    use super::shader::Shader;
     use super::us::{Node, Program};
-    let program = |stale: u32| Program {
-        nodes: vec![Node { alu: (2, 1), tex: Some((1, 1)) }],
-        tex: (0..32).map(|i| if i == 1 { 0x1234 } else { stale + i }).collect(),
-        alu: (0..64).map(|i| if i == 2 { [1, 2, 3, 4] } else { [stale; 4] }).collect(),
-        consts: Vec::new(),
+    let with = |stale: u32, second: u32| {
+        Shader::R300(Program {
+            nodes: vec![Node { alu: (2, 1), tex: Some((1, 1)) }],
+            tex: (0..32).map(|i| if i == 1 { 0x1234 } else { stale + i }).collect(),
+            alu: (0..64).map(|i| if i == 2 { [1, second, 3, 4] } else { [stale; 4] }).collect(),
+            consts: Vec::new(),
+        })
     };
-    assert_eq!(pipeline_key(&program(0), &[0], true), pipeline_key(&program(0xdead), &[0], true));
-    let mut other = program(0);
-    other.alu[2][1] = 5;
-    assert_ne!(pipeline_key(&program(0), &[0], true), pipeline_key(&other, &[0], true));
+    assert_eq!(pipeline_key(&with(0, 2), &[0], true), pipeline_key(&with(0xdead, 2), &[0], true));
+    assert_ne!(pipeline_key(&with(0, 2), &[0], true), pipeline_key(&with(0, 5), &[0], true));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn pipeline_sources_leave_texture_types_to_the_linked_texture_library() {
     use super::msl::{Backend, TEXTURES, shader};
+    use super::shader::Shader;
     use super::us::{Node, Program};
     let program =
         Program { nodes: vec![Node { alu: (0, 1), tex: Some((0, 1)) }], tex: vec![1 << 15; 32], alu: vec![PASS_COLOUR; 64], consts: Vec::new() };
-    let src = shader(&program, &[0], true, &Backend::default());
+    let src = shader(&Shader::R300(program), &[], &[0], true, &Backend::default());
     assert!(src.contains("sample_tex("), "the program samples a texture");
     for name in ["texture2d", "sampler "] {
         assert!(!src.contains(name), "naming {name} costs every pipeline compile about 0.1 s");

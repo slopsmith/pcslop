@@ -108,8 +108,8 @@ pub(crate) fn build(cfg: Config) -> Board {
             let (config, make) = display::stdvga(cfg.vgabios);
             d.add_pci(&mut core, Bdf::new(0, 2, 0), config, make)
         }
-        Gpu::Radeon { rom, trace, metal } => {
-            let (config, make) = display::radeon(rom, trace, metal);
+        Gpu::Radeon(card) => {
+            let (config, make) = display::radeon(card);
             let card = core.pci.functions().len();
             let display = d.add_pci(&mut core, Bdf::new(AGP_BUS, 0, 0), config, make);
             d.get_mut(host).enable_agp_with(card, &mut core);

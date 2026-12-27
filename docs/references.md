@@ -21,7 +21,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | [dougallj/applecpu](https://github.com/dougallj/applecpu) | No license | **No**, read only | Firestorm/Icestorm instruction latencies and ports, for codegen decisions |
 | [AsahiLinux/docs](https://github.com/AsahiLinux/docs) | CC-BY-3.0 | Text with attribution | Apple CPU implementation-defined registers and features |
 | [Mesa](https://gitlab.freedesktop.org/mesa/mesa) | MIT (r300 driver) | Yes, with attribution | `src/gallium/drivers/r300/`: shader encodings (`compiler/`), state to register mapping, texture formats and tiling. See [gpu.md](gpu.md) |
-| [Linux](https://github.com/torvalds/linux) `drivers/gpu/drm/radeon/` | MIT for the radeon files (the kernel overall is GPL-2.0-only) | Yes, with attribution; check each file's header | Command-stream checker, COMBIOS tables, legacy mode setting, CP and PCI GART setup, register headers. Fetched as a sparse clone |
+| [Linux](https://github.com/torvalds/linux) `drivers/gpu/drm/radeon/` | MIT for the radeon files (the kernel overall is GPL-2.0-only) | Yes, with attribution; check each file's header | Command-stream checker, COMBIOS tables, legacy mode setting, CP and PCI GART setup, register headers; `avivod.h`, `rv515d.h`, `rs600d.h` and the ATOM code for the X1600. Fetched as a sparse clone |
 | [Linux 2.6.24](https://github.com/torvalds/linux/tree/v2.6.24) `drivers/char/drm/`, `drivers/video/aty/` | MIT for the radeon DRM files; radeonfb is GPL-2.0-only | DRM files yes, with attribution; radeonfb only for reading, since our GPL-2.0-or-later code cannot take GPL-2.0-only code | The UMS radeon DRM and radeonfb that Ubuntu 8.04 runs. Fetched as a sparse clone |
 | [xf86-video-ati](https://gitlab.freedesktop.org/xorg/driver/xf86-video-ati) | MIT | Yes, with attribution | Checked out at 6.14.6, the last release with UMS: mode setting, BIOS parsing, XAA and EXA 2D acceleration |
 
@@ -67,8 +67,10 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | Video | VESA BIOS Extension 3.0 | |
 | Video | [FreeVGA](http://www.osdever.net/FreeVGA/home.htm) | VGA registers; no free IBM VGA technical reference exists |
 | GPU | AMD R3xx 3D Registers, R5xx Acceleration v1.5 ([X.org](https://www.x.org/docs/AMD/old/)) | Released by AMD in 2008. 3D registers and shader formats; CP, PM4 packets and 2D engine |
+| GPU | AMD [M56 Register Reference Guide](https://www.x.org/docs/AMD/old/RRG-216M56-03oOEM.pdf) (`r500/m56-rrg.pdf`) | The Radeon X1600's registers: display, memory controller, PCI Express, I2C |
 | GPU | ATI R3xx databook (`ati-r300/r3xx_databook.pdf`) | Shared privately; no public source found yet, so it stays local |
 | GPU | Radeon 9700 Pro video BIOS (`ati-r300/ATI.9700NP.128.Infineon.021216.rom`) | ATI's copyrighted firmware, COMBIOS, PCI ID `1002:4E44`. Never committed or shipped |
+| GPU | Radeon X1600 video BIOSes: Sapphire X1600 Pro (`references/bios/sapphire-x1600-pro/`) and the iMac4,1's (`references/bios/apple-imac41/video/`) | ATI's copyrighted firmware, ATOM BIOS, PCI IDs `1002:71C2` and `1002:71C5`. Never committed here or shipped |
 | GPU | OpenGL `ARB_vertex_program`, `ARB_fragment_program` specs ([Khronos registry](https://registry.khronos.org/OpenGL/index_gl.php)) | The semantics R300's shader units were designed around |
 | Firmware | ASUS P3B-F BIOS 1008 beta 004 (`references/bios/1008.004.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |
 | Firmware | ABIT BP6 BIOS RU (`references/bios/abit-bp6/BP6_RU.BIN`, from the bp6.com archive's `bp6ru.exe`) | ABIT's and Award's copyrighted firmware. Never committed here or shipped |

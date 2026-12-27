@@ -129,10 +129,17 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let keyboard = d.add(I8042::amikey2());
 
     let slot = Bdf::new(GRAPHICS_BUS, 0, 0);
-    let Gpu::StdVga = cfg.gpu else { return Err(format!("the {} takes PCI Express graphics cards", SPEC.name)) };
-    let (mut config, make) = display::stdvga(cfg.vgabios);
-    pci::add_express_endpoint(&mut config, 0x80);
-    let display = d.add_pci(&mut core, slot, config, make);
+    let display = match cfg.gpu {
+        Gpu::StdVga => {
+            let (mut config, make) = display::stdvga(cfg.vgabios);
+            pci::add_express_endpoint(&mut config, 0x80);
+            d.add_pci(&mut core, slot, config, make)
+        }
+        Gpu::Radeon(card) => {
+            let (config, make) = display::radeon(card);
+            d.add_pci(&mut core, slot, config, make)
+        }
+    };
     let parts = Parts {
         timer,
         rtc,

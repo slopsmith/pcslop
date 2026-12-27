@@ -7,6 +7,13 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         public var name: String
     }
 
+    public struct Card: Sendable, Hashable, Decodable, Identifiable {
+        public var id: String
+        public var name: String
+        // Whether the ROM folder has its video BIOS; nil for a card that needs none.
+        public var hasBIOS: Bool?
+    }
+
     public struct Slot: Sendable, Hashable, Decodable, Identifiable {
         public var id: String
         public var name: String
@@ -41,19 +48,19 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
 
     public var boards: [Board]
     public var cpus: [Named]
-    public var cards: [Named]
+    public var cards: [Card]
     public var drives: [Named]
-    public var hasRadeonBIOS: Bool
 
-    public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [], hasRadeonBIOS: false)
-    static let displayCards = [CardID.stdvga, CardID.radeon]
+    public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [])
+    public static let displayCards = [CardID.stdvga, CardID.radeon, CardID.x1600]
 
     // "lan" is the network chip on the board.
     static func isNetworkSlot(_ id: String) -> Bool { id == "lan" || id.hasPrefix("pci") }
 
     public func board(_ id: String) -> Board? { boards.first { $0.id == id } }
     public func cpuName(_ id: String) -> String { cpus.first { $0.id == id }?.name ?? id }
-    public func cardName(_ id: String) -> String { cards.first { $0.id == id }?.name ?? id }
+    public func card(_ id: String) -> Card? { cards.first { $0.id == id } }
+    public func cardName(_ id: String) -> String { card(id)?.name ?? id }
 
     public static func ask(_ pcslop: URL) throws -> HardwareCatalog {
         let child = Process()

@@ -185,11 +185,15 @@ extension String {
 extension MachineConfig {
     @MainActor var summary: String {
         let board = Hardware.shared.catalog.board(hardware.board.model)?.name.firstUppercased ?? hardware.board.model
-        return [board, hasRadeon ? "Radeon 9700 Pro" : "Standard VGA", Self.memory(ramMiB)].joined(separator: " · ")
+        return [board, displayName, Self.memory(ramMiB)].joined(separator: " · ")
     }
 
-    var shortSummary: String {
-        [hasRadeon ? "Radeon 9700 Pro" : "VGA", Self.memory(ramMiB)].joined(separator: " · ")
+    @MainActor private var displayName: String {
+        Hardware.shared.catalog.cardName(displayCard).replacingOccurrences(of: "ATI ", with: "")
+    }
+
+    @MainActor var shortSummary: String {
+        [hasRadeon ? displayName : "VGA", Self.memory(ramMiB)].joined(separator: " · ")
     }
 
     var memorySummary: String {

@@ -48,7 +48,7 @@ fn pkt3(opcode: u8, count: u32) -> u32 {
 
 /// The 2.6.24 DRM's layout: VRAM at 0xF0000000, a ring at the AGP aperture's start.
 fn card_with_ring(ram: &mut Ram) -> Radeon {
-    let mut r = Radeon::new(vec![0x55, 0xaa]);
+    let mut r = Radeon::new(Chip::R300, vec![0x55, 0xaa]);
     let mut w = |reg, v| r.mmio_write(reg, 4, v, ram);
     w(MC_FB_LOCATION, 0xf7ff_f000);
     w(MC_AGP_LOCATION, 0xf87f_f800);

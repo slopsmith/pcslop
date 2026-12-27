@@ -4,16 +4,16 @@ What comes next for boards and graphics cards, in order. Finished boards are in 
 
 The main goal is the **iMac4,1** (early 2006). Its Core Duo is a 32-bit CPU, its chipset is a laptop version of a common PC one, and its Radeon X1600 is related to the Radeon 9700 Pro we already have. The steps before it bring in its parts one at a time, on a board with an ordinary BIOS.
 
-## 1. Radeon X1600
+## 1. Radeon X1600 (done)
 
-The card goes into the PCIe slot of the [AOpen i945GTm-VHL](architecture.md#aopen-i945gtm-vhl), which has the iMac's CPU and chipset, and is tested with Windows XP and Linux before any Mac needs it.
+The card goes into the PCIe slot of the [AOpen i945GTm-VHL](architecture.md#aopen-i945gtm-vhl), which has the iMac's CPU and chipset, and is tested with Windows XP and Linux before any Mac needs it. See [gpu.md](gpu.md#radeon-x1600-rv530).
 
 - 3D engine: Shader Model 3, on top of our R300 code
 - A new display engine
 - PCIe instead of AGP
 - The ATOM BIOS, which drivers interpret for mode setting
 
-It should also give Leopard hardware acceleration: the 10.5 disc has an OpenGL driver for the 9700 only for PowerPC.
+Not tried yet: hardware acceleration in Leopard, whose 10.5 disc has an Intel OpenGL driver for this card. For the 9700 it has one only for PowerPC.
 
 ## 2. iMac4,1
 

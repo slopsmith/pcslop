@@ -1,7 +1,7 @@
 use super::*;
 
 fn card() -> Radeon {
-    Radeon::new(vec![0x55, 0xaa])
+    Radeon::new(Chip::R300, vec![0x55, 0xaa])
 }
 
 #[test]
@@ -53,7 +53,6 @@ fn apertures_follow_the_bars() {
     assert_eq!(r.mmio_read(CONFIG_APER_0_BASE, 4), 0xe000_0000);
     assert_eq!(r.mmio_read(CONFIG_APER_1_BASE, 4), 0xe400_0000);
     assert_eq!(r.mmio_read(CONFIG_APER_SIZE, 4), 64 << 20);
-    assert_eq!(Radeon::fb_offset(0x0400_0010), 0x10);
 }
 
 #[test]
@@ -92,10 +91,10 @@ fn scanout_at_32bpp_wraps_rows_past_the_end_of_vram() {
     set_640x480x16(&mut r);
     r.mmio_write(CRTC_GEN_CNTL, 4, CRTC_EN | CRTC_EXT_DISP_EN | 6 << 8, &mut NoBus);
     let row = 640 * 4;
-    r.mmio_write(CRTC_OFFSET, 4, (VRAM_SIZE - row - 4) as u32, &mut NoBus);
+    r.mmio_write(CRTC_OFFSET, 4, (Chip::R300.vram_size() - row - 4) as u32, &mut NoBus);
     let vram = r.vram_mut();
-    vram[VRAM_SIZE - row - 4..][..4].copy_from_slice(&0xff12_3456u32.to_le_bytes());
-    vram[VRAM_SIZE - 4..].copy_from_slice(&0x00ab_cdefu32.to_le_bytes());
+    vram[Chip::R300.vram_size() - row - 4..][..4].copy_from_slice(&0xff12_3456u32.to_le_bytes());
+    vram[Chip::R300.vram_size() - 4..].copy_from_slice(&0x00ab_cdefu32.to_le_bytes());
     vram[..4].copy_from_slice(&0x0065_4321u32.to_le_bytes());
     let mut out = Vec::new();
     r.render(&mut out);

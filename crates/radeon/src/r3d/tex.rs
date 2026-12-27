@@ -1,7 +1,7 @@
 //! Texture units: TX_FORMAT0..2, TX_FILTER0 and TX_OFFSET, texel formats,
 //! wrap modes and point or bilinear filtering. Formats are numbered as in
 //! the R3xx register reference; DXT1/3/5 take the reserved numbers 15 to 17,
-//! as in Mesa's r300_reg.h. Mipmap level layout, including the alignments
+//! as in Mesa's r300_reg.h, and the R500's TXFORMAT_MSB adds 0x20. Mipmap level layout, including the alignments
 //! micro- and macrotiled levels get, follows Mesa's r300_texture_desc.c (MIT
 //! license; Corbin Simpson, Marek Olšák and others).
 
@@ -49,8 +49,8 @@ pub(crate) fn block(format: u32) -> (usize, u32) {
         4 | 8 | 9 | 12 | 13 | 0x13 | 0x19 | 0x1b | 0x1e => (4, 1),
         14 | 0x1a | 0x1c => (8, 1),
         0x1d => (16, 1),
-        0xf => (8, 4),
-        0x10 | 0x11 => (16, 4),
+        0xf | 0x25 => (8, 4),
+        0x10 | 0x11 | 0x1f => (16, 4),
         _ => (4, 1),
     }
 }
@@ -207,6 +207,12 @@ impl Texture {
             0x1b => [f32::from_bits(d32(0)), 0.0, 0.0, 1.0],
             0x1c => [f32::from_bits(d32(0)), f32::from_bits(d32(4)), 0.0, 1.0],
             0x1d => [0, 1, 2, 3].map(|c| f32::from_bits(d32(4 * c))),
+            0x25 => [alpha_block(&|i| rd(i) as u8, x % 4, y % 4, signed & 1 != 0), 0.0, 0.0, 1.0],
+            0x1f => {
+                let c = |c: usize| alpha_block(&|i| rd(8 * c + i) as u8, x % 4, y % 4, signed >> c & 1 != 0);
+                [c(0), c(1), 0.0, 1.0]
+            }
+            0x26 => [un(d32(0) >> 8, 24, 0), un(rd(0), 8, 1), 0.0, 1.0],
             _ => fields(d32(0), &[8, 8, 8, 8]),
         }
     }
@@ -374,7 +380,23 @@ pub(crate) fn linear_to_srgb(c: f32) -> f32 {
     if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 
-fn half(h: u32) -> f32 {
+/// The half-precision float nearest to `v`, rounding ties to even.
+pub(crate) fn to_half(v: f32) -> u32 {
+    let sign = (v.to_bits() >> 16) & 0x8000;
+    let a = v.abs();
+    sign | if a.is_nan() {
+        0x7e00
+    } else if a >= 65520.0 {
+        0x7c00
+    } else if a < (2f32).powi(-14) {
+        (a * (2f32).powi(24)).round_ties_even() as u32
+    } else {
+        let e = (a.to_bits() >> 23) as i32 - 127;
+        ((e + 14) as u32 * 1024) + (a * (2f32).powi(10 - e)).round_ties_even() as u32
+    }
+}
+
+pub(crate) fn half(h: u32) -> f32 {
     let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let e = ((h >> 10) & 0x1f) as i32;
     let m = (h & 0x3ff) as f32;
@@ -423,23 +445,26 @@ fn dxt(format: u32, rd: &dyn Fn(usize) -> u8, x: u32, y: u32) -> V4 {
     if format == 0x10 {
         alpha = ((rd(i / 2) >> (4 * (i % 2))) & 15) as f32 / 15.0;
     } else if format == 0x11 {
-        let (a0, a1) = (rd(0) as f32, rd(1) as f32);
-        let mut code = 0u64;
-        for k in 0..6 {
-            code |= (rd(2 + k) as u64) << (8 * k);
-        }
-        let idx = (code >> (3 * i)) & 7;
-        let v = match idx {
-            0 => a0,
-            1 => a1,
-            _ if a0 > a1 => ((8 - idx) as f32 * a0 + (idx - 1) as f32 * a1) / 7.0,
-            6 => 0.0,
-            7 => 255.0,
-            _ => ((6 - idx) as f32 * a0 + (idx - 1) as f32 * a1) / 5.0,
-        };
-        alpha = v / 255.0;
+        alpha = alpha_block(rd, x, y, false);
     }
     [rgb[2], rgb[1], rgb[0], alpha]
+}
+
+/// One texel of the eight-byte block that holds DXT5's alpha, ATI1N's only
+/// component and each of ATI2N's two.
+fn alpha_block(rd: &dyn Fn(usize) -> u8, x: u32, y: u32, signed: bool) -> f32 {
+    let end = |i: usize| if signed { (rd(i) as i8 as f32 / 127.0).max(-1.0) } else { rd(i) as f32 / 255.0 };
+    let (a0, a1) = (end(0), end(1));
+    let code = (0..6).fold(0u64, |c, k| c | (rd(2 + k) as u64) << (8 * k));
+    let idx = (code >> (3 * (y * 4 + x))) & 7;
+    match idx {
+        0 => a0,
+        1 => a1,
+        _ if a0 > a1 => ((8 - idx) as f32 * a0 + (idx - 1) as f32 * a1) / 7.0,
+        6 => if signed { -1.0 } else { 0.0 },
+        7 => 1.0,
+        _ => ((6 - idx) as f32 * a0 + (idx - 1) as f32 * a1) / 5.0,
+    }
 }
 
 #[cfg(test)]

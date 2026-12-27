@@ -29,29 +29,34 @@ impl I2cEngine {
     pub fn control(&mut self, cntl0: u32, cntl1: u32, edid: &[u8; 128]) -> u32 {
         let mut v = cntl0;
         if v & I2C_SOFT_RST != 0 {
-            self.tx.clear();
-            self.rx.clear();
+            self.clear();
             v &= !(I2C_SOFT_RST | I2C_DONE | I2C_NACK | I2C_HALT);
         }
         if v & I2C_GO != 0 {
             v &= !(I2C_DONE | I2C_NACK | I2C_HALT);
             if v & I2C_ABORT == 0 {
-                v |= self.transfer(v, cntl1, edid);
+                v |= self.transfer(v & I2C_RECEIVE != 0, cntl1 & 0xf, edid);
             }
             v &= !(I2C_GO | I2C_ABORT);
         }
         v
     }
 
-    fn transfer(&mut self, cntl0: u32, cntl1: u32, edid: &[u8; 128]) -> u32 {
+    pub fn clear(&mut self) {
+        self.tx.clear();
+        self.rx.clear();
+    }
+
+    /// Runs one transfer that reads up to `count` bytes and returns I2C_DONE or I2C_NACK.
+    pub fn transfer(&mut self, receive: bool, count: u32, edid: &[u8; 128]) -> u32 {
         self.transfers += 1;
         let Some(addr) = self.tx.pop_front() else { return I2C_NACK };
         if addr >> 1 != EDID_ADDRESS {
             self.tx.clear();
             return I2C_NACK;
         }
-        if addr & 1 != 0 || cntl0 & I2C_RECEIVE != 0 {
-            for _ in 0..cntl1 & 0xf {
+        if addr & 1 != 0 || receive {
+            for _ in 0..count {
                 self.rx.push_back(edid[self.offset as usize % edid.len()]);
                 self.offset = self.offset.wrapping_add(1);
             }

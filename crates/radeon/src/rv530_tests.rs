@@ -1,0 +1,47 @@
+use super::*;
+use crate::{Chip, NoBus};
+
+fn card() -> Radeon {
+    Radeon::new(Chip::Rv530, vec![0x55, 0xaa])
+}
+
+fn mc(r: &mut Radeon, index: usize, v: u32) {
+    r.mmio_write(MC_IND_INDEX, 4, index as u32 | MC_IND_WR_EN, &mut NoBus);
+    r.mmio_write(MC_IND_DATA, 4, v, &mut NoBus);
+}
+
+fn pcie(r: &mut Radeon, index: usize, v: u32) {
+    r.mmio_write(PCIE_INDEX, 4, index as u32, &mut NoBus);
+    r.mmio_write(PCIE_DATA, 4, v, &mut NoBus);
+}
+
+#[test]
+fn memory_controller_writes_need_their_enable_bit() {
+    let mut r = card();
+    mc(&mut r, MC_FB_LOCATION, 0x1fff_1000);
+    r.mmio_write(MC_IND_INDEX, 4, MC_FB_LOCATION as u32, &mut NoBus);
+    r.mmio_write(MC_IND_DATA, 4, 0, &mut NoBus);
+    assert_eq!(r.mmio_read(MC_IND_DATA, 4), 0x1fff_1000);
+    r.mmio_write(MC_IND_INDEX, 4, MC_STATUS as u32, &mut NoBus);
+    assert_eq!(r.mmio_read(MC_IND_DATA, 4), MC_STATUS_IDLE);
+}
+
+#[test]
+fn the_gart_maps_pages_through_its_table_in_vram() {
+    let mut r = card();
+    mc(&mut r, MC_FB_LOCATION, 0x1fff_1000);
+    pcie(&mut r, PCIE_TX_GART_BASE, 0x1010_0000);
+    pcie(&mut r, PCIE_TX_GART_START_LO, 0x2000_0000);
+    pcie(&mut r, PCIE_TX_GART_END_LO, 0x2000_3000);
+    r.vram_mut()[0x10_0008..0x10_000c].copy_from_slice(&(0x0765_4000u32 >> 8 | 0xc).to_le_bytes());
+    let bus = |r: &Radeon, addr| match r.rv530_place(addr) {
+        Place::Bus(a) => Some(a),
+        _ => None,
+    };
+    assert_eq!(bus(&r, 0x2000_2123), Some(0x2000_2123), "the GART is off");
+    pcie(&mut r, PCIE_TX_GART_CNTL, GART_EN | GART_INVALIDATE);
+    assert_eq!(r.mmio_read(PCIE_DATA, 4), GART_EN, "an invalidation must end at once");
+    assert_eq!(bus(&r, 0x2000_2123), Some(0x0765_4123));
+    assert!(r.rv530_in_system(0x2000_3fff) && !r.rv530_in_system(0x2000_4000));
+    assert!(matches!(r.rv530_place(0x1010_0008), Place::Vram(0x10_0008)));
+}

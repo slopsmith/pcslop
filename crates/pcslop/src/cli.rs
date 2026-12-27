@@ -21,7 +21,7 @@ Examples:
 #[derive(clap::Parser)]
 #[command(name = "pcslop", version = VERSION, max_term_width = 100, after_help = EXAMPLES)]
 pub struct Cli {
-    /// Board to emulate [default: fx, or bx with --gpu radeon]
+    /// Board to emulate [default: fx, bx with --gpu radeon, i945gtm with --gpu x1600]
     ///
     /// The virtual boards run SeaBIOS and take every option. The others are real ones: they run their
     /// maker's own BIOS and take only what fits on them.
@@ -92,7 +92,8 @@ pub struct Cli {
     /// Display card [default: stdvga]
     #[arg(long, help_heading = "Display", value_name = "CARD", value_parser = choices([
         PossibleValue::new("stdvga").help("Standard VGA"),
-        PossibleValue::new("radeon").help("ATI Radeon 9700 Pro on the AGP bus"),
+        PossibleValue::new("radeon").help("ATI Radeon 9700 Pro for AGP"),
+        PossibleValue::new("x1600").help("ATI Radeon X1600 for PCI Express"),
     ]))]
     pub gpu: Option<String>,
     /// Where the Radeon's 3D engine draws [default: metal]

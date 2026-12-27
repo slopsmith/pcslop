@@ -2,6 +2,8 @@
 
 Plan for 2D and 3D acceleration. Built so far: the 440BX board with AGP, the card's PCI function, the real video BIOS's POST, VGA and VBE modes, DDC with our EDID, the primary CRTC with its cursor, the command processor, the 2D engine, and the 3D engine drawing with Metal or on the CPU (see [3D engine](#3d-engine)). Run it with `--gpu radeon --vga-rom ROM`, and add `--gpu-trace PATH` to log every register access.
 
+A second card, the [Radeon X1600](#radeon-x1600-rv530), shares most of the code. The sections before it are about the 9700 Pro.
+
 ## Target: ATI Radeon 9700 Pro (R300)
 
 We emulate a real ATI card so that guests run their stock drivers: the open-source radeon stack on Linux and Catalyst on Windows XP. We emulate the card's interface (MMIO registers, the command processor, the GART) at a low level, and draw everything it is asked to draw with Metal. We do not emulate the GPU's rendering on the CPU.
@@ -14,7 +16,7 @@ Why this card:
 - **Same era as our CPU.** It is from 2002, like the Northwood Pentium 4 we report in CPUID. Catalyst 10.2 legacy is the last release for R300 to R500 on XP; its INF lists the 9700 Pro (`4E44`).
 - **Its speed does not matter.** We only borrow its feature set. Metal does the drawing.
 
-R300 and R420 share the command processor, 2D engine, memory controller and legacy display. R5xx replaces the display with AVIVO. A later R4xx card would reuse almost everything.
+R300 and R420 share the command processor, 2D engine, memory controller and legacy display. R5xx replaces the display with AVIVO (see [Radeon X1600](#radeon-x1600-rv530)). A later R4xx card would reuse almost everything.
 
 Rejected:
 
@@ -212,7 +214,7 @@ The driver also wraps each DMA buffer in `COND_EXEC` (`0x21 [0xF7FFF000, 2, 0x3C
 - **Tiling:** like the 2D engine, it treats every surface as linear, so what it draws stays consistent with the CRTC and the 2D engine.
 - **Sync:** on the CPU path, drawing finishes before the next packet, so fences, scratch writebacks and `WAIT_UNTIL` always come after finished pixels.
 
-Still missing: HiZ (`3D_CLEAR_HIZ` does nothing, which only costs speed), Z compression beyond fast clears (see [Catalyst](#catalyst-102-on-windows-xp)), seamless filtering across cube faces, user clip planes, MSAA and the R5xx-only opcodes.
+Still missing: HiZ (`3D_CLEAR_HIZ` does nothing, which only costs speed), Z compression beyond fast clears (see [Catalyst](#catalyst-102-on-windows-xp)), seamless filtering across cube faces, user clip planes and MSAA.
 
 ### Metal backend
 
@@ -245,6 +247,29 @@ The command processor runs on a worker thread (`radeon-cp`), so the vCPU never e
 - **Measured** (same save states, baseline vs thread): Half-Life's tram ride on Catalyst went from about 3,580 to 4,100 3D draws per second, with MMIO handling falling from 27% to 16% of the vCPU thread's host time; Catalyst's last guest hotspot, its `CP_RB_WPTR` write, left the PC samples. dxdiag's cubes (about 620, 750 and 750 flips per second for D3D 7, 8 and 9), 3D Pipes (vblank-paced) and glxgears (about 1,450 draws per second) stayed within a few percent, as their rings are light; glxgears made a third fewer MMIO exits.
 - **Debugging:** `--gpu-thread off` (or `PCSLOP_GPU_THREAD=off`) runs the ring on the emulation thread during the `CP_RB_WPTR` exit, as before. Unit tests use that mode, except `card_tests.rs`, which checks the thread's ordering and status bits. With `--gpu-trace`, every access takes the lock so the trace stays complete.
 
+## Radeon X1600 (RV530)
+
+`--gpu x1600` is a PCI Express card with 256 MiB, for the slot of the [AOpen i945GTm-VHL](architecture.md#aopen-i945gtm-vhl). It runs its own video BIOS, unmodified: a Sapphire X1600 Pro's, or the one in the iMac4,1's firmware, whose PCI ID (`71C2` or `71C5`) the card then takes. `Chip` in `crates/radeon/src/lib.rs` tells the two cards apart; the command processor, the 2D engine, the Metal backend and the worker thread are the same code.
+
+What the X1600 has of its own:
+
+- **ATOM BIOS:** the video BIOS holds tables of small programs that drivers interpret themselves for clocks and mode setting. Drivers run them, not the card, so they only need the registers they touch.
+- **Memory controller and GART** (`rv530.rs`): registers behind an index and data pair, and a PCI Express GART whose table is in VRAM.
+- **Display** (`avivo.rs`): two CRTCs with their own surfaces, palettes and cursors, page flips that take effect at the next frame, a new I2C engine and DDC pins. The monitor is on the VGA connector.
+- **Fragment shader** (`r3d/us500.rs`, `r3d/us500_msl.rs`): 512 instructions of a new format, with loops, branches, subroutines, derivatives and texture lookups with explicit gradients. Like the R300's, it has an interpreter as the reference and a translation to Metal.
+- **Vertex shader:** 1,024 instructions, 256 constants, loops, jumps and predicates.
+- **Interpolators** (`r3d/rs.rs`): four components each, so ten texture coordinates and the triangle's face reach the shader.
+- **Formats:** half-float and 10-bit colour buffers with blending, single-channel and two-channel block compression (ATI1N, ATI2N), and depth buffers read as textures.
+- **Drawing into system memory** (`r3d/system.rs`): Catalyst reads pixels back by drawing them into a buffer behind the GART. The card draws into a hidden area after the guest's VRAM and copies the changed pixels out.
+
+Tested on the AOpen board:
+
+- **Ubuntu 10.10** sets the monitor's mode with kernel mode setting and runs its desktop with Compiz and the OpenGL screen savers on Mesa's r300g driver.
+- **Windows XP SP3** first shows a picture through its VGA driver. Catalyst 10.2 installs as "Radeon X1600/X1650 Series"; dxdiag's Direct3D 7, 8 and 9 tests draw correctly, all with Metal.
+- **Shader Model 3:** a test program of 26 small shaders that read their result back matches the values Direct3D specifies. It covers flow control, derivatives, vertex textures, instancing, the face and position registers, half-float blending, depth textures and block compression.
+
+Missing: everything the 3D engine lacks on the 9700, except the R5xx opcodes; the second CRTC does not drive a second monitor; the DVI and TV outputs report nothing connected.
+
 ## Open questions
 
 - **CCC.** Catalyst Control Center needs .NET 2.0. With it installed, check that CCC opens and lists the card's settings.
@@ -270,7 +295,8 @@ These are listed with their licenses in [references.md](references.md).
 
 - **AMD documentation** (X.org):
   - *R3xx 3D Registers*: the 3D engine registers, including the PVS and US instruction formats.
-  - *R5xx Acceleration* v1.5: the CP, PM4 packets and the 2D engine, which R3xx shares.
+  - *R5xx Acceleration* v1.5: the CP, PM4 packets and the 2D engine, which R3xx shares, and the X1600's shader instructions.
+  - *M56 Register Reference Guide*: the X1600's display, memory controller and PCI Express registers.
 - **Linux, `drivers/gpu/drm/radeon/`:**
   - `r100.c`, `r300.c`, `r100_track.h`: the command-stream checker, which lists the packets and registers a driver may send;
   - `radeon_combios.c`: COMBIOS tables;

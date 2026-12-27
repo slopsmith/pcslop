@@ -57,6 +57,8 @@ pub(crate) fn native_format(format: u32, signed: u32) -> Option<NativeFormat> {
         0xf => (P::BC1_RGBA, None, 0, BGRA, true),
         0x10 => (P::BC2_RGBA, None, 0, BGRA, true),
         0x11 => (P::BC3_RGBA, None, 0, BGRA, true),
+        0x25 => (P::BC4_RUnorm, Some(P::BC4_RSnorm), 1, ID, true),
+        0x1f => (P::BC5_RGUnorm, Some(P::BC5_RGSnorm), 2, ID, true),
         0x18 => (P::R16Float, None, 0, ID, false),
         0x19 => (P::RG16Float, None, 0, ID, false),
         0x1a => (P::RGBA16Float, None, 0, ID, false),

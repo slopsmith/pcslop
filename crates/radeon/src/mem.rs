@@ -3,7 +3,7 @@
 //! between AIC_LO_ADDR and AIC_HI_ADDR, and the system bus everywhere else.
 
 use crate::regs::*;
-use crate::{Radeon, VRAM_SIZE};
+use crate::{Chip, Radeon};
 
 /// Guest physical memory as the card's bus master reaches it. The chipset
 /// translates its own AGP aperture.
@@ -32,16 +32,19 @@ pub(crate) enum Place {
 const PAGE: u32 = 0x1000;
 
 /// Start and inclusive end of a MC_*_LOCATION range, in 64 KiB units.
-fn location(v: u32) -> (u32, u32) {
+pub(crate) fn location(v: u32) -> (u32, u32) {
     ((v & 0xffff) << 16, (v & 0xffff_0000) | 0xffff)
 }
 
 impl Radeon {
     /// Where the memory controller sends `addr`.
     pub(crate) fn mc_place(&self, mem: &mut dyn BusMemory, addr: u32) -> Place {
+        if self.chip == Chip::Rv530 {
+            return self.rv530_place(addr);
+        }
         let (fb, fb_end) = location(self.reg(MC_FB_LOCATION));
         if (fb..=fb_end).contains(&addr) {
-            return Place::Vram((addr - fb) as usize % VRAM_SIZE);
+            return Place::Vram((addr - fb) as usize % self.vram_size());
         }
         let (agp, agp_end) = location(self.reg(MC_AGP_LOCATION));
         if (agp..=agp_end).contains(&addr) {
@@ -65,9 +68,9 @@ impl Radeon {
             let chunk = &mut buf[done..done + n];
             match self.mc_place(mem, a) {
                 Place::Vram(off) => {
-                    let vram = self.vga.vram();
+                    let vram = self.vram();
                     for (i, b) in chunk.iter_mut().enumerate() {
-                        *b = vram[(off + i) % VRAM_SIZE];
+                        *b = vram[(off + i) % vram.len()];
                     }
                 }
                 Place::Bus(p) => mem.read(p, chunk),
@@ -85,9 +88,9 @@ impl Radeon {
             match self.mc_place(mem, a) {
                 Place::Vram(off) => {
                     self.vram_written();
-                    let vram = self.vga.vram_mut();
+                    let vram = self.guest_vram();
                     for (i, &b) in chunk.iter().enumerate() {
-                        vram[(off + i) % VRAM_SIZE] = b;
+                        vram[(off + i) % vram.len()] = b;
                     }
                 }
                 Place::Bus(p) => mem.write(p, chunk),
@@ -109,6 +112,9 @@ impl Radeon {
     /// VRAM offset of a surface at `mc`, or None if the memory controller
     /// sends it to system memory through the AGP aperture or the PCI GART.
     pub(crate) fn surface_vram(&self, mc: u32) -> Option<usize> {
+        if self.chip == Chip::Rv530 {
+            return (!self.rv530_in_system(mc)).then(|| self.vram_of(mc));
+        }
         let (agp, agp_end) = location(self.reg(MC_AGP_LOCATION));
         let (lo, hi) = (self.reg(AIC_LO_ADDR), self.reg(AIC_HI_ADDR));
         let gart = self.reg(AIC_CNTL) & PCIGART_TRANSLATE_EN != 0 && (lo..=hi).contains(&mc);
@@ -117,9 +123,17 @@ impl Radeon {
         (in_fb || !((agp..=agp_end).contains(&mc) || gart)).then(|| self.vram_of(mc))
     }
 
+    /// Where VRAM sits in the memory controller's space.
+    pub(crate) fn fb_location(&self) -> u32 {
+        match self.chip {
+            Chip::R300 => self.reg(MC_FB_LOCATION),
+            Chip::Rv530 => self.rv530_fb_location(),
+        }
+    }
+
     /// VRAM offset of a surface the 2D engine addresses in the memory controller's space.
     pub(crate) fn vram_of(&self, mc: u32) -> usize {
-        let (fb, _) = location(self.reg(MC_FB_LOCATION));
-        mc.wrapping_sub(fb) as usize % VRAM_SIZE
+        let (fb, _) = location(self.fb_location());
+        mc.wrapping_sub(fb) as usize % self.vram_size()
     }
 }

@@ -4,27 +4,36 @@
 // which msl.rs bakes in. msl_tex.metal samples textures.
 
 struct ColourDesc {
-    uint offset, pitch, format, pad;
+    uint offset, pitch;
+    uint pad[2];
 };
 
 struct Uniforms {
     float4 consts[32];
     TexDesc tex[16];
     ColourDesc cb[4];
+    float4 constant_colour;
     uint ncb, has_depth, depth_base, depth_pitch, z16;
-    uint zb_cntl, cb_clear, cb_clear_value, zs_cntl, stencil_ref;
+    uint zb_cntl, cb_clear, cb_clear_value, zs_cntl;
+    uint stencil_ref[2];
     float depth_scale, depth_bias;
     int clips[16];
-    uint clip_rule, blend, ablend, channel_mask, constant_colour, rop, alpha_func, out_fmt;
+    uint clip_rule, alpha_func;
+    float alpha_ref;
     uint vram_size;
     uint fog;
     float fog_factor;
     float fog_colour[3];
-    uint poly_enable;
     float poly[4];
 };
 
 [[visible]] extern float4 sample_tex(constant TexDesc &t, const device uchar *images, const device uchar *samplers, float4 coords, uint op);
+[[visible]] extern float4 sample_tex_grad(constant TexDesc &t, const device uchar *images, const device uchar *samplers, float4 coords, float2 dx, float2 dy, uint op);
+
+// Zero times anything is zero, tested on the bits so fast math keeps it.
+static float mulz(float a, float b) {
+    return (as_type<uint>(a) << 1) == 0 || (as_type<uint>(b) << 1) == 0 ? 0.0 : a * b;
+}
 
 static float presub(uint op, float a, float b) {
     return op == 0 ? 1.0 - 2.0 * a : op == 1 ? b - a : op == 2 ? b + a : 1.0 - a;
@@ -44,6 +53,10 @@ static float omod(float v, uint m) {
     case 6: return v / 8.0;
     default: return v;
     }
+}
+
+static float3 omod(float3 v, uint m) {
+    return float3(omod(v.x, m), omod(v.y, m), omod(v.z, m));
 }
 
 static bool inside_clip(constant Uniforms &u, int x, int y) {
@@ -118,7 +131,8 @@ static bool depth_stencil(constant Uniforms &u, device uchar *vram, uint x, uint
         uint fail_op = (S_ZS >> (back ? 18 : 6)) & 7;
         uint zpass_op = (S_ZS >> (back ? 21 : 9)) & 7;
         uint zfail_op = (S_ZS >> (back ? 24 : 12)) & 7;
-        uint ref = u.stencil_ref & 0xff, mask = (u.stencil_ref >> 8) & 0xff, wmask = (u.stencil_ref >> 16) & 0xff;
+        uint refmask = u.stencil_ref[back ? 1 : 0];
+        uint ref = refmask & 0xff, mask = (refmask >> 8) & 0xff, wmask = (refmask >> 16) & 0xff;
         uint s = old & 0xff;
         bool s_pass = test(func, ref & mask, s & mask);
         uint op = !s_pass ? fail_op : !z_pass ? zfail_op : zpass_op;
@@ -153,7 +167,7 @@ static float factor(uint f, uint k, float4 s, float4 d, float4 cc, bool alpha) {
     }
 }
 
-static float combine(uint cntl, uint k, float4 s, float4 d, float4 cc) {
+static float combine(uint cntl, uint k, float4 s, float4 d, float4 cc, bool clamps) {
     uint comb = (cntl >> 12) & 7, fs = (cntl >> 16) & 63, fd = (cntl >> 24) & 63;
     if (comb == 4) return min(s[k], d[k]);
     if (comb == 5) return max(s[k], d[k]);
@@ -162,22 +176,7 @@ static float combine(uint cntl, uint k, float4 s, float4 d, float4 cc) {
     float dfac = fs == 12 ? 1.0 - s.w : fs == 13 ? s.w : factor(fd, k, s, d, cc, alpha);
     float b = d[k] * dfac;
     float v = (comb == 0 || comb == 1) ? a + b : (comb == 2 || comb == 3) ? a - b : b - a;
-    return comb % 2 == 0 ? clamp(v, 0.0, 1.0) : v;
-}
-
-static uint widths(uint format, thread uint *w) {
-    switch (format) {
-    case 3: w[0] = 5; w[1] = 5; w[2] = 5; w[3] = 1; return 4;
-    case 4: w[0] = 5; w[1] = 6; w[2] = 5; return 3;
-    case 9: w[0] = 8; return 1;
-    case 13: w[0] = 8; w[1] = 8; return 2;
-    case 15: w[0] = 4; w[1] = 4; w[2] = 4; w[3] = 4; return 4;
-    default: w[0] = 8; w[1] = 8; w[2] = 8; w[3] = 8; return 4;
-    }
-}
-
-static uint bytes_per_pixel(uint format) {
-    return format == 9 ? 1 : (format == 3 || format == 4 || format == 13 || format == 15) ? 2 : 4;
+    return clamps && comb % 2 == 0 ? clamp(v, 0.0, 1.0) : v;
 }
 
 static uint rop2(uint r, uint s, uint d) {
@@ -202,57 +201,66 @@ static float4 blend_fog(constant Uniforms &u, float4 c, float value) {
     return float4(mix(c.xyz, float3(u.fog_colour[0], u.fog_colour[1], u.fog_colour[2]), amount), c.w);
 }
 
-static void backend(constant Uniforms &u, device uchar *vram, device atomic_uint *counter, uint x, uint y, float4 colour, float z, bool front) {
+static void backend(constant Uniforms &u, device uchar *vram, device atomic_uint *counter, uint x, uint y, thread const float4 *colours, float z, bool front) {
     if (S_ALPHA & (1 << 11)) {
-        uint a = uint(round(clamp(colour.w, 0.0, 1.0) * 255.0));
         const uint alpha_to_z[8] = {0, 1, 3, 2, 5, 6, 4, 7};
-        if (!test(alpha_to_z[(S_ALPHA >> 8) & 7], a, u.alpha_func & 0xff)) return;
+        uint func = alpha_to_z[(S_ALPHA >> 8) & 7];
+        float alpha = colours[0].w;
+        bool pass = S_ALPHA_FLOAT ? test(func, uint(alpha > u.alpha_ref) + uint(alpha >= u.alpha_ref), 1)
+                                  : test(func, uint(round(clamp(alpha, 0.0, 1.0) * 255.0)), u.alpha_func & 0xff);
+        if (!pass) return;
     }
     if (!depth_stencil(u, vram, x, y, z, front)) return;
     atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
-    if (S_OUT_FMT & 1) {
-        float3 c = clamp(colour.xyz, 0.0, 1.0);
-        colour.xyz = select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
-    }
-    uint sel[4];
-    for (uint k = 0; k < 4; k++) {
-        uint s = (S_OUT_FMT >> (8 + 2 * k)) & 3;
-        sel[k] = s == 0 ? 3 : s - 1;
-    }
-    float4 src = clamp(float4(colour[sel[0]], colour[sel[1]], colour[sel[2]], colour[sel[3]]), 0.0, 1.0);
-    float4 cc = float4(float(u.constant_colour & 0xff), float((u.constant_colour >> 8) & 0xff), float((u.constant_colour >> 16) & 0xff), float(u.constant_colour >> 24)) / 255.0;
     for (uint i = 0; i < S_NCB; i++) {
-        uint fmt = S_FMT(i);
-        uint bpp = bytes_per_pixel(fmt);
-        uint a = u.cb[i].offset + (y * u.cb[i].pitch + x) * bpp;
-        if (a + bpp > u.vram_size) continue;
-        uint w[4] = {0, 0, 0, 0};
-        uint n = widths(fmt, w);
-        uint old = read_px(vram, a, bpp);
+        uint layout = S_LAYOUT(i), sel = S_OUT(i);
+        bool fp = (layout >> 24) & 1;
+        uint w[4] = {layout & 63, (layout >> 6) & 63, (layout >> 12) & 63, (layout >> 18) & 63};
+        uint bytes = (w[0] + w[1] + w[2] + w[3]) / 8, words = (bytes + 3) / 4, bpp = min(bytes, 4u);
+        uint a = u.cb[i].offset + (y * u.cb[i].pitch + x) * bytes;
+        if (a + bytes > u.vram_size) continue;
+        float4 colour = colours[(sel >> 1) & 3];
+        if (sel & 1) {
+            float3 c = clamp(colour.xyz, 0.0, 1.0);
+            colour.xyz = select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+        }
+        float4 src;
+        for (uint k = 0; k < 4; k++) {
+            uint s = (sel >> (8 + 2 * k)) & 3;
+            src[k] = colour[s == 0 ? 3 : s - 1];
+        }
+        if (!fp) src = clamp(src, 0.0, 1.0);
+        uint old[4] = {0, 0, 0, 0};
+        for (uint n = 0; n < words; n++) old[n] = read_px(vram, a + 4 * n, bpp);
         float4 dst = float4(0, 0, 0, 1);
         uint shift = 0;
-        for (uint k = 0; k < n; k++) {
-            dst[k] = float((old >> shift) & ((1u << w[k]) - 1u)) / float((1u << w[k]) - 1u);
+        for (uint k = 0; k < 4 && w[k] != 0; k++) {
+            uint mx = 0xffffffffu >> (32 - w[k]);
+            uint v = (old[shift / 32] >> (shift % 32)) & mx;
+            dst[k] = !fp ? float(v) / float(mx) : w[k] == 16 ? float(as_type<half>(ushort(v))) : as_type<float>(v);
             shift += w[k];
         }
         float4 out = src;
         if (S_BLEND & 1) {
             for (uint k = 0; k < 4; k++) {
                 uint cntl = (k == 3 && (S_BLEND & 2)) ? S_ABLEND : S_BLEND;
-                out[k] = combine(cntl, k, src, dst, cc);
+                out[k] = combine(cntl, k, src, dst, u.constant_colour, !fp);
             }
         }
-        uint packed = 0, mask = 0;
+        uint packed[4] = {0, 0, 0, 0}, mask[4] = {0, 0, 0, 0};
         shift = 0;
-        for (uint k = 0; k < n; k++) {
-            uint mx = (1u << w[k]) - 1u;
-            packed |= uint(round(clamp(out[k], 0.0, 1.0) * float(mx))) << shift;
-            if (S_CMASK & (1u << k)) mask |= mx << shift;
+        for (uint k = 0; k < 4 && w[k] != 0; k++) {
+            uint mx = 0xffffffffu >> (32 - w[k]);
+            uint v = !fp ? uint(round(clamp(out[k], 0.0, 1.0) * float(mx))) : w[k] == 16 ? uint(as_type<ushort>(half(out[k]))) : as_type<uint>(out[k]);
+            packed[shift / 32] |= v << (shift % 32);
+            if ((S_MASKS >> (4 * i)) & (1u << k)) mask[shift / 32] |= mx << (shift % 32);
             shift += w[k];
         }
-        if (S_ROP & 4) packed = rop2((S_ROP >> 8) & 15, packed, old);
-        uint nv = (old & ~mask) | (packed & mask);
-        if (nv != old) write_px(vram, a, bpp, nv);
+        for (uint n = 0; n < words; n++) {
+            if (S_ROP & 4) packed[n] = rop2((S_ROP >> 8) & 15, packed[n], old[n]);
+            uint nv = (old[n] & ~mask[n]) | (packed[n] & mask[n]);
+            if (nv != old[n]) write_px(vram, a + 4 * n, bpp, nv);
+        }
     }
 }
 

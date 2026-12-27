@@ -22,7 +22,9 @@ struct SettingsView: View {
                 ForEach(Hardware.shared.catalog.boards.filter(\.ownBIOS)) { board in
                     FirmwareRow(name: "\(board.name) BIOS", found: board.hasBIOS)
                 }
-                FirmwareRow(name: "Radeon 9700 Pro video BIOS", found: Hardware.shared.mac.hasRadeonROM)
+                ForEach(Hardware.shared.catalog.cards.filter { $0.hasBIOS != nil }) { card in
+                    FirmwareRow(name: "\(card.name) video BIOS", found: Hardware.shared.mac.hasVideoBIOS(for: card.id))
+                }
                 if !radeonROM.isEmpty {
                     FileField(
                         title: "Video BIOS from a file", path: $radeonROM.optional, placeholder: "None",
@@ -33,7 +35,7 @@ struct SettingsView: View {
                 Text("Firmware")
             } footer: {
                 Text(
-                    "Real boards and the Radeon run their makers' own firmware. pcslop finds it in the ROM folder by its contents, so names and subfolders don't matter."
+                    "Real boards and the Radeons run their makers' own firmware. pcslop finds it in the ROM folder by its contents, so names and subfolders don't matter."
                 )
             }
             Section {

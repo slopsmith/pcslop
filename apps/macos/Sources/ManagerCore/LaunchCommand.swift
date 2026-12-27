@@ -21,7 +21,7 @@ public enum LaunchCommand {
     ) -> [String] {
         var args = ["--machine", file.path, "--seabios", firmware.bios]
         if let vga = firmware.vgaBIOS, !vga.isEmpty { args += ["--vgabios", vga] }
-        if config.hasRadeon, let rom = firmware.radeonROM, !rom.isEmpty { args += ["--vga-rom", rom] }
+        if config.displayCard == CardID.radeon, let rom = firmware.radeonROM, !rom.isEmpty { args += ["--vga-rom", rom] }
         if let load { args += ["--load", load.path] }
         return args + ["--control", control]
     }

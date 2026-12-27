@@ -133,7 +133,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         machine.disks = [None, None];
         machine.cdrom = cli.cdrom;
     }
-    if !machine.radeon && (cli.vga_rom.is_some() || cli.gpu_trace.is_some()) {
+    if machine.radeon.is_none() && (cli.vga_rom.is_some() || cli.gpu_trace.is_some()) {
         return Err("--vga-rom and --gpu-trace go with a Radeon".into());
     }
     if cli.nvram.is_some() && !machine.board.vendor_bios() {
@@ -1491,10 +1491,21 @@ fn read_bios(args: &Args) -> Result<Vec<u8>, String> {
     }
 }
 
-fn read_vga_rom(args: &Args) -> Result<Vec<u8>, String> {
+fn video_bioses(chip: pc::RadeonChip) -> &'static [roms::Rom] {
+    match chip {
+        pc::RadeonChip::R300 => roms::RADEON_9700_PRO,
+        pc::RadeonChip::Rv530 => roms::RADEON_X1600,
+    }
+}
+
+fn read_vga_rom(args: &Args, chip: pc::RadeonChip) -> Result<Vec<u8>, String> {
+    let what = match chip {
+        pc::RadeonChip::R300 => "Radeon 9700 Pro video BIOS",
+        pc::RadeonChip::Rv530 => "Radeon X1600 video BIOS",
+    };
     match &args.vga_rom {
         Some(path) => read_file(path),
-        None => find_rom("Radeon 9700 Pro video BIOS", "--vga-rom", &args.roms, roms::RADEON_9700_PRO),
+        None => find_rom(what, "--vga-rom", &args.roms, video_bioses(chip)),
     }
 }
 
@@ -1519,15 +1530,15 @@ fn main() -> ExitCode {
     };
     let vgabios = match firmware("VGA BIOS for the stdvga", "--vgabios", args.vgabios.as_ref(), "seavgabios/share/seabios/vgabios.bin") {
         Ok(v) => Some(v),
-        Err(_) if args.machine.radeon && args.vgabios.is_none() => None,
+        Err(_) if args.machine.radeon.is_some() && args.vgabios.is_none() => None,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
     let gpu = match args.machine.radeon {
-        true => {
-            let rom = match read_vga_rom(&args) {
+        Some(chip) => {
+            let rom = match read_vga_rom(&args, chip) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("{e}");
@@ -1541,9 +1552,9 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            pc::Gpu::Radeon { rom, trace, metal: args.gpu_3d_metal }
+            pc::Gpu::Radeon(pc::RadeonCard { chip, rom, trace, metal: args.gpu_3d_metal })
         }
-        false => pc::Gpu::StdVga,
+        None => pc::Gpu::StdVga,
     };
     let power = match args.machine.battery {
         BatterySource::Host => host_power::read(),

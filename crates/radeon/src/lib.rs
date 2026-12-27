@@ -1,4 +1,5 @@
-//! ATI Radeon 9700 Pro (R300): the PCI function's registers and its legacy VGA.
+//! ATI Radeon 9700 Pro (R300) and X1600 (RV530): the PCI function's registers
+//! and its legacy VGA.
 //!
 //! The register file is reached three ways, all ending in [`Radeon::access`]:
 //! BAR2 (64 KiB of MMIO), BAR1 (256 I/O ports that mirror the first 256 bytes
@@ -6,6 +7,7 @@
 //! those first bytes. The legacy VGA keeps its planes interleaved at the start
 //! of VRAM, as QEMU's stdvga and ati-vga do.
 
+mod avivo;
 mod card;
 mod cp;
 mod crtc;
@@ -16,6 +18,7 @@ mod mem;
 mod names;
 mod r3d;
 pub mod regs;
+mod rv530;
 mod trace;
 
 #[cfg(test)]
@@ -39,14 +42,48 @@ use vga::Vga;
 pub const PCI_VENDOR: u16 = 0x1002;
 /// Radeon 9700 Pro ("ND"), the ID in the supplied ROM's PCI data structure.
 pub const PCI_DEVICE: u16 = 0x4e44;
+/// Mobility Radeon X1600 (M56), for video BIOSes without an ID of their own.
+pub const PCI_DEVICE_X1600: u16 = 0x71c5;
 pub const PCI_CLASS: u32 = 0x03_00_00;
-pub const VRAM_SIZE: usize = 128 << 20;
 pub const IO_SIZE: u32 = 256;
 pub const MMIO_SIZE: u32 = 64 << 10;
-/// BAR0 holds two apertures onto VRAM, the second one byte-swapping on real
-/// cards. CONFIG_APER_SIZE reports the size of one, as in QEMU's ati-vga
-/// (hw/display/ati.c, BALATON Zoltan).
-pub const APER_SIZE: u32 = VRAM_SIZE as u32 / 2;
+
+/// The graphics chip on the card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Chip {
+    /// Radeon 9700 Pro, for AGP.
+    #[default]
+    R300,
+    /// Radeon X1600, for PCI Express.
+    Rv530,
+}
+
+impl Chip {
+    /// Bytes of VRAM on the card, which is also the size of BAR0.
+    pub const fn vram_size(self) -> usize {
+        match self {
+            Chip::R300 => 128 << 20,
+            Chip::Rv530 => 256 << 20,
+        }
+    }
+
+    /// Size of one of the two apertures in BAR0, which CONFIG_APER_SIZE
+    /// reports, as in QEMU's ati-vga (hw/display/ati.c, BALATON Zoltan).
+    pub const fn aperture(self) -> u32 {
+        self.vram_size() as u32 / 2
+    }
+
+    /// Bytes of VRAM that BAR0 reaches.
+    pub const fn visible_vram(self) -> usize {
+        match self {
+            Chip::R300 => self.aperture() as usize,
+            Chip::Rv530 => self.vram_size(),
+        }
+    }
+}
+
+/// The VGA port where ATI's cards report bits 15:8 of their I/O BAR.
+const GENENB: u16 = 0x3c3;
 
 /// Where an access to the register file came from, for the trace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,14 +108,18 @@ pub struct Bars {
 
 #[derive(snapshot::Snap)]
 pub struct Radeon {
+    #[snap(skip)]
+    chip: Chip,
     vga: Vga,
     #[snap(skip)]
     rom: Vec<u8>,
     regs: Vec<u32>,
+    indirect: rv530::Indirect,
+    avivo: avivo::Avivo,
     pll: [u32; 64],
     #[snap(skip)]
     pub bars: Bars,
-    /// The PCI configuration space, which MMIO 0xF00..0x1000 mirrors.
+    /// The PCI configuration space, which MMIO mirrors at `MMIO_CONFIG_R300` or `MMIO_CONFIG_R500`.
     #[snap(skip)]
     pub config: [u8; 256],
     #[snap(skip)]
@@ -118,11 +159,14 @@ impl Drop for Radeon {
 }
 
 impl Radeon {
-    pub fn new(rom: Vec<u8>) -> Self {
+    pub fn new(chip: Chip, rom: Vec<u8>) -> Self {
         let mut r = Radeon {
-            vga: Vga::with_vram(VRAM_SIZE, false),
+            chip,
+            vga: Vga::with_vram(chip.vram_size() + r3d::STAGING, false),
             rom,
             regs: vec![0; MMIO_SIZE as usize / 4],
+            indirect: rv530::Indirect::default(),
+            avivo: avivo::Avivo::default(),
             pll: [0; 64],
             bars: Bars::default(),
             config: [0; 256],
@@ -148,6 +192,8 @@ impl Radeon {
     /// Power-on register values.
     pub fn reset(&mut self) {
         self.regs.fill(0);
+        self.indirect = rv530::Indirect::default();
+        self.avivo = avivo::Avivo::default();
         self.pll = [0; 64];
         self.int_status = 0;
         self.cp = cp::Cp::default();
@@ -179,6 +225,10 @@ impl Radeon {
         self.now_ns = now_ns;
     }
 
+    pub(crate) fn vram_size(&self) -> usize {
+        self.chip.vram_size()
+    }
+
     pub fn rom(&self) -> &[u8] {
         &self.rom
     }
@@ -188,17 +238,18 @@ impl Radeon {
     }
 
     pub fn vram(&self) -> &[u8] {
-        self.vga.vram()
+        &self.vga.vram()[..self.vram_size()]
     }
 
     pub fn vram_mut(&mut self) -> &mut [u8] {
         self.vram_written();
-        self.vga.vram_mut()
+        self.guest_vram()
     }
 
-    /// VRAM offset that byte `off` of BAR0 reaches.
-    pub fn fb_offset(off: u32) -> usize {
-        (off % APER_SIZE) as usize
+    /// `vram_mut` for writes that drawing already knows about.
+    pub(crate) fn guest_vram(&mut self) -> &mut [u8] {
+        let size = self.vram_size();
+        &mut self.vga.vram_mut()[..size]
     }
 
     pub fn mmio_read(&mut self, off: u32, size: u8) -> u32 {
@@ -220,8 +271,11 @@ impl Radeon {
 
     /// A legacy VGA port. None if the VGA does not decode it.
     pub fn vga_io_read(&mut self, port: u16, size: u8) -> Option<u32> {
-        let v = self.vga.io_read(port, size, self.now_ns)?;
-        if let Some(t) = &mut self.trace {
+        let v = match port {
+            GENENB if self.chip == Chip::Rv530 && size == 1 => self.bars.io as u32 >> 8,
+            _ => self.vga.io_read(port, size, self.now_ns)?,
+        };
+        if port != GENENB && let Some(t) = &mut self.trace {
             t.line(format!("vga R{size} {port:#05x} = {v:#x}"));
         }
         Some(v)
@@ -232,7 +286,7 @@ impl Radeon {
         if ours && let Some(t) = &mut self.trace {
             t.line(format!("vga W{size} {port:#05x} = {v:#x}"));
         }
-        if ours && port & 0xfff0 == if self.vga_mono() { 0x3b0 } else { 0x3d0 } {
+        if ours && self.chip == Chip::R300 && port & 0xfff0 == if self.vga_mono() { 0x3b0 } else { 0x3d0 } {
             let data = matches!((port & 0xf, size), (4, 2..) | (5, _));
             if data {
                 self.shadow_vga_crtc(self.vga.crtc_index());
@@ -310,7 +364,7 @@ impl Radeon {
     }
 
     fn vram_dword(&mut self, addr: u32, shift: u32, mask: u32, write: Option<u32>) -> u32 {
-        let a = addr as usize % VRAM_SIZE;
+        let a = addr as usize % self.vram_size();
         let mut d = u32::from_le_bytes(self.vga.vram()[a..a + 4].try_into().unwrap());
         match write {
             None => (d & mask) >> shift,
@@ -371,6 +425,11 @@ impl Radeon {
             let done = self.metal.as_mut().map_or(u64::MAX, |m| m.finished());
             self.retire_fences(done);
         }
+        if self.chip == Chip::Rv530
+            && let Some(v) = self.rv530_read(reg)
+        {
+            return v;
+        }
         match reg {
             CRTC_STATUS => {
                 let saved = if self.frame() > self.vblank_acked[0] { CRTC_VBLANK_SAVE } else { 0 };
@@ -413,8 +472,8 @@ impl Radeon {
             // each 2D blit and leaves it there for the 3D draws after it.
             CONFIG_CNTL => (self.reg(CONFIG_CNTL) & !CFG_ATI_REV_ID_MASK) | CFG_ATI_REV_A13,
             CONFIG_APER_0_BASE => self.bars.fb,
-            CONFIG_APER_1_BASE => self.bars.fb.wrapping_add(APER_SIZE),
-            CONFIG_APER_SIZE => APER_SIZE,
+            CONFIG_APER_1_BASE => self.bars.fb.wrapping_add(self.chip.aperture()),
+            CONFIG_APER_SIZE => self.chip.aperture(),
             CONFIG_REG_1_BASE => self.bars.mmio,
             CONFIG_REG_APER_SIZE => MMIO_SIZE,
             RBBM_STATUS => RBBM_FIFOCNT_IDLE | (busy as u32 * RBBM_ACTIVE),
@@ -426,11 +485,19 @@ impl Radeon {
                 _ => RNG_BUSY,
             },
             0x1fc0..=0x1fdc => self.random_word(reg),
-            0x0f00..=0x0ffc => {
-                let i = (reg - 0x0f00) as usize;
+            MMIO_CONFIG_R300..=0x0ffc => {
+                let i = (reg - MMIO_CONFIG_R300) as usize;
                 u32::from_le_bytes(self.config[i..i + 4].try_into().unwrap())
             }
             _ => self.regs[reg as usize / 4],
+        }
+    }
+
+    /// Registers the RV530 has in place of the R300's.
+    fn rv530_read(&mut self, reg: u32) -> Option<u32> {
+        match reg {
+            0x0050..=0x006c | 0x00b0..=0x00b8 | CONFIG_CNTL | 0x0148..=0x0150 | 0x0200..=0x03ff | MMIO_CONFIG_R300..=0x0fff => Some(self.reg(reg)),
+            _ => self.indirect_read(reg).or_else(|| self.avivo_read(reg)),
         }
     }
 
@@ -450,22 +517,26 @@ impl Radeon {
         {
             return;
         }
+        if self.chip == Chip::Rv530 && self.indirect_write(reg, v, mask) {
+            return;
+        }
+        let r300 = self.chip == Chip::R300;
         let new = (old & !mask) | (v & mask);
-        if reg == CRTC_OFFSET {
+        if reg == self.flip_reg() {
             self.defer_flip(old, new);
         }
         match reg {
             // Vista's driver parks the pitch at 0 before mid-buffer 2D blits and
             // draws again without restoring it, so a zero pitch keeps the old state.
             r3d::regs::RB3D_COLORPITCH0 if new & 0x3ffe == 0 => return,
-            CRTC_STATUS => {
+            CRTC_STATUS if r300 => {
                 if new & CRTC_VBLANK_SAVE != 0 {
                     self.vblank_acked[0] = self.frame();
                 }
                 return;
             }
             GEN_INT_STATUS => {
-                if v & mask & (VSYNC_INT | CRTC_VBLANK_STAT) != 0 {
+                if r300 && v & mask & (VSYNC_INT | CRTC_VBLANK_STAT) != 0 {
                     self.vblank_acked[1] = self.frame();
                 }
                 self.int_status &= !(v & mask & (SW_INT_TEST | GUIDMA_INT));
@@ -474,7 +545,7 @@ impl Radeon {
                 }
                 return;
             }
-            PALETTE_DATA | PALETTE_30_DATA => {
+            PALETTE_DATA | PALETTE_30_DATA if r300 => {
                 let rgb = if reg == PALETTE_DATA {
                     [(new >> 16) as u8, (new >> 8) as u8, new as u8]
                 } else {
@@ -488,9 +559,17 @@ impl Radeon {
             _ => {}
         }
         self.regs[reg as usize / 4] = new;
+        if !r300 && self.avivo_written(reg, new) {
+            return;
+        }
         match reg {
             0x1fc0..=0x1fdc if reg & 4 != 0 => {
                 self.regs[reg as usize / 4 - 1] = RNG_BUSY;
+                return;
+            }
+            I2C_CNTL_0 if !r300 => {
+                let nack = if new & I2C_GO != 0 { I2C_NACK } else { 0 };
+                self.regs[reg as usize / 4] = new & !(I2C_GO | I2C_ABORT) | nack;
                 return;
             }
             I2C_CNTL_0 => {
@@ -512,6 +591,9 @@ impl Radeon {
         {
             return;
         }
+        if !r300 {
+            return;
+        }
         match reg {
             DAC_CNTL => self.vga.set_dac_8bit(new & DAC_8BIT_EN != 0),
             GPIO_VGA_DDC => {
@@ -531,7 +613,10 @@ impl Radeon {
     // model (vid_ati_rage128_display.c); this ROM's VBE window calls agree.
     fn update_bank_window(&mut self) {
         let ext = self.reg(CRTC_EXT_CNTL);
-        let paged = self.extended() || ext & VGA_MEM_PS_EN != 0;
+        let paged = match self.chip {
+            Chip::R300 => self.extended() || ext & VGA_MEM_PS_EN != 0,
+            Chip::Rv530 => ext & VGA_MEM_PS_EN != 0,
+        };
         let shift = if ext & VGA_ATI_LINEAR != 0 { 15 } else { 13 };
         let pages = |r: u32| [(r & 0x3ff) << shift, ((r >> 16) & 0x3ff) << shift];
         let w = paged.then(|| vga::BankWindow { read: pages(self.reg(MEM_VGA_RP_SEL)), write: pages(self.reg(MEM_VGA_WP_SEL)) });
@@ -539,6 +624,10 @@ impl Radeon {
     }
 
     fn trace_reg(&mut self, src: Source, dir: char, size: u8, off: u32, v: u32) {
+        if self.chip == Chip::Rv530 && dir == 'R' && off & 0xfffc == BIOS_1_SCRATCH {
+            return;
+        }
+        let indirect = self.trace.as_ref().and_then(|_| self.indirect_name(off & 0xfffc)).filter(|_| self.chip == Chip::Rv530);
         if let Some(t) = &mut self.trace {
             let src = match src {
                 Source::Mmio => "mmio",
@@ -546,7 +635,11 @@ impl Radeon {
                 Source::Indexed => "idx",
                 Source::Cp => "cp",
             };
-            let name = names::mmio_name(off & 0xfffc);
+            let name = match self.chip {
+                Chip::R300 => names::mmio_name(off & 0xfffc),
+                Chip::Rv530 => names::rv530_name(off & 0xfffc),
+            };
+            let name = indirect.as_deref().unwrap_or(name);
             let byte = if off & 3 != 0 { format!("+{}", off & 3) } else { String::new() };
             t.line(format!("{src} {dir}{size} {:#06x}{byte} {name} = {v:#x}", off & 0xfffc));
         }
@@ -583,17 +676,25 @@ impl Radeon {
     /// GEN_INT_STATUS: the latched vertical blank and the software interrupt.
     fn gen_int_status(&self) -> u32 {
         let vblank = if self.frame() > self.vblank_acked[1] { VSYNC_INT | CRTC_VBLANK_STAT } else { 0 };
-        self.int_status | vblank
+        self.int_status | vblank & self.vblank_source()
+    }
+
+    /// The vertical blank bits GEN_INT_STATUS shows.
+    fn vblank_source(&self) -> u32 {
+        match self.chip {
+            Chip::R300 => u32::MAX,
+            Chip::Rv530 => self.irq_enable() & CRTC_VBLANK_STAT,
+        }
     }
 
     /// Level of the card's INTA line.
     pub fn irq(&self) -> bool {
-        irq_level(self.int_status, self.reg(GEN_INT_CNTL), self.vblank_acked[1], self.frame())
+        irq_level(self.int_status, self.irq_enable(), self.vblank_acked[1], self.frame())
     }
 
     /// When the next vertical blank interrupt is due, if one is enabled and not pending.
     pub fn next_irq_ns(&self) -> Option<u64> {
-        let enabled = self.reg(GEN_INT_CNTL) & (CRTC_VBLANK_STAT | VSYNC_INT) != 0;
+        let enabled = self.irq_enable() & (CRTC_VBLANK_STAT | VSYNC_INT) != 0;
         (enabled && !self.irq()).then(|| self.next_frame_ns())
     }
 

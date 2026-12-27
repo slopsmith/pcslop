@@ -3,6 +3,8 @@
 //! textures, constants and the back end state left to a uniform buffer.
 
 use super::raster::Raster;
+use super::rs::Colour;
+use super::shader::Shader;
 use super::us::Program;
 use super::vsgen::VsDesc;
 use std::fmt::Write;
@@ -49,7 +51,8 @@ fn outputs(slots: &[usize], perspective: bool, flat: &[u32]) -> String {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Backend {
     ncb: u32,
-    formats: [u32; 4],
+    layouts: [u32; 4],
+    out_fmts: [u32; 4],
     has_depth: u32,
     z16: u32,
     zb: u32,
@@ -57,10 +60,10 @@ pub(crate) struct Backend {
     cb_clear: u32,
     blend: u32,
     ablend: u32,
-    cmask: u32,
+    masks: u32,
     rop: u32,
     alpha: u32,
-    out_fmt: u32,
+    alpha_float: u32,
     fog: u32,
     clip_all: u32,
     poly: u32,
@@ -69,15 +72,17 @@ pub(crate) struct Backend {
 impl Backend {
     pub fn new(r: &Raster) -> Self {
         let ncb = r.colour.len().min(4);
-        let mut formats = [0; 4];
-        for (f, cb) in formats.iter_mut().zip(&r.colour) {
-            *f = cb.format;
+        let (mut layouts, mut out_fmts, mut masks) = ([0; 4], [0; 4], 0);
+        for (i, cb) in r.colour.iter().take(4).enumerate() {
+            layouts[i] = cb.layout.code();
+            out_fmts[i] = cb.out_fmt & 0xff00 | (cb.target as u32) << 1 | (cb.out_fmt & 0x1f == 2) as u32;
+            masks |= cb.mask << (4 * i);
         }
         let mut b = Backend {
             ncb: ncb as u32,
-            formats,
-            cmask: r.channel_mask & 0xf,
-            out_fmt: r.out_fmt & 0xff00 | (r.out_fmt & 0x1f == 2) as u32,
+            layouts,
+            out_fmts,
+            masks,
             clip_all: (r.clip_rule == 0xffff) as u32,
             poly: r.poly_offset.0 & 3,
             ..Default::default()
@@ -114,6 +119,7 @@ impl Backend {
         }
         if r.alpha_func & (1 << 11) != 0 {
             b.alpha = r.alpha_func & 0xf00;
+            b.alpha_float = r.alpha_ref.is_some() as u32;
         }
         if r.fog & 1 != 0 {
             b.fog = r.fog & 7;
@@ -122,14 +128,19 @@ impl Backend {
     }
 
     /// Words for a pipeline cache key.
-    pub fn key(&self) -> [u32; 19] {
-        let [f0, f1, f2, f3] = self.formats;
+    pub fn key(&self) -> [u32; 23] {
+        let [f0, f1, f2, f3] = self.layouts;
+        let [o0, o1, o2, o3] = self.out_fmts;
         [
             self.ncb,
             f0,
             f1,
             f2,
             f3,
+            o0,
+            o1,
+            o2,
+            o3,
             self.has_depth,
             self.z16,
             self.zb,
@@ -137,10 +148,10 @@ impl Backend {
             self.cb_clear,
             self.blend,
             self.ablend,
-            self.cmask,
+            self.masks,
             self.rop,
             self.alpha,
-            self.out_fmt,
+            self.alpha_float,
             self.fog,
             self.clip_all,
             self.poly,
@@ -148,8 +159,10 @@ impl Backend {
     }
 
     fn defines(&self) -> String {
-        let [f0, f1, f2, f3] = self.formats;
-        let mut d = format!("#define S_FMT(i) ((i) == 0 ? {f0}u : (i) == 1 ? {f1}u : (i) == 2 ? {f2}u : {f3}u)\n");
+        let mut d = String::new();
+        for (name, [a, b, c, e]) in [("LAYOUT", self.layouts), ("OUT", self.out_fmts)] {
+            let _ = writeln!(d, "#define S_{name}(i) ((i) == 0 ? {a}u : (i) == 1 ? {b}u : (i) == 2 ? {c}u : {e}u)");
+        }
         for (name, v) in [
             ("NCB", self.ncb),
             ("HAS_DEPTH", self.has_depth),
@@ -159,10 +172,10 @@ impl Backend {
             ("CB_CLEAR", self.cb_clear),
             ("BLEND", self.blend),
             ("ABLEND", self.ablend),
-            ("CMASK", self.cmask),
+            ("MASKS", self.masks),
             ("ROP", self.rop),
             ("ALPHA", self.alpha),
-            ("OUT_FMT", self.out_fmt),
+            ("ALPHA_FLOAT", self.alpha_float),
             ("FOG", self.fog),
             ("CLIP_ALL", self.clip_all),
             ("POLY", self.poly),
@@ -176,7 +189,7 @@ impl Backend {
 /// Generates the vertex and fragment functions (`vs` and `fs`) for a draw
 /// of triangles the CPU set up, whose rasterizer fills pixel stack
 /// registers `slots`.
-pub(crate) fn shader(prog: &Program, slots: &[usize], perspective: bool, backend: &Backend) -> String {
+pub(crate) fn shader(prog: &Shader, specials: &[(usize, Colour)], slots: &[usize], perspective: bool, backend: &Backend) -> String {
     let mut copy = String::new();
     for (i, _) in slots.iter().enumerate() {
         let _ = writeln!(copy, "    o.v{i} = v[{}];", 2 + i);
@@ -185,28 +198,30 @@ pub(crate) fn shader(prog: &Program, slots: &[usize], perspective: bool, backend
     src.push_str(PRELUDE);
     src.push_str(&outputs(slots, perspective, &[]));
     src.push_str(&CAPTURED_VS.replace("@COPY@", &copy).replace("@STRIDE@", &(2 + slots.len()).to_string()));
-    src.push_str(&fragment(prog, slots, &[], false));
+    src.push_str(&fragment(prog, specials, slots, &[], false));
     src
 }
 
 /// Generates `vs` and `fs` for a draw whose vertices the GPU processes, as
 /// `vs` describes.
-pub(crate) fn shader_gpu(prog: &Program, slots: &[usize], perspective: bool, backend: &Backend, vs: &VsDesc) -> String {
+pub(crate) fn shader_gpu(prog: &Shader, slots: &[usize], perspective: bool, backend: &Backend, vs: &VsDesc) -> String {
     let mut src = backend.defines();
     src.push_str(PRELUDE);
     let flat = vs.flat(slots);
     src.push_str(&outputs(slots, perspective, &flat));
     src.push_str(&vs.msl(slots, &flat));
-    src.push_str(&fragment(prog, slots, &flat, true));
+    src.push_str(&fragment(prog, &vs.rs.specials(), slots, &flat, true));
     src
 }
 
 /// With `gpu_vertices`, depth comes from the rasterized position, with the
 /// polygon offset applied here, and the face from Metal.
-fn fragment(prog: &Program, slots: &[usize], flat: &[u32], gpu_vertices: bool) -> String {
+fn fragment(prog: &Shader, specials: &[(usize, Colour)], slots: &[usize], flat: &[u32], gpu_vertices: bool) -> String {
     let mut f = String::from(
-        "fragment void fs(VOut in [[stage_in]],\n    device uchar *vram [[buffer(0), raster_order_group(0)]],\n    constant Uniforms &u [[buffer(3)]],\n    device atomic_uint *counter [[buffer(4)]],\n    const device uchar *images [[buffer(5)]],\n    const device uchar *samplers [[buffer(6)]],\n    bool front_facing [[front_facing]]) {\n    float4 t[32];\n    for (uint i = 0; i < 32; i++) t[i] = float4(0);\n",
+        "fragment void fs(VOut in [[stage_in]],\n    device uchar *vram [[buffer(0), raster_order_group(0)]],\n    constant Uniforms &u [[buffer(3)]],\n    device atomic_uint *counter [[buffer(4)]],\n    const device uchar *images [[buffer(5)]],\n    const device uchar *samplers [[buffer(6)]],\n    constant float4 *fc [[buffer(7)]],\n    bool front_facing [[front_facing]]) {\n",
     );
+    let registers = slots.iter().chain(specials.iter().map(|(s, _)| s)).max().map_or(0, |s| s + 1);
+    f.push_str(&prog.msl_temps(registers));
     for (i, s) in slots.iter().enumerate() {
         match flat.get(i).copied().unwrap_or(0) {
             0 => {
@@ -223,7 +238,29 @@ fn fragment(prog: &Program, slots: &[usize], flat: &[u32], gpu_vertices: bool) -
     } else {
         f.push_str("    bool front = in.front != 0.0;\n    float depth = in.z;\n");
     }
-    f.push_str("    float4 out = float4(0);\n    bool killed = false;\n");
+    for (slot, what) in specials {
+        let v = match what {
+            Colour::Position => "float4(floor(in.position.xy), 0.0, 0.0)".into(),
+            Colour::Signed(mask) => {
+                let pick = [0, 1, 2, 3].map(|c| if mask & (1 << c) != 0 { "true" } else { "false" }).join(", ");
+                format!("select(t[{slot}], copysign(t[{slot}], front ? 1.0 : -1.0), bool4({pick}))")
+            }
+            _ => String::from("float4(front ? 0.0 : 1.0, 0.0, 0.0, 0.0)"),
+        };
+        let _ = writeln!(f, "    t[{slot}] = {v};");
+    }
+    f.push_str("    float4 out[4] = {float4(0), float4(0), float4(0), float4(0)};\n    bool killed = false;\n");
+    f.push_str(&prog.msl());
+    f.push_str(
+        "    int x = int(in.position.x), y = int(in.position.y);\n    if (killed || x < 0 || y < 0 || !inside_clip(u, x, y)) return;\n    out[0] = blend_fog(u, out[0], in.fog);\n    backend(u, vram, counter, uint(x), uint(y), out, depth, front);\n}\n",
+    );
+    f
+}
+
+/// Statements running `prog` on `t`, `out`, `depth` and `killed`, which
+/// `fragment` declares.
+pub(crate) fn body(prog: &Program) -> String {
+    let mut f = String::new();
     for node in &prog.nodes {
         if let Some((start, len)) = node.tex {
             for i in start..start + len {
@@ -237,9 +274,6 @@ fn fragment(prog: &Program, slots: &[usize], flat: &[u32], gpu_vertices: bool) -
             alu_inst(&mut f, word);
         }
     }
-    f.push_str(
-        "    int x = int(in.position.x), y = int(in.position.y);\n    if (killed || x < 0 || y < 0 || !inside_clip(u, x, y)) return;\n    backend(u, vram, counter, uint(x), uint(y), blend_fog(u, out, in.fog), depth, front);\n}\n",
-    );
     f
 }
 
@@ -367,7 +401,7 @@ fn alu_inst(f: &mut String, word: &[u32; 4]) {
             let _ = writeln!(f, "        t[{dst}].{name} = rc.{name};");
         }
         if omask & (1 << c) != 0 {
-            let _ = writeln!(f, "        out.{name} = rc.{name};");
+            let _ = writeln!(f, "        out[{}].{name} = rc.{name};", (rgb_addr >> 29) & 3);
         }
     }
     let adst = (a_addr >> 18) & 31;
@@ -375,7 +409,7 @@ fn alu_inst(f: &mut String, word: &[u32; 4]) {
         let _ = writeln!(f, "        t[{adst}].w = ra;");
     }
     if a_addr & (1 << 24) != 0 {
-        f.push_str("        out.w = ra;\n");
+        let _ = writeln!(f, "        out[{}].w = ra;", (a_addr >> 25) & 3);
     }
     if a_addr & (1 << 27) != 0 {
         f.push_str("        depth = ra;\n");

@@ -77,10 +77,9 @@ impl Radeon {
         let mask_offset = self.reg(ZB_ZMASK_OFFSET) as usize;
         let bpp = if self.reg(ZB_FORMAT) & 15 < 2 { 2 } else { 4 };
         let value = self.reg(ZB_DEPTHCLEARVALUE);
-        let offset = if self.reg(GB_TILE_CONFIG) & (1 << 16) != 0 { 1088 } else { 1440 };
-        let scissor = self.rect(SC_SCISSOR0, SC_SCISSOR1, offset);
+        let scissor = self.rect(SC_SCISSOR0, SC_SCISSOR1, self.scissor_offset());
         let fills = take_cleared(&mut self.r3d.zmask, base, pitch, mask_offset, mask_pitch, bpp, scissor);
-        let vram_len = self.vga.vram_mut().len();
+        let vram_len = self.guest_vram().len();
         let fills: Vec<Fill> = fills.into_iter().filter_map(|f| clip(f, vram_len)).collect();
         if fills.is_empty() {
             return;
@@ -92,7 +91,7 @@ impl Radeon {
             return;
         }
         self.gpu_sync();
-        let vram = self.vga.vram_mut();
+        let vram = self.guest_vram();
         for f in fills {
             fill_cpu(vram, f, bpp, value);
         }

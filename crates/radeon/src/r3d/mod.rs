@@ -25,18 +25,27 @@ mod pvs_msl;
 mod pvs_tests;
 mod raster;
 pub(crate) mod regs;
+mod rs;
+mod shader;
+mod system;
 mod tex;
 mod us;
+mod us500;
+mod us500_msl;
 mod vsgen;
 mod zmask;
 
 #[cfg(test)]
 mod tests;
 
-use crate::Radeon;
+pub(crate) use system::STAGING;
+
+use crate::{Chip, Radeon};
 use crate::mem::{BusMemory, Place};
-use raster::{Captured, ColourBuffer, DepthBuffer, Raster, Vertex};
+use raster::{Captured, ColourBuffer, DepthBuffer, Layout, Raster, TEX_SETS, Vertex};
 use regs::*;
+use rs::Rs;
+use shader::Shader;
 use tex::{TexMem, Texture};
 
 pub(crate) type V4 = [f32; 4];
@@ -185,6 +194,8 @@ pub(crate) mod op {
 }
 
 const VECMEM_DWORDS: usize = 2048 * 4;
+/// Where the constants start in `ThreeD::us_mem`.
+const US_CONSTS: usize = 6 * us500::CODE_SLOTS;
 const MAX_VERTICES: usize = 1 << 20;
 
 /// Scratch register writes waiting for Metal: (command buffer serial,
@@ -216,6 +227,14 @@ pub(crate) struct ThreeD {
     vecmem: Vec<u32>,
     /// Next dword VAP_PVS_VECTOR_DATA_REG writes.
     vec_ptr: u32,
+    /// The R500's fragment shader: 512 instructions of six dwords, then 256
+    /// constants of four floats.
+    us_mem: Vec<u32>,
+    /// Next dword GA_US_VECTOR_DATA writes.
+    us_ptr: u32,
+    us_clamp: bool,
+    #[snap(skip)]
+    staged: Vec<system::Staged>,
     /// VAP_VF_CNTL of a 3D_DRAW_INDX that waits for INDX_BUFFER's indices.
     pending_indx: Option<u32>,
     zmask: zmask::ZMask,
@@ -227,7 +246,7 @@ pub(crate) struct ThreeD {
 
 impl Default for ThreeD {
     fn default() -> Self {
-        ThreeD { vecmem: vec![0; VECMEM_DWORDS], vec_ptr: 0, pending_indx: None, zmask: zmask::ZMask::default(), draws: 0, flips: 0 }
+        ThreeD { vecmem: vec![0; VECMEM_DWORDS], vec_ptr: 0, us_mem: vec![0; US_CONSTS + 4 * us500::CONSTS], us_ptr: 0, us_clamp: false, staged: Vec::new(), pending_indx: None, zmask: zmask::ZMask::default(), draws: 0, flips: 0 }
     }
 }
 
@@ -417,6 +436,7 @@ impl Radeon {
     /// Keeps scanning out `old` until the draws queued before this CRTC_OFFSET
     /// write are done, as the card's in-order command processor would.
     pub(crate) fn defer_flip(&mut self, old: u32, new: u32) {
+        self.r3d.flips += 1;
         let Some(m) = self.metal.as_mut() else { return };
         if !m.busy() && self.fences.flips.is_empty() {
             return;
@@ -435,14 +455,14 @@ impl Radeon {
             self.fences.shown = Some(v);
             self.fences.landed = true;
         }
-        if self.fences.flips.is_empty() && self.fences.shown == Some(self.reg(crate::regs::CRTC_OFFSET)) {
+        if self.fences.flips.is_empty() && self.fences.shown == Some(self.reg(self.flip_reg())) {
             self.fences.shown = None;
         }
     }
 
     /// The CRTC_OFFSET the display scans out: the newest one whose draws are done.
     pub(crate) fn shown_offset(&self) -> u32 {
-        self.fences.shown.unwrap_or(self.reg(crate::regs::CRTC_OFFSET))
+        self.fences.shown.unwrap_or(self.reg(self.flip_reg()))
     }
 
     /// Whether a flip landed since the last call.
@@ -524,14 +544,32 @@ impl Radeon {
                 self.regs[(reg - VAP_VPORT_XSCALE + VAP_VPORT_ALIAS) as usize / 4] = v;
             }
             VAP_PVS_VECTOR_INDX_REG => self.r3d.vec_ptr = (v & 0x7ff) * 4,
-            crate::regs::CRTC_OFFSET => {
-                self.r3d.flips += 1;
-                return false;
-            }
             VAP_PVS_VECTOR_DATA_REG | VAP_PVS_VECTOR_DATA_REG_128 => {
                 let p = self.r3d.vec_ptr as usize % VECMEM_DWORDS;
                 self.r3d.vecmem[p] = v;
                 self.r3d.vec_ptr = (p as u32 + 1) % VECMEM_DWORDS as u32;
+            }
+            GA_US_VECTOR_INDEX if self.chip == Chip::Rv530 => {
+                let n = v & 0x1ff;
+                self.r3d.us_ptr = if v & US_VECTOR_CONST != 0 { US_CONSTS as u32 + 4 * (n & 0xff) } else { 6 * n };
+                self.r3d.us_clamp = v & US_VECTOR_CLAMP != 0;
+            }
+            GA_US_VECTOR_DATA if self.chip == Chip::Rv530 => {
+                let p = self.r3d.us_ptr as usize;
+                let is_const = p >= US_CONSTS;
+                let clamp = is_const && self.r3d.us_clamp;
+                self.r3d.us_mem[p] = if clamp { f32::from_bits(v).clamp(-1.0, 1.0).to_bits() } else { v };
+                self.r3d.us_ptr = match p + 1 {
+                    US_CONSTS if !is_const => 0,
+                    n if n == self.r3d.us_mem.len() => US_CONSTS as u32,
+                    n => n as u32,
+                };
+            }
+            VAP_PVS_FLOW_CNTL_ADDRS_0..VAP_PVS_FLOW_CNTL_ADDRS_END if self.chip == Chip::Rv530 => {
+                // Catalyst still writes the R300's packed form, which must reach the registers the R500 added.
+                let wide = (VAP_PVS_FLOW_CNTL_ADDRS_LW_0 + 2 * (reg - VAP_PVS_FLOW_CNTL_ADDRS_0)) as usize / 4;
+                self.regs[wide] = bits(v, 0, 8) | bits(v, 8, 8) << 16;
+                self.regs[wide + 1] = bits(v, 16, 8) | bits(v, 24, 8) << 16;
             }
             _ => return false,
         }
@@ -619,8 +657,31 @@ impl Radeon {
         }
     }
 
+    fn vertex_count(&self, vf: u32) -> usize {
+        if self.chip == Chip::Rv530 && vf & VF_USE_ALT_NUM_VERTS != 0 {
+            (self.reg(VAP_ALT_NUM_VERTICES) & 0xff_ffff) as usize
+        } else {
+            (vf >> 16) as usize
+        }
+    }
+
+    /// The vertices a draw fetches from its arrays, after the index clamp
+    /// and the R500's signed 25-bit offset.
+    fn vertex_ids(&self, verts: &Verts<'_>, count: usize) -> Vec<u32> {
+        let offset = if self.chip == Chip::Rv530 { (self.reg(VAP_INDEX_OFFSET) << 7) as i32 >> 7 } else { 0 };
+        let at = |i: u32| i.saturating_add_signed(offset);
+        match verts {
+            Verts::Indices(i) => {
+                let (lo, hi) = (self.reg(VAP_VF_MIN_VTX_INDX) & 0xff_ffff, self.reg(VAP_VF_MAX_VTX_INDX) & 0xff_ffff);
+                let hi = if hi == 0 { 0xff_ffff } else { hi };
+                i.iter().map(|&x| at(x.clamp(lo, hi.max(lo)))).collect()
+            }
+            _ => (0..count as u32).map(at).collect(),
+        }
+    }
+
     fn indices(&self, vf: u32, words: &[u32]) -> Vec<u32> {
-        let count = (vf >> 16) as usize;
+        let count = self.vertex_count(vf);
         let wide = vf & (1 << 11) != 0;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
@@ -636,21 +697,14 @@ impl Radeon {
     /// The dwords of each vertex, as the PSC sees them: in immediate mode
     /// straight from the packet, otherwise each array of structures in turn.
     fn vertex_dwords(&mut self, mem: &mut dyn BusMemory, vf: u32, verts: &Verts<'_>) -> Vec<Vec<u32>> {
-        let count = ((vf >> 16) as usize).min(MAX_VERTICES);
+        let count = self.vertex_count(vf).min(MAX_VERTICES);
         match verts {
             Verts::Immediate(data) => {
                 let size = (self.reg(VAP_VTX_SIZE) & 0x7f).max(1) as usize;
                 data.chunks(size).take(count).map(|c| c.to_vec()).collect()
             }
             Verts::List | Verts::Indices(_) => {
-                let index: Vec<u32> = match verts {
-                    Verts::Indices(i) => {
-                        let (lo, hi) = (self.reg(VAP_VF_MIN_VTX_INDX) & 0xff_ffff, self.reg(VAP_VF_MAX_VTX_INDX) & 0xff_ffff);
-                        let hi = if hi == 0 { 0xff_ffff } else { hi };
-                        i.iter().map(|&x| x.clamp(lo, hi.max(lo))).collect()
-                    }
-                    _ => (0..count as u32).collect(),
-                };
+                let index: Vec<u32> = self.vertex_ids(verts, count);
                 let arrays = (self.reg(VAP_VTX_NUM_ARRAYS) & 31) as usize;
                 let max = index.iter().copied().max().unwrap_or(0) as usize;
                 let mut fetched = Vec::with_capacity(arrays);
@@ -682,7 +736,49 @@ impl Radeon {
     /// the PVS vector memory at PVS_UCP_START.
     fn user_clip_planes(&self) -> Vec<[f32; 4]> {
         let on = self.reg(VAP_CLIP_CNTL) & UCP_ENABLE;
-        (0..6).filter(|i| on & (1 << i) != 0).map(|i| std::array::from_fn(|c| f32::from_bits(self.r3d.vecmem[(PVS_UCP_START + i) * 4 + c]))).collect()
+        (0..6).filter(|i| on & (1 << i) != 0).map(|i| std::array::from_fn(|c| f32::from_bits(self.r3d.vecmem[(self.pvs().ucp + i) * 4 + c]))).collect()
+    }
+
+    fn vertex_program(&self) -> pvs::Program<'_> {
+        let code = self.reg(VAP_PVS_CODE_CNTL_0);
+        let layout = self.pvs();
+        pvs::Program {
+            mem: &self.r3d.vecmem,
+            first: bits(code, 0, 10) as usize,
+            last: bits(code, 20, 10) as usize,
+            const_start: layout.consts + bits(self.reg(VAP_PVS_CONST_CNTL), 0, 8) as usize,
+            slots: layout.code,
+            flow: self.vertex_flow(),
+        }
+    }
+
+    fn vertex_flow(&self) -> Vec<pvs::FlowOp> {
+        let ops = self.reg(VAP_PVS_FLOW_CNTL_OPC);
+        let decode = |i: u32| {
+            let (lw, uw) = match self.chip {
+                Chip::R300 => {
+                    let a = self.reg(VAP_PVS_FLOW_CNTL_ADDRS_0 + 4 * i);
+                    (bits(a, 0, 8) | bits(a, 8, 8) << 16, bits(a, 16, 8) | bits(a, 24, 8) << 16)
+                }
+                Chip::Rv530 => (self.reg(VAP_PVS_FLOW_CNTL_ADDRS_LW_0 + 8 * i), self.reg(VAP_PVS_FLOW_CNTL_ADDRS_LW_0 + 8 * i + 4)),
+            };
+            pvs::FlowOp {
+                op: bits(ops, 2 * i, 2),
+                act: bits(lw, 0, 16) as usize,
+                target: bits(lw, 16, 16) as usize,
+                last: bits(uw, 0, 16) as usize,
+                ret: bits(uw, 16, 16) as usize,
+                index: self.reg(VAP_PVS_FLOW_CNTL_LOOP_INDEX_0 + 4 * i),
+            }
+        };
+        if ops == 0 { Vec::new() } else { (0..16).map(decode).collect() }
+    }
+
+    fn pvs(&self) -> pvs::Layout {
+        match self.chip {
+            Chip::R300 => pvs::Layout { code: 256, consts: 512, ucp: PVS_UCP_START },
+            Chip::Rv530 => pvs::Layout { code: 1024, consts: 1024, ucp: R500_PVS_UCP_START },
+        }
     }
 
     /// The PSC's registers, which split a vertex's dwords into input vectors.
@@ -717,6 +813,8 @@ impl Radeon {
                 v.tex[t as usize] = next();
             }
         }
+        v.tex[8] = v.colours[2];
+        v.tex[9] = v.colours[3];
         v
     }
 
@@ -744,11 +842,13 @@ impl Radeon {
         let r = |base: u32| self.reg(base + 4 * unit);
         let (f0, f1, f2, off) = (r(TX_FORMAT0_0), r(TX_FORMAT1_0), r(TX_FORMAT2_0), r(TX_OFFSET_0));
         let (filter, border) = (r(TX_FILTER0_0), r(TX_BORDER_COLOR_0));
-        let width = bits(f0, 0, 11) + 1;
-        let height = bits(f0, 11, 11) + 1;
+        let r500 = self.chip == Chip::Rv530;
+        let high = |bit: u32| if r500 { bits(f2, bit, 1) << 11 } else { 0 };
+        let width = (bits(f0, 0, 11) | high(15)) + 1;
+        let height = (bits(f0, 11, 11) | high(16)) + 1;
         let levels = bits(f0, 26, 4);
         let pitch = (f0 & (1 << 31) != 0).then(|| bits(f2, 0, 14) + 1);
-        let format = f1 & 31;
+        let format = f1 & 31 | if r500 { bits(f2, 14, 1) << 5 } else { 0 };
         let base = off & !31;
         let kind = bits(f1, 25, 2);
         let depth = 1 << bits(f0, 22, 4);
@@ -783,8 +883,20 @@ impl Radeon {
         out
     }
 
-    fn fragment_program(&self) -> us::Program {
+    fn fragment_program(&self) -> Shader {
         let config = self.reg(US_CONFIG);
+        if self.chip == Chip::Rv530 {
+            let addr = self.reg(R500_US_CODE_ADDR);
+            let offset = bits(self.reg(R500_US_CODE_OFFSET), 0, 9) as usize;
+            let slot = |shift: u32| (bits(addr, shift, 9) as usize + offset) % us500::CODE_SLOTS;
+            let (code, consts) = self.r3d.us_mem.split_at(US_CONSTS);
+            let mut p = us500::Program::new(code, slot(0), slot(16), offset);
+            p.consts = consts.as_chunks::<4>().0.iter().map(|c| c.map(f32::from_bits)).collect();
+            p.ints = (0..32).map(|i| self.reg(US_FC_INT_CONST_0 + 4 * i)).collect();
+            p.bools = self.reg(US_FC_BOOL_CONST);
+            p.legacy_zero = config & ZERO_TIMES_ANYTHING_EQUALS_ZERO != 0;
+            return Shader::R500(p);
+        }
         let levels = (config & 7) as usize + 1;
         let offset = self.reg(US_CODE_OFFSET);
         let (alu_off, tex_off) = (bits(offset, 0, 6) as usize, bits(offset, 13, 5) as usize);
@@ -796,7 +908,7 @@ impl Radeon {
             let tex = has_tex.then(|| (tex_off + bits(a, 12, 5) as usize, bits(a, 17, 5) as usize + 1));
             nodes.push(us::Node { alu, tex });
         }
-        us::Program {
+        Shader::R300(us::Program {
             nodes,
             tex: (0..32).map(|i| self.reg(US_TEX_INST_0 + 4 * i)).collect(),
             alu: (0..64)
@@ -810,7 +922,7 @@ impl Radeon {
                 })
                 .collect(),
             consts: (0..32).map(|i| [0, 1, 2, 3].map(|c| us::s16e7(self.reg(US_ALU_CONST_R_0 + 16 * i + 4 * c)))).collect(),
-        }
+        })
     }
 
     fn rect(&self, a: u32, b: u32, offset: i32) -> [i32; 4] {
@@ -818,20 +930,62 @@ impl Radeon {
         [bits(va, 0, 13) as i32 - offset, bits(va, 13, 13) as i32 - offset, bits(vb, 0, 13) as i32 - offset, bits(vb, 13, 13) as i32 - offset]
     }
 
+    /// The colour buffers a draw writes: the ones NUM_MULTIWRITES copies the
+    /// first render target to, or one for each target in use.
+    fn colour_buffers(&mut self, targets: u32) -> Vec<ColourBuffer> {
+        let cctl = self.reg(RB3D_CCTL);
+        let multi = bits(cctl, 5, 2) as usize + 1;
+        let masks = self.reg(RB3D_COLOR_CHANNEL_MASK);
+        let mut out = Vec::new();
+        for i in 0..4 {
+            let target = if i < multi { 0 } else { i };
+            let out_fmt = self.reg(US_OUT_FMT_0 + 4 * target as u32);
+            if target > 0 && (multi > 1 || targets & (1 << target) == 0 || out_fmt & 31 == OUT_FMT_UNUSED) {
+                continue;
+            }
+            let p = self.reg(RB3D_COLORPITCH0 + 4 * i as u32);
+            let pitch = (p & 0x3ffe) as usize;
+            let vram = self.surface_vram(self.reg(RB3D_COLOROFFSET0 + 4 * i as u32) & !31);
+            let Some(offset) = vram.or(self.staged_target(i)) else { continue };
+            if pitch > 0 {
+                let own = if cctl & INDEPENDENT_CHANNEL_MASK != 0 { masks >> (4 * i) } else { masks };
+                out.push(ColourBuffer { offset, pitch, layout: Layout::new(bits(p, 21, 4), out_fmt), target, out_fmt, mask: own & 0xf });
+            }
+        }
+        out
+    }
+
+    /// Which of colours 2 and 3 are texture coordinates, one bit each.
+    fn colour_tex(&self) -> u32 {
+        if self.chip == Chip::Rv530 { bits(self.reg(VAP_CLIP_CNTL), COLOR2_IS_TEXTURE_SHIFT, 2) } else { 0 }
+    }
+
+    /// The texture coordinate sets shaded flat, one bit each. A solid set
+    /// counts as smooth: Mesa clears the register and still interpolates.
+    fn tex_flat(&self) -> u32 {
+        if self.chip != Chip::Rv530 {
+            return 0;
+        }
+        (0..TEX_SETS as u32).filter(|&t| bits(self.reg(GA_COLOR_CONTROL_PS3), 2 * t, 2) == 1).fold(0, |m, t| m | 1 << t)
+    }
+
+    /// What the R300 adds to its scissor and clip rectangles, as Mesa's
+    /// r300_emit.c has it.
+    fn scissor_offset(&self) -> i32 {
+        match (self.chip, self.reg(GB_TILE_CONFIG) & (1 << 16) != 0) {
+            (Chip::Rv530, _) => 0,
+            (_, true) => 1088,
+            (_, false) => 1440,
+        }
+    }
+
     fn raster_state(&mut self, mem: &mut dyn BusMemory) -> Raster {
         let textures = self.textures(mem);
-        let offset = if self.reg(GB_TILE_CONFIG) & (1 << 16) != 0 { 1088 } else { 1440 };
+        let offset = self.scissor_offset();
+        let us = self.fragment_program();
+        let r500 = self.chip == Chip::Rv530;
+        let colour = self.colour_buffers(us.targets());
         let f = |r: u32| f32::from_bits(self.reg(r));
-        let multi = bits(self.reg(RB3D_CCTL), 5, 2) as usize + 1;
-        let colour = (0..multi as u32)
-            .filter_map(|i| {
-                let p = self.reg(RB3D_COLORPITCH0 + 4 * i);
-                let pitch = (p & 0x3ffe) as usize;
-                let format = bits(p, 21, 4);
-                let offset = self.surface_vram(self.reg(RB3D_COLOROFFSET0 + 4 * i) & !31)?;
-                (pitch > 0).then_some(ColourBuffer { offset, pitch, format })
-            })
-            .collect();
         let zb_cntl = self.reg(ZB_CNTL);
         let depth = (zb_cntl & 3 != 0)
             .then(|| {
@@ -847,13 +1001,31 @@ impl Radeon {
             let c = |v: u32| (v as u16 as i16) as f32 / 4096.0;
             [c(rg >> 16), c(rg), c(ba >> 16), c(ba)]
         };
+        let rs = if r500 {
+            let insts: Vec<u32> = (0..rs_count).map(|i| self.reg(R500_RS_INST_0 + 4 * i)).collect();
+            Rs::r500(&insts, &std::array::from_fn(|i| self.reg(R500_RS_IP_0 + 4 * i as u32)), self.reg(SU_PERF) & SU_PERF3_SEL == SU_PERF3_SEL)
+        } else {
+            let insts: Vec<u32> = (0..rs_count).map(|i| self.reg(RS_INST_0 + 4 * i)).collect();
+            Rs::r300(&insts, &std::array::from_fn(|i| self.reg(RS_IP_0 + 4 * i as u32)))
+        };
+        let constant = if r500 {
+            let (ar, gb) = (self.reg(RB3D_CONSTANT_COLOR_AR), self.reg(RB3D_CONSTANT_COLOR_GB));
+            let float = colour.first().is_some_and(|c| c.layout.float);
+            [gb, gb >> 16, ar, ar >> 16].map(|v| if float { tex::half(v & 0xffff) } else { bits(v, 0, 10) as f32 / 1023.0 })
+        } else {
+            let c = self.reg(RB3D_CONSTANT_COLOR);
+            [0, 8, 16, 24].map(|s| bits(c, s, 8) as f32 / 255.0)
+        };
         Raster {
             colour,
             depth,
             zb_cntl,
             cb_clear: (self.reg(ZB_BW_CNTL) & ZB_CB_CLEAR != 0).then(|| self.reg(ZB_DEPTHCLEARVALUE)),
             zs_cntl: self.reg(ZB_ZSTENCILCNTL),
-            stencil_ref: self.reg(ZB_STENCILREFMASK),
+            stencil_ref: {
+                let back = r500 && zb_cntl & STENCIL_REFMASK_FRONT_BACK != 0;
+                [self.reg(ZB_STENCILREFMASK), self.reg(if back { ZB_STENCILREFMASK_BF } else { ZB_STENCILREFMASK })]
+            },
             depth_scale: f(SU_DEPTH_SCALE),
             depth_offset: f(SU_DEPTH_OFFSET),
             poly_offset: (
@@ -865,23 +1037,25 @@ impl Radeon {
             clip_rule: self.reg(SC_CLIP_RULE) & 0xffff,
             blend: self.reg(RB3D_BLENDCNTL),
             ablend: self.reg(RB3D_ABLENDCNTL),
-            channel_mask: self.reg(RB3D_COLOR_CHANNEL_MASK),
-            constant: self.reg(RB3D_CONSTANT_COLOR),
+            constant,
             rop: self.reg(RB3D_ROPCNTL),
             alpha_func: self.reg(FG_ALPHA_FUNC),
+            alpha_ref: (r500 && self.reg(FG_ALPHA_FUNC) & ALPHA_FUNC_FP16_ENABLE != 0).then(|| tex::half(self.reg(FG_ALPHA_VALUE) & 0xffff)),
             fog: self.reg(FG_FOG_BLEND),
             fog_colour: [0, 1, 2].map(|c| bits(self.reg(FG_FOG_COLOR_R + 4 * c), 0, 10) as f32 / 1023.0),
             fog_factor: bits(self.reg(FG_FOG_FACTOR), 0, 10) as f32 / 1023.0,
             cull: self.reg(SU_CULL_MODE),
             colour_control: self.reg(GA_COLOR_CONTROL),
+            tex_flat: self.tex_flat(),
             clamp_colours: self.reg(GA_ROUND_MODE) & (1 << 4) == 0,
             solid,
-            out_fmt: self.reg(US_OUT_FMT_0),
-            rs_inst: (0..rs_count).map(|i| self.reg(RS_INST_0 + 4 * i)).collect(),
-            rs_ip: std::array::from_fn(|i| self.reg(RS_IP_0 + 4 * i as u32)),
-            tex_counts: std::array::from_fn(|t| bits(fmt1, 3 * t as u32, 3)),
+            rs,
+            tex_counts: std::array::from_fn(|t| match t {
+                0..8 => bits(fmt1, 3 * t as u32, 3),
+                _ => 4 * (self.colour_tex() >> (t - 8) & 1),
+            }),
             perspective: self.reg(GB_SELECT) & (1 << 4) == 0,
-            us: self.fragment_program(),
+            us,
             textures,
             zpass: self.reg(ZB_ZPASS_DATA),
             pixels: 0,
@@ -905,7 +1079,7 @@ impl Radeon {
         if !matches!(prim, 4 | 5 | 6 | 13 | 14 | 15) {
             return false;
         }
-        let count = ((vf >> 16) as usize).min(MAX_VERTICES);
+        let count = self.vertex_count(vf).min(MAX_VERTICES);
         let mut job = vsgen::VertexJob {
             indices: Vec::new(),
             immediate: Vec::new(),
@@ -924,14 +1098,7 @@ impl Radeon {
                 ((0..n as u32).collect(), vsgen::Fetch::Immediate(size as u32))
             }
             Verts::List | Verts::Indices(_) => {
-                let ids: Vec<u32> = match verts {
-                    Verts::Indices(i) => {
-                        let (lo, hi) = (self.reg(VAP_VF_MIN_VTX_INDX) & 0xff_ffff, self.reg(VAP_VF_MAX_VTX_INDX) & 0xff_ffff);
-                        let hi = if hi == 0 { 0xff_ffff } else { hi };
-                        i.iter().map(|&x| x.clamp(lo, hi.max(lo))).collect()
-                    }
-                    _ => (0..count as u32).collect(),
-                };
+                let ids: Vec<u32> = self.vertex_ids(verts, count);
                 let (lo, hi) = (ids.iter().copied().min().unwrap_or(0) as usize, ids.iter().copied().max().unwrap_or(0) as usize);
                 let mut sizes = Vec::new();
                 for a in 0..((self.reg(VAP_VTX_NUM_ARRAYS) & 31) as usize).min(16) {
@@ -964,10 +1131,9 @@ impl Radeon {
         let provoking = ((colour_control >> 16) & 3).min(2) as usize;
         job.indices = vsgen::triangles(prim, ids.len(), provoking).into_iter().map(|k| ids[k as usize]).collect();
         let bypass = self.reg(VAP_CNTL_STATUS) & PVS_BYPASS != 0;
-        let code = self.reg(VAP_PVS_CODE_CNTL_0);
-        let const_base = bits(self.reg(VAP_PVS_CONST_CNTL), 0, 8) as usize;
-        let start = ((pvs::CONST_START + const_base) * 4).min(self.r3d.vecmem.len());
-        let program = if bypass { Vec::new() } else { vsgen::code(&self.r3d.vecmem, bits(code, 0, 10) as usize, bits(code, 20, 10) as usize) };
+        let program = self.vertex_program();
+        let start = (program.const_start * 4).min(self.r3d.vecmem.len());
+        let program = if bypass { Vec::new() } else { program.steps() };
         let used = vsgen::consts_used(&program).saturating_mul(4);
         job.consts = self.r3d.vecmem[start..(start.saturating_add(used)).min(self.r3d.vecmem.len())].to_vec();
         job.uniforms.nconsts = (job.consts.len() / 4) as u32;
@@ -976,7 +1142,7 @@ impl Radeon {
         job.uniforms.offset = [vp.offset[0], vp.offset[1], vp.offset[2], 0.0];
         job.uniforms.ga_fog = [vp.ga.0, vp.ga.1, vp.fog.1, vp.fog.2];
         for (i, plane) in job.uniforms.ucp.iter_mut().enumerate() {
-            *plane = std::array::from_fn(|c| f32::from_bits(self.r3d.vecmem[(PVS_UCP_START + i) * 4 + c]));
+            *plane = std::array::from_fn(|c| f32::from_bits(self.r3d.vecmem[(self.pvs().ucp + i) * 4 + c]));
         }
         let psc = self.psc();
         let mut r = self.raster_state(mem);
@@ -992,11 +1158,12 @@ impl Radeon {
             dx: self.reg(VAP_CNTL) & DX_CLIP_SPACE_DEF != 0,
             fog_select: vp.fog.0,
             colour_control,
+            tex_flat: r.tex_flat,
             clamp_colours: r.clamp_colours,
-            rs_inst: r.rs_inst.clone(),
-            rs_ip: r.rs_ip,
+            colour_tex: self.colour_tex(),
+            rs: r.rs.clone(),
         };
-        let slots = Captured::new(&r.rs_inst).slots;
+        let slots = Captured::new(&r.rs).slots;
         r.capture = None;
         let Some(m) = self.metal.as_mut() else { return false };
         if !m.draw_vertices(&r, &slots, &desc, &job) {
@@ -1009,9 +1176,16 @@ impl Radeon {
     fn draw_3d(&mut self, mem: &mut dyn BusMemory, vf: u32, verts: Verts<'_>) {
         self.r3d.draws += 1;
         self.resolve_zmask();
-        if self.gpu_vertices(mem, vf, &verts) {
-            return;
+        self.stage_targets(mem);
+        if !self.gpu_vertices(mem, vf, &verts) {
+            self.draw_captured(mem, vf, verts);
         }
+        self.land_targets(mem);
+    }
+
+    /// Runs a draw's vertices on the CPU and hands the triangles to Metal,
+    /// or to the CPU's rasterizer.
+    fn draw_captured(&mut self, mem: &mut dyn BusMemory, vf: u32, verts: Verts<'_>) {
         let prim = vf & 15;
         let (verts, remap) = match verts {
             Verts::Indices(idx) => {
@@ -1027,13 +1201,7 @@ impl Radeon {
             self.note(&format!("3d: draw vf {vf:#x}, {} vertices {}", dwords.len(), first.join(" ")));
         }
         let bypass = self.reg(VAP_CNTL_STATUS) & PVS_BYPASS != 0;
-        let code = self.reg(VAP_PVS_CODE_CNTL_0);
-        let program = pvs::Program {
-            mem: &self.r3d.vecmem,
-            first: bits(code, 0, 10) as usize,
-            last: bits(code, 20, 10) as usize,
-            const_base: bits(self.reg(VAP_PVS_CONST_CNTL), 0, 8) as usize,
-        };
+        let program = self.vertex_program();
         let psc = self.psc();
         let program = program.decode();
         let shade = |d: &Vec<u32>| {
@@ -1057,7 +1225,7 @@ impl Radeon {
         };
         let mut r = self.raster_state(mem);
         let pipeline = self.metal.as_mut().and_then(|m| {
-            let cap = Captured::new(&r.rs_inst);
+            let cap = Captured::new(&r.rs);
             let p = m.prepare(&r, &cap)?;
             r.capture = Some(cap);
             Some(p)

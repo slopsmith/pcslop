@@ -12,7 +12,7 @@ const FROM_VRAM: u32 = 2 << 24;
 const FROM_HOST: u32 = 3 << 24;
 
 fn engine(datatype: u32) -> (Radeon, u32) {
-    let mut r = Radeon::new(vec![0x55, 0xaa]);
+    let mut r = Radeon::new(Chip::R300, vec![0x55, 0xaa]);
     let pitch_offset = (PITCH as u32 / 64) << 22 | 0xf000_0000 >> 10;
     w(&mut r, MC_FB_LOCATION, 0xf7ff_f000);
     w(&mut r, DEFAULT_OFFSET, pitch_offset);

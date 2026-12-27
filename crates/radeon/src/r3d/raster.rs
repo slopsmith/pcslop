@@ -5,7 +5,9 @@
 
 use super::V4;
 use super::tex::{self, Texture};
-use super::us::{self, Quad, TEMPS};
+use super::rs::{Colour, Coord, Rs};
+use super::shader::Shader;
+use super::us::{Quad, TEMPS};
 use crate::engine::rop3;
 
 /// A vertex after the vertex shader and viewport transform: window x, y and
@@ -14,16 +16,74 @@ use crate::engine::rop3;
 pub(crate) struct Vertex {
     pub pos: V4,
     pub colours: [V4; 4],
-    pub tex: [V4; 8],
+    pub tex: [V4; TEX_SETS],
     pub psize: Option<f32>,
     pub fog: f32,
 }
+
+/// Texture coordinate sets the rasterizer takes: eight, and on the R500 two
+/// more in place of the last two colours.
+pub(crate) const TEX_SETS: usize = 10;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ColourBuffer {
     pub offset: usize,
     pub pitch: usize,
-    pub format: u32,
+    pub layout: Layout,
+    /// The shader's render target it takes, and that target's US_OUT_FMT.
+    pub target: usize,
+    pub out_fmt: u32,
+    /// The components written, C0 in bit 0.
+    pub mask: u32,
+}
+
+/// How a pixel's components pack into memory, C0 in the lowest bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(crate) struct Layout {
+    pub widths: [u32; 4],
+    pub float: bool,
+}
+
+impl Layout {
+    /// The layout of RB3D_COLORPITCH's `format`. The formats of 16 and 32
+    /// bits a component only name a pixel's size, and `out_fmt` how the
+    /// shader fills it.
+    pub fn new(format: u32, out_fmt: u32) -> Self {
+        let own = match format {
+            3 => [5, 5, 5, 1],
+            4 => [5, 6, 5, 0],
+            5 => [10, 10, 10, 2],
+            7 => [32, 32, 32, 32],
+            9 => [8, 0, 0, 0],
+            10 => [16, 16, 16, 16],
+            13 => [8, 8, 0, 0],
+            15 => [4, 4, 4, 4],
+            _ => [8, 8, 8, 8],
+        };
+        let (widths, float) = match out_fmt & 31 {
+            3 => ([16, 0, 0, 0], false),
+            4 => ([16, 16, 0, 0], false),
+            5 => ([16, 16, 16, 16], false),
+            16 => ([16, 0, 0, 0], true),
+            17 => ([16, 16, 0, 0], true),
+            18 => ([16, 16, 16, 16], true),
+            19 => ([32, 0, 0, 0], true),
+            20 => ([32, 32, 0, 0], true),
+            21 => ([32, 32, 32, 32], true),
+            _ => (own, false),
+        };
+        let bits = |w: [u32; 4]| w.iter().sum::<u32>();
+        if bits(widths) == bits(own) { Layout { widths, float } } else { Layout { widths: own, float: format == 7 } }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.widths.iter().sum::<u32>() as usize / 8
+    }
+
+    /// Six bits for each width, then whether components are floats.
+    pub fn code(&self) -> u32 {
+        self.widths.iter().enumerate().fold((self.float as u32) << 24, |c, (k, w)| c | w << (6 * k))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,8 +93,10 @@ pub(crate) struct DepthBuffer {
     pub z16: bool,
 }
 
-const FOG: usize = 16 + 32;
+const FOG: usize = 16 + PACKED;
 const ATTRS: usize = FOG + 1;
+/// Texture coordinate components a vertex carries.
+pub(crate) const PACKED: usize = 4 * TEX_SETS;
 
 pub(crate) struct Raster {
     pub colour: Vec<ColourBuffer>,
@@ -43,7 +105,8 @@ pub(crate) struct Raster {
     /// ZB_DEPTHCLEARVALUE while ZB_BW_CNTL.ZB_CB_CLEAR is set.
     pub cb_clear: Option<u32>,
     pub zs_cntl: u32,
-    pub stencil_ref: u32,
+    /// ZB_STENCILREFMASK for front and back faces.
+    pub stencil_ref: [u32; 2],
     pub depth_scale: f32,
     pub depth_offset: f32,
     pub poly_offset: (u32, [f32; 4]),
@@ -52,24 +115,25 @@ pub(crate) struct Raster {
     pub clip_rule: u32,
     pub blend: u32,
     pub ablend: u32,
-    pub channel_mask: u32,
-    pub constant: u32,
+    /// The blender's constant colour in C0 to C3 order.
+    pub constant: V4,
     pub rop: u32,
     pub alpha_func: u32,
+    /// Compares alpha with this instead of the 8-bit reference.
+    pub alpha_ref: Option<f32>,
     /// FG_FOG_BLEND, the fog colour and FG_FOG_FACTOR.
     pub fog: u32,
     pub fog_colour: [f32; 3],
     pub fog_factor: f32,
     pub cull: u32,
     pub colour_control: u32,
+    pub tex_flat: u32,
     pub clamp_colours: bool,
     pub solid: V4,
-    pub out_fmt: u32,
-    pub rs_inst: Vec<u32>,
-    pub rs_ip: [u32; 8],
-    pub tex_counts: [u32; 8],
+    pub rs: Rs,
+    pub tex_counts: [u32; TEX_SETS],
     pub perspective: bool,
-    pub us: us::Program,
+    pub us: Shader,
     pub textures: [Option<Texture>; 16],
     pub zpass: u32,
     pub pixels: u64,
@@ -95,19 +159,8 @@ pub(crate) struct Captured {
 }
 
 impl Captured {
-    pub fn new(rs_inst: &[u32]) -> Self {
-        let mut slots = Vec::new();
-        for &inst in rs_inst {
-            if (inst >> 3) & 7 != 0 {
-                slots.push(((inst >> 6) & 31) as usize);
-            }
-            if (inst >> 14) & 7 != 0 {
-                slots.push(((inst >> 17) & 31) as usize);
-            }
-        }
-        slots.sort_unstable();
-        slots.dedup();
-        Captured { slots, floats: Vec::new(), vertices: 0 }
+    pub fn new(rs: &Rs) -> Self {
+        Captured { slots: rs.slots(), floats: Vec::new(), vertices: 0 }
     }
 
     /// Floats per vertex.
@@ -154,7 +207,7 @@ fn both_dst_factor(f_src: u32, s: V4) -> Option<f32> {
     }
 }
 
-fn combine(cntl: u32, k: usize, s: V4, d: V4, cc: V4) -> f32 {
+fn combine(cntl: u32, k: usize, s: V4, d: V4, cc: V4, clamps: bool) -> f32 {
     let comb = (cntl >> 12) & 7;
     let (fs, fd) = ((cntl >> 16) & 63, (cntl >> 24) & 63);
     if comb == 4 {
@@ -171,7 +224,7 @@ fn combine(cntl: u32, k: usize, s: V4, d: V4, cc: V4) -> f32 {
         2 | 3 => a - b,
         _ => b - a,
     };
-    if comb.is_multiple_of(2) { v.clamp(0.0, 1.0) } else { v }
+    if clamps && comb.is_multiple_of(2) { v.clamp(0.0, 1.0) } else { v }
 }
 
 /// FG_ALPHA_FUNC orders its functions as OpenGL does (never, less, equal,
@@ -202,26 +255,6 @@ fn stencil_op(op: u32, s: u32, reference: u32) -> u32 {
         6 => (s + 1) & 0xff,
         7 => s.wrapping_sub(1) & 0xff,
         _ => s,
-    }
-}
-
-/// Bits of each component of a colour buffer format, C0 first.
-fn widths(format: u32) -> &'static [u32] {
-    match format {
-        3 => &[5, 5, 5, 1],
-        4 => &[5, 6, 5],
-        9 => &[8],
-        13 => &[8, 8],
-        15 => &[4, 4, 4, 4],
-        _ => &[8, 8, 8, 8],
-    }
-}
-
-fn bytes_per_pixel(format: u32) -> usize {
-    match format {
-        9 => 1,
-        3 | 4 | 13 | 15 => 2,
-        _ => 4,
     }
 }
 
@@ -283,21 +316,16 @@ impl Raster {
     }
 
     /// The rasterizer's packed texture coordinates for a vertex.
-    fn pack(&self, v: &Vertex, counts: &[u32; 8]) -> [f32; 32] {
-        let mut out = [0.0; 32];
-        let mut at = 0;
-        for (t, &n) in counts.iter().enumerate() {
-            for c in 0..n.min(4) as usize {
-                if at < 32 {
-                    out[at] = v.tex[t][c];
-                    at += 1;
-                }
-            }
+    fn pack(&self, v: &Vertex, counts: &[u32; TEX_SETS]) -> [f32; PACKED] {
+        let mut out = [0.0; PACKED];
+        let comps = counts.iter().enumerate().flat_map(|(t, &n)| (0..n.min(4) as usize).map(move |c| (t, c)));
+        for (o, (t, c)) in out.iter_mut().zip(comps) {
+            *o = v.tex[t][c];
         }
         out
     }
 
-    fn attrs(&self, v: &Vertex, counts: &[u32; 8]) -> [f32; ATTRS] {
+    fn attrs(&self, v: &Vertex, counts: &[u32; TEX_SETS]) -> [f32; ATTRS] {
         let mut a = [0.0; ATTRS];
         for (i, c) in v.colours.iter().enumerate() {
             let c = if self.clamp_colours { c.map(|x| x.clamp(0.0, 1.0)) } else { *c };
@@ -312,23 +340,17 @@ impl Raster {
     /// colours and texture coordinates.
     fn rs(&self, a: &[f32; ATTRS]) -> [V4; TEMPS] {
         let mut t = [[0.0; 4]; TEMPS];
-        for &inst in &self.rs_inst {
-            if (inst >> 3) & 7 != 0 {
-                let ip = self.rs_ip[(inst & 7) as usize];
-                let ptr = (ip & 63) as usize;
-                let addr = ((inst >> 6) & 31) as usize;
-                t[addr] = [0, 1, 2, 3].map(|c| match (ip >> (13 + 3 * c)) & 7 {
-                    s @ 0..=3 => a.get(16 + ptr + s as usize).copied().unwrap_or(0.0),
-                    5 => 1.0,
-                    _ => 0.0,
+        for inst in &self.rs.insts {
+            if let Some((addr, coords)) = inst.tex {
+                t[addr] = coords.map(|c| match c {
+                    Coord::Ptr(p) => a[16..FOG].get(p).copied().unwrap_or(0.0),
+                    Coord::Zero => 0.0,
+                    Coord::One => 1.0,
                 });
             }
-            if (inst >> 14) & 7 != 0 {
-                let ip = self.rs_ip[((inst >> 11) & 7) as usize];
-                let col = ((ip >> 6) & 7).min(3) as usize;
-                let c = [a[4 * col], a[4 * col + 1], a[4 * col + 2], a[4 * col + 3]];
-                let addr = ((inst >> 17) & 31) as usize;
-                t[addr] = match (ip >> 9) & 15 {
+            if let Some((addr, Colour::Interp { ptr, fmt })) = inst.colour {
+                let c = [a[4 * ptr], a[4 * ptr + 1], a[4 * ptr + 2], a[4 * ptr + 3]];
+                t[addr] = match fmt {
                     0 => c,
                     1 => [c[0], c[1], c[2], 0.0],
                     2 => [c[0], c[1], c[2], 1.0],
@@ -346,7 +368,7 @@ impl Raster {
 
     /// Fills a triangle. `counts` gives the texture components each vertex
     /// carries.
-    pub fn triangle(&mut self, vram: &mut [u8], v: [Vertex; 3], counts: &[u32; 8], is_poly: bool) {
+    pub fn triangle(&mut self, vram: &mut [u8], v: [Vertex; 3], counts: &[u32; TEX_SETS], is_poly: bool) {
         let sub = 16.0;
         let p: [(i64, i64); 3] = v.map(|v| ((v.pos[0] * sub).round() as i64, (v.pos[1] * sub).round() as i64));
         let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
@@ -362,7 +384,7 @@ impl Raster {
             return;
         }
         let mut attrs = v.map(|v| self.attrs(&v, counts));
-        self.flat_shade(&mut attrs);
+        self.flat_shade(&mut attrs, counts);
         let (v, p) = if area < 0 {
             attrs.swap(1, 2);
             ([v[0], v[2], v[1]], [p[0], p[2], p[1]])
@@ -424,7 +446,7 @@ impl Raster {
         }
     }
 
-    fn flat_shade(&self, attrs: &mut [[f32; ATTRS]; 3]) {
+    fn flat_shade(&self, attrs: &mut [[f32; ATTRS]; 3], counts: &[u32; TEX_SETS]) {
         let provoking = match (self.colour_control >> 16) & 3 {
             0 => 0,
             1 => 1,
@@ -450,6 +472,13 @@ impl Raster {
                         _ => {}
                     }
                 }
+            }
+        }
+        let sets = counts.iter().enumerate().flat_map(|(t, &n)| (0..n.min(4)).map(move |_| t));
+        for (i, _) in sets.take(PACKED).enumerate().filter(|&(_, t)| self.tex_flat & (1 << t) != 0) {
+            let v = attrs[provoking][16 + i];
+            for a in attrs.iter_mut() {
+                a[16 + i] = v;
             }
         }
     }
@@ -496,6 +525,16 @@ impl Raster {
                 *v = if wsum != 0.0 { n / wsum } else { 0.0 };
             }
             temps[l] = self.rs(&a);
+            for (addr, what) in self.rs.specials() {
+                temps[l][addr] = match what {
+                    Colour::Position => [(x + (l & 1) as i32) as f32, (y + (l >> 1) as i32) as f32, 0.0, 0.0],
+                    Colour::Signed(mask) => {
+                        let t = temps[l][addr];
+                        std::array::from_fn(|c| if mask & (1 << c) != 0 { t[c].copysign(if front { 1.0 } else { -1.0 }) } else { t[c] })
+                    }
+                    _ => [!front as u32 as f32, 0.0, 0.0, 0.0],
+                };
+            }
             fog[l] = a[FOG];
             depth[l] = b[0] * z[0] + b[1] * z[1] + b[2] * z[2];
         }
@@ -503,7 +542,7 @@ impl Raster {
         let mut log = Vec::new();
         let out = {
             let mut quad = Quad { temps, textures: &self.textures, vram };
-            self.us.run(&mut quad, false, lane.map(|l| (l, &mut log)))
+            self.us.run(&mut quad, cover, lane.map(|l| (l, &mut log)))
         };
         if lane.is_some() {
             self.probe_hits.extend(log.into_iter().map(|l| format!("  {l}")));
@@ -514,19 +553,20 @@ impl Raster {
             }
             let (px, py) = (x + (l & 1) as i32, y + (l >> 1) as i32);
             let z = out.depth[l].unwrap_or(depth[l]);
-            let colour = blend_fog(self.fog, self.fog_colour, self.fog_factor, out.colour[l], fog[l]);
+            let mut colour = out.colour[l];
+            colour[0] = blend_fog(self.fog, self.fog_colour, self.fog_factor, colour[0], fog[l]);
             if self.probe == Some((px, py)) {
                 let before = self.zpass;
-                self.backend(vram, px, py, colour, z, front);
+                self.backend(vram, px, py, &colour, z, front);
                 if self.zpass != before {
                     self.probe_hit_verts = Some(self.probe_verts);
                 }
                 let used: Vec<String> =
                     temps[l].iter().enumerate().filter(|(_, t)| t.iter().any(|&c| c != 0.0)).map(|(i, t)| format!("t{i}={t:?}")).collect();
-                self.probe_hits.push(format!("colour {colour:?} z {z} passed {} in {} tri {}", self.zpass != before, used.join(" "), self.probe_tri));
+                self.probe_hits.push(format!("colour {:?} z {z} passed {} in {} tri {}", colour[0], self.zpass != before, used.join(" "), self.probe_tri));
                 continue;
             }
-            self.backend(vram, px, py, colour, z, front);
+            self.backend(vram, px, py, &colour, z, front);
         }
     }
 
@@ -562,9 +602,7 @@ impl Raster {
             } else {
                 ((self.zs_cntl >> 6) & 7, (self.zs_cntl >> 9) & 7, (self.zs_cntl >> 12) & 7)
             };
-            let reference = self.stencil_ref & 0xff;
-            let mask = (self.stencil_ref >> 8) & 0xff;
-            let wmask = (self.stencil_ref >> 16) & 0xff;
+            let [reference, mask, wmask] = [0, 8, 16].map(|s| (self.stencil_ref[back as usize] >> s) & 0xff);
             let s = old & 0xff;
             let s_pass = test(func, reference & mask, s & mask);
             let op = if !s_pass {
@@ -587,11 +625,16 @@ impl Raster {
         pass
     }
 
-    fn backend(&mut self, vram: &mut [u8], x: i32, y: i32, colour: V4, z: f32, front: bool) {
+    fn backend(&mut self, vram: &mut [u8], x: i32, y: i32, colours: &[V4; 4], z: f32, front: bool) {
         self.pixels += 1;
         if self.alpha_func & (1 << 11) != 0 {
-            let a = (colour[3].clamp(0.0, 1.0) * 255.0).round() as u32;
-            if !test(ALPHA_TO_Z_FUNC[((self.alpha_func >> 8) & 7) as usize], a, self.alpha_func & 0xff) {
+            let func = ALPHA_TO_Z_FUNC[((self.alpha_func >> 8) & 7) as usize];
+            let alpha = colours[0][3];
+            let pass = match self.alpha_ref {
+                Some(r) => test(func, (alpha > r) as u32 + (alpha >= r) as u32, 1),
+                None => test(func, (alpha.clamp(0.0, 1.0) * 255.0).round() as u32, self.alpha_func & 0xff),
+            };
+            if !pass {
                 return;
             }
         }
@@ -599,59 +642,68 @@ impl Raster {
             return;
         }
         self.zpass = self.zpass.wrapping_add(1);
-        // C4_10_GAMMA, as Mesa's r300_reg.h names US_OUT_FMT format 2.
-        let colour = if self.out_fmt & 0x1f == 2 {
-            let g = tex::linear_to_srgb;
-            [g(colour[0]), g(colour[1]), g(colour[2]), colour[3]]
-        } else {
-            colour
-        };
-        let sel = [0, 1, 2, 3].map(|k| match (self.out_fmt >> (8 + 2 * k)) & 3 {
-            0 => 3,
-            s => s as usize - 1,
-        });
-        let src = sel.map(|i| colour[i].clamp(0.0, 1.0));
-        let cc = {
-            let c = self.constant;
-            [0, 8, 16, 24].map(|s| ((c >> s) & 0xff) as f32 / 255.0)
-        };
-        for cb in self.colour.clone() {
-            let bpp = bytes_per_pixel(cb.format);
-            let a = cb.offset + (y as usize * cb.pitch + x as usize) * bpp;
-            let w = widths(cb.format);
-            let old = read_px(vram, a, bpp);
+        for cb in &self.colour {
+            let mut colour = colours[cb.target];
+            // C4_10_GAMMA, as Mesa's r300_reg.h names US_OUT_FMT format 2.
+            if cb.out_fmt & 0x1f == 2 {
+                for c in &mut colour[..3] {
+                    *c = tex::linear_to_srgb(*c);
+                }
+            }
+            let float = cb.layout.float;
+            let limit = |v: f32| if float { v } else { v.clamp(0.0, 1.0) };
+            let src = [0, 1, 2, 3].map(|k| match (cb.out_fmt >> (8 + 2 * k)) & 3 {
+                0 => limit(colour[3]),
+                s => limit(colour[s as usize - 1]),
+            });
+            let bytes = cb.layout.bytes();
+            let a = cb.offset + (y as usize * cb.pitch + x as usize) * bytes;
+            let mut old = [0u32; 4];
+            for (i, w) in old.iter_mut().enumerate().take(bytes.div_ceil(4)) {
+                *w = read_px(vram, a + 4 * i, bytes.min(4));
+            }
             let mut dst = [0.0, 0.0, 0.0, 1.0];
+            let mut at = [(0, 0, 0); 4];
             let mut shift = 0;
-            for (k, &bits) in w.iter().enumerate() {
-                dst[k] = ((old >> shift) & ((1 << bits) - 1)) as f32 / ((1u32 << bits) - 1) as f32;
+            for (k, &bits) in cb.layout.widths.iter().enumerate().filter(|(_, b)| **b != 0) {
+                let max = u32::MAX >> (32 - bits);
+                at[k] = (shift as usize / 32, shift % 32, max);
+                let v = (old[at[k].0] >> at[k].1) & max;
+                dst[k] = match (float, bits) {
+                    (true, 16) => tex::half(v),
+                    (true, _) => f32::from_bits(v),
+                    _ => v as f32 / max as f32,
+                };
                 shift += bits;
             }
             let mut out = src;
             if self.blend & 1 != 0 {
                 for (k, o) in out.iter_mut().enumerate() {
                     let cntl = if k == 3 && self.blend & 2 != 0 { self.ablend } else { self.blend };
-                    *o = combine(cntl, k, src, dst, cc);
+                    *o = combine(cntl, k, src, dst, self.constant, !float);
                 }
             }
-            let mut packed = 0;
-            let mut mask = 0;
-            let mut shift = 0;
-            for (k, &bits) in w.iter().enumerate() {
-                let max = (1u32 << bits) - 1;
-                let v = (out[k].clamp(0.0, 1.0) * max as f32).round() as u32;
-                packed |= v << shift;
-                if self.channel_mask & (1 << k) != 0 {
-                    mask |= max << shift;
+            let (mut packed, mut mask) = ([0u32; 4], [0u32; 4]);
+            for (k, &(word, shift, max)) in at.iter().enumerate().filter(|(_, a)| a.2 != 0) {
+                let v = match (float, max) {
+                    (true, 0xffff) => tex::to_half(out[k]),
+                    (true, _) => out[k].to_bits(),
+                    _ => (out[k].clamp(0.0, 1.0) * max as f32).round() as u32,
+                };
+                packed[word] |= v << shift;
+                if cb.mask & (1 << k) != 0 {
+                    mask[word] |= max << shift;
                 }
-                shift += bits;
             }
-            if self.rop & 4 != 0 {
-                let rop2 = ((self.rop >> 8) & 15) as u8;
-                packed = rop3(rop2 | rop2 << 4, 0, packed, old);
-            }
-            let new = (old & !mask) | (packed & mask);
-            if new != old {
-                write_px(vram, a, bpp, new);
+            for i in 0..bytes.div_ceil(4) {
+                if self.rop & 4 != 0 {
+                    let rop2 = ((self.rop >> 8) & 15) as u8;
+                    packed[i] = rop3(rop2 | rop2 << 4, 0, packed[i], old[i]);
+                }
+                let new = (old[i] & !mask[i]) | (packed[i] & mask[i]);
+                if new != old[i] {
+                    write_px(vram, a + 4 * i, bytes.min(4), new);
+                }
             }
         }
     }
@@ -659,7 +711,7 @@ impl Raster {
     /// A point sprite or a wide point: a screen-aligned rectangle
     /// `half` pixels from the centre each way, with stuffed texture
     /// coordinates for the units in `stuff`.
-    pub fn point(&mut self, vram: &mut [u8], v: Vertex, half: (f32, f32), stuff: &[(usize, [f32; 4])], counts: &[u32; 8]) {
+    pub fn point(&mut self, vram: &mut [u8], v: Vertex, half: (f32, f32), stuff: &[(usize, [f32; 4])], counts: &[u32; TEX_SETS]) {
         let (cx, cy) = (v.pos[0], v.pos[1]);
         let corner = |dx: f32, dy: f32, right: bool, bottom: bool| {
             let mut c = v;
@@ -679,7 +731,7 @@ impl Raster {
     }
 
     /// A line `half` pixels wide on each side of its axis.
-    pub fn line(&mut self, vram: &mut [u8], a: Vertex, b: Vertex, half: f32, counts: &[u32; 8]) {
+    pub fn line(&mut self, vram: &mut [u8], a: Vertex, b: Vertex, half: f32, counts: &[u32; TEX_SETS]) {
         let (dx, dy) = (b.pos[0] - a.pos[0], b.pos[1] - a.pos[1]);
         let (ox, oy) = if dx.abs() >= dy.abs() { (0.0, half) } else { (half, 0.0) };
         let shift = |v: Vertex, s: f32| {

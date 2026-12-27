@@ -351,7 +351,7 @@ pub fn radeon(rom_len: usize) -> ConfigSpace {
     c.set16(0x2e, 0x0002);
     c.writable[0x04] |= 0x04;
     c.data[INTERRUPT_PIN] = 1;
-    c.add_bar(0, BarKind::MemPrefetch, radeon::VRAM_SIZE as u32);
+    c.add_bar(0, BarKind::MemPrefetch, radeon::Chip::R300.vram_size() as u32);
     c.add_bar(1, BarKind::Io, radeon::IO_SIZE);
     c.add_bar(2, BarKind::Mem, radeon::MMIO_SIZE);
     c.add_rom_bar((rom_len as u32).next_power_of_two().max(0x2_0000));
@@ -364,6 +364,32 @@ pub fn radeon(rom_len: usize) -> ConfigSpace {
     // AGP 2.0 signalling on a 440BX: 1x, 2x and 4x, fast writes, sideband.
     c.set32(agp + 4, 0x1f00_0217);
     c.set_mask32(agp + 8, 0x0000_0317);
+    c
+}
+
+/// The Radeon X1600's function, with the ID in the PCI data structure of its
+/// `rom` and the capabilities where AMD's M56 manual puts them.
+pub fn radeon_x1600(rom: &[u8]) -> ConfigSpace {
+    let half = |at: usize| rom.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+    let device = match half(half(0x18) as usize + 6) {
+        0 => radeon::PCI_DEVICE_X1600,
+        id => id,
+    };
+    let mut c = ConfigSpace::new(radeon::PCI_VENDOR, device, radeon::PCI_CLASS, 0x00, 0x00);
+    c.set16(0x2c, 0x1002);
+    c.set16(0x2e, device);
+    c.writable[0x04] |= 0x04;
+    c.data[INTERRUPT_PIN] = 1;
+    c.add_bar(0, BarKind::MemPrefetch, radeon::Chip::Rv530.vram_size() as u32);
+    c.add_bar(1, BarKind::Io, radeon::IO_SIZE);
+    c.add_bar(2, BarKind::Mem, radeon::MMIO_SIZE);
+    c.add_rom_bar((rom.len() as u32).next_power_of_two().max(0x2_0000));
+    c.lock(0x40, 0xc0);
+    let pm = c.add_capability(0x50, CAP_PM);
+    c.set16(pm + 2, 0x0602);
+    c.writable[pm + 4] = 0x03;
+    add_express_endpoint(&mut c, 0x58);
+    c.add_msi(0x80);
     c
 }
 

@@ -4,8 +4,11 @@
 //! fills the varyings the RS instructions build, with the semantics of the
 //! CPU path in mod.rs and raster.rs. Metal then clips, culls and rasterizes.
 
-use super::pvs::{self, CODE_SLOTS};
+use super::pvs::{self, Step};
 use super::pvs_msl;
+use super::raster::{PACKED, TEX_SETS};
+use super::rs::{Colour, Coord, Rs, interpolated};
+use super::us::TEMPS;
 use std::fmt::Write;
 
 /// Where a draw's vertex dwords come from.
@@ -18,11 +21,9 @@ pub(crate) enum Fetch {
 }
 
 /// The state the vertex function is generated from.
-#[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) struct VsDesc {
-    /// The program's instruction words in the order they run; empty with
-    /// PVS_BYPASS.
-    pub code: Vec<u32>,
+    /// The vertex program; empty with PVS_BYPASS.
+    pub code: Vec<Step>,
     pub psc: [u32; 16],
     pub fetch: Fetch,
     pub fmt: [u32; 2],
@@ -34,9 +35,12 @@ pub(crate) struct VsDesc {
     pub dx: bool,
     pub fog_select: u32,
     pub colour_control: u32,
+    /// Texture coordinate sets GA_COLOR_CONTROL_PS3 shades flat, one bit each.
+    pub tex_flat: u32,
     pub clamp_colours: bool,
-    pub rs_inst: Vec<u32>,
-    pub rs_ip: [u32; 8],
+    /// VAP_CLIP_CNTL's bits that make colours 2 and 3 texture coordinates.
+    pub colour_tex: u32,
+    pub rs: Rs,
 }
 
 /// The vertex function's per-draw values, laid out as `VsUniforms` in MSL.
@@ -80,8 +84,8 @@ pub(crate) struct VertexJob {
 
 impl VsDesc {
     pub fn key(&self) -> Vec<u32> {
-        let mut k = vec![self.code.len() as u32];
-        k.extend(&self.code);
+        let mut k = Vec::new();
+        code_key(&self.code, &mut k);
         k.extend(self.psc);
         match &self.fetch {
             Fetch::Immediate(n) => k.extend([0, *n]),
@@ -96,11 +100,11 @@ impl VsDesc {
             self.clip as u32 | (self.dx as u32) << 1 | self.ucp << 2,
             self.fog_select,
             self.colour_control,
-            self.clamp_colours as u32,
+            self.tex_flat,
+            self.clamp_colours as u32 | self.colour_tex << 1 | (self.rs.face_sign as u32) << 3,
         ]);
-        k.push(self.rs_inst.len() as u32);
-        k.extend(&self.rs_inst);
-        k.extend(self.rs_ip);
+        k.push(self.rs.raw.len() as u32);
+        k.extend(&self.rs.raw);
         k
     }
 
@@ -180,26 +184,28 @@ impl VsDesc {
         }
     }
 
-    /// For each of `slots`, the components the RS fills from a colour that
-    /// GA_COLOR_CONTROL shades flat.
+    /// The components of each texture coordinate set the vertices carry.
+    fn tex_counts(&self) -> [u32; TEX_SETS] {
+        std::array::from_fn(|t| match t {
+            0..8 => (self.fmt[1] >> (3 * t)) & 7,
+            _ => 4 * (self.colour_tex >> (t - 8) & 1),
+        })
+    }
+
+    /// For each of `slots`, the components the RS fills from a colour or
+    /// texture coordinate that is shaded flat.
     pub fn flat(&self, slots: &[usize]) -> Vec<u32> {
-        let mut regs = [0u32; 32];
-        for &inst in &self.rs_inst {
-            if (inst >> 3) & 7 != 0 {
-                regs[((inst >> 6) & 31) as usize] = 0;
+        let sets: Vec<usize> = self.tex_counts().iter().enumerate().flat_map(|(t, &n)| (0..n.min(4)).map(move |_| t)).collect();
+        let mut regs = [0u32; TEMPS];
+        for inst in &self.rs.insts {
+            if let Some((addr, coords)) = inst.tex {
+                let is_flat = |c: Coord| matches!(c, Coord::Ptr(p) if sets.get(p).is_some_and(|t| self.tex_flat & (1 << t) != 0));
+                regs[addr] = coords.iter().enumerate().fold(0, |m, (k, &c)| m | (is_flat(c) as u32) << k);
             }
-            if (inst >> 14) & 7 != 0 {
-                let ip = self.rs_ip[((inst >> 11) & 7) as usize];
-                let col = ((ip >> 6) & 7).min(3);
-                let rgb = (self.colour_control >> (4 * col)) & 3 == 1;
-                let alpha = (self.colour_control >> (4 * col + 2)) & 3 == 1;
-                let from = match (ip >> 9) & 15 {
-                    0 => 0xf,
-                    1 | 2 => 0x7,
-                    4 | 8 => 0x8,
-                    _ => 0,
-                };
-                regs[((inst >> 17) & 31) as usize] = from & (if rgb { 0x7 } else { 0 } | if alpha { 0x8 } else { 0 });
+            if let Some((addr, Colour::Interp { ptr, fmt })) = inst.colour {
+                let rgb = (self.colour_control >> (4 * ptr)) & 3 == 1;
+                let alpha = (self.colour_control >> (4 * ptr + 2)) & 3 == 1;
+                regs[addr] = interpolated(fmt) & (if rgb { 0x7 } else { 0 } | if alpha { 0x8 } else { 0 });
             }
         }
         slots.iter().map(|&s| regs[s]).collect()
@@ -211,14 +217,14 @@ impl VsDesc {
         let mut f = String::from(pvs_msl::HELPERS);
         f.push_str(VS_HELPERS);
         f.push_str("vertex VOutV vs(uint vid [[vertex_id]], const device uint *vram [[buffer(0)]], const device uint *arena [[buffer(1)]],\n    constant VsUniforms &vu [[buffer(2)]], const device float4 *consts [[buffer(3)]]) {\n");
-        f.push_str("    uint nconsts = vu.nconsts;\n    float4 inp[32], o[16], tmp[64], alt[64];\n    int4 a0 = int4(0);\n");
-        f.push_str("    for (int i = 0; i < 32; i++) inp[i] = float4(0, 0, 0, 1);\n    for (int i = 0; i < 16; i++) o[i] = float4(0, 0, 0, 1);\n    for (int i = 0; i < 64; i++) { tmp[i] = float4(0); alt[i] = float4(0); }\n");
+        f.push_str("    uint nconsts = vu.nconsts;\n    float4 inp[32], o[16];\n");
+        f.push_str(&pvs_msl::locals(&self.code));
+        f.push_str("    for (int i = 0; i < 32; i++) inp[i] = float4(0, 0, 0, 1);\n    for (int i = 0; i < 16; i++) o[i] = float4(0, 0, 0, 1);\n");
         self.fetch(&mut f);
         if self.code.is_empty() {
             f.push_str("    for (int i = 0; i < 16; i++) o[i] = inp[i];\n");
         } else {
-            let insts: Vec<pvs::Inst> = self.code.as_chunks::<4>().0.iter().map(|c| pvs::decode(c)).collect();
-            f.push_str(&pvs_msl::translate(&insts));
+            f.push_str(&pvs_msl::translate(&self.code));
         }
         self.setup(&mut f, slots, flat);
         f
@@ -227,7 +233,7 @@ impl VsDesc {
     /// As `setup_vertex` and `Viewport::apply` in mod.rs, and `attrs`,
     /// `flat_shade` and `rs` in raster.rs.
     fn setup(&self, f: &mut String, slots: &[usize], flat: &[u32]) {
-        let [fmt0, fmt1] = self.fmt;
+        let fmt0 = self.fmt[0];
         let mut slot = 1;
         let mut next = || {
             let s = if slot < 16 { format!("o[{slot}]") } else { "float4(0)".into() };
@@ -241,11 +247,14 @@ impl VsDesc {
             let v = if fmt0 & (2 << c) != 0 { next() } else { "float4(0)".into() };
             let _ = writeln!(f, "    float4 col{c} = {v};");
         }
-        let mut counts = [0u32; 8];
-        for (t, n) in counts.iter_mut().enumerate() {
-            *n = (fmt1 >> (3 * t)) & 7;
+        let counts = self.tex_counts();
+        for (t, n) in counts.iter().enumerate().take(8) {
             let v = if *n != 0 { next() } else { "float4(0)".into() };
             let _ = writeln!(f, "    float4 tex{t} = {v};");
+        }
+        for k in 0..2 {
+            let on = self.colour_tex & (1 << k) != 0;
+            let _ = writeln!(f, "    float4 tex{} = {};", 8 + k, if on { format!("col{}", 2 + k) } else { "float4(0)".into() });
         }
         let vte = self.vte;
         let bit = |b: u32| vte & (1 << b) != 0;
@@ -318,29 +327,24 @@ impl VsDesc {
         let mut packed = Vec::new();
         for (t, &n) in counts.iter().enumerate() {
             for c in 0..n.min(4) as usize {
-                if packed.len() < 32 {
+                if packed.len() < PACKED {
                     packed.push(format!("tex{t}.{}", ["x", "y", "z", "w"][c]));
                 }
             }
         }
-        packed.resize(32, "0.0".into());
-        packed.push("fog".into());
-        let mut regs: Vec<Option<String>> = vec![None; 32];
-        for &inst in &self.rs_inst {
-            if (inst >> 3) & 7 != 0 {
-                let ip = self.rs_ip[(inst & 7) as usize];
-                let ptr = (ip & 63) as usize;
-                let comps = [0, 1, 2, 3].map(|c| match (ip >> (13 + 3 * c)) & 7 {
-                    s @ 0..=3 => packed.get(ptr + s as usize).cloned().unwrap_or("0.0".into()),
-                    5 => "1.0".into(),
-                    _ => "0.0".into(),
+        let mut regs: Vec<Option<String>> = vec![None; TEMPS];
+        for inst in &self.rs.insts {
+            if let Some((addr, coords)) = inst.tex {
+                let comps = coords.map(|c| match c {
+                    Coord::Ptr(p) => packed.get(p).cloned().unwrap_or("0.0".into()),
+                    Coord::One => "1.0".into(),
+                    Coord::Zero => "0.0".into(),
                 });
-                regs[((inst >> 6) & 31) as usize] = Some(format!("float4({})", comps.join(", ")));
+                regs[addr] = Some(format!("float4({})", comps.join(", ")));
             }
-            if (inst >> 14) & 7 != 0 {
-                let ip = self.rs_ip[((inst >> 11) & 7) as usize];
-                let c = format!("col{}", ((ip >> 6) & 7).min(3));
-                let v = match (ip >> 9) & 15 {
+            if let Some((addr, Colour::Interp { ptr, fmt })) = inst.colour {
+                let c = format!("col{ptr}");
+                regs[addr] = Some(match fmt {
                     0 => c,
                     1 => format!("float4({c}.xyz, 0.0)"),
                     2 => format!("float4({c}.xyz, 1.0)"),
@@ -350,8 +354,7 @@ impl VsDesc {
                     8 => format!("float4(1.0, 1.0, 1.0, {c}.w)"),
                     9 => "float4(1.0, 1.0, 1.0, 0.0)".into(),
                     _ => "float4(1.0)".into(),
-                };
-                regs[((inst >> 17) & 31) as usize] = Some(v);
+                });
             }
         }
         for (i, &s) in slots.iter().enumerate() {
@@ -421,33 +424,29 @@ pub(crate) fn triangles(prim: u32, n: usize, provoking: usize) -> Vec<u32> {
 }
 
 /// How many constants `code` can read: one past the highest it names, or
-/// all of them if it addresses constants relative to A0.
-pub(crate) fn consts_used(code: &[u32]) -> usize {
-    let mut n = 0;
-    for inst in code.as_chunks::<4>().0.iter().map(|c| pvs::decode(c)) {
+/// all of them if it addresses any relative to a register.
+pub(crate) fn consts_used(code: &[Step]) -> usize {
+    let of = |inst: &pvs::Inst| {
         let dual = inst.dual.map(|m| m.src);
-        for s in inst.src.iter().chain(dual.iter()).filter(|s| s.class == 2) {
-            if s.rel.is_some() {
-                return usize::MAX;
-            }
-            n = n.max(s.base as usize + 1);
-        }
-    }
-    n
+        let read = inst.src.iter().chain(dual.iter()).filter(|s| s.class == 2);
+        read.map(|s| if s.rel.is_some() { usize::MAX } else { s.base as usize + 1 }).max().unwrap_or(0)
+    };
+    let steps = code.iter().map(|s| match s {
+        Step::Inst(i, _) => of(i),
+        Step::Loop { body, .. } => consts_used(body),
+    });
+    steps.max().unwrap_or(0)
 }
 
-/// The program's instruction words from `first` to `last`, wrapping as
-/// `pvs::Program::decode` does.
-pub(crate) fn code(mem: &[u32], first: usize, last: usize) -> Vec<u32> {
-    let (first, last) = (first % CODE_SLOTS, last % CODE_SLOTS);
-    let mut out = Vec::new();
-    let mut i = first;
-    while let Some(w) = mem.get(4 * i..4 * i + 4) {
-        out.extend(w);
-        if i == last {
-            break;
+fn code_key(code: &[Step], k: &mut Vec<u32>) {
+    k.push(code.len() as u32);
+    for s in code {
+        match s {
+            Step::Inst(_, words) => k.extend(words),
+            Step::Loop { count, init, step, body } => {
+                k.extend([u32::MAX, *count, init.map_or(u32::MAX, |i| i as u32), *step as u32]);
+                code_key(body, k);
+            }
         }
-        i = (i + 1) % CODE_SLOTS;
     }
-    out
 }

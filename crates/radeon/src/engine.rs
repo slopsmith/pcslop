@@ -13,7 +13,7 @@
 use crate::cp::op;
 use crate::mem::BusMemory;
 use crate::regs::*;
-use crate::{Radeon, VRAM_SIZE};
+use crate::Radeon;
 
 const COORD_MAX: i32 = 8192;
 
@@ -390,7 +390,7 @@ impl Radeon {
         };
         let (data, base): (&[u8], usize) = match &staged {
             Some((first, buf)) => (buf, 0usize.wrapping_sub(first * pitch)),
-            None => (self.vga.vram(), self.vram_of(src.offset)),
+            None => (self.vram(), self.vram_of(src.offset)),
         };
         let mut pixels = vec![0u8; w * h * bpp];
         for j in 0..h {
@@ -432,10 +432,10 @@ impl Radeon {
         let (sp, dp) = (src.pitch as usize, dst.pitch as usize);
         let row_bytes = clip.w as usize * bpp;
         let last = |base: usize, pitch: usize, x: i32, y: i32| base + (y as usize + clip.h as usize - 1) * pitch + x as usize * bpp + row_bytes;
-        if last(sbase, sp, sx0, sy0) > VRAM_SIZE || last(dbase, dp, dx0, dy0) > VRAM_SIZE {
+        if last(sbase, sp, sx0, sy0) > self.vram_size() || last(dbase, dp, dx0, dy0) > self.vram_size() {
             return false;
         }
-        let vram = self.vga.vram_mut();
+        let vram = self.guest_vram();
         let rows: Box<dyn Iterator<Item = usize>> =
             if dbase + dy0 as usize * dp > sbase + sy0 as usize * sp { Box::new((0..clip.h as usize).rev()) } else { Box::new(0..clip.h as usize) };
         for j in rows {
@@ -547,7 +547,7 @@ impl Radeon {
         };
         let (vram, base): (&mut [u8], usize) = match &mut staged {
             Some(buf) => (buf, 0usize.wrapping_sub(first_row)),
-            None => (self.vga.vram_mut(), base),
+            None => (self.guest_vram(), base),
         };
         for j in 0..clip.h {
             let y = clip.y + j;
@@ -601,11 +601,11 @@ impl Radeon {
 
     fn fill_fast(&mut self, clip: Rect, base: usize, pitch: usize, bpp: usize) -> bool {
         let end = base + (clip.y + clip.h - 1) as usize * pitch + (clip.x + clip.w) as usize * bpp;
-        if end > VRAM_SIZE {
+        if end > self.vram_size() {
             return false;
         }
         let colour = self.reg(DP_BRUSH_FRGD_CLR).to_le_bytes();
-        let vram = self.vga.vram_mut();
+        let vram = self.guest_vram();
         for y in clip.y..clip.y + clip.h {
             let a = base + y as usize * pitch + clip.x as usize * bpp;
             for px in vram[a..a + clip.w as usize * bpp].chunks_exact_mut(bpp) {

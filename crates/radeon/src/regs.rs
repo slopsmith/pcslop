@@ -1,10 +1,16 @@
 //! Register offsets and bits, named as in xf86-video-ati's radeon_reg.h
 //! (MIT license; ATI Technologies Inc. and VA Linux Systems Inc.).
 
+/// Where MMIO mirrors the PCI configuration space.
+pub const MMIO_CONFIG_R300: u32 = 0x0f00;
+pub const MMIO_CONFIG_R500: u32 = 0x5000;
+
 pub const MM_INDEX: u32 = 0x0000;
 pub const MM_DATA: u32 = 0x0004;
 pub const CLOCK_CNTL_INDEX: u32 = 0x0008;
 pub const CLOCK_CNTL_DATA: u32 = 0x000c;
+/// ATOM BIOSes read their segment from here before every register access.
+pub const BIOS_1_SCRATCH: u32 = 0x0014;
 pub const PLL_WR_EN: u32 = 1 << 7;
 pub const DAC_CNTL: u32 = 0x0058;
 pub const DAC_8BIT_EN: u32 = 1 << 8;

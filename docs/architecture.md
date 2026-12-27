@@ -216,7 +216,7 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 
 ### AOpen i945GTm-VHL
 
-`--board i945gtm` is a desktop board for the Core Duo, with an Intel 945GT (82945GT GMCH, ICH7-M DH) and DDR2 memory, running AOpen's Award BIOS 1.05 unmodified. Hard disks are on Serial ATA and the CD-ROM drive is on the one parallel ATA channel. The VGA sits in the PCI Express x16 slot. The chipset's own graphics, the network chips and FireWire are left out.
+`--board i945gtm` is a desktop board for the Core Duo, with an Intel 945GT (82945GT GMCH, ICH7-M DH) and DDR2 memory, running AOpen's Award BIOS 1.05 unmodified. Hard disks are on Serial ATA and the CD-ROM drive is on the one parallel ATA channel. The VGA or a [Radeon X1600](gpu.md#radeon-x1600-rv530) sits in the PCI Express x16 slot. The chipset's own graphics, the network chips and FireWire are left out.
 
 - **PCI Express** (`pci_bus.rs`): PCIEXBAR puts the configuration space of all functions, 4 KB each, into a window in memory. The six root ports of the ICH7 have nothing on their links.
 - **Memory controller** (`chipset/i945.rs`): the BIOS looks for the edges of the data strobes by moving the receive enable signal in small steps, so the MCH works out from the delay registers what the strobes look like at that moment. `PCSLOP_MCH_TRACE=1` logs its registers.
@@ -300,7 +300,7 @@ These are the starting decisions for phase 3.
 3. **HVF runtime:** EL1 runtime, shadow paging, block translator for 32-bit flat code; the interpreter covers everything else.
 4. Finish the XP install. **Benchmark** boot time against QEMU TCG.
 5. Optimise: traces, flag liveness, in-VM device fast paths, ACPI HAL. Several CPUs with TSO.
-6. **GPU:** an emulated ATI Radeon 9700 Pro that draws with Metal, running the stock radeon drivers on Linux and Catalyst on XP. See [gpu.md](gpu.md).
+6. **GPU:** an emulated ATI Radeon 9700 Pro or X1600 that draws with Metal, running the stock radeon drivers on Linux and Catalyst on XP. See [gpu.md](gpu.md).
 
 ## Open questions
 

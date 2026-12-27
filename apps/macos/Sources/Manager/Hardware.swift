@@ -26,6 +26,6 @@ final class Hardware {
 
     var mac: MachineConfig.Host {
         MachineConfig.Host(
-            hasRadeonROM: catalog.hasRadeonBIOS, radeonROM: appRadeonROM(), smcKey: appSMCKey(), catalog: catalog)
+            radeonROM: appRadeonROM(), smcKey: appSMCKey(), catalog: catalog)
     }
 }

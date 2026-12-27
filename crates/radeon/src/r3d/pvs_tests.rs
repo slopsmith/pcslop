@@ -1,7 +1,7 @@
 //! Runs random vertex programs through the interpreter and, translated to
 //! MSL, on the GPU, and expects the same outputs.
 
-use super::pvs::{self, CODE_SLOTS, CONST_START, INPUTS, OUTPUTS};
+use super::pvs::{self, FlowOp, INPUTS, OUTPUTS};
 use super::{V4, pvs_msl};
 use objc2::rc::autoreleasepool;
 use objc2_foundation::NSString;
@@ -31,8 +31,11 @@ impl Rng {
     }
 }
 
-const VECTOR_OPS: [u32; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 25, 26, 27, 28, 15];
-const MATH_OPS: [u32; 21] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 14, 21];
+/// One more than the opcodes there are.
+const OPS: u32 = 30;
+
+const CODE_SLOTS: usize = 256;
+const CONST_START: usize = 512;
 
 fn source(rng: &mut Rng, relative: bool) -> u32 {
     let class = rng.below(4);
@@ -53,8 +56,8 @@ fn source(rng: &mut Rng, relative: bool) -> u32 {
 
 fn instruction(rng: &mut Rng, relative: bool) -> [u32; 4] {
     let mut d0 = match rng.below(10) {
-        0..=5 => VECTOR_OPS[rng.below(20) as usize],
-        6..=8 => MATH_OPS[rng.below(21) as usize] | 1 << 6,
+        0..=5 => rng.below(OPS),
+        6..=8 => rng.below(OPS) | 1 << 6,
         _ => rng.below(2) | 1 << 7,
     };
     let kind = [0, 0, 0, 2, 2, 3, 4, 4, 5, 1][rng.below(10) as usize];
@@ -71,6 +74,9 @@ fn instruction(rng: &mut Rng, relative: bool) -> [u32; 4] {
         if rng.chance(30) {
             d0 |= 1 << 25;
         }
+    }
+    if rng.chance(20) {
+        d0 |= 1 << 26 | rng.below(2) << 27;
     }
     [d0, source(rng, relative), source(rng, relative), source(rng, relative)]
 }
@@ -132,7 +138,7 @@ fn close(a: f32, b: f32) -> bool {
 
 /// How many output components differ between the interpreter and the GPU
 /// for `code` placed from slot `first`, over `vertices` random inputs.
-fn compare(code: &[[u32; 4]], first: usize, consts: &[V4], rng: &mut Rng, vertices: usize) -> usize {
+fn compare(code: &[[u32; 4]], first: usize, flow: &[FlowOp], consts: &[V4], rng: &mut Rng, vertices: usize) -> usize {
     let mut mem = vec![0u32; 2048 * 4];
     for (k, inst) in code.iter().enumerate() {
         let slot = (first + k) % CODE_SLOTS;
@@ -143,12 +149,12 @@ fn compare(code: &[[u32; 4]], first: usize, consts: &[V4], rng: &mut Rng, vertic
             mem[(CONST_START + k) * 4 + i] = c[i].to_bits();
         }
     }
-    let program = pvs::Program { mem: &mem, first, last: (first + code.len() - 1) % CODE_SLOTS, const_base: 0 };
+    let program = pvs::Program { mem: &mem, first, last: (first + code.len() - 1) % CODE_SLOTS, const_start: CONST_START, slots: CODE_SLOTS, flow: flow.to_vec() };
     let decoded = program.decode();
     let inputs: Vec<[V4; INPUTS]> = (0..vertices).map(|_| std::array::from_fn(|_| [rng.value(), rng.value(), rng.value(), rng.value()])).collect();
     let flat: Vec<f32> = inputs.iter().flatten().flatten().copied().collect();
     let cflat: Vec<f32> = consts.iter().flatten().copied().collect();
-    let Some(gpu) = gpu_run(&pvs_msl::kernel(&decoded.insts), &flat, &cflat, vertices) else {
+    let Some(gpu) = gpu_run(&pvs_msl::kernel(&decoded.steps), &flat, &cflat, vertices) else {
         eprintln!("no Metal device; skipping");
         return 0;
     };
@@ -180,15 +186,14 @@ fn every_opcode_alone_matches_the_interpreter() {
     let consts = random_consts(&mut rng);
     for engine in 0..3usize {
         let ops: Vec<u32> = match engine {
-            0 => VECTOR_OPS.to_vec(),
-            1 => MATH_OPS.to_vec(),
+            0 | 1 => (0..OPS).collect(),
             _ => vec![0, 1],
         };
         for op in ops {
             let flags = [0, 1 << 6, 1 << 7][engine];
             let all = |class: u32, i: u32| class | i << 5 | 1 << 16 | 2 << 19 | 3 << 22;
             let inst = [op | flags | 2 << 8 | 0xf << 20, all(1, 0), all(1, 1), all(2, 2)];
-            assert_eq!(compare(&[inst], 0, &consts, &mut rng, 256), 0, "engine {engine} op {op}");
+            assert_eq!(compare(&[inst], 0, &[], &consts, &mut rng, 256), 0, "engine {engine} op {op}");
         }
     }
 }
@@ -204,9 +209,40 @@ fn random_programs_match_the_interpreter() {
             code.push(instruction(&mut rng, true));
         }
         let first = if n % 7 == 0 { CODE_SLOTS - 1 - rng.below(3) as usize } else { rng.below(200) as usize };
-        if compare(&code, first, &consts, &mut rng, 16) > 0 {
+        if compare(&code, first, &[], &consts, &mut rng, 16) > 0 {
             failures.push((n, code));
         }
     }
     assert!(failures.is_empty(), "{} programs differ, first {:x?}", failures.len(), failures.first());
+}
+
+#[test]
+fn loops_calls_and_jumps_run_the_instructions_they_name() {
+    let all = |class: u32, i: u32| class | i << 5 | 1 << 16 | 2 << 19 | 3 << 22;
+    let op = |op: u32, class: u32, dst: u32, a: u32, b: u32| [op | class << 8 | dst << 13 | 0xf << 20, a, b, 0];
+    let zero = 1 | 4 << 13 | 4 << 16 | 4 << 19 | 4 << 22;
+    let from_loop = 1 << 31;
+    let code = [
+        op(3, 0, 0, zero, zero),
+        op(3, 0, 0, all(0, 0), all(2, 1) | from_loop),
+        op(3, 0, 1, all(2, 9), zero),
+        op(3, 2, 0, all(0, 0), all(0, 1)),
+        op(3, 0, 1, all(2, 0), zero),
+    ];
+    let flow = |op, act, target, last, ret, index| FlowOp { op, act, target, last, ret, index };
+    let program = [flow(2, 0, 3, 1, 1, 2 << 8 | 1), flow(1, 1, 3, 0, 0, 0)];
+    let consts: Vec<V4> = (0..12).map(|i| [i as f32, 1.0, (i * i) as f32, 0.5]).collect();
+    let mut mem = vec![0u32; 2048 * 4];
+    mem[..20].copy_from_slice(code.as_flattened());
+    for (m, c) in mem[CONST_START * 4..].iter_mut().zip(consts.as_flattened()) {
+        *m = c.to_bits();
+    }
+    let run = |flow: &[FlowOp], last: usize| {
+        let p = pvs::Program { mem: &mem, first: 0, last, const_start: CONST_START, slots: CODE_SLOTS, flow: flow.to_vec() };
+        p.decode().run(&[[0.0; 4]; INPUTS])[0]
+    };
+    assert_eq!(run(&program, 3), [12.0, 3.0, 56.0, 1.5], "three rounds over constants 2, 4 and 6, then past the move");
+    assert_eq!(run(&[flow(3, 2, 4, 4, 3, 0), flow(2, 0, 3, 1, 1, 2 << 8 | 1)], 3), [12.0, 4.0, 56.0, 2.0], "the subroutine at 4 puts constant 0 in t1");
+    let mut rng = Rng(77);
+    assert_eq!(compare(&code[..4], 0, &program, &consts, &mut rng, 4), 0);
 }

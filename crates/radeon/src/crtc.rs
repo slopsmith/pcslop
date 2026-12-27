@@ -1,6 +1,6 @@
 //! The primary CRTC in extended mode: timing, scanout and the vertical blank.
 
-use crate::Radeon;
+use crate::{Chip, Radeon};
 use crate::regs::*;
 
 pub(crate) const FRAME_NS: u64 = 1_000_000_000 / 60;
@@ -26,10 +26,24 @@ impl Radeon {
 
     /// True while the CRTC scans out from its own registers instead of the VGA's.
     pub fn extended(&self) -> bool {
-        self.reg(CRTC_GEN_CNTL) & CRTC_EXT_DISP_EN != 0
+        match self.chip {
+            Chip::R300 => self.reg(CRTC_GEN_CNTL) & CRTC_EXT_DISP_EN != 0,
+            Chip::Rv530 => self.avivo_extended(),
+        }
+    }
+
+    /// The register that holds the address of the picture on screen.
+    pub(crate) fn flip_reg(&self) -> u32 {
+        match self.chip {
+            Chip::R300 => CRTC_OFFSET,
+            Chip::Rv530 => self.avivo_flip_reg(),
+        }
     }
 
     pub fn mode(&self) -> Option<Mode> {
+        if self.chip == Chip::Rv530 {
+            return self.avivo_mode();
+        }
         let ctl = self.reg(CRTC_GEN_CNTL);
         let bits: u32 = match (ctl >> 8) & 0xf {
             2 => 8,
@@ -51,7 +65,7 @@ impl Radeon {
         if self.reg(CRTC_OFFSET_CNTL) & R300_CRTC_X_Y_MODE_EN != 0 {
             let xy = self.reg(R300_CRTC_TILE_X0_Y0);
             let (x, y) = (xy & 0xfff, (xy >> 16) & 0xfff);
-            offset = offset.wrapping_add(y * pitch + x * bytes) % crate::VRAM_SIZE as u32;
+            offset = offset.wrapping_add(y * pitch + x * bytes) % self.vram_size() as u32;
         }
         (width <= MAX_DIM && height <= MAX_DIM && height > 0).then_some(Mode { width, height, bits, pitch, offset, double_scan })
     }
@@ -61,16 +75,22 @@ impl Radeon {
     fn vram_offset(&self, off: u32) -> u32 {
         let fb_start = (self.reg(MC_FB_LOCATION) & 0xffff) << 16;
         let mc = self.reg(DISPLAY_BASE_ADDR).wrapping_add(off & 0x07ff_ffff);
-        mc.wrapping_sub(fb_start) % crate::VRAM_SIZE as u32
+        mc.wrapping_sub(fb_start) % self.vram_size() as u32
     }
 
     /// Scanline the CRTC is on now, from its vertical total and a 60 Hz frame.
     pub(crate) fn vline(&self) -> u32 {
-        let total = (self.reg(CRTC_V_TOTAL_DISP) & 0x7ff) + 1;
+        let total = match self.chip {
+            Chip::R300 => (self.reg(CRTC_V_TOTAL_DISP) & 0x7ff) + 1,
+            Chip::Rv530 => self.avivo_v_total(),
+        };
         ((self.now_ns % FRAME_NS) * total as u64 / FRAME_NS) as u32
     }
 
     pub(crate) fn in_vblank(&self) -> bool {
+        if self.chip == Chip::Rv530 {
+            return self.avivo_in_vblank();
+        }
         let disp = (self.reg(CRTC_V_TOTAL_DISP) >> 16) & 0x7ff;
         disp == 0 || self.vline() > disp
     }
@@ -86,8 +106,11 @@ impl Radeon {
     /// The picture in extended modes, or None without waiting if `wait` is
     /// false and queued Metal work still draws into it.
     pub(crate) fn render_extended(&mut self, out: &mut Vec<u32>, wait: bool) -> Option<Option<(u32, u32)>> {
-        let ctl = self.reg(CRTC_GEN_CNTL);
-        if ctl & CRTC_EN == 0 || self.reg(CRTC_EXT_CNTL) & CRTC_DISPLAY_DIS != 0 {
+        let blanked = match self.chip {
+            Chip::R300 => self.reg(CRTC_GEN_CNTL) & CRTC_EN == 0 || self.reg(CRTC_EXT_CNTL) & CRTC_DISPLAY_DIS != 0,
+            Chip::Rv530 => self.avivo_blanked(),
+        };
+        if blanked {
             return Some(None);
         }
         let Some(m) = self.mode() else { return Some(None) };
@@ -98,8 +121,12 @@ impl Radeon {
             }
             self.gpu_sync();
         }
-        let pal = if m.bits == 8 { self.vga.palette256() } else { [0; 256] };
-        let vram = self.vga.vram();
+        let pal = match (m.bits, self.chip) {
+            (8, Chip::R300) => self.vga.palette256(),
+            (8, Chip::Rv530) => self.avivo_palette(),
+            _ => [0; 256],
+        };
+        let vram = self.vram();
         let (w, h) = (m.width as usize, m.height as usize);
         out.clear();
         out.resize(w * h, 0);
@@ -123,7 +150,13 @@ impl Radeon {
             };
             convert_row(m.bits, src, row, &pal);
         }
-        self.draw_cursor(out, &m);
+        let cursor = match self.chip {
+            Chip::R300 => self.crtc_cursor(),
+            Chip::Rv530 => self.avivo_cursor(),
+        };
+        if let Some(c) = cursor {
+            self.draw_cursor(out, &m, &c);
+        }
         Some(Some((m.width, m.height)))
     }
 }
@@ -138,6 +171,10 @@ fn convert_row(bits: u32, src: &[u8], out: &mut [u32], pal: &[u32; 256]) {
         16 => out.iter_mut().zip(src.as_chunks::<2>().0).for_each(|(o, b)| {
             let v = u16::from_le_bytes([b[0], b[1]]) as u32;
             *o = expand5(v >> 11) << 16 | expand6(v >> 5) << 8 | expand5(v);
+        }),
+        30 => out.iter_mut().zip(src.as_chunks::<4>().0).for_each(|(o, b)| {
+            let v = u32::from_le_bytes(*b);
+            *o = (v >> 22 & 0xff) << 16 | (v >> 12 & 0xff) << 8 | v >> 2 & 0xff;
         }),
         24 => out.iter_mut().zip(src.as_chunks::<3>().0).for_each(|(o, b)| *o = (b[2] as u32) << 16 | (b[1] as u32) << 8 | b[0] as u32),
         _ => out.iter_mut().zip(src.as_chunks::<4>().0).for_each(|(o, b)| *o = u32::from_le_bytes([b[0], b[1], b[2], 0])),
@@ -154,39 +191,81 @@ fn expand6(v: u32) -> u32 {
     (v << 2) | (v >> 4)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CursorKind {
+    /// 16 pixels of AND bits, then 16 of XOR bits.
+    Mono,
+    /// Bit 31 keeps the screen pixel, then the low 24 bits are XORed on.
+    AndXor,
+    Premultiplied,
+    Alpha,
+}
+
+/// A hardware cursor, whose lines are 64 pixels apart in VRAM.
+pub(crate) struct Cursor {
+    pub kind: CursorKind,
+    pub left: i32,
+    pub top: i32,
+    /// Columns and lines not shown.
+    pub skip: (u32, u32),
+    pub size: (u32, u32),
+    /// VRAM offset of the image.
+    pub base: usize,
+}
+
 impl Radeon {
-    /// CUR_MODE 1 (Win9x driver): bit 31 keeps the screen pixel, then the low
-    /// 24 bits are XORed on. CUR_MODE 2: premultiplied ARGB.
-    fn draw_cursor(&self, out: &mut [u32], m: &Mode) {
+    fn crtc_cursor(&self) -> Option<Cursor> {
         let ctl = self.reg(CRTC_GEN_CNTL);
-        let mode = (ctl >> 20) & 7;
-        if ctl & CRTC_CUR_EN == 0 || !matches!(mode, 1 | 2) {
-            return;
-        }
+        let kind = match (ctl >> 20) & 7 {
+            1 => CursorKind::AndXor,
+            2 => CursorKind::Premultiplied,
+            _ => return None,
+        };
         let posn = self.reg(CUR_HORZ_VERT_POSN);
         let hot = self.reg(CUR_HORZ_VERT_OFF);
-        let (x0, y0) = ((posn >> 16) & 0x3fff, posn & 0xfff);
-        let (skip_x, skip_y) = ((hot >> 16) & 0x3f, hot & 0x3f);
-        let base = self.vram_offset(self.reg(CUR_OFFSET)) as usize;
-        let vram = self.vga.vram();
-        for j in 0..64 - skip_y {
-            let y = y0 + j;
-            if y >= m.height {
-                break;
-            }
-            for i in 0..64 - skip_x {
-                let x = x0 + i;
-                if x >= m.width {
-                    break;
+        let skip = ((hot >> 16) & 0x3f, hot & 0x3f);
+        (ctl & CRTC_CUR_EN != 0).then(|| Cursor {
+            kind,
+            left: ((posn >> 16) & 0x3fff) as i32 - skip.0 as i32,
+            top: (posn & 0xfff) as i32 - skip.1 as i32,
+            skip,
+            size: (64, 64),
+            // CUR_OFFSET is already past the lines skipped.
+            base: (self.vram_offset(self.reg(CUR_OFFSET)) as usize).wrapping_sub(skip.1 as usize * 256),
+        })
+    }
+
+    fn draw_cursor(&self, out: &mut [u32], m: &Mode, c: &Cursor) {
+        let vram = self.vram();
+        let byte = |off: usize| vram[c.base.wrapping_add(off) % vram.len()];
+        for j in c.skip.1..c.size.1 {
+            let y = c.top + j as i32;
+            for i in c.skip.0..c.size.0 {
+                let x = c.left + i as i32;
+                if !(0..m.width as i32).contains(&x) || !(0..m.height as i32).contains(&y) {
+                    continue;
                 }
-                let a = (base + j as usize * 256 + (skip_x + i) as usize * 4) % vram.len();
-                let src = u32::from_le_bytes(vram[a..a + 4].try_into().unwrap());
-                let dst = &mut out[(y * m.width + x) as usize];
-                *dst = if mode == 1 {
-                    let keep = if src >> 31 != 0 { 0xff_ffff } else { 0 };
-                    (*dst & keep) ^ (src & 0xff_ffff)
-                } else {
-                    blend(src, *dst, src >> 24)
+                let dst = &mut out[y as usize * m.width as usize + x as usize];
+                let (i, j) = (i as usize, j as usize);
+                if c.kind == CursorKind::Mono {
+                    let at = j * 16 + i / 16 * 4 + i % 16 / 8;
+                    let bit = |b: u8| if b >> (7 - i % 8) & 1 != 0 { 0xff_ffff } else { 0 };
+                    *dst = (*dst & bit(byte(at))) ^ bit(byte(at + 2));
+                    continue;
+                }
+                let at = j * 256 + i * 4;
+                let src = u32::from_le_bytes([byte(at), byte(at + 1), byte(at + 2), byte(at + 3)]);
+                let alpha = src >> 24;
+                *dst = match c.kind {
+                    CursorKind::AndXor => {
+                        let keep = if src >> 31 != 0 { 0xff_ffff } else { 0 };
+                        (*dst & keep) ^ (src & 0xff_ffff)
+                    }
+                    CursorKind::Alpha => {
+                        let scale = |shift: u32| ((src >> shift & 0xff) * alpha / 255) << shift;
+                        blend(scale(16) | scale(8) | scale(0), *dst, alpha)
+                    }
+                    _ => blend(src, *dst, alpha),
                 };
             }
         }

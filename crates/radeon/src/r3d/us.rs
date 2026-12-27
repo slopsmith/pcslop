@@ -10,7 +10,8 @@
 use super::V4;
 use super::tex::Texture;
 
-pub(crate) const TEMPS: usize = 32;
+/// The R500's registers; an R300 program names only the first 32.
+pub(crate) const TEMPS: usize = 128;
 pub(crate) type Lanes<T> = [T; 4];
 
 #[derive(Clone, Copy, Default)]
@@ -28,9 +29,11 @@ pub(crate) struct Program {
     pub consts: Vec<V4>,
 }
 
-/// What one quad leaves for the colour and depth buffers.
+/// What one quad leaves for the colour buffers, by render target, and the
+/// depth buffer.
+#[derive(Default)]
 pub(crate) struct Output {
-    pub colour: Lanes<V4>,
+    pub colour: Lanes<[V4; 4]>,
     pub depth: Lanes<Option<f32>>,
     pub killed: [bool; 4],
 }
@@ -55,7 +58,7 @@ fn modifier(v: f32, m: u32) -> f32 {
     }
 }
 
-fn omod(v: f32, m: u32) -> f32 {
+pub(crate) fn omod(v: f32, m: u32) -> f32 {
     match m {
         1 => v * 2.0,
         2 => v * 4.0,
@@ -81,27 +84,48 @@ impl Quad<'_> {
         let id = ((inst >> 11) & 15) as usize;
         let op = (inst >> 15) & 7;
         let coords: Lanes<V4> = [0, 1, 2, 3].map(|l| self.temps[l][src]);
-        let Some(tex) = &self.textures[id] else {
-            for l in 0..4 {
-                self.temps[l][dst] = [0.0, 0.0, 0.0, 1.0];
-            }
-            return;
-        };
-        let stc: Lanes<[f32; 3]> = coords.map(|c| tex.coords(c, op == 3));
+        let texels = self.lookup(id, if lod_bias_all { 4 } else { op }, coords, false, None, log);
+        for (t, v) in self.temps.iter_mut().zip(texels) {
+            t[dst] = v;
+        }
+    }
+
+    /// Looks up texture `id` for the quad: `op` 3 divides by w, 4 adds w to
+    /// the level of detail and 5 takes it from w. `unscaled` coordinates
+    /// count texels, and `grad` replaces the quad's own differences.
+    pub fn lookup(
+        &self,
+        id: usize,
+        op: u32,
+        coords: Lanes<V4>,
+        unscaled: bool,
+        grad: Option<&[Lanes<V4>; 2]>,
+        log: Option<(usize, &mut Vec<String>)>,
+    ) -> Lanes<V4> {
+        let Some(tex) = &self.textures[id] else { return [[0.0, 0.0, 0.0, 1.0]; 4] };
         let (w, h) = (tex.width as f32, tex.height as f32);
-        let dx = ((stc[1][0] - stc[0][0]) * w, (stc[1][1] - stc[0][1]) * h);
-        let dy = ((stc[2][0] - stc[0][0]) * w, (stc[2][1] - stc[0][1]) * h);
-        let rho = (dx.0 * dx.0 + dx.1 * dx.1).max(dy.0 * dy.0 + dy.1 * dy.1);
-        let mut lod = if rho > 0.0 { 0.5 * rho.log2() } else { 0.0 };
-        if op == 4 || lod_bias_all {
-            lod += coords[0][3];
-        }
+        let stc: Lanes<[f32; 3]> = coords.map(|c| {
+            let c = if unscaled && tex.kind != 2 { [c[0] / w, c[1] / h, c[2], c[3]] } else { c };
+            tex.coords(c, op == 3)
+        });
+        let lod_of = |dx: (f32, f32), dy: (f32, f32)| {
+            let rho = (dx.0 * dx.0 + dx.1 * dx.1).max(dy.0 * dy.0 + dy.1 * dy.1);
+            if rho > 0.0 { 0.5 * rho.log2() } else { 0.0 }
+        };
+        let own = lod_of(
+            ((stc[1][0] - stc[0][0]) * w, (stc[1][1] - stc[0][1]) * h),
+            ((stc[2][0] - stc[0][0]) * w, (stc[2][1] - stc[0][1]) * h),
+        );
+        let lods: Lanes<f32> = [0, 1, 2, 3].map(|l| match (op, grad) {
+            (_, Some([dx, dy])) => lod_of((dx[l][0] * w, dx[l][1] * h), (dy[l][0] * w, dy[l][1] * h)),
+            (4, _) => own + coords[l][3],
+            (5, _) => coords[l][3],
+            _ => own,
+        });
         if let Some((l, log)) = log {
-            log.push(format!("    {}", tex.describe(self.vram, stc[l], lod)));
+            log.push(format!("    {}", tex.describe(self.vram, stc[l], lods[l])));
         }
-        for (l, &s) in stc.iter().enumerate() {
-            self.temps[l][dst] = tex.sample(self.vram, s, lod);
-        }
+        [0, 1, 2, 3].map(|l| tex.sample(self.vram, stc[l], lods[l]))
     }
 }
 
@@ -148,7 +172,7 @@ fn alpha_arg(sel: u32, rgb: &[V4; 3], alpha: &[V4; 3], p: [f32; 3], pa: f32) -> 
     }
 }
 
-fn presub(op: u32, a: f32, b: f32) -> f32 {
+pub(crate) fn presub(op: u32, a: f32, b: f32) -> f32 {
     match op {
         0 => 1.0 - 2.0 * a,
         1 => b - a,
@@ -231,10 +255,36 @@ fn alu(word: &[u32; 4], read: impl Fn(u32) -> V4) -> AluResult {
 }
 
 impl Program {
+    /// The render targets the program writes, one bit each.
+    pub fn targets(&self) -> u32 {
+        let alu = self.nodes.iter().flat_map(|n| self.alu.iter().skip(n.alu.0).take(n.alu.1));
+        alu.fold(0, |m, &[rgb, _, alpha, _]| m | ((rgb >> 26 & 7 != 0) as u32) << (rgb >> 29 & 3) | (alpha >> 24 & 1) << (alpha >> 25 & 3))
+    }
+
+    /// The instructions the program runs. Drivers leave stale words in the
+    /// slots around it.
+    pub fn key(&self) -> Vec<u32> {
+        let mut key = Vec::new();
+        for n in &self.nodes {
+            if let Some((start, len)) = n.tex {
+                let tex = self.tex.get(start..(start + len).min(self.tex.len())).unwrap_or(&[]);
+                key.push(tex.len() as u32);
+                key.extend(tex);
+            } else {
+                key.push(0);
+            }
+            let (start, len) = n.alu;
+            let alu = self.alu.get(start..(start + len).min(self.alu.len())).unwrap_or(&[]);
+            key.push(alu.len() as u32);
+            key.extend(alu.iter().flatten());
+        }
+        key
+    }
+
     /// Runs the program on a quad and returns its colour, depth and kills.
     /// With `log`, also describes what each instruction did to one lane.
     pub fn run(&self, q: &mut Quad<'_>, tex_lod_bias: bool, mut log: Option<(usize, &mut Vec<String>)>) -> Output {
-        let mut out = Output { colour: [[0.0; 4]; 4], depth: [None; 4], killed: [false; 4] };
+        let mut out = Output::default();
         for node in &self.nodes {
             if let Some((start, len)) = node.tex {
                 for i in start..start + len {
@@ -277,7 +327,7 @@ impl Program {
                             q.temps[l][dst][c] = r.rgb[c];
                         }
                         if omask & (1 << c) != 0 {
-                            out.colour[l][c] = r.rgb[c];
+                            out.colour[l][(rgb_addr >> 29 & 3) as usize][c] = r.rgb[c];
                         }
                     }
                     let adst = ((a_addr >> 18) & 31) as usize;
@@ -285,7 +335,7 @@ impl Program {
                         q.temps[l][adst][3] = r.alpha;
                     }
                     if a_addr & (1 << 24) != 0 {
-                        out.colour[l][3] = r.alpha;
+                        out.colour[l][(a_addr >> 25 & 3) as usize][3] = r.alpha;
                     }
                     if a_addr & (1 << 27) != 0 {
                         out.depth[l] = Some(r.alpha);

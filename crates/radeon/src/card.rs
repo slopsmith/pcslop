@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::crtc::FRAME_NS;
 use crate::regs::*;
-use crate::{Bars, BusMemory, NoBus, Radeon, Source, VRAM_SIZE};
+use crate::{Bars, BusMemory, Chip, NoBus, Radeon, Source};
 
 /// Packets the worker runs before it publishes progress and lets go of the lock.
 const SLICE: u32 = 32;
@@ -90,7 +90,7 @@ impl Status {
         self.fences.store(fences, Release);
         self.gpu_busy.store(gpu || fences, Release);
         let a = self.int_status.swap(r.int_status, Relaxed) != r.int_status;
-        let b = self.int_cntl.swap(r.reg(GEN_INT_CNTL), Relaxed) != r.reg(GEN_INT_CNTL);
+        let b = self.int_cntl.swap(r.irq_enable(), Relaxed) != r.irq_enable();
         let c = self.vblank_acked.swap(r.vblank_acked[1], Relaxed) != r.vblank_acked[1];
         a || b || c
     }
@@ -138,8 +138,9 @@ impl Radeon {
     }
 }
 
-/// An ATI Radeon 9700 Pro, as the board sees it.
+/// A Radeon, as the board sees it.
 pub struct Card {
+    chip: Chip,
     core: Arc<Mutex<Radeon>>,
     st: Arc<Status>,
     pub(crate) worker: Option<JoinHandle<()>>,
@@ -162,12 +163,12 @@ pub(crate) const REFRESH_LOCK_WAIT: Duration = Duration::from_millis(4);
 unsafe impl Send for Card {}
 
 impl Card {
-    pub fn new(rom: Vec<u8>) -> Self {
-        let mut r = Radeon::new(rom.clone());
+    pub fn new(chip: Chip, rom: Vec<u8>) -> Self {
+        let mut r = Radeon::new(chip, rom.clone());
         let vram = r.vram_mut().as_mut_ptr();
         let st = r.status.clone();
         st.publish(&mut r);
-        Card { core: Arc::new(Mutex::new(r)), st, worker: None, vram, rom, tracing: false, skipped: 0 }
+        Card { chip, core: Arc::new(Mutex::new(r)), st, worker: None, vram, rom, tracing: false, skipped: 0 }
     }
 
     fn lock(&self) -> MutexGuard<'_, Radeon> {
@@ -348,6 +349,16 @@ impl Card {
         g.config = config;
     }
 
+    /// VRAM offset that byte `off` of BAR0 reaches.
+    pub fn fb_offset(&self, off: u32) -> usize {
+        off as usize % self.visible_vram()
+    }
+
+    /// Bytes of VRAM that BAR0 reaches.
+    pub fn visible_vram(&self) -> usize {
+        self.chip.visible_vram()
+    }
+
     pub fn rom(&self) -> &[u8] {
         &self.rom
     }
@@ -355,11 +366,11 @@ impl Card {
     /// VRAM, read without synchronising with the engines, as the guest's
     /// own mapping of it does.
     pub fn vram(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.vram, VRAM_SIZE) }
+        unsafe { std::slice::from_raw_parts(self.vram, self.chip.vram_size()) }
     }
 
     pub fn vram_mut(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.vram, VRAM_SIZE) }
+        unsafe { std::slice::from_raw_parts_mut(self.vram, self.chip.vram_size()) }
     }
 
     /// Where VRAM lives in host memory, for mapping it into a VM.
@@ -497,7 +508,7 @@ impl Card {
                 self.st.wptr.store(v, Release);
                 return self.submit();
             }
-            if self.target(off).is_some_and(drains_on_write) {
+            if self.target(off).is_some_and(|r| drains_on_write(self.chip, r)) {
                 self.drain();
             }
         }
@@ -550,8 +561,10 @@ impl snapshot::Snap for Card {
 
 /// Writes that wait for the ring work posted before them: the CP's, the
 /// engines' and the memory controller's registers.
-fn drains_on_write(reg: u32) -> bool {
+fn drains_on_write(chip: Chip, reg: u32) -> bool {
     match reg {
+        MMIO_CONFIG_R500..=0x7fff if chip == Chip::Rv530 => false,
+        crate::rv530::MC_IND_DATA | crate::rv530::PCIE_DATA if chip == Chip::Rv530 => true,
         CP_RB_WPTR | 0x0f00..=0x0fff => false,
         RBBM_SOFT_RESET | MC_FB_LOCATION | MC_AGP_LOCATION | AGP_BASE => true,
         AIC_CNTL..=AIC_HI_ADDR => true,

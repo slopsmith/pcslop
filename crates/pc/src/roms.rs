@@ -21,6 +21,25 @@ pub const RADEON_9700_PRO: &[Rom] = &[Rom {
     sha256: "b5f2cc06a65df77736deabc7a4266c40aaf45b8cf5eb9730945ed347f2c6d514",
 }];
 
+/// The Radeon X1600 video BIOSes the display works with.
+pub const RADEON_X1600: &[Rom] = &[
+    Rom {
+        name: "Sapphire X1600 Pro 256 MB, 2006-01-12",
+        len: 62464,
+        sha256: "50cf8f81052d289476d24c5d744b84ff5f3f4a615d265ce81fe7cd52b7b7b54a",
+    },
+    Rom {
+        name: "ATI Mobility X1600 128 MB, iMac, 2006",
+        len: 63488,
+        sha256: "1f95fb2e96bc66ca6c8bf421ada68a107cf7352698ff01f2be63a0256c51418d",
+    },
+    Rom {
+        name: "ATI Mobility X1600 128 MB, iMac, 2006 (second panel)",
+        len: 63488,
+        sha256: "196274394d0285c0a5338e380f9650a023fb1694336f4b99a5e6724b701b2c0e",
+    },
+];
+
 pub fn sha256(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }

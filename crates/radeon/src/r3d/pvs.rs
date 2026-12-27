@@ -1,26 +1,28 @@
 //! The programmable vertex shader (PVS), interpreted one vertex at a time.
-//!
-//! The instruction encoding and the meaning of each opcode follow Mesa's
-//! r300 driver: r300_reg.h and compiler/r3xx_vertprog.c (MIT license; Nicolai
-//! Hähnle, Ben Skeggs, Jerome Glisse, Corbin Simpson and others), and the
-//! older classic r300_vertprog.c for LIT.
-//!
-//! Dual-math instructions, which XP's ATI driver emits and Mesa does not,
-//! follow AMD's R5xx Acceleration guide (7.5.6 and the "Dual Math
-//! Instruction" table): a vector instruction with PVS_DST_DUAL_MATH_OP set
-//! also runs a math opcode, which the third operand describes. Its two
-//! scalar sources are the X and Y swizzles of that operand's register, and
-//! it writes one component of alternate temporary 0 to 3.
+//! Its encoding follows Mesa's r300 driver: r300_reg.h, r3xx_vertprog.c and
+//! the older r300_vertprog.c for LIT (MIT license; Nicolai Hähnle, Ben
+//! Skeggs, Jerome Glisse, Corbin Simpson and others). Dual-math
+//! instructions, predicates, conditional writes and flow control follow
+//! chapter 7.5 of AMD's R5xx Acceleration guide.
 
 use super::V4;
 
-/// Where the 2.6.24 DRM and Mesa upload constants in vector memory.
-pub(crate) const CONST_START: usize = 512;
-/// R300's code memory is a ring of 256 instructions: XP's ATI driver
-/// uploads a program that does not fit before slot 255 in two pieces, the
-/// rest from slot 0, and sets PVS_FIRST_INST past PVS_LAST_INST.
-pub(crate) const CODE_SLOTS: usize = 256;
-pub(crate) const TEMPS: usize = 64;
+/// Where a chip keeps each part of a vertex program in vector memory.
+#[derive(Clone, Copy)]
+pub(crate) struct Layout {
+    /// Instructions the code memory holds. It is a ring: XP's ATI driver
+    /// uploads a program that does not fit before the last slot in two
+    /// pieces, the rest from slot 0, and sets PVS_FIRST_INST past
+    /// PVS_LAST_INST.
+    pub code: usize,
+    pub consts: usize,
+    /// The six user clip planes.
+    pub ucp: usize,
+}
+
+/// The R500's temporaries, more than an R300 program names.
+pub(crate) const TEMPS: usize = 128;
+const ALTS: usize = 64;
 pub(crate) const INPUTS: usize = 32;
 pub(crate) const OUTPUTS: usize = 16;
 
@@ -29,8 +31,32 @@ pub(crate) struct Program<'a> {
     pub mem: &'a [u32],
     pub first: usize,
     pub last: usize,
-    pub const_base: usize,
+    pub const_start: usize,
+    /// Instructions in the code memory.
+    pub slots: usize,
+    pub flow: Vec<FlowOp>,
 }
+
+/// One of VAP_PVS_FLOW_CNTL's 16 operations, which take effect once the
+/// instruction at `act` has run.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlowOp {
+    /// 1 jumps, 2 loops and 3 calls a subroutine.
+    pub op: u32,
+    pub act: usize,
+    /// Where to jump, or how often to loop.
+    pub target: usize,
+    /// The last instruction of the loop or subroutine.
+    pub last: usize,
+    /// The first instruction of the loop, or the one after the call.
+    pub ret: usize,
+    /// VAP_PVS_FLOW_CNTL_LOOP_INDEX.
+    pub index: u32,
+}
+
+/// `Src::rel` and `Dst::rel` for the loop index register, after A0's four
+/// components.
+pub(crate) const LOOP_INDEX: u8 = 4;
 
 /// A source operand with its fields pulled out of the instruction word.
 #[derive(Clone, Copy)]
@@ -50,7 +76,7 @@ impl Src {
         Src {
             class: (s & 3) as u8,
             base: ((s >> 5) & 0xff) as i32,
-            rel: (s & (1 << 4) != 0).then_some(((s >> 29) & 3) as u8),
+            rel: relative(s & (1 << 4) != 0, s & (1 << 31) != 0, s >> 29),
             swizzle: [0, 1, 2, 3].map(|c| match (s >> (13 + 3 * c)) & 7 {
                 sw @ 0..=3 => sw as u8,
                 5 => 5,
@@ -80,8 +106,9 @@ pub(crate) enum Engine {
     Macro(u32),
 }
 
-/// The math half of a dual-math instruction: two scalars from `src`'s X
-/// and Y swizzles, written to one component of an alternate temporary.
+/// The math half of a dual-math instruction, which XP's ATI driver emits:
+/// two scalars from `src`'s X and Y swizzles, written to one component of
+/// an alternate temporary.
 #[derive(Clone, Copy)]
 pub(crate) struct DualMath {
     pub src: Src,
@@ -97,6 +124,26 @@ pub(crate) struct Inst {
     pub src: [Src; 3],
     pub dst: Dst,
     pub dual: Option<DualMath>,
+    /// The value of the predicate bit that lets the instruction write.
+    pub pred: Option<bool>,
+}
+
+fn relative(a0: bool, i0: bool, component: u32) -> Option<u8> {
+    if i0 { Some(LOOP_INDEX) } else { a0.then_some((component & 3) as u8) }
+}
+
+/// A part of a program with its jumps and calls followed, which never
+/// depend on a vertex.
+#[derive(Clone)]
+pub(crate) enum Step {
+    Inst(Inst, [u32; 4]),
+    /// The loop index starts at `init`, or where the enclosing loop's is.
+    Loop {
+        count: u32,
+        init: Option<i32>,
+        step: i32,
+        body: Vec<Step>,
+    },
 }
 
 pub(crate) fn decode(d: &[u32]) -> Inst {
@@ -112,7 +159,7 @@ pub(crate) fn decode(d: &[u32]) -> Inst {
     let dst = Dst {
         kind: ((d0 >> 8) & 0xf) as u8,
         base: ((d0 >> 13) & 0x7f) as i32,
-        rel: (d0 & (1 << 31) != 0).then_some(((d0 >> 29) & 3) as u8),
+        rel: relative(d0 & (1 << 31) != 0, d0 & (1 << 12) != 0, d0 >> 29),
         mask: ((d0 >> 20) & 0xf) as u8,
         sat: if d0 & (1 << 6) != 0 { d0 & (1 << 25) != 0 } else { d0 & (1 << 24) != 0 },
     };
@@ -124,22 +171,24 @@ pub(crate) fn decode(d: &[u32]) -> Inst {
         comp: ((s >> 27) & 3) as usize,
         sat: d0 & (1 << 25) != 0,
     });
-    Inst { engine, src: [Src::new(d[1]), Src::new(d[2]), Src::new(d[3])], dst, dual }
+    Inst { engine, src: [Src::new(d[1]), Src::new(d[2]), Src::new(d[3])], dst, dual, pred: (d0 & (1 << 26) != 0).then_some(d0 & (1 << 27) != 0) }
 }
 
 /// A program decoded once for a draw, with its constants as floats.
 pub(crate) struct Decoded {
-    pub insts: Vec<Inst>,
+    pub steps: Vec<Step>,
     pub consts: Vec<V4>,
 }
 
 struct Machine<'a> {
     prog: &'a Decoded,
     temps: [V4; TEMPS],
-    alt: [V4; TEMPS],
+    alt: [V4; ALTS],
     inputs: [V4; INPUTS],
     out: [V4; OUTPUTS],
-    a0: [i32; 4],
+    /// A0, then the loop index.
+    a0: [i32; 5],
+    pred: bool,
 }
 
 impl Machine<'_> {
@@ -219,16 +268,52 @@ impl Machine<'_> {
         Some(if m.sat { r.clamp(0.0, 1.0) } else { r })
     }
 
+    fn set_predicate(&mut self, (bit, v): (bool, f32)) -> V4 {
+        self.pred = bit;
+        [v; 4]
+    }
+
+    fn run(&mut self, steps: &[Step], each: &mut impl FnMut(&mut Self, &Inst)) {
+        for s in steps {
+            match s {
+                Step::Inst(i, _) => each(self, i),
+                Step::Loop { count, init, step, body } => {
+                    let outer = self.a0[4];
+                    self.a0[4] = init.unwrap_or(outer);
+                    for _ in 0..*count {
+                        self.run(body, each);
+                        self.a0[4] += step;
+                    }
+                    self.a0[4] = outer;
+                }
+            }
+        }
+    }
+
     fn step(&mut self, inst: &Inst) {
+        let pred = self.pred;
         let (a, b, c) = (self.read(&inst.src[0]), self.read(&inst.src[1]), self.read(&inst.src[2]));
         let side = inst.dual.and_then(|m| self.dual_math(&m).map(|v| (m.index, m.comp, v)));
+        let mut dst = inst.dst;
         let v = match inst.engine {
+            Engine::Math(op @ 21..=28) => Some(self.set_predicate(math_predicate(op, a[0]))),
             Engine::Math(op) => math(op, a, b, c),
             Engine::Macro(op) => Some(if op == 1 { mad2x(a, b, c) } else { mad(a, b, c) }),
+            Engine::Vector(op @ 15..=18) => {
+                let holds = a[3] == 0.0 && compare(op - 15, b[3]);
+                Some(self.set_predicate((holds, if holds { 0.0 } else { a[3] + 1.0 })))
+            }
+            Engine::Vector(op @ 19..=22) => {
+                dst.mask &= (0..4).fold(0, |m, i| m | (compare(op - 19, a[i]) as u8) << i);
+                Some(b)
+            }
             Engine::Vector(op) => vector(op, a, b, c),
         };
+        if inst.pred.is_some_and(|sense| sense != pred) {
+            return;
+        }
         if let Some(v) = v {
-            self.write(&inst.dst, v);
+            self.write(&dst, v);
         }
         if let Some((index, comp, m)) = side {
             self.alt[index][comp] = m;
@@ -246,6 +331,29 @@ fn mad(a: V4, b: V4, c: V4) -> V4 {
 
 fn mad2x(a: V4, b: V4, c: V4) -> V4 {
     [0, 1, 2, 3].map(|i| 2.0 * a[i] * b[i] + c[i])
+}
+
+/// The comparisons with zero, in the order the opcodes list them.
+fn compare(op: u32, v: f32) -> bool {
+    match op {
+        0 => v == 0.0,
+        1 => v > 0.0,
+        2 => v >= 0.0,
+        _ => v != 0.0,
+    }
+}
+
+/// The predicate bit a math opcode from 21 on sets, and the counter of
+/// false branches it returns.
+fn math_predicate(op: u32, v: f32) -> (bool, f32) {
+    let unless = |bit: bool, count: f32| (bit, if bit { 0.0 } else { count });
+    match op {
+        21..=24 => unless(compare(op - 21, v), 1.0),
+        25 => (true, f32::MAX),
+        26 => unless(v == 1.0, if v == 0.0 { 1.0 } else { v }),
+        27 => unless(v - 1.0 < 0.0, v - 1.0),
+        _ => unless(v == 0.0, v),
+    }
 }
 
 fn set(cond: bool) -> f32 {
@@ -268,7 +376,7 @@ fn vector(op: u32, a: V4, b: V4, c: V4) -> Option<V4> {
         12 => zip(a, b, |x, y| (x * y).clamp(0.0, 1.0)),
         13 => a.map(f32::floor),
         14 => a.map(|x| (x + 0.5).floor()),
-        25 => [0, 1, 2, 3].map(|i| if a[i] >= 0.0 { c[i] } else { b[i] }),
+        23..=25 => [0, 1, 2, 3].map(|i| if compare(op - 23, a[i]) { b[i] } else { c[i] }),
         26 => zip(a, b, |x, y| set(x > y)),
         27 => zip(a, b, |x, y| set(x == y)),
         28 => zip(a, b, |x, y| set(x != y)),
@@ -321,23 +429,85 @@ fn math(op: u32, a: V4, b: V4, c: V4) -> Option<V4> {
     Some([s; 4])
 }
 
-impl Program<'_> {
-    /// Decodes the instructions from PVS_FIRST_INST to PVS_LAST_INST, in the
-    /// order they run, and the constants from the constant base on.
-    pub fn decode(&self) -> Decoded {
-        let (first, last) = (self.first % CODE_SLOTS, self.last % CODE_SLOTS);
-        let mut insts = Vec::new();
-        let mut i = first;
-        while let Some(inst) = self.mem.get(4 * i..4 * i + 4) {
-            insts.push(decode(inst));
-            if i == last {
+/// Instructions a decoded program may have, once its calls are inlined.
+const MAX_STEPS: usize = 4096;
+
+struct Walk<'a> {
+    program: &'a Program<'a>,
+    /// The operations under way, by their place in `Program::flow`.
+    active: Vec<usize>,
+    left: usize,
+}
+
+impl Walk<'_> {
+    fn slot(&self, i: usize) -> usize {
+        i % self.program.slots
+    }
+
+    /// The operation to start before running `pc`: of loops that begin
+    /// together, the outermost.
+    fn due(&self, pc: usize) -> Option<usize> {
+        let flow = &self.program.flow;
+        let starts = |i: &usize| flow[*i].op != 0 && self.slot(flow[*i].act + 1) == pc && !self.active.contains(i);
+        (0..flow.len()).filter(starts).max_by_key(|&i| flow[i].last)
+    }
+
+    /// The instructions from `pc` to `last`. `arrived` is false when a jump
+    /// led to `pc`, so that nothing before it has run.
+    fn range(&mut self, mut pc: usize, last: usize, mut arrived: bool) -> Vec<Step> {
+        let mut out = Vec::new();
+        while self.left > 0 {
+            if let Some(i) = self.due(pc).filter(|_| arrived && self.active.len() < 8) {
+                let f = self.program.flow[i];
+                self.left -= 1;
+                if f.op == 1 {
+                    pc = self.slot(f.target);
+                    arrived = false;
+                    continue;
+                }
+                self.active.push(i);
+                let from = self.slot(if f.op == 2 { f.ret } else { f.target });
+                let body = self.range(from, self.slot(f.last), f.op == 2);
+                self.active.pop();
+                if f.op == 2 {
+                    let init = (f.index & (1 << 31) == 0).then_some((f.index & 0xff) as i32);
+                    out.push(Step::Loop { count: f.target as u32 & 0xff, init, step: (f.index >> 8) as i8 as i32, body });
+                    pc = self.slot(f.last);
+                } else {
+                    out.extend(body);
+                    pc = self.slot(f.ret);
+                    arrived = false;
+                    continue;
+                }
+            } else {
+                let Some(words) = self.program.mem.get(4 * pc..).and_then(|m| m.first_chunk::<4>()) else { break };
+                out.push(Step::Inst(decode(words), *words));
+                self.left -= 1;
+            }
+            if pc == last {
                 break;
             }
-            i = (i + 1) % CODE_SLOTS;
+            pc = self.slot(pc + 1);
+            arrived = true;
         }
-        let start = (CONST_START + self.const_base) * 4;
+        out
+    }
+}
+
+impl Program<'_> {
+    /// The program with its jumps, loops and calls followed.
+    pub fn steps(&self) -> Vec<Step> {
+        let mut walk = Walk { program: self, active: Vec::new(), left: MAX_STEPS };
+        walk.range(self.first % self.slots, self.last % self.slots, true)
+    }
+
+    /// Decodes the program from PVS_FIRST_INST to PVS_LAST_INST and the
+    /// constants from the constant base on.
+    pub fn decode(&self) -> Decoded {
+        let steps = self.steps();
+        let start = self.const_start * 4;
         let consts = self.mem.get(start..).unwrap_or(&[]).as_chunks::<4>().0.iter().map(|d| d.map(f32::from_bits)).collect();
-        Decoded { insts, consts }
+        Decoded { steps, consts }
     }
 }
 
@@ -347,14 +517,13 @@ impl Decoded {
         let mut m = Machine {
             prog: self,
             temps: [[0.0; 4]; TEMPS],
-            alt: [[0.0; 4]; TEMPS],
+            alt: [[0.0; 4]; ALTS],
             inputs: *inputs,
             out: [[0.0, 0.0, 0.0, 1.0]; OUTPUTS],
-            a0: [0; 4],
+            a0: [0; 5],
+            pred: false,
         };
-        for inst in &self.insts {
-            m.step(inst);
-        }
+        m.run(&self.steps, &mut |m, inst| m.step(inst));
         m.out
     }
 
@@ -363,12 +532,14 @@ impl Decoded {
         let mut m = Machine {
             prog: self,
             temps: [[0.0; 4]; TEMPS],
-            alt: [[0.0; 4]; TEMPS],
+            alt: [[0.0; 4]; ALTS],
             inputs: *inputs,
             out: [[0.0, 0.0, 0.0, 1.0]; OUTPUTS],
-            a0: [0; 4],
+            a0: [0; 5],
+            pred: false,
         };
-        for (i, inst) in self.insts.iter().enumerate() {
+        let mut i = 0;
+        m.run(&self.steps, &mut |m, inst| {
             let srcs: Vec<String> = inst
                 .src
                 .iter()
@@ -383,6 +554,7 @@ impl Decoded {
                 })
                 .collect();
             m.step(inst);
+            i += 1;
             let d = &inst.dst;
             let now = match d.kind {
                 0 => m.temps.get(m.index(d.base, d.rel)).copied(),
@@ -396,7 +568,7 @@ impl Decoded {
                 Engine::Macro(o) => format!("macro{o}"),
             };
             log.push(format!("{i} {engine} dst kind{} {}.{:04b} = {now:?} a0 {:?} <- {}", d.kind, d.base, d.mask, m.a0, srcs.join(" ")));
-        }
+        });
         m.out
     }
 }

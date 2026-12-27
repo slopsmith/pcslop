@@ -70,7 +70,7 @@ A slot holds `{ "card": ... }`:
 | Slot | Cards |
 | --- | --- |
 | `agp` (440BX and the real boards but the `aopen-i945gtm-vhl`) | `radeon-9700-pro`, and on the real boards `stdvga` |
-| `pcie1` (`aopen-i945gtm-vhl`) | `stdvga` |
+| `pcie1` (`aopen-i945gtm-vhl`) | `radeon-x1600`, `stdvga` |
 | `video` (virtual boards) | `stdvga` |
 | `sound` (virtual boards) | `ac97-ich`, `ac97-ich2`, `hda-ich7` |
 | `lan` (the network chip of the `sony-pcv-rx360ds`) | `rtl8139` |
@@ -82,7 +82,7 @@ Network cards also take a `mac` and a `network`: `{ "type": "user", "forward": [
 
 | Key | Value |
 | --- | --- |
-| `renderer` | `metal` or `cpu`, which draws the Radeon's 3D |
+| `renderer` | `metal` or `cpu`, which draws a Radeon's 3D |
 | `captureMouse` | `key`, `click` or `auto`, as `--capture-mouse` |
 | `audio` | `play` (default) or `silent` |
 | `jit` | `false` interprets every instruction |

@@ -88,14 +88,29 @@ static float4 native_tap(constant TexDesc &t, TexTables tb, uint level, uint fac
     return mapped(t, img.sample(tb.samplers[t.sampler + (linear ? 1 : 0)].s, st, metal::level(0)));
 }
 
-static float4 sample(constant TexDesc &t, TexTables tb, float4 coords, uint op) {
-    float3 str = tex_coords(t, coords, op == 3);
-    float2 st = str.xy;
+static float lod_of(constant TexDesc &t, float2 dx, float2 dy) {
     float2 size = float2(t.width, t.height);
-    float2 dx = dfdx(st) * size, dy = dfdy(st) * size;
+    dx *= size;
+    dy *= size;
     float rho = max(dot(dx, dx), dot(dy, dy));
-    float lod = rho > 0.0 ? 0.5 * log2(rho) : 0.0;
-    if (op == 4) lod += coords.w;
+    return rho > 0.0 ? 0.5 * log2(rho) : 0.0;
+}
+
+static float4 texels_to_unit(constant TexDesc &t, float4 c, uint op) {
+    if ((op & 8) && t.kind != 2) c.xy /= float2(t.width, t.height);
+    return c;
+}
+
+static float4 linearize(constant TexDesc &t, float4 c) {
+    if (t.gamma) {
+        float3 lo = c.xyz / 12.92, hi = pow((c.xyz + 0.055) / 1.055, 2.4);
+        c.xyz = select(hi, lo, c.xyz <= 0.04045);
+    }
+    return c;
+}
+
+static float4 sample(constant TexDesc &t, TexTables tb, float3 str, float lod) {
+    float2 st = str.xy;
     if (!t.enabled) return float4(0, 0, 0, 1);
     bool minify = lod > 0.0;
     uint mip = (t.filter >> 13) & 3;
@@ -121,12 +136,19 @@ static float4 sample(constant TexDesc &t, TexTables tb, float4 coords, uint op) 
     return a + (bilinear(t, tb, level, uv, z0 + 1) - a) * fz;
 }
 
+// `op` 3 divides by w, 4 adds w to the level of detail and 5 takes it from
+// w; 8 more says the coordinates count texels.
 [[visible]] float4 sample_tex(constant TexDesc &t, const device uchar *images, const device uchar *samplers, float4 coords, uint op) {
     TexTables tb = {(const device TexSlot *)images, (const device SamplerSlot *)samplers};
-    float4 c = sample(t, tb, coords, op);
-    if (t.gamma) {
-        float3 lo = c.xyz / 12.92, hi = pow((c.xyz + 0.055) / 1.055, 2.4);
-        c.xyz = select(hi, lo, c.xyz <= 0.04045);
-    }
-    return c;
+    float3 str = tex_coords(t, texels_to_unit(t, coords, op), (op & 7) == 3);
+    float lod = lod_of(t, dfdx(str.xy), dfdy(str.xy));
+    if ((op & 7) == 4) lod += coords.w;
+    if ((op & 7) == 5) lod = coords.w;
+    return linearize(t, sample(t, tb, str, lod));
+}
+
+[[visible]] float4 sample_tex_grad(constant TexDesc &t, const device uchar *images, const device uchar *samplers, float4 coords, float2 dx, float2 dy, uint op) {
+    TexTables tb = {(const device TexSlot *)images, (const device SamplerSlot *)samplers};
+    float3 str = tex_coords(t, texels_to_unit(t, coords, op), false);
+    return linearize(t, sample(t, tb, str, lod_of(t, dx, dy)));
 }

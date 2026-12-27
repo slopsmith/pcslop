@@ -16,10 +16,17 @@ pub enum Gpu {
     /// QEMU's stdvga, running `vgabios`.
     #[default]
     StdVga,
-    /// An ATI Radeon 9700 Pro on the AGP bus, running the card's own ROM, with
-    /// its 3D engine drawing through Metal when `metal` is set and the Mac
-    /// supports it, and on the CPU otherwise.
-    Radeon { rom: Vec<u8>, trace: Option<Box<dyn Write + Send>>, metal: bool },
+    Radeon(RadeonCard),
+}
+
+/// An ATI Radeon in the graphics slot.
+pub struct RadeonCard {
+    pub chip: radeon::Chip,
+    /// The card's own video BIOS.
+    pub rom: Vec<u8>,
+    pub trace: Option<Box<dyn Write + Send>>,
+    /// Draws 3D through Metal if the Mac supports it, and on the CPU otherwise.
+    pub metal: bool,
 }
 
 enum Card {
@@ -56,9 +63,13 @@ pub(crate) fn stdvga(rom: Option<Vec<u8>>) -> (ConfigSpace, impl FnOnce(usize) -
     (cfg, make)
 }
 
-pub(crate) fn radeon(rom: Vec<u8>, trace: Option<Box<dyn Write + Send>>, metal: bool) -> (ConfigSpace, impl FnOnce(usize) -> Display) {
-    let cfg = pci::radeon(rom.len());
-    let mut card = radeon::Card::new(rom);
+pub(crate) fn radeon(card: RadeonCard) -> (ConfigSpace, impl FnOnce(usize) -> Display) {
+    let RadeonCard { chip, rom, trace, metal } = card;
+    let cfg = match chip {
+        radeon::Chip::R300 => pci::radeon(rom.len()),
+        radeon::Chip::Rv530 => pci::radeon_x1600(&rom),
+    };
+    let mut card = radeon::Card::new(chip, rom);
     if let Some(t) = trace {
         card.set_trace(t);
     }
@@ -109,7 +120,7 @@ impl Display {
         let base = pci.cfg(self.function).mem_bar(0)?;
         match &mut self.card {
             Card::Std { vga, .. } => Some((base, vga.vram_ptr(), vga::VRAM_SIZE)),
-            Card::Radeon(r) => Some((base, r.vram_ptr(), radeon::APER_SIZE as usize)),
+            Card::Radeon(r) => Some((base, r.vram_ptr(), r.visible_vram())),
         }
     }
 
@@ -221,8 +232,9 @@ impl Device for Display {
             (Card::Std { vga, .. }, FRAMEBUFFER) => bytes_le(at.size, |i| vga.vram().get(off + i).copied().unwrap_or(0xff)),
             (Card::Std { rom, .. }, ROM) => bytes_le(at.size, |i| rom.get(off + i).copied().unwrap_or(0xff)),
             (Card::Radeon(r), FRAMEBUFFER) => {
-                let off = radeon::Radeon::fb_offset(at.off);
-                bytes_le(at.size, |i| r.vram()[(off + i) % radeon::VRAM_SIZE])
+                let off = r.fb_offset(at.off);
+                let vram = r.vram();
+                bytes_le(at.size, |i| vram[(off + i) % vram.len()])
             }
             (Card::Radeon(r), RADEON_REGS) => {
                 r.set_time(core.now_ns());
@@ -247,10 +259,11 @@ impl Device for Display {
                 }
             }
             (Card::Radeon(r), FRAMEBUFFER) => {
-                let off = radeon::Radeon::fb_offset(at.off);
+                let off = r.fb_offset(at.off);
                 let vram = r.vram_mut();
+                let len = vram.len();
                 for i in 0..at.size as usize {
-                    vram[(off + i) % radeon::VRAM_SIZE] = (v >> (8 * i)) as u8;
+                    vram[(off + i) % len] = (v >> (8 * i)) as u8;
                 }
             }
             (Card::Radeon(r), RADEON_REGS) => {

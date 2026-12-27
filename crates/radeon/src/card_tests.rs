@@ -78,7 +78,7 @@ fn pkt0(reg: u32, count: u32) -> u32 {
 /// A card with its ring at the AGP aperture's start and a worker thread
 /// whose wake-ups for the board count into the returned counter.
 fn threaded_card(ram: &mut Ram) -> (Card, Arc<AtomicU32>) {
-    let mut c = Card::new(vec![0x55, 0xaa]);
+    let mut c = Card::new(Chip::R300, vec![0x55, 0xaa]);
     let mut w = |reg, v| c.mmio_write(reg, 4, v, ram);
     w(MC_FB_LOCATION, 0xf7ff_f000);
     w(MC_AGP_LOCATION, 0xf87f_f800);
@@ -205,7 +205,7 @@ fn a_save_runs_the_posted_ring_first() {
     ram.open_later();
     let mut w = snapshot::Writer::new();
     w.put(&c);
-    let mut restored = Card::new(vec![0x55, 0xaa]);
+    let mut restored = Card::new(Chip::R300, vec![0x55, 0xaa]);
     snapshot::Reader::new(&w.buf).get(&mut restored).unwrap();
     assert_eq!(restored.mmio_read(SCRATCH_REG0 + 20, 4), 0x55);
     assert_eq!(restored.mmio_read(CP_RB_RPTR, 4), 2);

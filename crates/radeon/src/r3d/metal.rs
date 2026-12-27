@@ -11,10 +11,12 @@
 
 use super::metal_tex::{self, MetalTexture, TexCache};
 use super::raster::{Captured, Raster};
+use super::rs::Colour;
 use super::tex::TexMem;
 use super::vsgen::{ArraySrc, VertexJob, VsDesc};
 use super::zmask::Fill;
-use super::{msl, us};
+use super::msl;
+use super::shader::Shader;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString};
@@ -70,8 +72,7 @@ struct TexDesc {
 struct ColourDesc {
     offset: u32,
     pitch: u32,
-    format: u32,
-    pad: u32,
+    pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -80,6 +81,7 @@ struct Uniforms {
     consts: [[f32; 4]; 32],
     tex: [TexDesc; 16],
     cb: [ColourDesc; 4],
+    constant_colour: [f32; 4],
     ncb: u32,
     has_depth: u32,
     depth_base: u32,
@@ -89,23 +91,17 @@ struct Uniforms {
     cb_clear: u32,
     cb_clear_value: u32,
     zs_cntl: u32,
-    stencil_ref: u32,
+    stencil_ref: [u32; 2],
     depth_scale: f32,
     depth_bias: f32,
     clips: [i32; 16],
     clip_rule: u32,
-    blend: u32,
-    ablend: u32,
-    channel_mask: u32,
-    constant_colour: u32,
-    rop: u32,
     alpha_func: u32,
-    out_fmt: u32,
+    alpha_ref: f32,
     vram_size: u32,
     fog: u32,
     fog_factor: f32,
     fog_colour: [f32; 3],
-    poly_enable: u32,
     poly: [f32; 4],
 }
 
@@ -199,8 +195,9 @@ pub(crate) struct MetalR3d {
     /// which shows up well before its status says Completed.
     finished: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pipelines: HashMap<Vec<u32>, Option<Pipeline>>,
-    /// `sample_tex`, linked into every fragment shader.
-    sample_tex: Retained<ProtocolObject<dyn MTLFunction>>,
+    /// `sample_tex`, linked into every fragment shader, and
+    /// `sample_tex_grad`, linked into those that call it.
+    samplers: [Retained<ProtocolObject<dyn MTLFunction>>; 2],
     /// Built on first use; None inside if it failed.
     fill_pipeline: Option<Option<ComputePipeline>>,
     batch: Option<Batch>,
@@ -244,6 +241,10 @@ fn words_of(v: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) }
 }
 
+fn vectors_of(v: &[[f32; 4]]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), size_of_val(v)) }
+}
+
 fn slice_bytes(v: &[u64]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 8) }
 }
@@ -272,7 +273,8 @@ impl MetalR3d {
                 return None;
             }
         };
-        let sample_tex = textures.newFunctionWithName(&NSString::from_str("sample_tex"))?;
+        let function = |name| textures.newFunctionWithName(&NSString::from_str(name));
+        let samplers = [function("sample_tex")?, function("sample_tex_grad")?];
         Some(MetalR3d {
             device,
             queue,
@@ -285,7 +287,7 @@ impl MetalR3d {
             queries: Default::default(),
             finished,
             pipelines: HashMap::new(),
-            sample_tex,
+            samplers,
             fill_pipeline: None,
             batch: None,
             inflight: Default::default(),
@@ -314,13 +316,21 @@ impl MetalR3d {
         let backend = msl::Backend::new(r);
         let mut key = pipeline_key(&r.us, slots, r.perspective);
         key.extend(backend.key());
+        key.extend(r.rs.specials().iter().map(|&(s, what)| {
+            let code = match what {
+                Colour::Position => 1,
+                Colour::Signed(mask) => 2 + mask,
+                _ => 0,
+            };
+            (s as u32) << 5 | code
+        }));
         if let Some(p) = self.pipelines.get(&key) {
             return p.clone();
         }
         if self.pipelines.len() >= MAX_PIPELINES {
             self.pipelines.clear();
         }
-        let built = self.build(&msl::shader(&r.us, slots, r.perspective, &backend));
+        let built = self.build(&msl::shader(&r.us, &r.rs.specials(), slots, r.perspective, &backend));
         if built.is_none() {
             eprintln!("radeon: Metal pipeline failed; drawing on the CPU instead");
         }
@@ -373,8 +383,9 @@ impl MetalR3d {
         let desc = MTLRenderPipelineDescriptor::new();
         desc.setVertexFunction(Some(&vs));
         desc.setFragmentFunction(Some(&fs));
+        let count = if src.contains(" sample_tex_grad(u.tex") { 2 } else { 1 };
         let linked = MTLLinkedFunctions::new();
-        linked.setPrivateFunctions(Some(&NSArray::from_retained_slice(std::slice::from_ref(&self.sample_tex))));
+        linked.setPrivateFunctions(Some(&NSArray::from_retained_slice(&self.samplers[..count])));
         desc.setFragmentLinkedFunctions(Some(&linked));
         desc.setRasterSampleCount(1);
         match self.device.newRenderPipelineStateWithDescriptor_error(&desc) {
@@ -480,7 +491,7 @@ impl MetalR3d {
             .colour
             .iter()
             .map(|cb| {
-                let bpp = colour_bpp(cb.format);
+                let bpp = cb.layout.bytes();
                 (cb.offset + y0 as usize * cb.pitch * bpp, cb.offset + (y1 as usize + 1) * cb.pitch * bpp)
             })
             .chain(r.depth.iter().map(|d| {
@@ -489,7 +500,8 @@ impl MetalR3d {
             }))
             .collect();
         let (images, samplers) = self.texture_images(r, &mut u);
-        let need = vertex_bytes + size_of::<Uniforms>() + 8 * (images.len() + samplers.len()) + 6 * ALIGN;
+        let consts = r.us.msl_consts();
+        let need = vertex_bytes + size_of::<Uniforms>() + 8 * (images.len() + samplers.len()) + size_of_val(&consts[..]) + 7 * ALIGN;
         if self.batch.as_ref().is_some_and(|b| b.arena.used + need > ARENA_SIZE) {
             self.kick();
         }
@@ -501,6 +513,7 @@ impl MetalR3d {
         let ids: Vec<u64> = images.iter().map(|t| resource_id(t.gpuResourceID())).collect();
         let Some(tb) = batch.arena.put(slice_bytes(&ids)) else { return };
         let Some(sb) = batch.arena.put(slice_bytes(&samplers)) else { return };
+        let Some(fc) = batch.arena.put(vectors_of(&consts)) else { return };
         if reads.iter().any(|&(a, b)| batch.written.iter().any(|&(c, d)| a < d && c < b))
             && let Some(enc) = batch.enc.take()
         {
@@ -521,6 +534,7 @@ impl MetalR3d {
             enc.setFragmentBuffer_offset_atIndex(Some(&counter), counter_at, 4);
             enc.setFragmentBuffer_offset_atIndex(Some(&arena), tb, 5);
             enc.setFragmentBuffer_offset_atIndex(Some(&arena), sb, 6);
+            enc.setFragmentBuffer_offset_atIndex(Some(&arena), fc, 7);
             if !images.is_empty() {
                 let refs: Vec<NonNull<ProtocolObject<dyn MTLResource>>> =
                     images.iter().map(|t| NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**t))).collect();
@@ -695,6 +709,7 @@ impl MetalR3d {
             consts: [[0.0; 4]; 32],
             tex: [TexDesc::default(); 16],
             cb: [ColourDesc::default(); 4],
+            constant_colour: r.constant,
             ncb: r.colour.len().min(4) as u32,
             has_depth: r.depth.is_some() as u32,
             depth_base: r.depth.map_or(0, |d| d.offset as u32),
@@ -709,28 +724,24 @@ impl MetalR3d {
             depth_bias: r.depth_offset,
             clips: [0; 16],
             clip_rule: r.clip_rule,
-            blend: r.blend,
-            ablend: r.ablend,
-            channel_mask: r.channel_mask,
-            constant_colour: r.constant,
-            rop: r.rop,
             alpha_func: r.alpha_func,
-            out_fmt: r.out_fmt,
+            alpha_ref: r.alpha_ref.unwrap_or(0.0),
             vram_size: self.vram_len as u32,
             fog: r.fog,
             fog_factor: r.fog_factor,
             fog_colour: r.fog_colour,
-            poly_enable: r.poly_offset.0,
             poly: r.poly_offset.1,
         };
-        for (i, c) in r.us.consts.iter().take(32).enumerate() {
-            u.consts[i] = *c;
+        if let Shader::R300(us) = &r.us {
+            for (i, c) in us.consts.iter().take(32).enumerate() {
+                u.consts[i] = *c;
+            }
         }
         for (k, c) in r.clips.iter().enumerate() {
             u.clips[4 * k..4 * k + 4].copy_from_slice(c);
         }
         for (i, cb) in r.colour.iter().take(4).enumerate() {
-            u.cb[i] = ColourDesc { offset: cb.offset as u32, pitch: cb.pitch as u32, format: cb.format, pad: 0 };
+            u.cb[i] = ColourDesc { offset: cb.offset as u32, pitch: cb.pitch as u32, pad: [0; 2] };
         }
         for (i, t) in r.textures.iter().enumerate() {
             let Some(t) = t else { continue };
@@ -1011,29 +1022,9 @@ impl MetalR3d {
     }
 }
 
-pub(crate) fn pipeline_key(us: &us::Program, slots: &[usize], perspective: bool) -> Vec<u32> {
+pub(crate) fn pipeline_key(us: &Shader, slots: &[usize], perspective: bool) -> Vec<u32> {
     let mut key = vec![perspective as u32, slots.len() as u32];
     key.extend(slots.iter().map(|&s| s as u32));
-    for n in &us.nodes {
-        if let Some((start, len)) = n.tex {
-            let tex = us.tex.get(start..(start + len).min(us.tex.len())).unwrap_or(&[]);
-            key.push(tex.len() as u32);
-            key.extend(tex);
-        } else {
-            key.push(0);
-        }
-        let (start, len) = n.alu;
-        let alu = us.alu.get(start..(start + len).min(us.alu.len())).unwrap_or(&[]);
-        key.push(alu.len() as u32);
-        key.extend(alu.iter().flatten());
-    }
+    key.extend(us.key());
     key
-}
-
-fn colour_bpp(format: u32) -> usize {
-    match format {
-        9 => 1,
-        3 | 4 | 13 | 15 => 2,
-        _ => 4,
-    }
 }

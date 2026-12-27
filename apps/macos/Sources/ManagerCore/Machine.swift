@@ -46,6 +46,7 @@ public enum BoardID {
 public enum CardID {
     public static let stdvga = "stdvga"
     public static let radeon = "radeon-9700-pro"
+    public static let x1600 = "radeon-x1600"
     public static let rtl8139 = "rtl8139"
     public static let ne2k = "ne2k-pci"
 }
@@ -346,7 +347,7 @@ public struct MachineConfig: Sendable, Hashable {
 
     public init() {}
 
-    public var hasRadeon: Bool { hardware.slots["agp"]?.card == CardID.radeon }
+    public var hasRadeon: Bool { displayCard != CardID.stdvga }
     public var ramMiB: Int { hardware.memory.reduce(0, +) }
     public var networkSlots: [String] {
         hardware.slots.keys.filter(HardwareCatalog.isNetworkSlot).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -363,21 +364,24 @@ public struct MachineConfig: Sendable, Hashable {
     }
 
     public struct Host {
-        public var hasRadeonROM: Bool
+        // A 9700 Pro's video BIOS from outside the ROM folder.
         public var radeonROM: String?
         public var smcKey: String?
         public var catalog: HardwareCatalog
         public var fileExists: (String) -> Bool
 
         public init(
-            hasRadeonROM: Bool = false, radeonROM: String? = nil, smcKey: String? = nil, catalog: HardwareCatalog = .empty,
+            radeonROM: String? = nil, smcKey: String? = nil, catalog: HardwareCatalog = .empty,
             fileExists: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
         ) {
-            self.hasRadeonROM = hasRadeonROM || radeonROM?.nonBlank != nil
             self.radeonROM = radeonROM?.nonBlank
             self.smcKey = smcKey
             self.catalog = catalog
             self.fileExists = fileExists
+        }
+
+        public func hasVideoBIOS(for card: String) -> Bool {
+            catalog.card(card)?.hasBIOS ?? true || card == CardID.radeon && radeonROM != nil
         }
     }
 
@@ -386,10 +390,10 @@ public struct MachineConfig: Sendable, Hashable {
         if let board = mac.catalog.board(hardware.board.model), !board.hasBIOS {
             out.append("The \(board.name) needs its own BIOS in the ROM folder.")
         }
-        if hasRadeon, !mac.hasRadeonROM {
-            out.append("The Radeon 9700 Pro needs its video BIOS in the ROM folder. Add it, or switch to standard VGA.")
+        if !mac.hasVideoBIOS(for: displayCard) {
+            out.append("The \(mac.catalog.cardName(displayCard)) needs its video BIOS in the ROM folder. Add it, or switch to standard VGA.")
         }
-        if hasRadeon, let rom = mac.radeonROM, !mac.fileExists(rom) {
+        if displayCard == CardID.radeon, let rom = mac.radeonROM, !mac.fileExists(rom) {
             out.append("The Radeon video BIOS \(rom) is missing.")
         }
         if ramMiB < 4 { out.append("The machine needs at least 4 MiB of RAM.") }

@@ -332,31 +332,35 @@ struct MachineSettings: View {
                 guard let board else { return }
                 if board.slot(for: card) != nil {
                     machine.config.setDisplay(card, on: board)
-                } else if let agp = catalog.board(BoardID.bx) {
-                    machine.config.move(to: agp)
-                    machine.config.setDisplay(card, on: agp)
+                } else if let other = catalog.boards.first(where: { $0.slot(for: card) != nil }) {
+                    machine.config.move(to: other)
+                    machine.config.setDisplay(card, on: other)
                 }
             })
     }
 
     private var display: some View {
-        let hasROM = Hardware.shared.mac.hasRadeonROM
+        let cards = HardwareCatalog.displayCards.compactMap(catalog.card)
+        let missing = cards.filter { !Hardware.shared.mac.hasVideoBIOS(for: $0.id) }
         return Group {
             Section {
                 Picker("Graphics card", selection: displayChoice) {
-                    Text("Standard VGA").tag(CardID.stdvga)
-                    Text("ATI Radeon 9700 Pro, with 3D").tag(CardID.radeon)
-                        .disabled(!hasROM && !machine.config.hasRadeon)
+                    ForEach(cards) { card in
+                        Text(card.hasBIOS == nil ? card.name : "\(card.name), with 3D").tag(card.id)
+                            .disabled(missing.contains(card) && machine.config.displayCard != card.id)
+                    }
                 }
                 .pickerStyle(.radioGroup)
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
-                    if !hasROM {
-                        Text("The Radeon 9700 Pro needs a copy of a real 9700 Pro's video BIOS in the ROM folder.")
-                        SettingsLink { Text("Open Settings…") }
-                    } else if board?.slot(for: CardID.radeon) == nil {
-                        Text("The Radeon 9700 Pro is an AGP card, so choosing it moves the machine to the virtual 440BX.")
+                    ForEach(cards) { card in
+                        if missing.contains(card) {
+                            Text("The \(card.name) needs a copy of a real card's video BIOS in the ROM folder.")
+                        } else if board?.slot(for: card.id) == nil, let other = catalog.boards.first(where: { $0.slot(for: card.id) != nil }) {
+                            Text("The \(card.name) does not fit on this board, so choosing it moves the machine to the \(other.name).")
+                        }
                     }
+                    if !missing.isEmpty { SettingsLink { Text("Open Settings…") } }
                 }
             }
             if machine.config.hasRadeon {
