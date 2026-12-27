@@ -41,6 +41,23 @@ struct MachineStoreTests {
         #expect(!FileManager.default.fileExists(atPath: disk.path))
     }
 
+    @Test func anotherBoardStartsWithEmptyNVRAM() throws {
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        var m = Machine(name: "m")
+        m.config.hardware.board.model = "bp6"
+        try store.save(m)
+        let nvram = store.folder(of: m.id).appendingPathComponent("nvram")
+        try FileManager.default.createDirectory(at: nvram, withIntermediateDirectories: true)
+        try Data([1]).write(to: nvram.appendingPathComponent("cmos.bin"))
+        m.name = "renamed"
+        try store.save(m)
+        #expect(store.hasNVRAM(m.id))
+        m.config.hardware.board.model = "p3bf"
+        try store.save(m)
+        #expect(!store.hasNVRAM(m.id))
+        #expect(store.loadAll() == [m])
+    }
+
     @Test func savingAgainReplacesTheMachine() throws {
         defer { try? FileManager.default.removeItem(at: store.root) }
         var m = Machine(name: "one")

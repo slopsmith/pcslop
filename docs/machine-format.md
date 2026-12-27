@@ -89,4 +89,4 @@ Network cards also take a `mac` and a `network`: `{ "type": "user", "forward": [
 
 ## What the machine keeps
 
-A board with a vendor BIOS keeps its CMOS and flash chip in the folder `nvram` next to the machine file, unless `--nvram` names another. The file holds the hardware, and that folder holds what the guest wrote to it.
+A board with a vendor BIOS keeps its CMOS and flash chip in the folder `nvram` next to the machine file, unless `--nvram` names another. The file holds the hardware, and that folder holds what the guest wrote to it. The Mac app deletes the folder when the machine gets another board.

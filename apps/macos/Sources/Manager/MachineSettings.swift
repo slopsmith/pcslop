@@ -236,6 +236,9 @@ struct MachineSettings: View {
                 if let board, !board.hasBIOS {
                     SettingsLink { Text("Add the board's BIOS…") }
                 }
+                if board?.ownBIOS == true, discard == nil {
+                    ClearNVRAMButton(machineID: machine.id)
+                }
                 Picker("Processor", selection: Binding(
                     get: { machine.config.hardware.cpu?.model ?? board?.cpus.first ?? "" },
                     set: { machine.config.hardware.cpu = CPUConfig(model: $0, count: machine.config.hardware.cpu?.count) })
@@ -249,7 +252,7 @@ struct MachineSettings: View {
                 }
             } footer: {
                 if board?.ownBIOS == true {
-                    Text("A real board runs its maker's BIOS and takes only parts that fit on it. Its first start stops in the BIOS setup; pcslop keeps the settings you save there. Windows installed on another board may not start on this one.")
+                    Text("A real board runs its maker's BIOS and takes only parts that fit on it. Its first start stops in the BIOS setup; pcslop keeps the settings you save there until you clear the NVRAM or change the board. Windows installed on another board may not start on this one.")
                 } else {
                     Text("Virtual boards take every part. Mac OS X needs the Core 2 Duo: it uses PAE, SSE3 and SSSE3.")
                 }
@@ -791,6 +794,46 @@ struct DiskField: View {
     private func makeDisk(gib: UInt64) {
         do {
             path = try library.store.createDisk(for: machineID, mebibytes: gib * 1024).path
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct ClearNVRAMButton: View {
+    let machineID: Machine.ID
+    @Environment(Library.self) private var library
+    @Environment(Sessions.self) private var sessions
+    @State private var asking = false
+    @State private var isEmpty = false
+    @State private var error: String?
+
+    var body: some View {
+        LabeledContent("NVRAM") {
+            Button(isEmpty ? "Empty" : "Clear…", role: .destructive) { asking = true }
+                .disabled(isEmpty || sessions.isRunning(machineID))
+        }
+        .onAppear { isEmpty = !library.store.hasNVRAM(machineID) }
+        .alert("Clear the NVRAM?", isPresented: $asking) {
+            Button("Clear", role: .destructive, action: clear)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This erases the BIOS settings and any BIOS update made in the guest. It happens right away, even if you cancel the other changes.")
+        }
+        .alert(
+            "Cannot clear the NVRAM",
+            isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })
+        ) {
+            Button("OK") {}
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    private func clear() {
+        do {
+            try library.store.clearNVRAM(of: machineID)
+            isEmpty = true
         } catch {
             self.error = error.localizedDescription
         }

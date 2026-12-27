@@ -105,10 +105,29 @@ public struct MachineStore: Sendable {
         try data.write(to: url, options: .withoutOverwriting)
     }
 
+    // Another board cannot use what the last one kept in its CMOS and flash chip.
     public func save(_ machine: Machine) throws {
         let dir = folder(of: machine.id)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let last = (try? Data(contentsOf: file(of: machine.id))).flatMap { try? read($0, in: dir) }
         try write(machine, in: dir)
+        if let last, last.config.hardware.board.model != machine.config.hardware.board.model {
+            try clearNVRAM(of: machine.id)
+        }
+    }
+
+    // pcslop keeps the files here, see docs/machine-format.md.
+    private func nvram(of id: Machine.ID) -> URL {
+        folder(of: id).appendingPathComponent("nvram", isDirectory: true)
+    }
+
+    public func hasNVRAM(_ id: Machine.ID) -> Bool {
+        FileManager.default.fileExists(atPath: nvram(of: id).path)
+    }
+
+    public func clearNVRAM(of id: Machine.ID) throws {
+        guard hasNVRAM(id) else { return }
+        try FileManager.default.removeItem(at: nvram(of: id))
     }
 
     private func write(_ machine: Machine, in dir: URL) throws {
