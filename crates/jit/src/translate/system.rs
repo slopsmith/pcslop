@@ -249,16 +249,16 @@ impl Emit {
         self.a.str(Width::W, src, STATE, (state::CR0 + 8) as i32);
         self.and_imm32(T_A, src, 0xffff_ffe0);
         self.a.str(Width::W, T_A, STATE, state::WALK_CR3 as i32);
-        self.a.mov_imm(Size::X, T_D, layout::RUNTIME_VA);
+        self.a.mov_imm(Size::X, T_D, self.space.runtime_va());
         for r in 0..2 {
             let (top, empty) = (self.a.label(), self.a.label());
             self.a.ldr(Width::W, T_B, STATE, (state::NG_COUNT + 4 * r) as i32);
-            self.a.mov_imm(Size::X, T_C, layout::va(layout::NONGLOBAL + r * layout::NONGLOBAL_ENTRIES * 4));
+            self.a.mov_imm(Size::X, T_C, self.space.va(layout::NONGLOBAL + r * layout::NONGLOBAL_ENTRIES * 4));
             self.a.bind(top);
             self.a.cbz(Size::W, T_B, empty);
             self.a.sub_imm(Size::W, T_B, T_B, 1);
-            self.a.ldst_reg(true, Width::W, false, false, T_A, T_C, T_B, a64::Extend::Uxtw, true);
-            self.a.ldst_reg(false, Width::X, false, false, ZR, T_D, T_A, a64::Extend::Uxtw, false);
+            self.a.ldst_reg_h(true, Width::W, T_A, T_C, T_B, a64::Extend::Uxtw, true);
+            self.a.ldst_reg_h(false, Width::X, ZR, T_D, T_A, a64::Extend::Uxtw, false);
             self.a.b(top);
             self.a.bind(empty);
             self.a.str(Width::W, ZR, STATE, (state::NG_COUNT + 4 * r) as i32);
@@ -355,14 +355,14 @@ impl Emit {
         self.a.eor(Size::X, T_C, T_C, T_B);
         self.a.cbz(Size::X, T_C, slow);
         self.a.bind(apic_ok);
-        self.a.mov_imm(Size::X, T_E, layout::RUNTIME_VA);
+        self.a.mov_imm(Size::X, T_E, self.space.runtime_va());
         for r in 0..2 {
             let absent = self.a.label();
             self.a.ldr(Width::X, T_B, STATE, (state::ROOTS + 8 * r) as i32);
             for (shift, bits) in [(30, 2), (21, 9)] {
                 self.a.ubfx(Size::X, T_C, T_ADDR, shift, bits);
                 self.a.add_shift(Size::X, T_B, T_B, T_C, Shift::Lsl, 3);
-                self.a.ldr(Width::X, T_C, T_B, 0);
+                self.a.ldr_h(Width::X, T_C, T_B, 0);
                 self.a.tbz(T_C, 0, absent);
                 let ok = self.a.logic_imm(Logic::And, Size::X, T_C, T_C, layout::TABLE_OFFSET);
                 assert!(ok);
@@ -370,7 +370,7 @@ impl Emit {
             }
             self.a.ubfx(Size::X, T_C, T_ADDR, 12, 9);
             self.a.add_shift(Size::X, T_B, T_B, T_C, Shift::Lsl, 3);
-            self.a.str(Width::X, ZR, T_B, 0);
+            self.a.str_h(Width::X, ZR, T_B, 0);
             self.a.bind(absent);
         }
         self.a.dsb(0xb);

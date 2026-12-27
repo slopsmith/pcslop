@@ -1,9 +1,9 @@
 //! Code that runs at EL1 inside the VM: exception vectors, the dispatcher and
 //! the paths that hand control back to the host.
 
-use a64::{Asm, Cond, Extend, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
+use a64::{Asm, Cond, Extend, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
 
-use crate::layout;
+use crate::layout::{self, Space};
 use crate::state::{self, fill, reason, walk};
 
 /// x86 EAX..EDI live in w19..w26 while translated code runs.
@@ -40,6 +40,22 @@ pub struct Entries {
     pub flush: usize,
     /// Other CPUs run at the same time, so read-modify-writes are atomic.
     pub smp: bool,
+    pub space: Space,
+}
+
+/// Where `STATE` and `STATE_FAR` point in `Space::Full48`, as offsets in the state.
+pub const STATE_AT: i32 = 256;
+pub const STATE_FAR_AT: i32 = 768;
+pub const STATE_FAR: Reg = Reg(29);
+
+/// An assembler for code that runs in `space`. It turns accesses through
+/// `STATE` into ones PAN lets through. x30 is free for it anywhere, since a
+/// fill clobbers it at any guest access.
+pub fn asm(space: Space) -> Asm {
+    Asm::with_hidden(match space {
+        Space::Low32 => None,
+        Space::Full48 => Some(Hidden { base: STATE, base_at: STATE_AT, far: STATE_FAR, far_at: STATE_FAR_AT, tmp: Reg(30) }),
+    })
 }
 
 /// Writes `new` where `[at]` still holds `old`, or branches to `changed`.
@@ -139,27 +155,27 @@ fn global_tag(a: &mut Asm, dst: Reg, base: Reg) {
 
 /// x1 = the current shadow tree's leaf for the page of linear address `lin`,
 /// or a branch to `absent`. Clobbers x2 and x4.
-fn shadow_leaf(a: &mut Asm, lin: Reg, absent: Label) {
+fn shadow_leaf(a: &mut Asm, space: Space, lin: Reg, absent: Label) {
     a.ldr(Width::X, r(1), STATE, state::SHADOW_ROOT as i32);
     for (shift, bits) in [(30, 2), (21, 9)] {
         a.ubfx(Size::X, r(2), lin, shift, bits);
         a.add_shift(Size::X, r(1), r(1), r(2), Shift::Lsl, 3);
-        a.ldr(Width::X, r(2), r(1), 0);
+        a.ldr_h(Width::X, r(2), r(1), 0);
         a.tbz(r(2), 0, absent);
         let ok = a.logic_imm(Logic::And, Size::X, r(2), r(2), layout::TABLE_OFFSET);
         assert!(ok);
-        a.mov_imm(Size::X, r(4), layout::RUNTIME_VA);
+        a.mov_imm(Size::X, r(4), space.runtime_va());
         a.add(Size::X, r(1), r(2), r(4));
     }
     a.ubfx(Size::X, r(2), lin, 12, 9);
     a.add_shift(Size::X, r(1), r(1), r(2), Shift::Lsl, 3);
-    a.ldr(Width::X, r(1), r(1), 0);
+    a.ldr_h(Width::X, r(1), r(1), 0);
     a.tbz(r(1), 0, absent);
 }
 
 /// Fills a shadow leaf for the current fault from the x86 page tables; cases
 /// for the host branch to `fail`, with x0..x17 saved in `State::scratch`.
-fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
+fn try_fill(a: &mut Asm, space: Space, fail: Label, smp: bool) {
     let (esr, far, flags, count, leaf, t6, t7, phys_va, ram) = (r(0), r(1), r(3), r(4), r(5), r(6), r(7), r(8), r(9));
     let (pde_va, pde, user, write, eff, pte_va, pte) = (r(10), r(11), r(12), r(13), r(2), r(15), r(16));
     let phys = r(14);
@@ -194,7 +210,7 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
         a.ldr(Width::X, t7, leaf, 0);
         a.tbz(t7, 0, fail);
         logic(a, Logic::And, Size::X, t7, t7, layout::TABLE_OFFSET);
-        a.mov_imm(Size::X, t6, layout::RUNTIME_VA);
+        a.mov_imm(Size::X, t6, space.runtime_va());
         a.add(Size::X, leaf, t7, t6);
     }
     a.ubfx(Size::X, t6, far, 12, 9);
@@ -210,7 +226,7 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
     a.tbz(t7, crate::shadow::LEAF_RO.trailing_zeros(), fail);
     a.bind(leaf_free);
 
-    a.mov_imm(Size::X, phys_va, layout::PHYS_VA);
+    a.mov_imm(Size::X, phys_va, space.phys_va());
     a.ldr(Width::W, ram, STATE, state::RAM_SIZE as i32);
     a.ldr(Width::W, user, STATE, state::USER as i32);
     a.ubfx(Size::X, write, esr, 6, 1);
@@ -374,7 +390,7 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
 
     let (read_only, mapped, writable, write_path) = (a.label(), a.label(), a.label(), a.label());
     let code_page = |a: &mut Asm, code: Label| {
-        a.mov_imm(Size::X, t7, layout::va(layout::CODE_BITMAP));
+        a.mov_imm(Size::X, t7, space.va(layout::CODE_BITMAP));
         a.lsr_imm(Size::W, eff, phys, 15);
         a.add(Size::X, t7, t7, eff);
         a.ldr(Width::B, t7, t7, 0);
@@ -422,12 +438,12 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
     let (list, n, at) = (pde_va, pte_va, write);
     a.tbnz(t6, fill::GLOBAL.trailing_zeros(), global_leaf);
     a.add_shift(Size::X, at, STATE, user, Shift::Lsl, 2);
-    a.ldr(Width::W, n, at, state::NG_COUNT as i32);
+    a.ldr_at(Width::W, n, at, state::NG_COUNT as i32);
     a.cmp_imm(Size::W, n, layout::NONGLOBAL_ENTRIES as u32);
     a.b_cond(Cond::Hs, overflow);
-    a.mov_imm(Size::X, list, layout::va(layout::NONGLOBAL));
+    a.mov_imm(Size::X, list, space.va(layout::NONGLOBAL));
     a.add_shift(Size::X, list, list, user, Shift::Lsl, (layout::NONGLOBAL_ENTRIES * 4).trailing_zeros());
-    a.mov_imm(Size::X, eff, layout::RUNTIME_VA);
+    a.mov_imm(Size::X, eff, space.runtime_va());
     a.sub(Size::X, eff, leaf, eff);
     a.add_shift(Size::X, list, list, n, Shift::Lsl, 2);
     a.str(Width::W, eff, list, 0);
@@ -436,12 +452,12 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
     a.bind(overflow);
     a.mov_imm(Size::W, n, layout::NONGLOBAL_ENTRIES as u64 + 1);
     a.bind(tracked);
-    a.str(Width::W, n, at, state::NG_COUNT as i32);
+    a.str_at(Width::W, n, at, state::NG_COUNT as i32);
     a.bind(global_leaf);
 
-    a.mov_imm(Size::X, t7, layout::va(layout::FILL_LOG));
+    a.mov_imm(Size::X, t7, space.va(layout::FILL_LOG));
     a.add_shift(Size::X, t7, t7, count, Shift::Lsl, 5);
-    a.mov_imm(Size::X, eff, layout::RUNTIME_VA);
+    a.mov_imm(Size::X, eff, space.runtime_va());
     a.sub(Size::X, eff, leaf, eff);
     a.str(Width::W, eff, t7, 0);
     a.str(Width::W, far, t7, 4);
@@ -532,7 +548,7 @@ fn tpr_access(a: &mut Asm, other: Label) {
     a.cmp_imm(Size::W, srt, 18);
     a.b_cond(Cond::Hs, high);
     a.add_shift(Size::X, t6, STATE, srt, Shift::Lsl, 3);
-    a.str(Width::X, val, t6, state::SCRATCH as i32);
+    a.str_at(Width::X, val, t6, state::SCRATCH as i32);
     a.b(done);
     let table = a.label();
     a.bind(high);
@@ -554,7 +570,7 @@ fn tpr_access(a: &mut Asm, other: Label) {
     a.cmp_imm(Size::W, srt, 18);
     a.b_cond(Cond::Hs, write_high);
     a.add_shift(Size::X, t6, STATE, srt, Shift::Lsl, 3);
-    a.ldr(Width::X, val, t6, state::SCRATCH as i32);
+    a.ldr_at(Width::X, val, t6, state::SCRATCH as i32);
     a.b(got);
     a.bind(write_high);
     a.adr(t6, write_table);
@@ -589,8 +605,8 @@ fn tpr_access(a: &mut Asm, other: Label) {
 
 /// Builds the vectors and runtime code. The returned words are placed at
 /// `layout::VECTORS`; `Entries` offsets are relative to the runtime region.
-pub fn build(smp: bool) -> (Vec<u32>, Entries) {
-    let mut a = Asm::new();
+pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
+    let mut a = asm(space);
     let fault = a.label();
     let unexpected = a.label();
     for slot in 0..16 {
@@ -610,9 +626,11 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
 
     a.bind(resume);
     let resume_pos = a.pos();
+    a.pan(false);
     ctl_maintenance(&mut a);
     load_guest(&mut a);
     a.ldr(Width::W, r(0), STATE, state::EIP as i32);
+    a.pan(true);
 
     a.bind(dispatch);
     let dispatch_pos = a.pos();
@@ -644,7 +662,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
     assert!(ok);
     a.ldr(Width::X, r(2), STATE, state::VLOOKUP as i32);
     a.add_shift(Size::X, entry, r(2), entry, Shift::Lsl, 4);
-    a.ldp(Size::X, r(4), r(5), entry, 0);
+    a.ldp_h(Size::X, r(4), r(5), entry, 0);
     a.eor(Size::X, r(2), r(4), tag_v);
     a.cbnz(Size::X, r(2), not_vepoch);
     a.br(r(5));
@@ -659,13 +677,13 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
     let lin = r(8);
     a.ldr(Width::W, lin, STATE, state::CS_BASE as i32);
     a.add(Size::W, lin, r(0), lin);
-    shadow_leaf(&mut a, lin, probe);
+    shadow_leaf(&mut a, space, lin, probe);
     a.b(translated);
     // The code page is not in the shadow tree: a load from it lets the fault
     // handler fill it, or resume at `miss` when the x86 page tables lack it.
     a.bind(probe);
     a.ldr(Width::B, ZR, lin, 0);
-    shadow_leaf(&mut a, lin, miss);
+    shadow_leaf(&mut a, space, lin, miss);
     a.bind(translated);
     a.tbz(r(1), crate::shadow::LEAF_GLOBAL.trailing_zeros(), nonglobal);
     global_tag(&mut a, base, base);
@@ -688,16 +706,16 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
     a.lsr_imm(Size::X, r(3), r(3), 64 - (layout::LOOKUP_ENTRIES.trailing_zeros() - 1));
     a.add_shift(Size::X, r(2), r(2), r(3), Shift::Lsl, 5);
     let second = a.label();
-    a.ldp(Size::X, r(4), r(5), r(2), 0);
+    a.ldp_h(Size::X, r(4), r(5), r(2), 0);
     a.eor(Size::X, r(4), r(4), r(1));
     a.cbnz(Size::X, r(4), second);
-    a.stp(Size::X, base, r(5), entry, 0);
+    a.stp_h(Size::X, base, r(5), entry, 0);
     a.br(r(5));
     a.bind(second);
-    a.ldp(Size::X, r(4), r(5), r(2), 16);
+    a.ldp_h(Size::X, r(4), r(5), r(2), 16);
     a.eor(Size::X, r(4), r(4), r(1));
     a.cbnz(Size::X, r(4), miss);
-    a.stp(Size::X, base, r(5), entry, 0);
+    a.stp_h(Size::X, base, r(5), entry, 0);
     a.br(r(5));
 
     a.bind(miss);
@@ -709,6 +727,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
 
     a.bind(exit);
     let exit_pos = a.pos();
+    a.pan(false);
     a.str(Width::W, r(0), STATE, state::EIP as i32);
     a.str(Width::W, r(1), STATE, state::REASON as i32);
     store_guest(&mut a, None);
@@ -720,12 +739,13 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
 
     for (label, why) in [(fault, reason::FAULT), (unexpected, reason::UNEXPECTED)] {
         a.bind(label);
+        a.pan(false);
         save_scratch(&mut a);
         if why == reason::FAULT {
             let (slow, fill) = (a.label(), a.label());
             tpr_access(&mut a, fill);
             a.bind(fill);
-            try_fill(&mut a, slow, smp);
+            try_fill(&mut a, space, slow, smp);
             restore_scratch(&mut a);
             a.eret();
             a.bind(slow);
@@ -734,7 +754,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
             a.adr(r(3), desc_load);
             a.cmp(Size::X, r(2), r(3));
             a.b_cond(Cond::Ne, other);
-            desc_walk(&mut a, desc_done, desc_fail, smp);
+            desc_walk(&mut a, space, desc_done, desc_fail, smp);
             a.bind(other);
             let other = a.label();
             a.adr(r(3), probe);
@@ -777,6 +797,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
     unstale(&mut a);
 
     // The fill on a fault in the load uses x30; x16 survives it.
+    a.assume_pan(true);
     let desc_read_pos = a.pos();
     a.mov(Size::X, r(16), r(30));
     a.bind(desc_load);
@@ -788,9 +809,11 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
     a.ret_to(r(16));
 
     let flush_pos = a.pos();
+    a.pan(false);
     a.stp(Size::X, r(0), r(1), STATE, state::FLUSH_SAVED as i32);
     a.str(Width::X, r(2), STATE, (state::FLUSH_SAVED + 16) as i32);
     ctl_maintenance(&mut a);
+    a.pan(true);
     a.movz(Size::W, r(0), 0, 0);
     a.hvc(2);
 
@@ -803,6 +826,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
         desc_read: desc_read_pos * 4,
         flush: flush_pos * 4,
         smp,
+        space,
     };
     (code, entries)
 }
@@ -812,7 +836,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
 /// Accessed bits, puts the 8 bytes in the saved x15 and resumes at `done`, or
 /// at `fail` when they are not present or not in RAM. x0..x17 are saved in
 /// `State::scratch`.
-fn desc_walk(a: &mut Asm, done: Label, fail: Label, smp: bool) {
+fn desc_walk(a: &mut Asm, space: Space, done: Label, fail: Label, smp: bool) {
     let (phys_va, ram, cr4, at, t, entry, lin) = (r(2), r(4), r(3), r(6), r(7), r(8), r(9));
     let logic = |a: &mut Asm, op: Logic, rd: Reg, rn: Reg, imm: u64| {
         let ok = a.logic_imm(op, Size::W, rd, rn, imm);
@@ -835,7 +859,7 @@ fn desc_walk(a: &mut Asm, done: Label, fail: Label, smp: bool) {
         }
     };
     a.ldr(Width::X, lin, STATE, (state::SCRATCH + 9 * 8) as i32);
-    a.mov_imm(Size::X, phys_va, layout::PHYS_VA);
+    a.mov_imm(Size::X, phys_va, space.phys_va());
     a.ldr(Width::W, ram, STATE, state::RAM_SIZE as i32);
     logic(a, Logic::And, t, lin, 0xfff);
     a.cmp_imm(Size::W, t, 0xff8);
@@ -898,13 +922,14 @@ fn desc_walk(a: &mut Asm, done: Label, fail: Label, smp: bool) {
 fn unstale(a: &mut Asm) {
     let (stale, p, d, m, e, t) = (r(10), r(11), r(12), r(13), r(14), r(15));
     let (top, next, zero, store) = (a.label(), a.label(), a.label(), a.label());
+    a.pan(false);
     a.ldr(Width::W, stale, STATE, state::FP80_STALE as i32);
     a.movz(Size::W, p, 0, 0);
     a.bind(top);
     a.lsrv(Size::W, t, stale, p);
     a.tbz(t, 0, next);
     a.add_shift(Size::X, t, STATE, p, Shift::Lsl, 3);
-    a.ldr(Width::X, d, t, state::FP64 as i32);
+    a.ldr_at(Width::X, d, t, state::FP64 as i32);
     a.ubfx(Size::X, e, d, 52, 11);
     a.cbz(Size::W, e, zero);
     a.lsl_imm(Size::X, m, d, 11);
@@ -918,13 +943,14 @@ fn unstale(a: &mut Asm) {
     a.bind(store);
     a.lsr_imm(Size::X, d, d, 63);
     a.logic_shift(Logic::Orr, false, Size::W, e, e, d, Shift::Lsl, 15);
-    a.str(Width::X, m, t, state::MM as i32);
+    a.str_at(Width::X, m, t, state::MM as i32);
     a.add_shift(Size::X, t, STATE, p, Shift::Lsl, 1);
-    a.str(Width::H, e, t, state::FSE as i32);
+    a.str_at(Width::H, e, t, state::FSE as i32);
     a.bind(next);
     a.add_imm(Size::W, p, p, 1);
     a.sub_imm(Size::W, t, p, 8);
     a.cbnz(Size::W, t, top);
     a.str(Width::W, ZR, STATE, state::FP80_STALE as i32);
+    a.pan(true);
     a.ret();
 }

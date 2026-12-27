@@ -197,11 +197,28 @@ pub fn encode_bitmask(imm: u64, size: Size) -> Option<u32> {
     Some(n << 12 | immr << 6 | (imms & 0x3f))
 }
 
+/// How code reaches memory that PAN hides from ordinary loads and stores,
+/// with LDTR and STTR. Their offsets span 512 bytes, so two registers point
+/// into the block of memory the code uses most (`base` as the code names it).
+#[derive(Clone, Copy, Debug)]
+pub struct Hidden {
+    pub base: Reg,
+    /// How far behind the start of the block `base` points.
+    pub base_at: i32,
+    pub far: Reg,
+    pub far_at: i32,
+    /// Free at any access; holds addresses and SIMD values.
+    pub tmp: Reg,
+}
+
 #[derive(Default)]
 pub struct Asm {
     pub code: Vec<u32>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, Label, Fix)>,
+    hidden: Option<Hidden>,
+    /// PAN is clear, so hidden memory takes any load and store.
+    open: bool,
 }
 
 fn reg(r: Reg) -> u32 {
@@ -212,6 +229,11 @@ fn reg(r: Reg) -> u32 {
 impl Asm {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An assembler for code that runs with PAN set and `hidden` memory.
+    pub fn with_hidden(hidden: Option<Hidden>) -> Self {
+        Asm { hidden, ..Self::default() }
     }
 
     pub fn emit(&mut self, word: u32) {
@@ -803,6 +825,14 @@ impl Asm {
     /// negative or unaligned.
     #[allow(clippy::too_many_arguments)]
     pub fn ldst(&mut self, load: bool, w: Width, signed: bool, dst64: bool, rt: Reg, rn: Reg, offset: i32) {
+        match self.hidden {
+            Some(h) if rn == h.base => self.ldst_hidden(load, w, signed, dst64, rt, rn, offset - h.base_at),
+            _ => self.ldst_open(load, w, signed, dst64, rt, rn, offset),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ldst_open(&mut self, load: bool, w: Width, signed: bool, dst64: bool, rt: Reg, rn: Reg, offset: i32) {
         let size = w.size();
         let opc = Self::ldst_opc(load, signed, dst64);
         let scale = 1i32 << size;
@@ -857,11 +887,17 @@ impl Asm {
     }
 
     pub fn ldp(&mut self, sz: Size, rt: Reg, rt2: Reg, rn: Reg, offset: i32) {
-        self.pair(true, sz, rt, rt2, rn, offset, 2)
+        match self.hidden {
+            Some(h) if rn == h.base => self.pair_hidden(true, sz, rt, rt2, rn, offset - h.base_at),
+            _ => self.pair(true, sz, rt, rt2, rn, offset, 2),
+        }
     }
 
     pub fn stp(&mut self, sz: Size, rt: Reg, rt2: Reg, rn: Reg, offset: i32) {
-        self.pair(false, sz, rt, rt2, rn, offset, 2)
+        match self.hidden {
+            Some(h) if rn == h.base => self.pair_hidden(false, sz, rt, rt2, rn, offset - h.base_at),
+            _ => self.pair(false, sz, rt, rt2, rn, offset, 2),
+        }
     }
 
     pub fn ldp_post(&mut self, sz: Size, rt: Reg, rt2: Reg, rn: Reg, offset: i32) {
@@ -1074,6 +1110,142 @@ impl Asm {
     }
 }
 
+/// Access to `Hidden` memory. Without any, these are the ordinary loads and
+/// stores. The `_h` forms take a pointer to hidden memory, the `_at` forms one
+/// made by adding to `Hidden::base`, with the offset it has from there.
+impl Asm {
+    /// Sets PAN, or clears it, which opens hidden memory to all instructions
+    /// that follow in the code.
+    pub fn pan(&mut self, on: bool) {
+        if self.hidden.is_some() {
+            self.emit(0xd500_409f | (on as u32) << 8);
+            self.open = !on;
+        }
+    }
+
+    /// Notes that the code from here on is entered with PAN clear, or set.
+    pub fn assume_pan(&mut self, on: bool) {
+        self.open = !on;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ldst_hidden(&mut self, load: bool, w: Width, signed: bool, dst64: bool, rt: Reg, rn: Reg, offset: i32) {
+        let h = self.hidden.expect("hidden memory");
+        if self.open {
+            return self.ldst_open(load, w, signed, dst64, rt, rn, offset);
+        }
+        let near = |o: i32| (-256..256).contains(&o);
+        let far = offset + h.base_at - h.far_at;
+        let (rn, offset) = if near(offset) {
+            (rn, offset)
+        } else if rn == h.base && near(far) {
+            (h.far, far)
+        } else {
+            let at = if load && rt != ZR { rt } else { h.tmp };
+            assert!(load || rt != h.tmp, "the value to store is where its address goes");
+            self.add_offset(at, rn, offset);
+            (at, 0)
+        };
+        let opc = Self::ldst_opc(load, signed, dst64);
+        self.emit(w.size() << 30 | 0x3800_0800 | opc << 22 | (offset as u32 & 0x1ff) << 12 | reg(rn) << 5 | reg(rt));
+    }
+
+    fn add_offset(&mut self, rd: Reg, rn: Reg, offset: i32) {
+        let (n, sub) = (offset.unsigned_abs(), offset < 0);
+        let add = |a: &mut Asm, rn, imm| if sub { a.sub_imm(Size::X, rd, rn, imm) } else { a.add_imm(Size::X, rd, rn, imm) };
+        if n >= 4096 {
+            add(self, rn, n & !0xfff);
+            if n & 0xfff != 0 {
+                add(self, rd, n & 0xfff);
+            }
+        } else {
+            add(self, rn, n);
+        }
+    }
+
+    fn pair_hidden(&mut self, load: bool, sz: Size, rt: Reg, rt2: Reg, rn: Reg, offset: i32) {
+        if self.open {
+            return self.pair(load, sz, rt, rt2, rn, offset, 2);
+        }
+        assert!(!load || rt != rn, "the first load overwrites the base of the second");
+        let (w, step) = if sz == Size::X { (Width::X, 8) } else { (Width::W, 4) };
+        self.ldst_hidden(load, w, false, sz == Size::X, rt, rn, offset);
+        self.ldst_hidden(load, w, false, sz == Size::X, rt2, rn, offset + step);
+    }
+
+    pub fn ldr_h(&mut self, w: Width, rt: Reg, rn: Reg, offset: i32) {
+        match self.hidden {
+            Some(_) => self.ldst_hidden(true, w, false, w == Width::X, rt, rn, offset),
+            None => self.ldr(w, rt, rn, offset),
+        }
+    }
+
+    pub fn str_h(&mut self, w: Width, rt: Reg, rn: Reg, offset: i32) {
+        match self.hidden {
+            Some(_) => self.ldst_hidden(false, w, false, false, rt, rn, offset),
+            None => self.str(w, rt, rn, offset),
+        }
+    }
+
+    pub fn ldp_h(&mut self, sz: Size, rt: Reg, rt2: Reg, rn: Reg, offset: i32) {
+        match self.hidden {
+            Some(_) => self.pair_hidden(true, sz, rt, rt2, rn, offset),
+            None => self.ldp(sz, rt, rt2, rn, offset),
+        }
+    }
+
+    pub fn stp_h(&mut self, sz: Size, rt: Reg, rt2: Reg, rn: Reg, offset: i32) {
+        match self.hidden {
+            Some(_) => self.pair_hidden(false, sz, rt, rt2, rn, offset),
+            None => self.stp(sz, rt, rt2, rn, offset),
+        }
+    }
+
+    /// `ldst_reg` for unsigned loads and stores.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ldst_reg_h(&mut self, load: bool, w: Width, rt: Reg, rn: Reg, rm: Reg, ext: Extend, scaled: bool) {
+        match self.hidden {
+            Some(h) if !self.open => {
+                self.addsub_ext(Size::X, false, false, h.tmp, rn, rm, ext, if scaled { w.size() } else { 0 });
+                self.ldst_hidden(load, w, false, w == Width::X, rt, h.tmp, 0);
+            }
+            _ => self.ldst_reg(load, w, false, load && w == Width::X, rt, rn, rm, ext, scaled),
+        }
+    }
+
+    fn base_at(&self) -> i32 {
+        self.hidden.map_or(0, |h| h.base_at)
+    }
+
+    pub fn ldr_at(&mut self, w: Width, rt: Reg, rn: Reg, offset: i32) {
+        self.ldr_h(w, rt, rn, offset - self.base_at())
+    }
+
+    pub fn str_at(&mut self, w: Width, rt: Reg, rn: Reg, offset: i32) {
+        self.str_h(w, rt, rn, offset - self.base_at())
+    }
+
+    pub fn ldr_d_at(&mut self, rt: V, rn: Reg, offset: i32) {
+        match self.hidden {
+            Some(h) => {
+                self.ldst_hidden(true, Width::X, false, true, h.tmp, rn, offset - h.base_at);
+                self.fmov_dx(rt, h.tmp);
+            }
+            None => self.ldr_d(rt, rn, offset),
+        }
+    }
+
+    pub fn str_d_at(&mut self, rt: V, rn: Reg, offset: i32) {
+        match self.hidden {
+            Some(h) => {
+                self.fmov_xd(h.tmp, rt);
+                self.ldst_hidden(false, Width::X, false, false, h.tmp, rn, offset - h.base_at);
+            }
+            None => self.str_d(rt, rn, offset),
+        }
+    }
+}
+
 pub mod sysreg {
     pub const SCTLR_EL1: u16 = 0xc080;
     pub const TTBR0_EL1: u16 = 0xc100;
@@ -1100,11 +1272,17 @@ pub mod sysreg {
 /// (0 = B, 1 = H, 2 = S, 3 = D).
 impl Asm {
     pub fn ldr_d(&mut self, rt: V, rn: Reg, offset: i32) {
+        if self.hidden.is_some_and(|h| rn == h.base) {
+            return self.ldr_d_at(rt, rn, offset);
+        }
         assert!(offset >= 0 && offset % 8 == 0 && offset < 8 << 12);
         self.emit(0xfd40_0000 | ((offset / 8) as u32) << 10 | (rn.0 as u32) << 5 | rt.0 as u32);
     }
 
     pub fn str_d(&mut self, rt: V, rn: Reg, offset: i32) {
+        if self.hidden.is_some_and(|h| rn == h.base) {
+            return self.str_d_at(rt, rn, offset);
+        }
         assert!(offset >= 0 && offset % 8 == 0 && offset < 8 << 12);
         self.emit(0xfd00_0000 | ((offset / 8) as u32) << 10 | (rn.0 as u32) << 5 | rt.0 as u32);
     }
@@ -1149,11 +1327,29 @@ impl Asm {
     }
 
     pub fn ldr_q(&mut self, rt: V, rn: Reg, offset: i32) {
+        if let Some(h) = self.hidden
+            && rn == h.base
+        {
+            for (half, to) in [0x9e67_0000, 0x9eaf_0000].into_iter().enumerate() {
+                self.ldst_hidden(true, Width::X, false, true, h.tmp, rn, offset + 8 * half as i32 - h.base_at);
+                self.emit(to | reg(h.tmp) << 5 | rt.0 as u32);
+            }
+            return;
+        }
         assert!(offset >= 0 && offset % 16 == 0 && offset < 16 << 12);
         self.emit(0x3dc0_0000 | ((offset / 16) as u32) << 10 | (rn.0 as u32) << 5 | rt.0 as u32);
     }
 
     pub fn str_q(&mut self, rt: V, rn: Reg, offset: i32) {
+        if let Some(h) = self.hidden
+            && rn == h.base
+        {
+            for (half, from) in [0x9e66_0000, 0x9eae_0000].into_iter().enumerate() {
+                self.emit(from | (rt.0 as u32) << 5 | reg(h.tmp));
+                self.ldst_hidden(false, Width::X, false, false, h.tmp, rn, offset + 8 * half as i32 - h.base_at);
+            }
+            return;
+        }
         assert!(offset >= 0 && offset % 16 == 0 && offset < 16 << 12);
         self.emit(0x3d80_0000 | ((offset / 16) as u32) << 10 | (rn.0 as u32) << 5 | rt.0 as u32);
     }

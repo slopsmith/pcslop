@@ -1,13 +1,14 @@
 //! Stage-1 page tables for the VM: static TTBR1 tables for the runtime and a
 //! lazily filled TTBR0 shadow of the x86 page tables.
 
-use crate::layout;
+use crate::layout::{self, Space};
 
 const VALID: u64 = 1;
 const TABLE: u64 = 1 << 1;
 const PAGE: u64 = 1 << 1;
 const AF: u64 = 1 << 10;
 const SH_INNER: u64 = 3 << 8;
+const AP_EL0: u64 = 1 << 6;
 const AP_RO: u64 = 1 << 7;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
@@ -34,8 +35,11 @@ fn read_desc(mem: &[u8], off: usize) -> u64 {
 /// and a linear view of the first 4 GiB of guest physical memory. `shared`
 /// says other CPUs have their own region at the same virtual address, whose
 /// TLB entries must not be taken for this one's.
-pub fn build_ttbr1(mem: &mut [u8], ipa: u64, shared: bool) {
+pub fn build_ttbr1(mem: &mut [u8], ipa: u64, shared: bool, space: Space) {
     let ng = if shared { NG } else { 0 };
+    if space == Space::Full48 {
+        return build_hidden_ttbr1(mem, ipa, ng);
+    }
     let l1 = layout::TTBR1_L1;
     let l2 = layout::TTBR1_L2;
     mem[l1..l1 + PAGE_SIZE].fill(0);
@@ -47,7 +51,42 @@ pub fn build_ttbr1(mem: &mut [u8], ipa: u64, shared: bool) {
     }
     for gib in 0..4u64 {
         let block = (gib << 30) | AF | SH_INNER | PXN | UXN | VALID;
-        write_desc(mem, l1 + (256 + gib as usize) * 8, block);
+        write_desc(mem, l1 + (layout::PHYS_SLOT + gib as usize) * 8, block);
+    }
+}
+
+/// The TTBR1 tables of `Space::Full48`. Every page is open to EL0, where
+/// nothing runs, so that PAN keeps EL1's ordinary accesses out. EL1 does not
+/// execute what EL0 may write, so code is read-only.
+fn build_hidden_ttbr1(mem: &mut [u8], ipa: u64, ng: u64) {
+    const BLOCK: usize = 2 << 20;
+    let (l0, l1, l2) = (layout::TTBR1_L0, layout::TTBR1_L1, layout::TTBR1_L2);
+    for t in [l0, l1, l2].into_iter().chain(layout::TTBR1_L3) {
+        mem[t..t + PAGE_SIZE].fill(0);
+    }
+    write_desc(mem, l0, (ipa + l1 as u64) | TABLE | VALID);
+    write_desc(mem, l1, (ipa + l2 as u64) | TABLE | VALID);
+    let is_code = |at: usize| (layout::VECTORS..layout::STATE).contains(&at) || (layout::CODE_CACHE..layout::CODE_CACHE_END).contains(&at);
+    let desc = |at: usize| {
+        let access = if is_code(at) { AP_RO } else { PXN };
+        (ipa + at as u64) | access | ng | AF | SH_INNER | UXN | AP_EL0 | VALID
+    };
+    let mut l3 = layout::TTBR1_L3.into_iter();
+    for start in (0..layout::RUNTIME_SIZE).step_by(BLOCK) {
+        let entry = l2 + start / BLOCK * 8;
+        if (start..start + BLOCK).step_by(PAGE_SIZE).all(|at| is_code(at) == is_code(start)) {
+            write_desc(mem, entry, desc(start));
+            continue;
+        }
+        let table = l3.next().expect("a table for each block of code and data");
+        write_desc(mem, entry, (ipa + table as u64) | TABLE | VALID);
+        for i in 0..512 {
+            write_desc(mem, table + i * 8, desc(start + i * PAGE_SIZE) | PAGE);
+        }
+    }
+    for gib in 0..4usize {
+        let block = (gib as u64) << 30 | AF | SH_INNER | PXN | UXN | AP_EL0 | VALID;
+        write_desc(mem, l1 + (layout::PHYS_SLOT + gib) * 8, block);
     }
 }
 
@@ -66,8 +105,14 @@ impl Shadow {
         Shadow { ipa, root: start, end, next: start + PAGE_SIZE }
     }
 
-    pub fn root_va(&self) -> u64 {
-        layout::va(self.root)
+    pub fn root_va(&self, space: Space) -> u64 {
+        space.va(self.root)
+    }
+
+    /// Makes `top` a table whose first 512 GiB are this tree.
+    pub fn link_top(&self, mem: &mut [u8], top: usize) {
+        mem[top..top + PAGE_SIZE].fill(0);
+        write_desc(mem, top, self.root_ipa() | TABLE | VALID);
     }
 
     pub fn root_ipa(&self) -> u64 {

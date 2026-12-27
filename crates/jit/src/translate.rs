@@ -10,8 +10,8 @@ use a64::{Asm, Cond, Extend, Label, Logic, Narrow, Reg, Shift, Size, V, Width, Z
 use x86::decode::{Insn, MemOperand, NO_REG, Rep, decode};
 use x86::isa::{self, Isa};
 
-use crate::layout;
-use crate::runtime::{AF_AUX, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
+use crate::layout::{self, Space};
+use crate::runtime::{self, AF_AUX, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
 use crate::state::{self, reason};
 use seg::seg_shared;
 
@@ -158,6 +158,7 @@ impl Compiled {
 
 struct Emit {
     a: Asm,
+    space: Space,
     block_va: u64,
     dispatch_va: u64,
     exit_va: u64,
@@ -300,9 +301,20 @@ impl Emit {
         let pc = self.block_va + 4 * self.a.pos() as u64;
         self.a.adrp_offset(CHAIN_TMP, (va >> 12) as i64 - (pc >> 12) as i64);
         let lo = (va & 0xfff) as i32;
-        self.a.ldr(Width::W, T_E, CHAIN_TMP, lo);
+        self.a.ldr_h(Width::W, T_E, CHAIN_TMP, lo);
         self.a.add_imm(Size::W, T_E, T_E, 1);
-        self.a.str(Width::W, T_E, CHAIN_TMP, lo);
+        self.a.str_h(Width::W, T_E, CHAIN_TMP, lo);
+    }
+
+    /// `rd` = the address of page-aligned `offset` in the runtime region.
+    fn runtime_page(&mut self, rd: Reg, offset: usize) {
+        match self.space {
+            Space::Low32 => self.a.add_imm(Size::X, rd, STATE, (offset - layout::STATE) as u32),
+            Space::Full48 => {
+                let pc = self.block_va + 4 * self.a.pos() as u64;
+                self.a.adrp_offset(rd, (self.space.va(offset) >> 12) as i64 - (pc >> 12) as i64);
+            }
+        }
     }
 
     fn goto(&mut self, eip: u32) {
@@ -374,12 +386,12 @@ impl Emit {
             let ok = e.a.logic_imm(Logic::And, Size::W, top, top, layout::RSTACK_BYTES as u64 - 1);
             assert!(ok);
             e.a.str(Width::W, top, STATE, state::RS_TOP as i32);
-            e.a.add_imm(Size::X, slot, STATE, (layout::RSTACK - layout::STATE) as u32);
+            e.runtime_page(slot, layout::RSTACK);
             e.a.add(Size::X, slot, slot, top);
             e.a.ldr(Width::W, top, STATE, state::VEPOCH as i32);
             e.a.mov_imm(Size::X, tag, next as u64 | (e.user as u64) << 32);
             e.a.logic_shift(Logic::Orr, false, Size::X, tag, tag, top, Shift::Lsl, 33);
-            e.a.stp(Size::X, tag, RA, slot, 0);
+            e.a.stp_h(Size::X, tag, RA, slot, 0);
             jump(e);
         });
     }
@@ -393,9 +405,9 @@ impl Emit {
             let (top, slot, want, host, tag) = (T_B, T_D, T_E, T_C, T_RES);
             let miss = self.a.label();
             self.a.ldr(Width::W, top, STATE, state::RS_TOP as i32);
-            self.a.add_imm(Size::X, slot, STATE, (layout::RSTACK - layout::STATE) as u32);
+            self.runtime_page(slot, layout::RSTACK);
             self.a.add(Size::X, slot, slot, top);
-            self.a.ldp(Size::X, want, host, slot, 0);
+            self.a.ldp_h(Size::X, want, host, slot, 0);
             self.a.sub_imm(Size::W, top, top, 16);
             let ok = self.a.logic_imm(Logic::And, Size::W, top, top, layout::RSTACK_BYTES as u64 - 1);
             assert!(ok);
@@ -463,7 +475,7 @@ impl Emit {
             assert!(ok);
             self.a.ldr(Width::X, base, STATE, state::VLOOKUP as i32);
             self.a.add_shift(Size::X, slot, base, slot, Shift::Lsl, 4);
-            self.a.ldp(Size::X, r(4), r(5), slot, 0);
+            self.a.ldp_h(Size::X, r(4), r(5), slot, 0);
             self.a.eor(Size::X, r(4), r(4), tag);
             self.a.cbnz(Size::X, r(4), slow);
             self.a.br(r(5));
@@ -1733,7 +1745,7 @@ impl Emit {
                 self.a.add_imm(Size::W, T_A, T_A, size.into());
                 self.a.str(Width::W, T_A, STATE, state::PORT_AT as i32);
                 let w = if op32 { Ow::D } else { Ow::H };
-                self.a.ldr(if op32 { Width::W } else { Width::H }, T_B, T_B, state::PORT_DATA as i32);
+                self.a.ldr_at(if op32 { Width::W } else { Width::H }, T_B, T_B, state::PORT_DATA as i32);
                 self.write_gpr(w, 0, T_B);
                 self.cold_exit(slow, eip);
                 self.a.bind(done);
@@ -3189,6 +3201,7 @@ fn is_recent(insn: &Insn) -> bool {
 pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool {
     let mut e = Emit {
         a: Asm::new(),
+        space: Space::Low32,
         block_va: 0,
         dispatch_va: 0x1000,
         exit_va: 0x2000,
@@ -3395,7 +3408,8 @@ fn compile_pass(
     let base = seg.map_or(0, |s| s.cs_base);
     let lin = |pc: u32| pc.wrapping_add(base);
     let mut e = Emit {
-        a: Asm::new(),
+        a: runtime::asm(rt.space),
+        space: rt.space,
         block_va,
         dispatch_va: rt_va + rt.dispatch as u64,
         exit_va: rt_va + rt.exit as u64,

@@ -139,17 +139,35 @@ Alternatives:
 | Mask each address | One or two instructions on every access, and #GP is lost |
 | A random place for the runtime | A guest can search 47 bits for it, and a correct answer for a stray access depends on luck |
 | Guest kernel at EL0, runtime at EL1 | Translated code needs the state all the time, and each use would be an `SVC` (17 ns) |
-| CPL 3 at EL0 as today | EL0 has nothing like PAN: whatever translated user code can read, the guest's user code can read |
+| CPL 3 at EL0 | EL0 has nothing like PAN: whatever translated user code can read, the guest's user code can read |
 | Nested virtualization (EL2) | Every exit goes through macOS |
+
+### What the layout costs
+
+32-bit guests in the new layout against the old one, medians of interleaved
+runs on an M4 Pro that other work was sharing:
+
+| | Runs | Old | New | |
+| --- | --- | --- | --- | --- |
+| XP, one CPU, `bench` total | 3 | 2.325 s | 2.275 s | -2% |
+| the same, `games` total | 3 | 0.904 s | 0.883 s | -2% |
+| the same, CoreMark | 3 | | | equal |
+| the same, SciMark, Whetstone | 3 | | | 3% and 2% slower |
+| the same, thread ping-pong | 24 | 41 ms | 42 ms | +2% |
+| XP, two CPUs, `bench` total | 3 | 5.016 s | 4.997 s | equal |
+| the same, SciMark, Whetstone | 3 | 1504, 569 | 1509, 569 | equal |
+| Ubuntu 8.04, one CPU, total | 3 | 5.68 s | 5.80 s | +2% |
+
+The spread between runs of one layout is 2 to 5%, so only the Ubuntu total and
+SciMark hint at a real cost, of at most 3%.
 
 ### CPL and the page tables
 
-Since CPL 3 no longer runs at EL0, the MMU tells the privilege levels apart
-only by the tables. There are two shadow trees today, one for each level, and
-that is enough: the tree for CPL 3 lacks supervisor pages. In long mode each
+Both levels run at EL1, so the MMU tells them apart only by the tables. There
+are two shadow trees today, one for each level, and that is enough: the tree for
+CPL 3 lacks supervisor pages. In long mode each
 tree has a root for each half, so changing CPL writes `TTBR0` and `TTBR1` and
-needs one `ISB`. A switch of `TTBR0` with an `ISB` took 12 ns. It replaces both
-the exception level change and the tree switch of today's `SYSENTER`.
+needs one `ISB`. A switch of `TTBR0` with an `ISB` took 12 ns.
 
 - **ASIDs:** one for each tree, taken from `TTBR0`. Guest pages are never global
   for the ARM MMU, because kernel pages would then hit in the user tree.
@@ -195,8 +213,8 @@ context (`Ctx`) tells 64-bit from 32-bit code.
 
 ### 32-bit guests
 
-They keep today's layout in every detail: `T0SZ = 32`, CPL 3 at EL0, state behind
-plain loads and pairs, code without `LDTR`. The JIT picks the layout when long
+They keep today's layout in every detail: `T0SZ = 32`, state behind plain loads
+and pairs, code without `LDTR`. The JIT picks the layout when long
 mode starts or ends. It then drops the code cache and the shadow tables, sets up
 the system registers and goes on. A guest does that once per boot.
 
@@ -265,11 +283,11 @@ change to a device.
 
 1. **Interpreter** (done), with the tests above. The JIT refuses long mode
    (`Ctx::Unsupported`), and the main loop falls back.
-2. **The new layout under 32-bit code.** The state behind an abstraction, the
-   48-bit tables, PAN, both CPLs at EL1. A switch in the environment runs normal
-   32-bit guests this way. *Test:* the JIT's own tests and an XP boot in both
-   layouts, unchanged code for the old one, and `bench-xp` for what the new one
-   costs. This is the riskiest part, and it needs no 64-bit code.
+2. **The new layout under 32-bit code** (done). `PCSLOP_JIT_SPACE=48` runs
+   normal 32-bit guests in it, tier 2, several CPUs and save states included.
+   The code for the old layout did not change by a byte. All of the JIT's tests
+   pass in both, and XP and Ubuntu 8.04 reach their desktops with one and two
+   CPUs. [What it costs](#what-the-layout-costs) is little.
 3. **Compatibility mode, PAE and 4-level fills**, NX, the roots for each half
    and CPL. *Test:* `PCSLOP_JIT_AUDIT` against the interpreter's walker, and
    32-bit programs under a 64-bit Linux kernel that still runs in the

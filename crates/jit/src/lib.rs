@@ -17,6 +17,7 @@ use x86::bus::Bus;
 use x86::cpu::{CS, Cpu, DS, EDX, ES, FS, GS, SS};
 use x86::interp;
 
+use layout::Space;
 use runtime::Entries;
 
 /// The Fx hash from rustc-hash (originally Firefox's hash, by the Rust project
@@ -230,6 +231,7 @@ pub enum RunExit {
 pub struct Jit {
     vcpu: Vcpu,
     mem: GuestMemory,
+    space: Space,
     entries: Entries,
     /// Shadow trees for CPL 0 and CPL 3 (only x86 user pages).
     shadow: [Shadow; 2],
@@ -441,6 +443,11 @@ fn seg_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var("PCSLOP_JIT_SEG").is_ok_and(|v| v == "off"))
 }
 
+/// The address space new CPUs start with; PCSLOP_JIT_SPACE=48 picks the one for 64-bit guests.
+fn default_space() -> Space {
+    if std::env::var("PCSLOP_JIT_SPACE").is_ok_and(|v| v == "48") { Space::Full48 } else { Space::Low32 }
+}
+
 fn ctx(cpu: &Cpu) -> Ctx {
     use translate::SegKind;
     // SMRAM decodes only in SMM, which translated code knows nothing about, and
@@ -550,22 +557,24 @@ impl Jit {
 
     /// The JIT of CPU `cpu`, for the thread that runs it.
     pub fn for_cpu(shared: Arc<SharedVm>, cpu: usize) -> hvf::Result<Jit> {
+        Jit::with_space(shared, cpu, default_space())
+    }
+
+    fn with_space(shared: Arc<SharedVm>, cpu: usize, space: Space) -> hvf::Result<Jit> {
         let (vm, smp, ram_len) = (shared.vm(), shared.smp(), shared.ram().1);
         let ipa = layout::ipa(cpu);
         let mut rt = GuestMemory::new(layout::RUNTIME_SIZE).expect("runtime memory");
-        let (code, entries) = runtime::build(smp);
-        rt.write_words(layout::VECTORS, &code);
-        shadow::build_ttbr1(rt.as_mut_slice(), ipa, smp);
+        let (_, entries) = runtime::build(smp, space);
         rt.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         rt.as_mut_slice()[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
         rt.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
         unsafe { vm.map(rt.as_ptr(), ipa, layout::RUNTIME_SIZE, mem::RWX)? };
 
         let vcpu = Vcpu::new(vm)?;
-        let tcr: u64 = 32 | 1 << 8 | 1 << 10 | 3 << 12 | 25 << 16 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 1 << 32;
         let mut jit = Jit {
             vcpu,
             mem: rt,
+            space,
             entries,
             shadow: {
                 let mid = (layout::SHADOW_POOL + layout::SHADOW_POOL_END) / 2;
@@ -634,10 +643,7 @@ impl Jit {
         for t in &mut jit.shadow {
             t.flush(jit.mem.as_mut_slice());
         }
-        let root = jit.shadow[0].root_va();
-        jit.state().shadow_root = root;
         jit.state().ram_size = ram_len as u32;
-        let ttbr0 = jit.ttbr0(0);
         let pending = &mut jit.state().pending as *mut u32;
         jit.shared.plug_in(cpu, jit.vcpu.kicker(), pending);
         let v = &jit.vcpu;
@@ -645,17 +651,10 @@ impl Jit {
             v.set_tso(true)?;
         }
         v.set_sys_reg(sysreg::MAIR_EL1, 0xff)?;
-        v.set_sys_reg(sysreg::TCR_EL1, tcr)?;
-        v.set_sys_reg(sysreg::TTBR0_EL1, ttbr0)?;
-        v.set_sys_reg(sysreg::TTBR1_EL1, ipa + layout::TTBR1_L1 as u64)?;
-        v.set_sys_reg(sysreg::VBAR_EL1, layout::va(layout::VECTORS))?;
-        v.set_sys_reg(sysreg::SP_EL1, layout::va(layout::STACK_TOP))?;
         v.set_sys_reg(sysreg::CPACR_EL1, 3 << 20)?;
         v.set_vtimer_offset(0)?;
         v.set_sys_reg(sysreg::SCTLR_EL1, 0x30d0_0800 | 1 | 1 << 2 | 1 << 12)?;
         v.set_reg(reg::CPSR, 0x3c5)?;
-        v.set_reg(reg::PC, layout::va(entries.resume))?;
-        v.set_reg(reg::X0 + 28, layout::va(layout::STATE))?;
         let probe = state::fpcr_for(x86::cpu::mxcsr::RESET);
         v.set_reg(reg::FPCR, probe)?;
         jit.afp = v.reg(reg::FPCR)? == probe && std::env::var_os("PCSLOP_JIT_NO_SSE").is_none();
@@ -664,9 +663,43 @@ impl Jit {
             v.set_reg(reg::FPCR, 0)?;
         }
         jit.state().fpcr_mode = (jit.fpcr & state::FPCR_MODE_MASK) as u32;
-        jit.state().lookup = layout::va(layout::LOOKUP);
-        jit.state().vlookup = layout::va(layout::VLOOKUP);
+        jit.set_up_space()?;
         Ok(jit)
+    }
+
+    /// Puts the runtime where `space` has it and points the vCPU there.
+    fn set_up_space(&mut self) -> hvf::Result<()> {
+        const BOTH: u64 = 1 << 8 | 1 << 10 | 3 << 12 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 1 << 32;
+        let (space, smp, ipa) = (self.space, self.shared.smp(), layout::ipa(self.cpu));
+        let (code, entries) = runtime::build(smp, space);
+        self.entries = entries;
+        self.mem.write_words(layout::VECTORS, &code);
+        shadow::build_ttbr1(self.mem.as_mut_slice(), ipa, smp, space);
+        let (sizes, top, state_at) = match space {
+            Space::Low32 => (32 | 25 << 16, layout::TTBR1_L1, 0),
+            Space::Full48 => {
+                for (tree, top) in self.shadow.iter().zip(layout::TTBR0_L0) {
+                    tree.link_top(self.mem.as_mut_slice(), top);
+                }
+                (16 | 16 << 16 | 1 << 36, layout::TTBR1_L0, runtime::STATE_AT as u64)
+            }
+        };
+        let (root, ttbr0) = (self.shadow[self.root].root_va(space), self.ttbr0(self.root));
+        let s = self.state();
+        s.shadow_root = root;
+        s.lookup = space.va(layout::LOOKUP);
+        s.vlookup = space.va(layout::VLOOKUP);
+        s.ctl |= ctl::TLBI_ALL | ctl::IC_IALLU;
+        let v = &self.vcpu;
+        v.set_sys_reg(sysreg::TCR_EL1, BOTH | sizes)?;
+        v.set_sys_reg(sysreg::TTBR0_EL1, ttbr0)?;
+        v.set_sys_reg(sysreg::TTBR1_EL1, ipa + top as u64)?;
+        v.set_sys_reg(sysreg::VBAR_EL1, space.va(layout::VECTORS))?;
+        v.set_sys_reg(sysreg::SP_EL1, space.va(layout::STACK_TOP))?;
+        v.set_reg(reg::PC, space.va(entries.resume))?;
+        let state = space.va(layout::STATE);
+        v.set_reg(reg::X0 + u32::from(runtime::STATE.0), state + state_at)?;
+        v.set_reg(reg::X0 + u32::from(runtime::STATE_FAR.0), state + runtime::STATE_FAR_AT as u64)
     }
 
     pub fn shared(&self) -> &Arc<SharedVm> {
@@ -675,7 +708,11 @@ impl Jit {
 
     /// TTBR0 for shadow tree `r`. Each tree of each CPU has its own ASID.
     fn ttbr0(&self, r: usize) -> u64 {
-        self.shadow[r].root_ipa() | ((2 * self.cpu + r + 1) as u64) << 48
+        let root = match self.space {
+            Space::Low32 => self.shadow[r].root_ipa(),
+            Space::Full48 => layout::ipa(self.cpu) + layout::TTBR0_L0[r] as u64,
+        };
+        root | ((2 * self.cpu + r + 1) as u64) << 48
     }
 
     /// Compares every shadow mapping with the x86 page tables and reports
@@ -829,8 +866,8 @@ impl Jit {
                 let lines: String = exits.iter().enumerate().map(|(k, t)| format!("{t:08x} {}\n", counter(i + 1 + k))).collect();
                 std::fs::write(dir.join(format!("{rank:02}.exits")), lines)?;
             }
-            let end = self.by_va.range(b.va + 1..).next().map_or(layout::va(self.code_next), |(va, _)| *va);
-            let off = (b.va - layout::RUNTIME_VA) as usize;
+            let end = self.by_va.range(b.va + 1..).next().map_or(self.space.va(self.code_next), |(va, _)| *va);
+            let off = (b.va - self.space.runtime_va()) as usize;
             let host = &self.mem.as_slice()[off..off + (end - b.va) as usize];
             let phys = *key as u32;
             let first = b.boundaries.first().map_or(0, |(_, e)| *e);
@@ -978,7 +1015,7 @@ impl Jit {
 
     fn sample_pc(&mut self) -> hvf::Result<()> {
         let pc = self.vcpu.reg(reg::PC)?;
-        let code = layout::va(layout::CODE_CACHE)..layout::va(layout::CODE_CACHE_END);
+        let code = self.space.va(layout::CODE_CACHE)..self.space.va(layout::CODE_CACHE_END);
         let key = if code.contains(&pc) {
             if let Some((_, &block)) = self.by_va.range(..=pc).next_back() {
                 *self.block_samples.entry(block).or_default() += 1;
@@ -986,7 +1023,7 @@ impl Jit {
             *self.host_samples.entry(pc).or_default() += 1;
             self.eip_at(pc).map_or(-1, |e| e as i64)
         } else {
-            -((pc.wrapping_sub(layout::RUNTIME_VA) & !63) as i64) - 1
+            -((pc.wrapping_sub(self.space.runtime_va()) & !63) as i64) - 1
         };
         *self.pc_samples.entry(key).or_default() += 1;
         Ok(())
@@ -1037,7 +1074,7 @@ impl Jit {
         let vm_fill = self.vm_fill;
         let afp = self.afp;
         let ttbr0 = [0, 1].map(|r| self.ttbr0(r));
-        let roots = [0, 1].map(|r| self.shadow[r].root_va());
+        let roots = [0, 1].map(|r| self.shadow[r].root_va(self.space));
         let s = self.state();
         let x87_fpcr = std::mem::take(&mut s.fpcr_x87) != 0;
         (s.x87_taint, s.fpsr_saved) = (0, 0);
@@ -1410,7 +1447,7 @@ impl Jit {
             self.root = r;
             let ttbr = self.ttbr0(r);
             self.vcpu.set_sys_reg(sysreg::TTBR0_EL1, ttbr).expect("TTBR0 write");
-            let root = self.shadow[r].root_va();
+            let root = self.shadow[r].root_va(self.space);
             self.state().shadow_root = root;
         }
         self.state().user = r as u32;
@@ -1655,7 +1692,7 @@ impl Jit {
     fn patch_chain(&mut self, site: usize, target_va: Option<u64>) {
         let word = match target_va {
             Some(va) => {
-                let delta = (va as i64 - layout::va(site) as i64) / 4;
+                let delta = (va as i64 - self.space.va(site) as i64) / 4;
                 0x1400_0000 | (delta as u32 & 0x03ff_ffff)
             }
             None => 0x1400_0001,
@@ -1736,7 +1773,7 @@ impl Jit {
             self.by_va.remove(&b.va);
             self.forget_dispatch(key_eip(key), b.va);
             for &(word, _) in &b.returns {
-                self.patch_chain((b.va - layout::RUNTIME_VA) as usize + word as usize * 4, None);
+                self.patch_chain((b.va - self.space.runtime_va()) as usize + word as usize * 4, None);
             }
         }
         self.clear_lookup(key);
@@ -1806,8 +1843,8 @@ impl Jit {
         }
         let page = phys & !0xfff;
         let lin_page = self.lin(eip) & !0xfff;
-        let block_va = layout::va(self.code_next);
-        let rt_va = layout::RUNTIME_VA;
+        let block_va = self.space.va(self.code_next);
+        let rt_va = self.space.runtime_va();
         let entries = self.entries;
         if !self.self_check.contains(&page) {
             self.claim(page);
@@ -1875,7 +1912,7 @@ impl Jit {
                 user,
                 self_check,
                 self.verify,
-                counter_base.map(|n| layout::va(layout::COUNTERS + 4 * n)),
+                counter_base.map(|n| self.space.va(layout::COUNTERS + 4 * n)),
                 seg,
             ),
         };
@@ -2027,7 +2064,9 @@ impl Jit {
     /// a block, which the runtime would only do at the next dispatch.
     fn flush_tlb_now(&mut self) -> hvf::Result<()> {
         let pc = self.vcpu.reg(reg::PC)?;
-        self.vcpu.set_reg(reg::PC, layout::va(self.entries.flush))?;
+        // The vCPU may have stopped in the runtime, where PAN can be clear.
+        let cpsr = if self.space == Space::Full48 { Some(self.vcpu.reg(reg::CPSR)?) } else { None };
+        self.vcpu.set_reg(reg::PC, self.space.va(self.entries.flush))?;
         loop {
             match self.vcpu.run()? {
                 Exit::Canceled => {}
@@ -2039,13 +2078,16 @@ impl Jit {
         for (i, v) in saved.into_iter().enumerate() {
             self.vcpu.set_reg(reg::X0 + i as u32, v)?;
         }
+        if let Some(cpsr) = cpsr {
+            self.vcpu.set_reg(reg::CPSR, cpsr)?;
+        }
         self.vcpu.set_reg(reg::PC, pc)
     }
 
     /// Points the block's chain sites at the blocks they jump to, or queues
     /// them until those exist, and points waiting sites at the block.
     fn link_chains(&mut self, key: u64, block_va: u64, page: u32, user: bool, chains: &[(u32, u32)]) {
-        let code_off = (block_va - layout::RUNTIME_VA) as usize;
+        let code_off = (block_va - self.space.runtime_va()) as usize;
         // Chains stay within a block's context, whose bits its key carries.
         let (ctx_bits, cs_low) = if key >> 63 == 0 {
             (0, 0)
@@ -2122,7 +2164,7 @@ impl Jit {
             if !matches(&b) || self.blocks.contains_key(&key) {
                 continue;
             }
-            let site_base = (b.va - layout::RUNTIME_VA) as usize;
+            let site_base = (b.va - self.space.runtime_va()) as usize;
             for &(word, target) in &b.chains {
                 let site = site_base + word as usize * 4;
                 if let Some(v) = self.chain_wanted.get_mut(&block_key(dead.page | (target & 0xfff), target, user)) {
@@ -2723,7 +2765,7 @@ impl Jit {
                 let phys = gart.map_or(x86_phys, |p| p | (x86_phys & 0xfff));
                 let page = phys & !0xfff;
                 if bus.apic_page() == Some(page) && cpu.cpl() == 0 && lin == far as u32 {
-                    let at = elr.wrapping_sub(layout::va(0)) as usize;
+                    let at = elr.wrapping_sub(self.space.va(0)) as usize;
                     let insn = u32::from_le_bytes(self.mem.as_slice()[at..at + 4].try_into().unwrap());
                     if let Some(access) = decode_access(insn) {
                         self.apic_access(bus, access, phys, global);
@@ -2884,7 +2926,7 @@ impl Jit {
         self.set_root(cpu);
         self.state().irq = bus.intr() as u32;
         self.vcpu.set_reg(reg::CPSR, 0x3c5)?;
-        self.vcpu.set_reg(reg::PC, layout::va(self.entries.resume))?;
+        self.vcpu.set_reg(reg::PC, self.space.va(self.entries.resume))?;
         Ok(Some(None))
     }
 
