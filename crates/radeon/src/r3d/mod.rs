@@ -504,13 +504,16 @@ impl Radeon {
                 let cms = self.metal.as_ref().map_or(0, |m| m.compile_ms());
                 let ms = self.metal.as_ref().map_or(0, |m| m.gpu_ms());
                 let (tn, td, tm, tu) = self.metal.as_ref().map_or((0, 0, 0, 0), |m| m.texture_stats());
+                let wms = self.metal.as_ref().map_or(0, |m| m.waited().as_millis());
                 let vd = self.metal.as_ref().map_or(0, |m| m.vertex_draws());
                 s += &format!(
-                    " | metal draws {d} gpu vertices {vd} cpu fallbacks {f} waits {w} command buffers {c} throttled {t} pipelines {p} compile ms {cms} gpu ms {ms} metal textures {tn} decoded {td} manual {tm} uploads {tu}"
+                    " | metal draws {d} gpu vertices {vd} cpu fallbacks {f} waits {w} ({wms} ms) command buffers {c} throttled {t} pipelines {p} compile ms {cms} gpu ms {ms} metal textures {tn} decoded {td} manual {tm} uploads {tu}"
                 )
             }
             None => s += " | cpu",
         }
+        s += "\n";
+        s += &self.describe_2d();
         s
     }
 

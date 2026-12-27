@@ -209,6 +209,8 @@ pub(crate) struct MetalR3d {
     draws: u64,
     fallbacks: u64,
     waits: u64,
+    /// Time spent in those waits.
+    waited: std::time::Duration,
     /// Kicks that waited because MAX_INFLIGHT command buffers were queued.
     throttles: u64,
     /// Seconds the GPU spent running finished command buffers.
@@ -297,6 +299,7 @@ impl MetalR3d {
             draws: 0,
             fallbacks: 0,
             waits: 0,
+            waited: Default::default(),
             throttles: 0,
             gpu_seconds: 0.0,
             compile_seconds: 0.0,
@@ -837,6 +840,11 @@ impl MetalR3d {
         self.completed.max(self.finished.signaledValue())
     }
 
+    /// Time the CPU waited for Metal to finish everything queued.
+    pub fn waited(&self) -> std::time::Duration {
+        self.waited
+    }
+
     pub fn stats(&self) -> (u64, u64, u64) {
         (self.draws, self.fallbacks, self.waits)
     }
@@ -899,10 +907,12 @@ impl MetalR3d {
             return;
         }
         self.waits += 1;
+        let start = std::time::Instant::now();
         while let Some((cmd, arena, serial)) = self.inflight.pop_front() {
             cmd.waitUntilCompleted();
             self.retire(&cmd, arena, serial);
         }
+        self.waited += start.elapsed();
     }
 
     /// Submits the queued draws, waits for every draw to finish, and returns

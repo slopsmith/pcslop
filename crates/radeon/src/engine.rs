@@ -14,6 +14,8 @@
 //! Tiled surfaces are kept linear: the CRTC scans them out linearly too, and
 //! CPU accesses through the SURFACE_* ranges are linear on real hardware.
 
+use std::time::{Duration, Instant};
+
 use crate::cp::op;
 use crate::mem::BusMemory;
 use crate::regs::*;
@@ -71,6 +73,11 @@ pub(crate) struct Engine {
     pub src_type_hi: bool,
     /// Entries from LOAD_PALETTE, already in the destination format.
     pub palette: Vec<u32>,
+    /// Operations Metal took.
+    #[snap(skip)]
+    pub metal_ops: u64,
+    #[snap(skip)]
+    pub stats: [KindStats; KINDS.len()],
 }
 
 struct Cursor<'a> {
@@ -119,6 +126,38 @@ impl Compare {
     fn skips(&self, s: u32, d: u32) -> bool {
         self.src.as_ref().is_some_and(|t| t.holds(s & self.mask)) || self.dst.as_ref().is_some_and(|t| t.holds(d & self.mask))
     }
+}
+
+/// What a 2D operation is, for the counters in the status report.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Fill,
+    /// Within VRAM, SRCCOPY with every plane written.
+    Copy,
+    /// The same, with a surface in system memory.
+    BusCopy,
+    /// A copy that swaps bytes.
+    Swap,
+    /// Other ROPs, brushes, colour compares and masked writes.
+    Mix,
+    Host,
+    Mono,
+    Line,
+}
+
+const KINDS: [&str; 8] = ["fill", "copy", "bus copy", "swap", "mix", "host", "mono", "line"];
+
+/// How often each kind of 2D operation ran, on Metal and on the CPU, and what the CPU's cost.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KindStats {
+    metal: u64,
+    cpu: u64,
+    pixels: u64,
+    /// Operations that waited for Metal, and the time that took.
+    waits: u64,
+    wait: Duration,
+    /// Time on this thread without the waits.
+    busy: Duration,
 }
 
 /// Source pixels for one operation.
@@ -185,6 +224,57 @@ fn mono_bit(data: &[u32], bit: usize, lsb_first: bool) -> bool {
 }
 
 impl Radeon {
+    /// Runs a 2D operation of `pixels` pixels and counts it as `kind`.
+    fn counted(&mut self, kind: Kind, pixels: i64, run: impl FnOnce(&mut Self)) {
+        let waits = |r: &Self| r.metal.as_ref().map_or((0, Duration::ZERO), |m| (m.stats().2, m.waited()));
+        let (metal, before, start) = (self.engine.metal_ops, waits(self), Instant::now());
+        run(self);
+        let took = start.elapsed();
+        let after = waits(self);
+        let on_metal = self.engine.metal_ops != metal;
+        let s = &mut self.engine.stats[kind as usize];
+        if on_metal { s.metal += 1 } else { s.cpu += 1 }
+        s.pixels += pixels.max(0) as u64;
+        s.waits += after.0 - before.0;
+        s.wait += after.1 - before.1;
+        s.busy += took.saturating_sub(after.1 - before.1);
+    }
+
+    /// The 2D engine's counters for the status report.
+    pub(crate) fn describe_2d(&self) -> String {
+        let mut s = String::from("radeon 2d:");
+        for (name, k) in KINDS.iter().zip(&self.engine.stats).filter(|(_, k)| k.metal + k.cpu > 0) {
+            s += &format!(
+                " | {name} metal {} cpu {} kpixels {} waits {} wait us {} busy us {}",
+                k.metal,
+                k.cpu,
+                k.pixels / 1000,
+                k.waits,
+                k.wait.as_micros(),
+                k.busy.as_micros()
+            );
+        }
+        s
+    }
+
+    /// What a blit from `src_source` 2 or without a source is.
+    fn blit_kind(&self) -> Kind {
+        let bpp = bytes_per_pixel(self.datatype()).unwrap_or(4);
+        let plain = self.write_mask(bpp) == pixel_mask(bpp) && self.colour_compare().is_none();
+        let solid = matches!((self.datatype() >> 8) & 0xf, 13 | 14);
+        let in_vram = |s: Surface| self.surface_vram(s.offset).is_some();
+        match self.rop() {
+            0xcc if plain && self.src_source() == 2 => match (self.src_swap() != 0, in_vram(self.engine.src) && in_vram(self.engine.dst)) {
+                (true, _) => Kind::Swap,
+                (false, true) => Kind::Copy,
+                (false, false) => Kind::BusCopy,
+            },
+            0x00 | 0xff if plain => Kind::Fill,
+            0xf0 if plain && solid => Kind::Fill,
+            _ => Kind::Mix,
+        }
+    }
+
     fn datatype(&self) -> u32 {
         self.reg(DP_DATATYPE)
     }
@@ -318,11 +408,13 @@ impl Radeon {
             self.engine.host = Some(HostBlit { rect, data: Vec::with_capacity(needed), needed });
             return;
         }
-        if uses_src(self.rop()) && self.src_source() == 2 {
-            self.copy_from_vram(rect, src, mem);
-        } else {
-            self.draw(rect, Src::None, mem);
-        }
+        self.counted(self.blit_kind(), rect.w as i64 * rect.h as i64, |r| {
+            if uses_src(r.rop()) && r.src_source() == 2 {
+                r.copy_from_vram(rect, src, mem);
+            } else {
+                r.draw(rect, Src::None, mem);
+            }
+        });
     }
 
     /// Dwords of HOST_DATA a blit of `rect` takes.
@@ -350,6 +442,11 @@ impl Radeon {
         let Some(hb) = self.engine.host.take() else {
             return;
         };
+        let kind = if self.src_type() < 3 { Kind::Mono } else { Kind::Host };
+        self.counted(kind, hb.rect.w as i64 * hb.rect.h as i64, |r| r.draw_host_blit(hb, mem));
+    }
+
+    fn draw_host_blit(&mut self, hb: HostBlit, mem: &mut dyn BusMemory) {
         let w = hb.rect.w as usize;
         let ty = self.src_type();
         if ty == 5 {
@@ -629,6 +726,11 @@ impl Radeon {
     /// A line from `from` to `to` without its last pixel, as the engine draws
     /// DST_LINE_START to DST_LINE_END.
     fn line(&mut self, from: (i32, i32), to: (i32, i32), mem: &mut dyn BusMemory) {
+        let pixels = (to.0 - from.0).abs().max((to.1 - from.1).abs());
+        self.counted(Kind::Line, pixels as i64, |r| r.draw_line(from, to, mem));
+    }
+
+    fn draw_line(&mut self, from: (i32, i32), to: (i32, i32), mem: &mut dyn BusMemory) {
         let (mut x, mut y) = from;
         let (dx, dy) = ((to.0 - x).abs(), -(to.1 - y).abs());
         let (stepx, stepy) = (if x < to.0 { 1 } else { -1 }, if y < to.1 { 1 } else { -1 });
@@ -764,7 +866,9 @@ impl Radeon {
         let (Some(&pos), Some(&size)) = (body.first(), body.get(1)) else { return };
         let rect = Rect { x: sext16(pos), y: sext16(pos >> 16), w: (size & 0xffff) as i32, h: (size >> 16 & 0xffff) as i32 };
         let lsb_first = self.datatype() & 1 << 30 != 0;
-        self.draw(rect, Src::Mono { data: &body[2..], row_bits: rect.w as usize, lsb_first }, mem);
+        self.counted(Kind::Mono, rect.w as i64 * rect.h as i64, |r| {
+            r.draw(rect, Src::Mono { data: &body[2..], row_bits: rect.w as usize, lsb_first }, mem);
+        });
     }
 
     /// Applies a 2D packet's SETTINGS and returns where its DATA_BLOCK starts.

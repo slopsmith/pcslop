@@ -62,6 +62,10 @@ impl MetalR3d {
         0
     }
 
+    pub fn waited(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
     pub fn stats(&self) -> (u64, u64, u64) {
         (0, 0, 0)
     }
