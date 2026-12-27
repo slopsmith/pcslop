@@ -13,7 +13,7 @@
 use a64::{Asm, Cond, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
 use x86::cpu::flags;
 
-use super::{Entries, HASH_MUL, STATE, STATE_AT, STATE_FAR, ctl_maintenance, map_leaf, replace, restore_scratch, save_scratch, tpr_access};
+use super::{Entries, HASH_MUL, STATE, STATE_AT, STATE_FAR, ctl_maintenance, fault, map_leaf, replace, restore_scratch, save_scratch, tpr_access};
 use crate::layout::{self, Space};
 use crate::shadow;
 use crate::state::{self, fill, long, reason, switched, walk};
@@ -137,7 +137,7 @@ pub fn check_canonical(a: &mut Asm, lin: Reg, t: Reg, bad: Label) {
 
 /// `try_fill` for the four levels of long mode. Directories the CPU has not
 /// marked accessed yet are left to the host, as are large pages of 1 GiB.
-fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
+fn try_fill(a: &mut Asm, fail: Label, guest: fault::Entry, smp: bool) {
     let (esr, far, eff, flags, count, leaf, t6, t7, phys_va, ram) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7), r(8), r(9));
     let (entry_va, pde, user, write, phys, pte, nx) = (r(10), r(11), r(12), r(13), r(14), r(16), r(17));
     a.mrs(esr, sysreg::ESR_EL1);
@@ -146,7 +146,8 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
     a.b_cond(Cond::Ne, fail);
     logic(a, Logic::And, Size::W, t6, esr, 0x3f);
     let kind_ok = a.label();
-    a.cmp_imm(Size::W, t6, 0x07);
+    a.lsr_imm(Size::W, t7, t6, 2);
+    a.cmp_imm(Size::W, t7, 1); // no translation, at any level
     a.b_cond(Cond::Eq, kind_ok);
     a.cmp_imm(Size::W, t6, 0x0f);
     a.b_cond(Cond::Ne, fail);
@@ -159,8 +160,8 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
     a.cmp_imm(Size::W, count, layout::FILL_LOG_ENTRIES as u32);
     a.b_cond(Cond::Hs, fail);
 
-    leaf_address(a, far, leaf, t6, t7, fail);
-    let leaf_free = a.label();
+    let (leaf_free, no_table, absent) = (a.label(), a.label(), a.label());
+    leaf_address(a, far, leaf, t6, t7, no_table);
     let was_valid = r(30);
     a.ldr(Width::X, t7, leaf, 0);
     a.ubfx(Size::X, was_valid, t7, 0, 1);
@@ -169,6 +170,10 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
     a.cmp_imm(Size::W, t6, 0x07);
     a.b_cond(Cond::Eq, fail);
     a.tbz(t7, shadow::LEAF_RO.trailing_zeros(), fail);
+    a.b(leaf_free);
+    // Only the host makes tables, but the guest may have to handle the fault first.
+    a.bind(no_table);
+    a.mov(Size::X, leaf, ZR);
     a.bind(leaf_free);
 
     a.mov_imm(Size::X, phys_va, SPACE.phys_va());
@@ -186,7 +191,7 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
         a.b_cond(Cond::Hs, fail);
         a.add(Size::X, entry_va, phys_va, t6);
         a.ldr(Width::X, dst, entry_va, 0);
-        a.tbz(dst, 0, fail);
+        a.tbz(dst, 0, absent);
         a.ubfx(Size::X, t7, dst, 32, 20);
         a.cbnz(Size::X, t7, fail);
         a.logic_shift(Logic::Orr, false, Size::X, nx, nx, dst, Shift::Lsr, 63);
@@ -225,15 +230,21 @@ fn try_fill(a: &mut Asm, fail: Label, smp: bool) {
 
     let (kernel, perm_ok) = (a.label(), a.label());
     a.cbz(Size::W, user, kernel);
-    a.tbz(eff, 2, fail);
+    a.tbz(eff, 2, guest.denied);
     a.cbz(Size::X, write, perm_ok);
-    a.tbz(eff, 1, fail);
+    a.tbz(eff, 1, guest.denied);
     a.b(perm_ok);
+    // Without XD its bit is reserved, which counts before the missing entry below it.
+    a.bind(absent);
+    a.cbz(Size::W, nx, guest.absent);
+    a.tbnz(flags, walk::NX.trailing_zeros(), guest.absent);
+    a.b(fail);
     a.bind(kernel);
     a.cbz(Size::X, write, perm_ok);
     a.tbz(flags, walk::WP.trailing_zeros(), perm_ok);
-    a.tbz(eff, 1, fail);
+    a.tbz(eff, 1, guest.denied);
     a.bind(perm_ok);
+    a.cbz(Size::X, leaf, fail);
 
     let marked = a.label();
     logic(a, Logic::Orr, Size::W, t6, last, 0x20);
@@ -337,7 +348,7 @@ pub fn load_eflags(a: &mut Asm, v: Reg) {
 
 /// Makes the CPL 0 (or, with `user`, the CPL 3) side of the address space,
 /// the dispatcher's tags and FS or GS current. Clobbers x1 and x2.
-fn switch_cpl(a: &mut Asm, user: bool, how: u32) {
+pub fn switch_cpl(a: &mut Asm, user: bool, how: u32) {
     let (t, u) = (r(1), r(2));
     if how == switched::SYSCALL {
         for (i, at) in [state::CS_SEL, state::SS_SEL].into_iter().enumerate() {
@@ -495,9 +506,11 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
             let (slow, fill, other) = (a.label(), a.label(), a.label());
             tpr_access(&mut a, fill);
             a.bind(fill);
-            try_fill(&mut a, slow, smp);
+            let guest = fault::Entry::new(&mut a);
+            try_fill(&mut a, slow, guest, smp);
             restore_scratch(&mut a);
             a.eret();
+            fault::deliver_long(&mut a, SPACE, smp, guest, probe, dispatch, slow);
             a.bind(slow);
             a.mrs(r(2), sysreg::ELR_EL1);
             a.adr(r(3), probe);

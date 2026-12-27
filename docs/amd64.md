@@ -278,7 +278,9 @@ These run inside the VM from the start, since a kernel uses them all the time:
 - `CLI`, `STI`, `PUSHFQ`, `POPFQ` as today.
 
 Interrupts and exceptions are delivered by the host through the interpreter's
-code, IST included. `IRETQ` runs in the VM when it stays at the same CPL or
+code, IST included, except for page faults, which the fault handler delivers in
+the VM when the gate leads to `SYSCALL`'s code segment (see
+[architecture.md](architecture.md)). `IRETQ` runs in the VM when it stays at the same CPL or
 goes to the user segments of the last `IRETQ` that the interpreter ran, as long
 as their descriptors in the GDT have not changed. Loading a null selector into a
 data segment that is already null stays in the VM, too.

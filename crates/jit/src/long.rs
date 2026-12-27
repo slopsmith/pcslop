@@ -129,6 +129,17 @@ impl Jit {
             }
         }
         let (vm_fill, afp, iret) = (self.vm_fill, self.afp, self.iret);
+        let read = |n| cpu.msrs.read(cpu.model, n).unwrap_or(0);
+        let sys_sels = [0, 1].map(|user| star_selectors(read(msr::STAR), user != 0).map(u32::from));
+        let pf_in_vm = vm_fill
+            && !self.verify
+            && code64
+            && cpu.tr.present()
+            && matches!(cpu.tr.attr & 0x1f, 9 | 11)
+            && cpu.tr.limit >= 0x67
+            && cpu.idtr.limit >= 16 * interp::vector::PF as u16 + 15
+            && cpu.gdtr.limit as u32 >= sys_sels[0][0] | 7
+            && !interp::tracing_page_faults();
         let s = self.state();
         (s.fpcr_x87, s.x87_taint, s.fpsr_saved) = (0, 0, 0);
         s.set_eflags(cpu.eflags);
@@ -149,6 +160,7 @@ impl Jit {
         }
         s.walk_flags = f;
         s.walk_cr3 = cpu.cr3 as u32 & !0xfff;
+        s.pf_in_vm = pf_in_vm as u32;
         s.mxcsr = cpu.mxcsr;
         s.fpsr = 0;
         for (slot, seg) in
@@ -164,15 +176,14 @@ impl Jit {
         (l.fs_base, l.gs_base, l.kernel_gs) = (cpu.segs[FS].base, cpu.segs[GS].base, cpu.kernel_gs_base);
         l.cr = [cpu.cr0 as u64, 0, cpu.cr2, cpu.cr3, cpu.cr4 as u64];
         l.switched = 0;
-        let read = |n| cpu.msrs.read(cpu.model, n).unwrap_or(0);
         (l.lstar, l.sfmask) = (read(msr::LSTAR), read(msr::SFMASK));
         let calls = read(msr::EFER) & msr::SCE != 0;
         l.syscall_ok = (calls && canonical(l.lstar)) as u32;
-        l.sys_sels = [0, 1].map(|user| star_selectors(read(msr::STAR), user != 0).map(u32::from));
+        l.sys_sels = sys_sels;
         l.nulls = (0..6).filter(|&s| cpu.segs[s].selector == 0 && cpu.segs[s].attr == 0).map(|s| 1 << s).sum();
         // On the way to CPL 3 segments of the kernel's become null.
         let users = [ES, DS, FS, GS].iter().all(|&s| cpu.segs[s].selector == 0 || cpu.segs[s].attr >> 5 & 3 == 3);
-        l.gdt = cpu.gdtr.base;
+        (l.gdt, l.idt, l.tss) = (cpu.gdtr.base, cpu.idtr.base, cpu.tr.base);
         l.iret_sels = 0;
         if let Some(i) = iret
             && users
@@ -201,13 +212,15 @@ impl Jit {
         s.fpsr = 0;
     }
 
-    /// Takes in a SYSCALL, SYSRET or SWAPGS that translated code did.
+    /// Takes in a SYSCALL, SYSRET or SWAPGS that translated code did, or a page
+    /// fault that the runtime delivered.
     pub(super) fn sync_long(&mut self, cpu: &mut Cpu) {
         let s = self.state();
         s.eip = s.long.rip as u32;
         let user = s.user != 0;
         (cpu.segs[GS].base, cpu.kernel_gs_base) = (s.long.gs_base, s.long.kernel_gs);
-        match std::mem::take(&mut s.long.switched) {
+        let how = std::mem::take(&mut s.long.switched);
+        match how {
             0 => return,
             switched::IRETQ => {
                 let i = self.iret.expect("IRETQ needs what the interpreter saw");
@@ -221,6 +234,9 @@ impl Jit {
         let ([cs, ss], dpl) = (star_selectors(star, user), if user { 3 << 5 } else { 0 });
         cpu.segs[CS] = Segment { selector: cs, attr: flat | attr::CODE | attr::L | dpl, base: 0, limit: 0xffff_ffff };
         cpu.segs[SS] = Segment { selector: ss, attr: flat | attr::DB | dpl, base: 0, limit: 0xffff_ffff };
+        if how == switched::FAULT {
+            cpu.segs[SS] = Segment::default();
+        }
     }
 
     /// Points both halves of the address space at the tree for `r`.

@@ -7,9 +7,9 @@ use a64::{Asm, Cond, Extend, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysre
 use x86::cpu::flags;
 use x86::interp::vector;
 
-use super::{AF_AUX, ICOUNT, PF_RESULT, STATE, guest_reg};
+use super::{AF_AUX, ICOUNT, PF_RESULT, STATE, guest_reg, long as rt64};
 use crate::layout::{self, Space};
-use crate::state::{self, site, walk};
+use crate::state::{self, long, site, switched, walk};
 
 const FAR: Reg = r(1);
 const EIP: Reg = r(2);
@@ -35,6 +35,7 @@ const PHYS: Reg = r(15);
 /// A flat 32-bit segment at DPL 0, accessed, with the bit that is free for software set.
 const FLAT_CODE: u64 = 0x00df_9b00_0000_ffff;
 const FLAT_DATA: u64 = 0x00df_9300_0000_ffff;
+const FLAT_CODE64: u64 = 0x00bf_9b00_0000_ffff;
 
 fn logic(a: &mut Asm, op: Logic, sz: Size, rd: Reg, rn: Reg, imm: u64) {
     let ok = a.logic_imm(op, sz, rd, rn, imm);
@@ -307,6 +308,144 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
 
     a.assume_pan(false);
     walk_tables(a, walk, host);
+}
+
+/// `deliver` for 64-bit code. The gate has to lead to the kernel's code segment
+/// for SYSCALL, which a kernel that faults must already be in.
+pub fn deliver_long(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, dispatch: Label, host: Label) {
+    const FRAME: u32 = 48;
+    let (t, t2, target) = (r(16), r(17), r(0));
+    let rsp = rt64::guest_reg(4);
+    let walk = a.label();
+    identify(a, space, at, probe, host);
+
+    a.ldr(Width::X, LIN, STATE, long::IDT as i32);
+    read_gate(a, 16, walk, host);
+    a.ldr(Width::X, target, AT, 8);
+    a.ubfx(Size::X, t, target, 40, 5);
+    a.cbnz(Size::X, t, host);
+    a.lsl_imm(Size::X, target, target, 32);
+    a.ubfx(Size::X, t, GATE, 48, 16);
+    a.logic_shift(Logic::Orr, false, Size::X, target, target, t, Shift::Lsl, 16);
+    a.bfxil(Size::X, target, GATE, 0, 16);
+    rt64::check_canonical(a, target, t, host);
+    a.ldr(Width::W, t, STATE, long::SYS_SELS as i32);
+    a.cmp(Size::W, t, SEL);
+    a.b_cond(Cond::Ne, host);
+    let from_user = a.label();
+    a.cbnz(Size::W, USER, from_user);
+    a.ldr(Width::W, t, STATE, state::CS_SEL as i32);
+    a.cmp(Size::W, t, SEL);
+    a.b_cond(Cond::Ne, host);
+    a.bind(from_user);
+    a.ldr(Width::X, LIN, STATE, long::GDT as i32);
+    a.add(Size::X, LIN, LIN, SEL);
+    within_page(a, 8, host);
+    a.bl(walk);
+    a.ldr(Width::X, t, AT, 0);
+    check_descriptor(a, t, FLAT_CODE64, host);
+
+    let (same_stack, have_stack, from_tss) = (a.label(), a.label(), a.label());
+    a.ubfx(Size::X, t, GATE, 32, 3);
+    a.lsl_imm(Size::W, t2, t, 3);
+    a.add_imm(Size::W, t2, t2, 0x1c);
+    a.cbnz(Size::W, t, from_tss);
+    a.movz(Size::W, t2, 4, 0);
+    a.cbz(Size::W, USER, same_stack);
+    a.bind(from_tss);
+    a.ldr(Width::X, LIN, STATE, long::TSS as i32);
+    a.add(Size::X, LIN, LIN, t2);
+    within_page(a, 8, host);
+    a.bl(walk);
+    a.ldr(Width::X, SP, AT, 0);
+    a.b(have_stack);
+    a.bind(same_stack);
+    a.mov(Size::X, SP, rsp);
+    a.bind(have_stack);
+    logic(a, Logic::And, Size::X, SP, SP, !0xf);
+    a.sub_imm(Size::X, SP, SP, FRAME);
+    a.mov(Size::X, LIN, SP);
+    within_page(a, FRAME, host);
+    a.bl(walk);
+    check_writable(a, space, host);
+
+    a.ldr(Width::X, LIN, STATE, (state::SCRATCH + 8 * rt64::PF_RESULT.0 as usize) as i32);
+    eflags(a, t, t2, LIN);
+    logic(a, Logic::Orr, Size::W, t, t, flags::RF as u64);
+    a.stp(Size::X, ERROR, EIP, AT, 0);
+    a.ldr(Width::W, t2, STATE, state::CS_SEL as i32);
+    a.stp(Size::X, t2, t, AT, 16);
+    a.ldr(Width::W, t2, STATE, state::SS_SEL as i32);
+    a.stp(Size::X, rsp, t2, AT, 32);
+    if smp {
+        // As in `deliver`.
+        a.dmb(0xb);
+        check_code(a, space, host);
+    }
+
+    let entered = a.label();
+    a.str(Width::X, FAR, STATE, (long::CR + 16) as i32);
+    a.mov(Size::X, rsp, SP);
+    enter_flags(a, t);
+    a.cbz(Size::W, USER, entered);
+    a.str(Width::W, SEL, STATE, state::CS_SEL as i32);
+    a.str(Width::W, ZR, STATE, state::SS_SEL as i32);
+    rt64::switch_cpl(a, false, switched::FAULT);
+    a.bind(entered);
+    a.mrs(t, sysreg::SPSR_EL1);
+    logic(a, Logic::And, Size::X, t, t, 0xf000_0000);
+    a.msr(sysreg::NZCV, t);
+    for i in (8..18).step_by(2) {
+        a.ldp(Size::X, r(i), r(i + 1), STATE, (state::SCRATCH + 8 * i as usize) as i32);
+    }
+    a.pan(true);
+    a.b(dispatch);
+
+    a.assume_pan(false);
+    walk_long(a, walk, host);
+}
+
+/// `walk_tables` for the four levels of long mode, without pages of 1 GiB.
+fn walk_long(a: &mut Asm, walk: Label, host: Label) {
+    let (table, t) = (r(16), r(17));
+    let (big, found) = (a.label(), a.label());
+    a.bind(walk);
+    rt64::check_canonical(a, LIN, t, host);
+    a.ldr(Width::W, LEAF, STATE, state::WALK_CR3 as i32);
+    a.movn(Size::W, PERMS, 0, 0);
+    for shift in [39, 30, 21, 12] {
+        logic(a, Logic::And, Size::W, table, LEAF, 0xffff_f000);
+        a.ubfx(Size::X, t, LIN, shift, 9);
+        a.add_shift(Size::W, table, table, t, Shift::Lsl, 3);
+        a.cmp(Size::W, table, RAM);
+        a.b_cond(Cond::Hs, host);
+        a.ldst_reg(true, Width::X, false, true, LEAF, PHYS_VA, table, Extend::Uxtw, false);
+        a.tbz(LEAF, 0, host);
+        a.tbz(LEAF, 5, host);
+        a.ubfx(Size::X, t, LEAF, 32, 20);
+        a.cbnz(Size::X, t, host);
+        let no_xd = a.label();
+        a.tbz(LEAF, 63, no_xd);
+        a.tbz(FLAGS, walk::NX.trailing_zeros(), host);
+        a.bind(no_xd);
+        a.and(Size::W, PERMS, PERMS, LEAF);
+        match shift {
+            39 | 30 => a.tbnz(LEAF, 7, host),
+            21 => a.tbnz(LEAF, 7, big),
+            _ => {}
+        }
+    }
+    logic(a, Logic::And, Size::W, PHYS, LEAF, 0xffff_f000);
+    a.bfxil(Size::W, PHYS, LIN, 0, 12);
+    a.b(found);
+    a.bind(big);
+    logic(a, Logic::And, Size::W, t, LEAF, 0x1f_e000);
+    a.cbnz(Size::W, t, host);
+    logic(a, Logic::And, Size::W, PHYS, LEAF, 0xffe0_0000);
+    a.bfxil(Size::W, PHYS, LIN, 0, 21);
+    a.bind(found);
+    in_ram(a, host);
+    a.ret();
 }
 
 /// The subroutine at `walk`: finds linear address `LIN` in the x86 page

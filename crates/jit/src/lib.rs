@@ -1455,6 +1455,12 @@ impl Jit {
     /// Takes in a SYSENTER, SYSEXIT or FS/GS load that translated code did,
     /// which switched CPL, segments and the shadow tree without an exit.
     fn sync_mode<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) {
+        let long = self.long;
+        let s = self.state();
+        let (delivered, cr2) = (s.pf_delivered, if long { s.long.cr[2] } else { s.cr2 as u64 });
+        if std::mem::replace(&mut self.stats.vm_page_faults, delivered) != delivered {
+            cpu.cr2 = cr2;
+        }
         if self.long {
             self.root = self.state().user as usize;
             return self.sync_long(cpu);
@@ -1490,10 +1496,6 @@ impl Jit {
             cpu.ldtr = x86::cpu::Segment { selector: sel, ..Default::default() };
         }
         self.root = user as usize;
-        let (delivered, cr2) = (self.state().pf_delivered, self.state().cr2);
-        if std::mem::replace(&mut self.stats.vm_page_faults, delivered) != delivered {
-            cpu.cr2 = cr2 as u64;
-        }
         if let Some(g) = self.seg {
             return self.sync_segs(cpu, g);
         }
@@ -2994,11 +2996,11 @@ impl Jit {
                 self.deopt_at_fault(elr);
                 // The first byte that faults and the kind of access are the instruction's to tell.
                 cpu.cr2 = cr2;
-                if self.long {
-                    return self.interpret_at_fault(cpu, bus, eip);
-                }
                 self.set_eip(eip);
                 self.store_state(cpu);
+                if self.long {
+                    cpu.eflags &= !x86::cpu::flags::RF;
+                }
                 let Some(e) = interp::raised_by(cpu, bus) else {
                     // Another CPU mapped the page in the meantime.
                     self.take_written_code(bus);

@@ -330,6 +330,8 @@ pub struct Long {
     pub iret_descs: [u64; 2],
     pub gdt: u64,
     pub xmm: [u128; 16],
+    pub idt: u64,
+    pub tss: u64,
 }
 
 pub mod long {
@@ -362,12 +364,16 @@ pub mod long {
     pub const IRET_DESCS: usize = AT + offset_of!(Long, iret_descs);
     pub const GDT: usize = AT + offset_of!(Long, gdt);
     pub const XMM: usize = AT + offset_of!(Long, xmm);
+    pub const IDT: usize = AT + offset_of!(Long, idt);
+    pub const TSS: usize = AT + offset_of!(Long, tss);
 }
 
 /// How CS and SS changed inside the VM.
 pub mod switched {
     pub const SYSCALL: u32 = 1;
     pub const IRETQ: u32 = 2;
+    /// A page fault from CPL 3, which leaves SS null.
+    pub const FAULT: u32 = 3;
 }
 
 pub const REGS: usize = offset_of!(State, regs);
