@@ -89,6 +89,7 @@ Network cards also take a `mac` and a `network`: `{ "type": "user", "forward": [
 | `captureMouse` | `key`, `click` or `auto`, as `--capture-mouse` |
 | `audio` | `play` (default) or `silent` |
 | `jit` | `false` interprets every instruction |
+| `jitCache` | MiB of translated code that each CPU keeps, 32 to 512, as `--jit-cache`. Without it, 256 with one or two CPUs, 128 with four and 96 with eight |
 | `args` | More command-line options, one word per entry |
 
 ## What the machine keeps

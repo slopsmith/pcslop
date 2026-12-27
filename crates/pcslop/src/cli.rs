@@ -245,6 +245,9 @@ pub struct Cli {
     /// Interpret every instruction instead of translating code
     #[arg(long, help_heading = "Automation and debugging")]
     pub no_jit: bool,
+    /// Keep up to this much translated code for each CPU, 32 to 512 MiB [default: 256, less with more than 2 CPUs]
+    #[arg(long, help_heading = "Automation and debugging", value_name = "MiB", value_parser = clap::value_parser!(u32).range(machine::JIT_CACHE_MIB))]
+    pub jit_cache: Option<u32>,
     /// Log the Radeon's register accesses to FILE
     #[arg(long, help_heading = "Automation and debugging", value_name = "FILE")]
     pub gpu_trace: Option<String>,

@@ -19,6 +19,8 @@ use crate::{BatterySource, BoardModel, Cli};
 
 const VERSION: u64 = 2;
 const DEFAULT_MEMORY_MIB: u32 = 256;
+/// The sizes a CPU's cache of translated code can have.
+pub const JIT_CACHE_MIB: std::ops::RangeInclusive<i64> = 32..=(jit::MAX_CODE_CACHE >> 20) as i64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,6 +166,7 @@ struct Host {
     capture_mouse: Option<String>,
     audio: Option<HostAudio>,
     jit: Option<bool>,
+    jit_cache: Option<u32>,
     #[serde(rename = "args")]
     _args: Vec<String>,
 }
@@ -340,6 +343,8 @@ pub struct Machine {
     pub capture_mouse: CaptureMode,
     pub audio_silent: bool,
     pub jit: bool,
+    /// MiB of translated code to keep for each CPU, if not the JIT's own choice.
+    pub jit_cache: Option<u32>,
 }
 
 /// A machine file with the paths in it made absolute.
@@ -619,6 +624,9 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
     if cli.no_jit {
         set(r, "host.jit", false.into())?;
     }
+    if let Some(mib) = cli.jit_cache {
+        set(r, "host.jitCache", mib.into())?;
+    }
     for (key, value) in &cli.set {
         set(r, key, value.clone())?;
     }
@@ -794,6 +802,10 @@ pub fn build(value: &Value) -> Result<Machine, String> {
     if let Some(r) = renderer.as_deref().filter(|r| !["metal", "cpu"].contains(r)) {
         return Err(format!("host.renderer: expected metal or cpu, not {r:?}"));
     }
+    if let Some(mib) = file.host.jit_cache.filter(|&m| !JIT_CACHE_MIB.contains(&m.into())) {
+        let (least, most) = (JIT_CACHE_MIB.start(), JIT_CACHE_MIB.end());
+        return Err(format!("host.jitCache: {mib} is not a size from {least} to {most} MiB"));
+    }
     let capture_mouse = file.host.capture_mouse.as_deref().map(crate::capture::parse_mode).transpose();
     Ok(Machine {
         board,
@@ -825,6 +837,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
         capture_mouse: capture_mouse.map_err(|e| format!("host.captureMouse: {e}"))?.unwrap_or_default(),
         audio_silent: file.host.audio == Some(HostAudio::Silent),
         jit: file.host.jit.unwrap_or(true),
+        jit_cache: file.host.jit_cache,
     })
 }
 
@@ -997,6 +1010,9 @@ mod tests {
         assert_eq!(m.disks[0].as_deref(), Some("/other.img"));
         let m = with(Some(&file(XP)), &["--set", "hardware.drives.primary-master=null", "--set", "hardware.slots.sound=null"]).unwrap();
         assert!(m.disks[0].is_none() && m.sound.is_none());
+        let m = with(Some(&file(XP)), &["--set", "host.jitCache=64"]).unwrap();
+        assert_eq!(m.jit_cache, Some(64));
+        assert_eq!(with(Some(&file(XP)), &["--jit-cache", "512"]).unwrap().jit_cache, Some(512));
         let m = with(Some(&file(XP)), &["--set", "hardware.drives.primary-master.image=b.img"]).unwrap();
         assert_eq!(m.disks[0].as_deref(), Some("/vms/xp/b.img"));
     }
@@ -1025,6 +1041,8 @@ mod tests {
             ("hardware.clock.start=yesterday", "hardware.clock.start"),
             ("host.renderer=vulkan", "host.renderer"),
             ("host.captureMouse=no", "host.captureMouse"),
+            ("host.jitCache=16", "host.jitCache"),
+            ("host.jitCache=4096", "host.jitCache"),
         ] {
             let e = refusal(&["--set", change]);
             assert!(e.starts_with(&format!("{key}:")), "{change} should blame {key}: {e}");

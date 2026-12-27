@@ -567,7 +567,11 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     }
     let mut jit = if args.machine.jit {
         let (ptr, len) = board.ram_region();
-        let vm = unsafe { jit::SharedVm::new(ptr, len, args.machine.cpus) }.map(Arc::new);
+        let vm = unsafe { jit::SharedVm::new(ptr, len, args.machine.cpus) };
+        let vm = vm.map(|vm| match args.machine.jit_cache {
+            Some(mib) => Arc::new(vm.with_code_cache((mib as usize) << 20)),
+            None => Arc::new(vm),
+        });
         match vm.and_then(|vm| jit::Jit::for_cpu(vm, 0)) {
             Ok(j) => Some(j),
             Err(e) => {
@@ -1001,6 +1005,16 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                     r(a.page_faults + a.vm_page_faults, b.page_faults + b.vm_page_faults),
                                 );
                                 last_stats = a;
+                                let (used, size) = j.code_cache();
+                                out += &format!(
+                                    "\njit cache: {} of {} MiB used, {} evictions of {} blocks, {} resets | {} cold blocks interpreted",
+                                    used >> 20,
+                                    size >> 20,
+                                    a.cache_evictions,
+                                    a.evicted_blocks,
+                                    a.cache_resets,
+                                    a.cold_blocks
+                                );
                                 out += &format!(
                                     "\naperture/s: emulated accesses {:.0} direct fills {:.0} flushes {:.0}",
                                     (board.aperture_accesses() - last_aperture) as f64 / span,
