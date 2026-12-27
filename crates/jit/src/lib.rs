@@ -2,6 +2,7 @@
 //! Hypervisor.framework VM. See docs/architecture.md, "VM runtime layout".
 
 mod cache;
+mod code;
 mod heat;
 pub mod layout;
 mod long;
@@ -58,7 +59,8 @@ type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher
 type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 use shadow::Shadow;
 pub use shared::{MAX_CODE_CACHE, SharedVm};
-use cache::{CodeCache, Site};
+use cache::{CodeCache, Site, Sites};
+use code::{Code, Fetch, Reads, Source};
 use shared::Request;
 use state::{State, ctl, reason, resume};
 
@@ -94,70 +96,6 @@ struct BlockInfo {
     /// Every guest byte the translation read, by page offset; None when it
     /// read the next page too, so the block cannot move to a copy of its page.
     source: Option<Source>,
-}
-
-/// Bytes of one page.
-struct Source {
-    bytes: Box<[u8]>,
-    /// Where on the page the bytes are, as (offset, length).
-    first: (u16, u16),
-    rest: Box<[(u16, u16)]>,
-}
-
-/// The bytes of a page that a translation read.
-struct Reads {
-    /// A bit for each offset.
-    seen: [u64; 64],
-    bytes: [u8; 0x1000],
-}
-
-impl Reads {
-    /// False when the byte changed since it was last read.
-    fn note(&mut self, at: u32, byte: u8) -> bool {
-        let at = at as usize & 0xfff;
-        let (word, bit) = (&mut self.seen[at >> 6], 1 << (at & 63));
-        let same = *word & bit == 0 || self.bytes[at] == byte;
-        *word |= bit;
-        self.bytes[at] = byte;
-        same
-    }
-
-    /// The first offset from `at` on that was read, or was not.
-    fn next(&self, mut at: usize, read: bool) -> usize {
-        while at < 0x1000 {
-            let word = if read { self.seen[at >> 6] } else { !self.seen[at >> 6] } >> (at & 63);
-            if word != 0 {
-                return at + word.trailing_zeros() as usize;
-            }
-            at = (at | 63) + 1;
-        }
-        0x1000
-    }
-}
-
-impl Source {
-    fn new(reads: &Reads) -> Source {
-        let (mut first, mut rest) = ((0, 0), Vec::new());
-        let mut bytes = Vec::with_capacity(64);
-        let mut start = reads.next(0, true);
-        while start < 0x1000 {
-            let end = reads.next(start, false);
-            let run = (start as u16, (end - start) as u16);
-            if first.1 == 0 { first = run } else { rest.push(run) }
-            bytes.extend_from_slice(&reads.bytes[start..end]);
-            start = reads.next(end, true);
-        }
-        Source { bytes: bytes.into(), first, rest: rest.into() }
-    }
-
-    fn matches(&self, page: &[u8; 0x1000]) -> bool {
-        let mut left = &self.bytes[..];
-        std::iter::once(&self.first).chain(&self.rest).all(|&(at, len)| {
-            let (run, after) = left.split_at(len as usize);
-            left = after;
-            page[at as usize..][..len as usize] == *run
-        })
-    }
 }
 
 /// Blocks by their start EIP.
@@ -241,6 +179,32 @@ impl Drop for ExitTimer {
             3 => s.mmio_ns += ns,
             _ => {}
         }
+    }
+}
+
+/// The code on a block's page and the next one, read through the bus.
+struct BusCode<'a, B: Bus> {
+    cpu: &'a mut Cpu,
+    bus: &'a mut B,
+    /// The block's page, as a linear and a physical address.
+    page: (u64, u32),
+    /// The linear page after it, if there is one, and its physical address once that is known.
+    next: Option<u64>,
+    next_phys: Option<Option<u32>>,
+}
+
+impl<B: Bus> Fetch for BusCode<'_, B> {
+    fn byte(&mut self, at: u64) -> Option<u8> {
+        let page = match at & !0xfff {
+            p if p == self.page.0 => self.page.1,
+            p if Some(p) == self.next => (*self.next_phys.get_or_insert_with(|| probe_code(self.cpu, self.bus, p)))?,
+            _ => return None,
+        };
+        Some(self.bus.read8(page | at as u32 & 0xfff))
+    }
+
+    fn window(&mut self, at: u64) -> Option<u128> {
+        self.bus.code_bytes(self.page.1 | at as u32 & 0xfff)
     }
 }
 
@@ -383,9 +347,9 @@ pub struct Jit {
     /// code bytes on entry instead.
     self_check: HashSet<u32>,
     /// Chain sites (code cache offsets) waiting for a block at a physical address.
-    chain_wanted: HashMap<u64, Vec<Site>>,
+    chain_wanted: HashMap<u64, Sites>,
     /// Chain sites patched to jump straight into the block at a physical address.
-    chain_in: HashMap<u64, Vec<Site>>,
+    chain_in: HashMap<u64, Sites>,
     /// Shadow leaf entries for non-global x86 mappings, cleared on CR3 loads.
     /// Linear pages mapped writable in the shadow tables, by physical page.
     writable: [HashMap<u32, Vec<u64>>; 2],
@@ -400,6 +364,7 @@ pub struct Jit {
     pub interp_runs: bool,
     /// Visits after which a block is translated; the interpreter runs it before that.
     pub warmup: u8,
+    reads: Box<Reads>,
     heat: heat::Heat,
     /// Fills shadow entries inside the VM; PCSLOP_JIT_NO_VM_FILL turns it off.
     pub vm_fill: bool,
@@ -785,6 +750,7 @@ impl Jit {
             epoch_ctx: None,
             interp_runs: true,
             warmup: default_warmup(),
+            reads: Box::default(),
             heat: heat::Heat::new(),
             vm_fill: std::env::var_os("PCSLOP_JIT_NO_VM_FILL").is_none(),
             afp: false,
@@ -2148,7 +2114,7 @@ impl Jit {
         let cache = &self.cache;
         for sites in [&mut self.chain_wanted, &mut self.chain_in] {
             sites.retain(|_, list| {
-                list.retain(|&s| cache.holds(s));
+                list.retain(|s| cache.holds(s));
                 !list.is_empty()
             });
         }
@@ -2195,7 +2161,6 @@ impl Jit {
             self.claim(page);
         }
         let next_lin = lin_page.wrapping_add(0x1000);
-        let mut next_phys: Option<Option<u32>> = None;
         let self_check = self.self_check.contains(&page);
         if !self.verify && !self_check && tier2.is_none() && seg.is_none() && self.revive(bus, eip, page, user) {
             return;
@@ -2216,29 +2181,16 @@ impl Jit {
             (!exact_x87).then_some((st.fcw as u16, rel))
         };
         // Only flat blocks are revived or go to tier 2, which need their source.
-        let mut reads = Reads { seen: [0; 64], bytes: [0; 0x1000] };
-        let mut movable = seg.is_none();
         let isa = cpu.model.isa();
-        let mut byte = |a: u32| {
-            if a & !0xfff == lin_page {
-                let b = bus.read8(page | (a & 0xfff));
-                movable &= reads.note(a, b);
-                return Some(b);
-            }
-            if a & !0xfff != next_lin || next_lin == 0 {
-                return None;
-            }
-            movable = false;
-            let p = *next_phys.get_or_insert_with(|| probe_code(cpu, bus, next_lin.into()));
-            p.map(|p| bus.read8(p | (a & 0xfff)))
-        };
+        let next = (next_lin != 0).then_some(next_lin as u64);
+        let mut code = Code::new(&mut self.reads, lin_page as u64, BusCode { cpu: &mut *cpu, bus: &mut *bus, page: (lin_page as u64, page), next, next_phys: None });
         let (want_tier2, tier2_x87) = match tier2 {
             Some(x) => (true, x),
             None => (self.tier2_eager, x87_entry),
         };
         let tier2_asked = tier2;
         let tier2 = (want_tier2 && !self.verify && !self_check && seg.is_none())
-            .then(|| translate::tier2::compile_region(eip, isa, &mut byte, block_va, rt_va, &entries, user, tier2_x87))
+            .then(|| translate::tier2::compile_region(eip, isa, &mut |a| code.byte(a as u64), block_va, rt_va, &entries, user, tier2_x87))
             .flatten();
         let tier2_done = tier2.is_some();
         self.stats.tier2_regions += tier2.is_some() as u64;
@@ -2246,13 +2198,13 @@ impl Jit {
         let compiled = match tier2 {
             Some(c) => {
                 let tail_va = block_va + 4 * c.code.len() as u64;
-                let tail = translate::compile(eip, isa, byte, tail_va, rt_va, &entries, true, user, false, false, None, None);
+                let tail = translate::compile(eip, isa, &mut code, tail_va, rt_va, &entries, true, user, false, false, None, None);
                 c.append(tail)
             }
             None => translate::compile(
                 eip,
                 isa,
-                byte,
+                &mut code,
                 block_va,
                 rt_va,
                 &entries,
@@ -2287,18 +2239,19 @@ impl Jit {
         if compiled.retry {
             self.retry.insert(key);
         }
-        let source = (movable && !compiled.retry).then(|| Source::new(&reads));
+        // Only flat blocks are revived or go to tier 2, which need their source.
+        let source = if seg.is_none() && !compiled.retry { self.reads.source() } else { None };
         let info = BlockInfo {
             va: block_va,
             site,
-            boundaries: compiled.boundaries.into(),
+            boundaries: compiled.boundaries[..].into(),
             insns: compiled.insns as u32,
             interp_after: compiled.interp_after.map(|n| n as u32),
-            x87: compiled.x87.into(),
-            stubs: compiled.stubs.into(),
+            x87: compiled.x87[..].into(),
+            stubs: compiled.stubs[..].into(),
             verified,
-            chains: compiled.chains.into(),
-            returns: compiled.returns.into(),
+            chains: compiled.chains[..].into(),
+            returns: compiled.returns[..].into(),
             counters: counter_base.map(|n| Box::new((n, compiled.exits.clone()))),
             tier2: tier2_done,
             x87_entry,
@@ -2311,6 +2264,7 @@ impl Jit {
         self.stats.blocks += 1;
         self.stats.translated_insns += compiled.insns as u64;
         self.code_changed(code_off, bytes);
+        compiled.recycle();
         if self_check {
             return;
         }

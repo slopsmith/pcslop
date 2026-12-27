@@ -1252,7 +1252,7 @@ fn a_run_of_sse_instructions_checks_once_and_keeps_xmm_in_registers() {
     let c = translate::compile(
         0x1000,
         x86::cpuid::Model::Core2.isa(),
-        |a| code.get(a.wrapping_sub(0x1000) as usize).copied(),
+        &mut code::Code::new(&mut Default::default(), 0x1000, |a: u64| code.get(a.wrapping_sub(0x1000) as usize).copied()),
         0x4010_0000,
         0x4000_0000,
         &entries,
@@ -1292,7 +1292,7 @@ fn sse_code_between_x87_instructions_keeps_the_x87_state_in_registers() {
     let c = translate::compile(
         0x1000,
         x86::cpuid::Model::Core2.isa(),
-        |a| code.get(a.wrapping_sub(0x1000) as usize).copied(),
+        &mut code::Code::new(&mut Default::default(), 0x1000, |a: u64| code.get(a.wrapping_sub(0x1000) as usize).copied()),
         0x4010_0000,
         0x4000_0000,
         &entries,
@@ -5752,7 +5752,9 @@ fn an_interrupt_arrives_in_the_shadow_of_sti_before_a_jump() {
 #[test]
 fn instructions_a_cpu_lacks_go_to_the_interpreter() {
     use x86::cpuid::Model::{Pentium4, PentiumII, PentiumIII};
-    let translated = |model: x86::cpuid::Model, code: &[u8]| translate::decode_for(model.isa(), true, |i| code.get(i as usize).copied()).is_some();
+    let translated = |model: x86::cpuid::Model, code: &[u8]| {
+        translate::insn_at(&mut Code::new(&mut Default::default(), 0, |i: u64| code.get(i as usize).copied()), model.isa(), None, 0).is_ok()
+    };
     let (movdqa, addps) = ([0x66, 0x0f, 0x6f, 0xc1], [0x0f, 0x58, 0xc1]);
     assert_eq!([PentiumII, PentiumIII, Pentium4].map(|i| translated(i, &addps)), [false, true, true]);
     assert_eq!([PentiumII, PentiumIII, Pentium4].map(|i| translated(i, &movdqa)), [false, false, true]);

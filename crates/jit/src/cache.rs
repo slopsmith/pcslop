@@ -20,6 +20,37 @@ impl Site {
     }
 }
 
+/// A list of sites, mostly of one.
+#[derive(Default)]
+pub struct Sites {
+    first: Option<Site>,
+    rest: Vec<Site>,
+}
+
+impl Sites {
+    pub fn push(&mut self, site: Site) {
+        if self.first.is_none() { self.first = Some(site) } else { self.rest.push(site) }
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(Site) -> bool) {
+        self.rest.retain(|&s| keep(s));
+        self.first = self.first.filter(|&s| keep(s)).or_else(|| self.rest.pop());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+}
+
+impl IntoIterator for Sites {
+    type Item = Site;
+    type IntoIter = std::iter::Chain<std::option::IntoIter<Site>, std::vec::IntoIter<Site>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
 #[derive(Default)]
 struct Chunk {
     /// Times it was emptied.
@@ -149,6 +180,28 @@ impl CodeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_of_sites_keeps_what_it_is_told_to() {
+        let sites = |at: &[u32]| {
+            let mut list = Sites::default();
+            at.iter().for_each(|&at| list.push(Site { at, written: 0 }));
+            list
+        };
+        let kept = |at: &[u32]| {
+            let mut list = sites(at);
+            list.retain(|s| s.at() % 2 == 0);
+            let empty = list.is_empty();
+            let mut left: Vec<usize> = list.into_iter().map(Site::at).collect();
+            left.sort();
+            assert_eq!(empty, left.is_empty());
+            left
+        };
+        assert_eq!(kept(&[1]), []);
+        assert_eq!(kept(&[1, 3, 5]), []);
+        assert_eq!(kept(&[1, 2, 3, 4]), [2, 4]);
+        assert_eq!(kept(&[2, 3, 4]), [2, 4]);
+    }
 
     #[test]
     fn sites_and_blocks_go_with_their_chunk() {

@@ -7,9 +7,10 @@
 //! instruction's start (apart from NZCV, which a restart recomputes).
 
 use a64::{Asm, Cond, Extend, Label, Logic, Narrow, Reg, Shift, Size, V, Width, ZR, r};
-use x86::decode::{Insn, MemOperand, NO_REG, Rep, decode};
+use x86::decode::{CodeSize, Insn, MemOperand, NO_REG, Rep};
 use x86::isa::{self, Isa};
 
+use crate::code::{Code, Fetch};
 use crate::layout::{self, Space};
 use crate::runtime::{self, AF_AUX, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
 use crate::state::{self, reason};
@@ -131,7 +132,7 @@ pub struct Compiled {
     /// The block contains a REP string instruction or RDTSC, which PCSLOP_JIT_VERIFY
     /// cannot replay to the same result.
     pub unverifiable: bool,
-    /// The block uses a translation from the latest batch (PCSLOP_JIT_VERIFY=new).
+    /// The block uses a translation from the latest batch (PCSLOP_JIT_VERIFY=new). Only known in verify mode.
     pub recent: bool,
     /// The block leaves for the interpreter after this many instructions.
     pub interp_after: Option<usize>,
@@ -147,6 +148,15 @@ pub struct Compiled {
 }
 
 impl Compiled {
+    /// Leaves its buffers to the thread's next translation.
+    pub fn recycle(self) {
+        a64::recycle(self.code);
+        if let Some(mut s) = SCRATCH.take() {
+            (s.boundaries, s.chains) = (self.boundaries, self.chains);
+            SCRATCH.set(Some(s));
+        }
+    }
+
     /// Appends `tail`, translated for the address right after this code.
     pub fn append(mut self, tail: Compiled) -> Compiled {
         let off = self.code.len() as u32;
@@ -3284,6 +3294,9 @@ impl Emit {
 
 /// Whether `Emit::mmx` translates `insn`.
 fn mmx_supported(insn: &Insn) -> bool {
+    if insn.op < 0x100 {
+        return false;
+    }
     let (op, reg) = (insn.op, insn.reg());
     matches!(op, 0x16e | 0x17e | 0x16f | 0x17f | 0x1db | 0x1df | 0x1eb | 0x1ef | 0x1d4 | 0x1fb)
         || matches!(op, 0x170 | 0x1c4 | 0x1d1..=0x1d3 | 0x1e1 | 0x1e2 | 0x1f1..=0x1f4 | 0x1f6 | 0x200..=0x20b | 0x21c..=0x21e | 0x30f)
@@ -3353,9 +3366,6 @@ fn is_recent(insn: &Insn) -> bool {
     }
 }
 
-/// Translates the block starting at `eip`. `byte(eip)` returns the code byte at
-/// a linear address on the block's page or the next one, or `None` where it
-/// cannot. Only an instruction that straddles the page end reads the next page.
 /// Whether the translator handles this instruction rather than exiting to the interpreter.
 pub fn translatable(insn: &Insn, pc: u32, user: bool, smp: bool, seg: Option<Seg>) -> bool {
     let mut e = Emit::new(Asm::new(), user, smp, seg);
@@ -3364,24 +3374,27 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, smp: bool, seg: Option<Seg
 
 /// The flags each instruction of the block at `eip` must produce, `superblock`
 /// meaning conditional branches leave through side exits. `exact` is verify mode.
+#[allow(clippy::too_many_arguments)]
 fn flag_needs(
     eip: u32,
     isa: Isa,
-    byte: &mut impl FnMut(u32) -> Option<u8>,
+    code: &mut Code<impl Fetch>,
+    s: &mut Scratch,
     user: bool,
     exact: bool,
     superblock: bool,
     seg: Option<Seg>,
-) -> Vec<u8> {
+) {
+    let Scratch { effects, need, .. } = s;
+    effects.clear();
     let base = seg.map_or(0, |s| s.cs_base);
     let code16 = seg.is_some_and(|s| s.code16);
     let page = eip.wrapping_add(base) & !0xfff;
-    let mut effects = Vec::new();
     let mut pc = eip;
     let mut stop_after_next = false;
     let mut live_out = None;
     while effects.len() < MAX_INSNS {
-        let Some(insn) = decode_for(isa, !code16, |i| fetch(byte, seg, pc, i)) else { break };
+        let Ok(insn) = insn_at(code, isa, seg, pc) else { break };
         let end = pc.wrapping_add(insn.len as u32);
         if end.wrapping_sub(1).wrapping_add(base) & !0xfff != page {
             break;
@@ -3396,11 +3409,11 @@ fn flag_needs(
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };
         }
         if let (flags::Flow::Branch, Some(target)) = (e.flow, target) {
-            let taken = if exact { flags::ALL } else { live_in(target, isa, byte, page, seg) };
+            let taken = if exact { flags::ALL } else { live_in(target, isa, code, page, seg) };
             e.reads |= taken;
             e.flow = if superblock && !stop_after_next { flags::Flow::Next } else { flags::Flow::End };
             if e.flow == flags::Flow::End {
-                live_out = Some(if exact { flags::ALL } else { live_in(end, isa, byte, page, seg) });
+                live_out = Some(if exact { flags::ALL } else { live_in(end, isa, code, page, seg) });
             }
         }
         effects.push(e);
@@ -3411,7 +3424,7 @@ fn flag_needs(
                 && matches!(insn.op, 0xe9 | 0xeb)
                 && let Some(target) = target
             {
-                live_out = Some(live_in(target, isa, byte, page, seg));
+                live_out = Some(live_in(target, isa, code, page, seg));
             }
             break;
         }
@@ -3420,16 +3433,47 @@ fn flag_needs(
     let live_out = live_out.unwrap_or(if exact || effects.last().is_some_and(|e| e.flow == flags::Flow::End) {
         flags::ALL
     } else {
-        live_in(pc, isa, byte, page, seg)
+        live_in(pc, isa, code, page, seg)
     });
-    flags::needed(&effects, live_out)
+    flags::needed(effects, live_out, need)
 }
 
-/// Decodes an instruction, unless a CPU with `isa` has no such one: it then
-/// goes to the interpreter, which raises #UD.
-pub(super) fn decode_for(isa: Isa, code32: bool, mut byte: impl FnMut(u32) -> Option<u8>) -> Option<Insn> {
-    let insn = decode::<()>(code32, |i| byte(i).ok_or(())).ok()?;
-    (isa.runs(isa::needs(&insn)) && !x86::interp::bad_lock(&insn)).then(|| without_idle_rep(insn))
+/// `add icount, icount, #n`.
+fn add_count(icount: Reg, n: u32) -> u32 {
+    assert!(n < 1 << 12);
+    0x9100_0000 | n << 10 | (icount.0 as u32) << 5 | icount.0 as u32
+}
+
+/// What translations on one thread use one after the other, so that they do not
+/// allocate it each time.
+#[derive(Default)]
+struct Scratch {
+    effects: Vec<flags::Effect>,
+    /// The flags each instruction of the block must produce. Empty for all of them.
+    need: Vec<u8>,
+    boundaries: Vec<(u32, u32)>,
+    chains: Vec<(u32, u32)>,
+    starts: Vec<(usize, usize)>,
+    cold: Vec<(usize, x87::X87Block, XmmCache, Cold)>,
+    /// See `compile_pass`.
+    count_sites: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
+}
+
+fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
+    let mut s = SCRATCH.take().unwrap_or_default();
+    s.need.clear();
+    let r = f(&mut s);
+    SCRATCH.set(Some(s));
+    r
+}
+
+fn emptied<T>(v: &mut Vec<T>) -> Vec<T> {
+    v.clear();
+    std::mem::take(v)
 }
 
 /// `insn` without a REP prefix that it ignores: outside string instructions
@@ -3442,29 +3486,31 @@ fn without_idle_rep(mut insn: Insn) -> Insn {
     insn
 }
 
-/// Byte `i` of the instruction at EIP `pc`, read at its linear address; None
-/// past the end of a 16-bit code segment, where IP would wrap.
-fn fetch(byte: &mut impl FnMut(u32) -> Option<u8>, seg: Option<Seg>, pc: u32, i: u32) -> Option<u8> {
-    let at = pc.wrapping_add(i);
-    match seg {
-        None => byte(at),
-        Some(s) if s.code16 && at > 0xffff => None,
-        Some(s) => byte(at.wrapping_add(s.cs_base)),
-    }
+/// The instruction at EIP `pc`, unless a CPU with `isa` has no such one: it then
+/// goes to the interpreter, which raises #UD. The error is that of `Code::insn`,
+/// which also misses the bytes past the end of a 16-bit code segment.
+pub(crate) fn insn_at(code: &mut Code<impl Fetch>, isa: Isa, seg: Option<Seg>, pc: u32) -> Result<Insn, bool> {
+    let (base, code16) = seg.map_or((0, false), |s| (s.cs_base, s.code16));
+    let byte = |i: u32| {
+        let at = pc.wrapping_add(i);
+        (!code16 || at <= 0xffff).then(|| at.wrapping_add(base) as u64)
+    };
+    let size = if code16 { CodeSize::Bits16 } else { CodeSize::Bits32 };
+    let known = |insn: Insn| (isa.runs(isa::needs(&insn)) && !x86::interp::bad_lock(&insn)).then(|| without_idle_rep(insn));
+    code.insn(pc.wrapping_add(base) as u64, size, byte, known)
 }
 
 /// Flags code at EIP `at` may read before writing them. Stays on the linear
 /// `page`, whose code cannot change without dropping the block that asked.
-pub(super) fn live_in(at: u32, isa: Isa, byte: &mut impl FnMut(u32) -> Option<u8>, page: u32, seg: Option<Seg>) -> u8 {
+pub(super) fn live_in(at: u32, isa: Isa, code: &mut Code<impl Fetch>, page: u32, seg: Option<Seg>) -> u8 {
     let base = seg.map_or(0, |s| s.cs_base);
-    let code16 = seg.is_some_and(|s| s.code16);
     let (mut live, mut written) = (0, 0);
     let mut pc = at;
     for _ in 0..16 {
         if pc.wrapping_add(base) & !0xfff != page {
             break;
         }
-        let Some(insn) = decode_for(isa, !code16, |i| fetch(byte, seg, pc, i)) else { break };
+        let Ok(insn) = insn_at(code, isa, seg, pc) else { break };
         let end = pc.wrapping_add(insn.len as u32);
         if end.wrapping_sub(1).wrapping_add(base) & !0xfff != page {
             break;
@@ -3483,12 +3529,12 @@ pub(super) fn live_in(at: u32, isa: Isa, byte: &mut impl FnMut(u32) -> Option<u8
     live | (flags::ALL & !written)
 }
 
-/// Translates the block at `eip`; `byte` reads code at linear addresses.
+/// Translates the block at `eip`.
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     eip: u32,
     isa: Isa,
-    mut byte: impl FnMut(u32) -> Option<u8>,
+    code: &mut Code<impl Fetch>,
     block_va: u64,
     rt_va: u64,
     rt: &Entries,
@@ -3500,28 +3546,32 @@ pub fn compile(
     seg: Option<Seg>,
 ) -> Compiled {
     let superblock = chain;
-    let need = if self_check { Vec::new() } else { flag_needs(eip, isa, &mut byte, user, exact_flags, superblock, seg) };
-    let mut pass =
-        |head, max_insns| compile_pass(eip, isa, &mut byte, block_va, rt_va, rt, chain, user, self_check, &need, head, max_insns, counters, seg);
-    let mut max_insns = MAX_INSNS;
-    let (mut out, mut seen) = loop {
-        match pass(None, max_insns) {
-            Some(done) => break done,
-            None => max_insns /= 2,
+    with_scratch(|s| {
+        if !self_check {
+            flag_needs(eip, isa, code, s, user, exact_flags, superblock, seg);
         }
-    };
-    // A loop of x87 code: translate it again assuming at its start the x87
-    // state its back edge has, until the back edge matches.
-    for _ in 0..3 {
-        let Some(back) = seen.filter(|_| chain && !self_check) else { break };
-        let Some((code, again)) = pass(Some(back.loop_head()), max_insns) else { break };
-        if code.x87_loop {
-            out = code;
-            break;
+        let mut pass =
+            |head, max_insns| compile_pass(eip, isa, code, s, block_va, rt_va, rt, chain, user, self_check, exact_flags, head, max_insns, counters, seg);
+        let mut max_insns = MAX_INSNS;
+        let (mut out, mut seen) = loop {
+            match pass(None, max_insns) {
+                Some(done) => break done,
+                None => max_insns /= 2,
+            }
+        };
+        // A loop of x87 code: translate it again assuming at its start the x87
+        // state its back edge has, until the back edge matches.
+        for _ in 0..3 {
+            let Some(back) = seen.filter(|_| chain && !self_check) else { break };
+            let Some((code, again)) = pass(Some(back.loop_head()), max_insns) else { break };
+            if code.x87_loop {
+                out = code;
+                break;
+            }
+            seen = again;
         }
-        seen = again;
-    }
-    out
+        out
+    })
 }
 
 /// One translation of up to `max_insns` instructions, or None when the code
@@ -3530,14 +3580,15 @@ pub fn compile(
 fn compile_pass(
     eip: u32,
     isa: Isa,
-    mut byte: impl FnMut(u32) -> Option<u8>,
+    source: &mut Code<impl Fetch>,
+    s: &mut Scratch,
     block_va: u64,
     rt_va: u64,
     rt: &Entries,
     chain: bool,
     user: bool,
     self_check: bool,
-    need: &[u8],
+    verify: bool,
     head: Option<x87::X87Block>,
     max_insns: usize,
     counters: Option<u64>,
@@ -3554,7 +3605,7 @@ fn compile_pass(
         unstale_va: rt_va + rt.unstale as u64,
         desc_read_va: rt_va + rt.desc_read as u64,
         page: chain.then_some(lin(eip) & !0xfff),
-        chains: Vec::new(),
+        chains: emptied(&mut s.chains),
         user,
         stored: false,
         need: flags::ALL,
@@ -3572,8 +3623,8 @@ fn compile_pass(
         counters: None,
         exits: Vec::new(),
         returns: Vec::new(),
-        cold: Vec::new(),
-        starts: Vec::new(),
+        cold: emptied(&mut s.cold),
+        starts: emptied(&mut s.starts),
         smp: rt.smp,
         seg,
         mseg: None,
@@ -3584,7 +3635,7 @@ fn compile_pass(
     e.fold_ok = !self_check && seg.is_none();
     e.lp.start = eip;
     e.counters = counters;
-    let mut boundaries = Vec::with_capacity(32);
+    let mut boundaries = emptied(&mut s.boundaries);
     let mut pc = eip;
     let mut insns = 0;
     let mut unverifiable = false;
@@ -3612,22 +3663,18 @@ fn compile_pass(
     let mut x87_snaps = Vec::new();
     let mut sti_x87 = x87::X87Block::default();
     // ICOUNT is added where each stretch between side exits starts: (word, instructions before it).
-    let mut count_sites = vec![(0usize, 0usize)];
+    let mut count_sites = emptied(&mut s.count_sites);
+    count_sites.push((0usize, 0usize));
     loop {
-        let mut missing = false;
-        let insn = decode_for(isa, seg.is_none_or(|s| !s.code16), |i| {
-            let b = fetch(&mut byte, seg, pc, i);
-            missing |= b.is_none();
-            b
-        });
-        let Some(insn) = insn else {
+        let insn = insn_at(source, isa, seg, pc);
+        let Ok(insn) = insn else {
             if let Some(at) = sti {
                 e.x87 = sti_x87;
                 e.back_to_sti(at, &mut pc, &mut insns, &mut boundaries);
             } else if insns == 0 {
                 e.exit_interp(pc);
                 interp_after = Some(0);
-                retry = missing;
+                retry = insn == Err(true);
             } else {
                 e.goto(pc);
             }
@@ -3646,14 +3693,14 @@ fn compile_pass(
         let start = e.a.pos();
         let end = pc.wrapping_add(insn.len as u32);
         code_end = code_end.max(end);
-        recent |= is_recent(&insn) || !on_page(end.wrapping_sub(1));
+        recent |= verify && (is_recent(&insn) || !on_page(end.wrapping_sub(1)));
         if !on_page(end.wrapping_sub(1)) {
             if let Some(at) = sti {
                 e.x87 = sti_x87;
                 e.back_to_sti(at, &mut pc, &mut insns, &mut boundaries);
                 break;
             }
-            let tail: Vec<u8> = (page.wrapping_add(0x1000)..lin(end)).map(|a| byte(a).unwrap_or(0)).collect();
+            let tail: Vec<u8> = (page.wrapping_add(0x1000)..lin(end)).map(|a| source.byte(a as u64).unwrap_or(0)).collect();
             let slow = e.a.label();
             e.check_code_bytes(page.wrapping_add(0x1000), &tail, slow);
             e.need = flags::ALL;
@@ -3679,7 +3726,7 @@ fn compile_pass(
             break;
         }
         e.stored = false;
-        e.need = need.get(insns).copied().unwrap_or(flags::ALL);
+        e.need = s.need.get(insns).copied().unwrap_or(flags::ALL);
         e.superblock = superblock && sti.is_none();
         e.sti_shadow = sti.is_some();
         e.at = pc;
@@ -3759,7 +3806,7 @@ fn compile_pass(
         let page_end = page.wrapping_add(0x1000);
         let (start, code_end) = (lin(eip), lin(code_end));
         let last = if code_end > page_end || code_end < start { page_end } else { code_end };
-        let bytes: Vec<u8> = (start..last).map(|a| byte(a).unwrap_or(0)).collect();
+        let bytes: Vec<u8> = (start..last).map(|a| source.byte(a as u64).unwrap_or(0)).collect();
         let stale = e.a.label();
         e.check_bytes_in_page(start, &bytes, stale);
         e.a.b(body);
@@ -3772,11 +3819,10 @@ fn compile_pass(
     let segment = |k: usize| count_sites.get(k + 1).map_or(insns, |&(_, n)| n) - count_sites[k].1;
     let sites = count_sites.iter().enumerate().map(|(k, &(word, _))| (word, segment(k)));
     for (word, n) in sites.chain(e.lp.counts.iter().map(|&w| (w, segment(0)))) {
-        let mut count = Asm::new();
-        count.add_imm(Size::X, ICOUNT, ICOUNT, n as u32);
-        code[word] = count.code[0];
+        code[word] = add_count(ICOUNT, n as u32);
     }
     let x87_loop = !e.lp.counts.is_empty();
+    (s.cold, s.starts, s.count_sites) = (e.cold, e.starts, count_sites);
     let compiled =
         Compiled { code, boundaries, insns, chains: e.chains, returns: Vec::new(), stubs: Vec::new(), unverifiable, recent, interp_after, retry, x87: x87_snaps, x87_loop, exits: e.exits };
     Some((compiled, e.lp.seen))

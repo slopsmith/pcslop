@@ -37,6 +37,9 @@ fn xmm(n: usize) -> i32 {
 /// Whether `insn` is an SSE instruction this module handles, given its opcode
 /// and mandatory prefix; the translator tries it before anything else.
 pub(super) fn is_sse(insn: &Insn) -> bool {
+    if insn.op < 0x100 {
+        return false;
+    }
     let pfx = prefix(insn);
     let mem = insn.mem.is_some();
     match insn.op {

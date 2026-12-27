@@ -4,10 +4,11 @@
 
 use a64::{Asm, Cond, Label, Logic, Reg, Shift, Size, Width, ZR, r};
 use x86::cpu::{cr4, flags as eflags};
-use x86::decode::{CodeSize, Insn, MemOperand, NO_REG, RIP, Rep, decode_as};
+use x86::decode::{CodeSize, Insn, MemOperand, NO_REG, RIP, Rep};
 use x86::isa::{self, Isa};
 
-use super::{Compiled, flags, x86_cond};
+use super::{Compiled, Scratch, emptied, flags, x86_cond};
+use crate::code::{Code, Fetch};
 use crate::layout;
 use crate::runtime::long::{AF_AUX, ICOUNT, PF_RESULT, SEG_BASE, asm, check_canonical, guest_reg, load_eflags, read_eflags, write_flags};
 use crate::runtime::{Entries, STATE};
@@ -145,9 +146,10 @@ pub fn canonical(v: u64) -> bool {
     (v << 16) as i64 >> 16 == v as i64
 }
 
-fn decode_for(isa: Isa, code64: bool, mut byte: impl FnMut(u32) -> Option<u8>) -> Option<Insn> {
-    let size = if code64 { CodeSize::Bits64 } else { CodeSize::Bits32 };
-    decode_as::<()>(size, |i| byte(i).ok_or(())).ok().filter(|insn| isa.runs(isa::needs(insn)))
+/// The instruction at `pc`, or whether one of its bytes was missing.
+fn insn_at(p: &Params, code: &mut Code<impl Fetch>, pc: u64) -> Result<Insn, bool> {
+    let size = if p.code64 { CodeSize::Bits64 } else { CodeSize::Bits32 };
+    code.insn(pc, size, |i| Some(pc.wrapping_add(i as u64)), |insn| p.isa.runs(isa::needs(&insn)).then_some(insn))
 }
 
 /// `flags::effect`, which knows 32-bit code only.
@@ -2663,14 +2665,14 @@ fn end_on(page: u64, pc: u64, insn: &Insn) -> Option<u64> {
 }
 
 /// Flags that code at `at` may read before it writes them, looking only at `page`.
-fn live_in(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, at: u64) -> u8 {
+fn live_in(p: &Params, code: &mut Code<impl Fetch>, at: u64) -> u8 {
     let page = p.rip & !0xfff;
     let (mut live, mut written, mut pc) = (0, 0, at);
     for _ in 0..16 {
         if pc & !0xfff != page {
             break;
         }
-        let Some(insn) = decode_for(p.isa, p.code64, |i| byte(pc.wrapping_add(i as u64))) else { break };
+        let Ok(insn) = insn_at(p, code, pc) else { break };
         let Some(end) = end_on(page, pc, &insn) else { break };
         let e = effect(&insn);
         live |= e.reads & !written;
@@ -2687,18 +2689,19 @@ fn live_in(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, at: u64) -> u8 
 }
 
 /// The flags that each instruction of the block must produce.
-fn flag_needs(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>) -> Vec<u8> {
+fn flag_needs(p: &Params, code: &mut Code<impl Fetch>, s: &mut Scratch) {
+    let Scratch { effects, need, .. } = s;
+    effects.clear();
     let page = p.rip & !0xfff;
-    let mut effects = Vec::new();
     let mut pc = p.rip;
     let mut live_out = None;
     while effects.len() < MAX_INSNS {
-        let Some(insn) = decode_for(p.isa, p.code64, |i| byte(pc.wrapping_add(i as u64))) else { break };
+        let Ok(insn) = insn_at(p, code, pc) else { break };
         let Some(end) = end_on(page, pc, &insn) else { break };
         let mut e = effect(&insn);
         if e.flow == flags::Flow::Branch {
             let target = end.wrapping_add(relative(&insn) as u64);
-            e.reads |= live_in(p, byte, target);
+            e.reads |= live_in(p, code, target);
             e.flow = flags::Flow::Next;
         }
         let flow = e.flow;
@@ -2706,41 +2709,46 @@ fn flag_needs(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>) -> Vec<u8> {
         pc = end;
         if flow == flags::Flow::End {
             live_out = Some(match insn.op {
-                0xe9 | 0xeb => live_in(p, byte, end.wrapping_add(relative(&insn) as u64)),
+                0xe9 | 0xeb => live_in(p, code, end.wrapping_add(relative(&insn) as u64)),
                 _ => flags::ALL,
             });
             break;
         }
     }
-    let live_out = live_out.unwrap_or_else(|| live_in(p, byte, pc));
-    flags::needed(&effects, live_out)
+    let live_out = live_out.unwrap_or_else(|| live_in(p, code, pc));
+    flags::needed(effects, live_out, need)
 }
 
-/// Translates the block at `p.rip`; `byte` reads its code by linear address,
-/// from its page and the next one.
-pub fn compile(p: &Params, mut byte: impl FnMut(u64) -> Option<u8>) -> Compiled {
+/// Translates the block at `p.rip`.
+pub fn compile(p: &Params, code: &mut Code<impl Fetch>) -> Compiled {
     // Verify mode compares the flags wherever a block ends.
-    let need = if p.self_check || !p.chain { Vec::new() } else { flag_needs(p, &mut byte) };
-    let mut max = MAX_INSNS;
-    loop {
-        match compile_pass(p, &mut byte, &need, max) {
-            Some(c) => return c,
-            None => max /= 2,
+    super::with_scratch(|s| {
+        if !p.self_check && p.chain {
+            flag_needs(p, code, s);
         }
-    }
+        let mut max = MAX_INSNS;
+        loop {
+            match compile_pass(p, code, s, max) {
+                Some(c) => return c,
+                None => max /= 2,
+            }
+        }
+    })
 }
 
 /// One translation of at most `max_insns` instructions, or None when the code
 /// is too long for its branches.
-fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8], max_insns: usize) -> Option<Compiled> {
+fn compile_pass(p: &Params, source: &mut Code<impl Fetch>, s: &mut Scratch, max_insns: usize) -> Option<Compiled> {
     let mut e = Emit::new(p);
     let page = e.page;
-    let mut boundaries = Vec::new();
+    e.chains = emptied(&mut s.chains);
+    let mut boundaries = emptied(&mut s.boundaries);
     let (mut pc, mut insns) = (p.rip, 0);
     let (mut unverifiable, mut retry, mut interp_after) = (false, false, None);
     let mut code_end = p.rip;
     // ICOUNT is added where each stretch between side exits starts: (word, instructions before it).
-    let mut count_sites = vec![(0usize, 0usize)];
+    let mut count_sites = emptied(&mut s.count_sites);
+    count_sites.push((0usize, 0usize));
     e.a.nop();
     let (check, body) = (e.a.label(), e.a.label());
     if p.self_check {
@@ -2754,18 +2762,13 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
         e.exit_interp(at);
     };
     loop {
-        let mut missing = false;
-        let insn = decode_for(p.isa, p.code64, |i| {
-            let b = byte(pc.wrapping_add(i as u64));
-            missing |= b.is_none();
-            b
-        });
-        let crosses = insn.is_some_and(|insn| end_on(page, pc, &insn).is_none());
-        if crosses || !insn.is_some_and(|insn| !sse::is_sse(&insn) && e.windowed(&insn)) {
+        let insn = insn_at(p, source, pc);
+        let crosses = insn.is_ok_and(|insn| end_on(page, pc, &insn).is_none());
+        if crosses || !insn.is_ok_and(|insn| !sse::is_sse(&insn) && e.windowed(&insn)) {
             e.close_window();
         }
         let start = e.a.pos();
-        let Some(insn) = insn else {
+        let Ok(insn) = insn else {
             code_end = code_end.max(pc.wrapping_add(15));
             match shadow {
                 Some((start, at, n, nb)) => {
@@ -2776,7 +2779,7 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
                 None if insns == 0 => {
                     e.exit_interp(pc);
                     interp_after = Some(0);
-                    retry = missing;
+                    retry = insn == Err(true);
                 }
                 None => e.goto(pc),
             }
@@ -2788,7 +2791,7 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
         let end = e.wrap(pc.wrapping_add(insn.len as u64));
         (e.at, e.next) = (pc, end);
         e.stored = false;
-        e.need = need.get(insns).copied().unwrap_or(flags::ALL);
+        e.need = s.need.get(insns).copied().unwrap_or(flags::ALL);
         e.in_shadow = shadow.is_some();
         if crosses {
             if let Some((start, at, n, nb)) = shadow {
@@ -2798,7 +2801,7 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
                 break;
             }
             let next_page = page.wrapping_add(0x1000);
-            let tail: Vec<u8> = (0..insn.len as u64).map(|i| pc.wrapping_add(i)).filter(|a| a & !0xfff != page).map(|a| byte(a).unwrap_or(0)).collect();
+            let tail: Vec<u8> = (0..insn.len as u64).map(|i| pc.wrapping_add(i)).filter(|a| a & !0xfff != page).map(|a| source.byte(a).unwrap_or(0)).collect();
             if (p.code64 && !canonical(next_page)) || (!p.code64 && next_page >> 32 != 0) {
                 e.exit_interp(pc);
                 interp_after.get_or_insert(insns);
@@ -2870,7 +2873,7 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
     if p.self_check {
         e.a.bind(check);
         let len = (code_end.wrapping_sub(p.rip)).min(0x1000 - (p.rip & 0xfff));
-        let bytes: Vec<u8> = (0..len).map(|i| byte(p.rip + i).unwrap_or(0)).collect();
+        let bytes: Vec<u8> = (0..len).map(|i| source.byte(p.rip + i).unwrap_or(0)).collect();
         let stale = e.a.label();
         e.check_bytes(p.rip, &bytes, stale);
         e.a.b(body);
@@ -2880,10 +2883,9 @@ fn compile_pass(p: &Params, byte: &mut impl FnMut(u64) -> Option<u8>, need: &[u8
     let mut code = e.a.try_finish()?;
     for (k, &(word, before)) in count_sites.iter().enumerate() {
         let n = count_sites.get(k + 1).map_or(insns, |s| s.1) - before;
-        let mut count = Asm::new();
-        count.add_imm(Size::X, ICOUNT, ICOUNT, n as u32);
-        code[word] = count.finish()[0];
+        code[word] = super::add_count(ICOUNT, n as u32);
     }
+    s.count_sites = count_sites;
     Some(Compiled {
         code,
         returns: Vec::new(),

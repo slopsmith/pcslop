@@ -9,7 +9,8 @@ use x86::bus::Bus;
 use x86::cpu::{CS, Cpu, DS, ES, FS, GS, SS, Segment, attr, cr0, cr4, flags};
 use x86::{interp, msr};
 
-use super::{BLOCK_BYTES, BlockInfo, Ctx, FxHasher, Jit, VERIFY_RUNS, load_fpu, probe_code, store_fpu};
+use super::code::Code;
+use super::{BLOCK_BYTES, BlockInfo, BusCode, Ctx, FxHasher, Jit, VERIFY_RUNS, load_fpu, store_fpu};
 use crate::layout::{self, Space};
 use crate::runtime::long::{EPOCHS, HASH_SHIFT, KEY_CODE32, KEY_USER, TAG_CODE32, TAG_EPOCH, TAG_GLOBAL, TAG_USER};
 use crate::state::{self, switched, walk};
@@ -346,7 +347,6 @@ impl Jit {
         let block_va = self.space.va(self.cache.next());
         let lin_page = rip & !0xfff;
         let next_lin = lin_page.wrapping_add(0x1000);
-        let mut next_phys: Option<Option<u32>> = None;
         let isa = cpu.model.isa();
         let entries = self.near_entries();
         let params = Params {
@@ -360,14 +360,9 @@ impl Jit {
             code64: self.key_ctx & KEY_CODE32 == 0,
             self_check,
         };
-        let compiled = compile(&params, |a| match a & !0xfff {
-            p if p == lin_page => Some(bus.read8(page | (a & 0xfff) as u32)),
-            p if p == next_lin && canonical(p) => {
-                let p = *next_phys.get_or_insert_with(|| probe_code(cpu, bus, next_lin));
-                p.map(|p| bus.read8(p | (a & 0xfff) as u32))
-            }
-            _ => None,
-        });
+        let next = canonical(next_lin).then_some(next_lin);
+        let mut code = Code::new(&mut self.reads, rip, BusCode { cpu: &mut *cpu, bus: &mut *bus, page: (lin_page, page), next, next_phys: None });
+        let compiled = compile(&params, &mut code);
         let bytes = compiled.code.len() * 4;
         if self.make_room(bytes) {
             return self.translate_long(cpu, bus, rip, phys, user);
@@ -390,13 +385,13 @@ impl Jit {
         let info = BlockInfo {
             va: block_va,
             site,
-            boundaries: compiled.boundaries.into(),
+            boundaries: compiled.boundaries[..].into(),
             insns: compiled.insns as u32,
             interp_after: compiled.interp_after.map(|n| n as u32),
             x87: Box::default(),
-            stubs: compiled.stubs.into(),
+            stubs: compiled.stubs[..].into(),
             verified: if trusted { VERIFY_RUNS } else { 0 },
-            chains: compiled.chains.into(),
+            chains: compiled.chains[..].into(),
             returns: Box::default(),
             counters: None,
             tier2: false,
@@ -404,6 +399,7 @@ impl Jit {
             source: None,
         };
         self.blocks.insert(key, Box::new(info));
+        compiled.recycle();
         if !self_check {
             self.add_code_page(bus, key, phys);
         }

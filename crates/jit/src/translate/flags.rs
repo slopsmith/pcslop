@@ -155,16 +155,16 @@ pub fn cond_reads(op: u16) -> u8 {
     }
 }
 
-/// The flags each instruction must produce, given the effects of the
+/// Fills `need` with the flags each instruction must produce, given the effects of the
 /// instructions of the block in order and the flags live after the block.
-pub fn needed(effects: &[Effect], live_out: u8) -> Vec<u8> {
+pub fn needed(effects: &[Effect], live_out: u8, need: &mut Vec<u8>) {
     let mut live = live_out;
-    let mut need = vec![ALL; effects.len()];
+    need.clear();
+    need.resize(effects.len(), ALL);
     for (i, e) in effects.iter().enumerate().rev() {
         need[i] = (e.writes | e.may) & live;
         live = (live & !e.writes) | e.reads;
     }
-    need
 }
 
 #[cfg(test)]
@@ -173,6 +173,12 @@ mod tests {
 
     fn e(reads: u8, writes: u8, may: u8) -> Effect {
         Effect { reads, writes, may, flow: Flow::Next }
+    }
+
+    fn needed(effects: &[Effect], live_out: u8) -> Vec<u8> {
+        let mut need = Vec::new();
+        super::needed(effects, live_out, &mut need);
+        need
     }
 
     #[test]
