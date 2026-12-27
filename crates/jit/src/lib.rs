@@ -173,6 +173,8 @@ pub struct Stats {
     pub miss_exits: u64,
     pub shadow_fills: u64,
     pub page_faults: u64,
+    /// Guest page faults delivered inside the VM without an exit.
+    pub vm_page_faults: u64,
     pub mmio_exits: u64,
     pub smc_invalidations: u64,
     /// Locked accesses that ARM's atomics cannot do, across a 16-byte boundary.
@@ -602,6 +604,7 @@ impl Jit {
         let (_, entries) = runtime::build(smp, space);
         rt.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         rt.as_mut_slice()[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
+        rt.as_mut_slice()[layout::FAULT_SITES..layout::FAULT_SITES_END].fill(0xff);
         rt.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
         unsafe { vm.map(rt.as_ptr(), ipa, layout::RUNTIME_SIZE, mem::RWX)? };
 
@@ -974,14 +977,19 @@ impl Jit {
             .collect()
     }
 
+    /// The x87, MMX and SSE state held in registers at the boundary before `pc`.
+    fn snap_at(&self, pc: u64) -> Option<translate::X87Snap> {
+        let (&va, &key) = self.by_va.range(..=pc).next_back()?;
+        let b = &self.blocks[&key];
+        let word = ((pc - va) / 4) as u32;
+        let &(start, _) = b.boundaries.iter().rev().find(|(w, _)| *w <= word)?;
+        b.x87.iter().rev().find(|(w, _)| *w == start).map(|&(_, snap)| snap)
+    }
+
     /// Writes back the x87 state held in registers at the boundary before `pc`
     /// when the host abandons a block; `xregs` are x2..x4 (TOP, TAGS, SW).
     fn x87_deopt(&mut self, pc: u64, xregs: [u64; 3]) -> hvf::Result<()> {
-        let Some((&va, &key)) = self.by_va.range(..=pc).next_back() else { return Ok(()) };
-        let b = &self.blocks[&key];
-        let word = ((pc - va) / 4) as u32;
-        let Some(&(start, _)) = b.boundaries.iter().rev().find(|(w, _)| *w <= word) else { return Ok(()) };
-        let Some(&(_, snap)) = b.x87.iter().rev().find(|(w, _)| *w == start) else { return Ok(()) };
+        let Some(snap) = self.snap_at(pc) else { return Ok(()) };
         for n in 0..8 {
             if snap.xmm & 1 << n != 0 {
                 let v = self.vcpu.simd_reg(n as u32)?;
@@ -1137,6 +1145,15 @@ impl Jit {
         // The verifier's interpreter reads the timer later than translated code would.
         let pm_timer = self.pm_timer.filter(|_| !self.verify);
         let vm_fill = self.vm_fill;
+        let pf_in_vm = vm_fill
+            && !self.verify
+            && seg.is_none()
+            && cpu.eflags & x86::cpu::flags::TF == 0
+            && cpu.tr.present()
+            && matches!(cpu.tr.attr & 0x1f, 9 | 11)
+            && cpu.tr.limit >= 11
+            && cpu.idtr.limit >= 8 * interp::vector::PF as u16 + 7
+            && !interp::tracing_page_faults();
         let afp = self.afp;
         let ttbr0 = [0, 1].map(|r| self.ttbr0(r));
         let roots = [0, 1].map(|r| self.shadow[r].root_va(self.space));
@@ -1254,6 +1271,8 @@ impl Jit {
         s.ldtr_nulled = 0;
         s.ldtr_sel = cpu.ldtr.selector as u32;
         s.tr_sel = cpu.tr.selector as u32;
+        s.tss_base = cpu.tr.base as u32;
+        s.pf_in_vm = pf_in_vm as u32;
         s.sse_fp_ok = (sse_ok && afp && cpu.mxcsr & 0x1f80 == 0x1f80) as u32;
         self.set_epoch_ctx(seg.map(|g| epoch_key(&g, cpu.cpl() == 3)));
     }
@@ -1471,6 +1490,10 @@ impl Jit {
             cpu.ldtr = x86::cpu::Segment { selector: sel, ..Default::default() };
         }
         self.root = user as usize;
+        let (delivered, cr2) = (self.state().pf_delivered, self.state().cr2);
+        if std::mem::replace(&mut self.stats.vm_page_faults, delivered) != delivered {
+            cpu.cr2 = cr2 as u64;
+        }
         if let Some(g) = self.seg {
             return self.sync_segs(cpu, g);
         }
@@ -1943,6 +1966,7 @@ impl Jit {
         self.mem.as_mut_slice()[layout::CODE_BITMAP..layout::CODE_BITMAP_END].fill(0);
         self.code_next = layout::CODE_CACHE;
         self.mem.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
+        self.mem.as_mut_slice()[layout::FAULT_SITES..layout::FAULT_SITES_END].fill(0xff);
         self.flush_shadow();
     }
 
@@ -2879,6 +2903,7 @@ impl Jit {
             Err(e) => {
                 self.stats.page_faults += 1;
                 self.store_state(cpu);
+                let e = interp::translate_code(cpu, bus, lin).err().unwrap_or(e);
                 let _ = interp::deliver_fault(cpu, bus, e);
                 self.load_state(cpu);
                 self.set_root(cpu);
@@ -2963,21 +2988,28 @@ impl Jit {
                 self.tlbi_page(lin);
                 self.state().resume = resume::RETRY;
             }
-            Err(e) => {
+            Err(_) => {
                 self.stats.page_faults += 1;
                 let eip = self.rip_at(elr).expect("fault outside any translated block");
                 self.deopt_at_fault(elr);
+                // The first byte that faults and the kind of access are the instruction's to tell.
+                cpu.cr2 = cr2;
                 if self.long {
-                    // The first byte that faults and the kind of access are the instruction's to tell.
-                    cpu.cr2 = cr2;
                     return self.interpret_at_fault(cpu, bus, eip);
                 }
                 self.set_eip(eip);
                 self.store_state(cpu);
-                let _ = interp::deliver_fault(cpu, bus, e);
-                self.load_state(cpu);
-                self.set_root(cpu);
-                self.state().resume = resume::DISPATCH;
+                let Some(e) = interp::raised_by(cpu, bus) else {
+                    // Another CPU mapped the page in the meantime.
+                    self.take_written_code(bus);
+                    return self.resume_after_interp(cpu, bus, interp::Exit::Continue);
+                };
+                if cpu.cr2 == far {
+                    self.note_fault_site(elr, eip, write, e);
+                }
+                cpu.eip = eip;
+                let exit = interp::deliver_fault(cpu, bus, e);
+                return self.resume_after_interp(cpu, bus, exit);
             }
         }
         None
@@ -2989,6 +3021,10 @@ impl Jit {
         self.set_eip(eip);
         self.store_state(cpu);
         let e = self.step_interp(cpu, bus);
+        self.resume_after_interp(cpu, bus, e)
+    }
+
+    fn resume_after_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, e: interp::Exit) -> Option<interp::Exit> {
         if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
             return Some(e);
         }
@@ -2998,6 +3034,24 @@ impl Jit {
         self.state().irq = bus.intr() as u32;
         self.state().resume = resume::DISPATCH;
         None
+    }
+
+    /// Lets the runtime deliver the next page faults of the ARM access at `elr`,
+    /// which raised `e` for the instruction at `eip`, unless x87, MMX or SSE
+    /// state is newer in registers there, which only the host writes back.
+    fn note_fault_site(&mut self, elr: u64, eip: u64, write: bool, e: interp::Exception) {
+        use state::site;
+        let extra = e.error.unwrap_or(0) & 2 & !((write as u32) << 1);
+        let write_only_by_arm = write && e.error.unwrap_or(0) & 2 == 0;
+        if e.vector != interp::vector::PF || write_only_by_arm || self.snap_at(elr).is_some() {
+            return;
+        }
+        let word = ((elr - self.space.runtime_va()) / 4) as u32;
+        let at = layout::FAULT_SITES + (word as usize & (layout::FAULT_SITE_ENTRIES - 1)) * site::BYTES;
+        let entry = &mut self.mem.as_mut_slice()[at..at + site::BYTES];
+        entry[site::WORD as usize..][..4].copy_from_slice(&word.to_le_bytes());
+        entry[site::ERROR as usize..][..4].copy_from_slice(&extra.to_le_bytes());
+        entry[site::EIP as usize..][..8].copy_from_slice(&eip.to_le_bytes());
     }
 
     fn note_aperture_leaf(&mut self, leaf: usize, above_ram: bool, direct: bool) {

@@ -106,13 +106,13 @@ pub fn step<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Exit {
     ctx.step()
 }
 
-/// Executes the instruction at EIP and returns the vector of the exception it
-/// raises, without delivering it.
-pub fn raised_by<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Option<u8> {
+/// Executes the instruction at EIP and returns the exception it raises, without
+/// delivering it.
+pub fn raised_by<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Option<Exception> {
     let start_eip = cpu.eip;
     let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip, port_access: 0 };
     match ctx.exec() {
-        Err(Trap::Fault(e)) => Some(e.vector),
+        Err(Trap::Fault(e)) => Some(e),
         _ => None,
     }
 }
@@ -285,6 +285,11 @@ fn exec_trace() -> Option<(u64, u64)> {
 pub fn tracing_exec(lin: impl Into<u64>) -> bool {
     let lin = lin.into();
     exec_trace().is_some_and(|(lo, hi)| (lo..hi).contains(&lin))
+}
+
+/// Whether page faults must reach the interpreter so that they get logged.
+pub fn tracing_page_faults() -> bool {
+    trace_modes().0 == 2
 }
 
 /// Whether `INT n` must reach the interpreter so that it gets logged.

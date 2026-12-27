@@ -73,6 +73,12 @@ pub const NONGLOBAL_ENTRIES: usize = 8192;
 /// bytes, an epoch key (see `Jit::seg_epoch`) and the context's index.
 pub const CTX_TABLE: usize = 0x1a_0000;
 pub const CTX_ENTRIES: usize = 4096;
+/// Where translated code took guest page faults, for the runtime to deliver the
+/// next ones itself: `FAULT_SITE_ENTRIES` of `state::site`, direct-mapped by
+/// the instruction's address.
+pub const FAULT_SITES: usize = 0x1b_0000;
+pub const FAULT_SITE_ENTRIES: usize = 4096;
+pub const FAULT_SITES_END: usize = FAULT_SITES + FAULT_SITE_ENTRIES * crate::state::site::BYTES;
 pub const SHADOW_POOL: usize = 0x20_0000;
 pub const SHADOW_POOL_END: usize = 0x100_0000;
 /// The dispatcher's cache from (EIP, CPL 3) to block, ahead of the address translation.
