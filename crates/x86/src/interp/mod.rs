@@ -173,10 +173,13 @@ impl<B: Bus> Ctx<'_, B> {
         if let Some((lo, hi)) = exec_trace() {
             let lin = self.cpu.segs[1].base.wrapping_add(self.cpu.eip);
             if (lo..hi).contains(&lin) {
+                let stack: Vec<String> =
+                    (0..12).map_while(|i| self.peek(4 * i, 4).ok()).map(|v| format!("{v:08x}")).collect();
                 let c = &*self.cpu;
+                let [eax, ecx, edx, ebx, esp, ebp, esi, edi] = c.regs;
                 eprintln!(
-                    "exec {:04x}:{:04x} eax {:08x} ebx {:08x} ecx {:08x} edx {:08x} esi {:08x} fl {:04x}",
-                    c.segs[1].selector, c.eip, c.regs[0], c.regs[3], c.regs[1], c.regs[2], c.regs[6], c.eflags & 0xfff
+                    "exec {:04x}:{:04x} eax {eax:08x} ebx {ebx:08x} ecx {ecx:08x} edx {edx:08x} esi {esi:08x} edi {edi:08x} ebp {ebp:08x} esp {esp:08x} fl {:04x} stack {}",
+                    c.segs[1].selector, c.eip, c.eflags & 0xfff, stack.join(" ")
                 );
             }
         }
@@ -246,8 +249,7 @@ fn trace_modes() -> (u8, bool) {
 }
 
 /// `PCSLOP_TRACE_EXEC=LO-HI` (hex linear addresses) logs every instruction
-/// the interpreter runs in that range, with a few registers, to follow
-/// firmware's branches.
+/// that runs in that range.
 fn exec_trace() -> Option<(u32, u32)> {
     static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
     *RANGE.get_or_init(|| {
@@ -255,6 +257,12 @@ fn exec_trace() -> Option<(u32, u32)> {
         let (lo, hi) = v.split_once('-')?;
         Some((u32::from_str_radix(lo, 16).ok()?, u32::from_str_radix(hi, 16).ok()?))
     })
+}
+
+/// Whether the interpreter must run the instruction at `lin` so that it gets
+/// logged.
+pub fn tracing_exec(lin: u32) -> bool {
+    exec_trace().is_some_and(|(lo, hi)| (lo..hi).contains(&lin))
 }
 
 /// Whether `INT n` must reach the interpreter so that it gets logged.

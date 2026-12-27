@@ -1466,6 +1466,9 @@ impl Emit {
         let next = eip.wrapping_add(insn.len as u32);
         let op = insn.op;
         let op32 = insn.op32;
+        if x86::interp::tracing_exec(eip) {
+            return Step::Unsupported;
+        }
         if let Some(step) = self.narrow_insn(insn, eip) {
             return step;
         }
