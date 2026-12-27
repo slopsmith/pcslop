@@ -173,10 +173,9 @@ stays in tier 1 for good. `lolvqlmq` lets the region go on. Python's hottest
 tier 1 block moved to tier 2, but Python, CoreMark, entities, physics and 7-Zip all
 stayed within 1%, the noise.
 
-A hot block that is dropped and translated again is also never tried again:
-`tier2_tried` is cleared only when the whole code cache is emptied. This was found
-by reading and its cost was not measured. It matters more once the cache is
-evicted in parts.
+A block that leaves the code cache may go through tier 2 again when it comes back.
+One that is dropped for another reason, because its code changed, is still never
+tried again. The cost of that was not measured.
 
 ### 64-bit guests
 
@@ -190,6 +189,63 @@ exits take 14% of the time. By count: `MOV` to a segment register 33%, `INVLPG`
 ours: XP's HAL (`806EB6E8` in the test image) polls bit 7 of the clock chip's
 register A, to calibrate its timers against real seconds. The guest would wait as
 long on a faster emulator.
+
+## Programs that run a lot of cold code
+
+Measured on `ypvyoqtq`, before the page faults of proposal 3.
+
+A large program that starts is the opposite of a benchmark: Mypal 68 in Windows
+XP runs about half a million different blocks in its first ten seconds, a
+quarter of them only once. The numbers here are a cold start of Mypal on a local
+page (`--board k8n51gmf --cpu athlon64 --gpu x1600`, 2 GB, one saved state,
+headless), from the launch until the guest is idle. The Mac was shared, so they
+vary by about 10%.
+
+| Build | Until idle | Host time in misses | Translations |
+| --- | --- | --- | --- |
+| Before | 18.8 to 20.5 s | 8.3 to 8.9 s | 1.45 M |
+| Translate at the 2nd visit | 17.6 s | 6.8 s | 0.86 M |
+| at the 4th | 15.3 s | 5.5 s | 0.51 M |
+| at the 8th | 15.0 s | 4.8 s | 0.27 M |
+| 4th, cache emptied by chunks | 13.3 to 14.4 s | 4.0 s | 0.33 M |
+| and pages no longer change hands | 11.0 to 12.4 s | 2.7 s | 0.32 M |
+| Now: 2nd visit, faster translator | 9.0 to 10.8 s | 2.0 to 2.4 s | 0.39 M |
+
+- **Pages that changed hands.** Relocated DLL pages have a private copy in each
+  process. `revive` moved all blocks of such a page to the process that ran
+  last, on every switch: 12,000 page moves and 1.5 million block moves in one
+  start. The profiler counted each as a translation, which made a few stubs look
+  like code that is translated thousands of times.
+- **Code cache size.** With 32 MiB the start takes 24.4 s, 64 MiB 15.0 s, 96 MiB
+  12.2 s, 128 MiB 10.3 s, 256 MiB 10.3 s and 512 MiB 10.2 s. It fills about 121
+  MiB. The default is 512 MiB divided by the number of CPUs, but at least 96 and
+  at most 256 MiB for each.
+- **Warm-up count.** Once pages stay put and the translator is faster, the count
+  matters little for time: 1 gives 10.5 to 10.9 s, 2 gives 10.3 to 10.8 s, 3
+  gives 11.0 to 11.6 s and 8 gives 12.6 s. 2 translates a quarter less code than
+  1.
+- **After the start.** An animated page got 2.4 times more guest work done in 20
+  s. Loading the page again in the running browser takes 1.5 to 1.9 s, before
+  1.7 to 4.4 s.
+- **`rt+0xa80` in the PC samples** is the `hvc` on the exit path. A sample that
+  arrives while the host handles an exit is counted there, so its share is host
+  time plus the cost of leaving and entering the VM, not slow runtime code.
+
+Tried or estimated, and left out:
+
+- Interpreting on through code that is already translated, to save exits: 12, 24
+  and 48 instructions took 3.6, 4.2 and 5.4 s in misses, against 2.7 s.
+- Translating ahead on another host thread. Not built. Translation itself is 1.2
+  to 1.5 s of the start by estimate, so it could save 12% at most, and page
+  tables, blocks and links would have to be shared between threads.
+- Smaller tier 1 code. Not built. An average block has 315 bytes; with no
+  evictions at the default size, only the instruction cache would gain.
+
+What is left in this start, by estimate: about 1.2 s for 1.2 million exits
+(750,000 of them misses), about 1 s in the interpreter, which walks the page
+tables and decodes again for every cold instruction (90 ns each), and 4.4
+million shadow page fills inside the VM, some of them for the 618,000 entries
+that TLB flushes dropped.
 
 ## What to do, in order
 
@@ -269,14 +325,10 @@ MSR writes and `FNCLEX`, as the 32-bit translator has most of them.
 
 ### 5. Interpret cold code first
 
-In progress in the workspace `jit-warmup`, together with evicting the cache in
-parts and flushing only the changed lines of the instruction cache. The counts
-above support it: waiting for the 8th run would save half of the translations for
-0.15% of the instructions. What this round adds for it:
-
-- Forget `tier2_tried` for a block when it is dropped.
-- Proposals 1 and 2 make a miss cheaper or rarer, so choose the threshold again
-  after them.
+Done, with a threshold of 2, together with evicting the cache in parts and
+flushing only the changed lines of the instruction cache: see "Programs that run
+a lot of cold code". Proposals 1 and 2 make a miss cheaper or rarer, so choose
+the threshold again after them (`PCSLOP_JIT_WARMUP`).
 
 ### 6. Small ones
 

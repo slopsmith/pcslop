@@ -221,7 +221,7 @@ have to agree on registers.
 
 They keep today's layout in every detail: `T0SZ = 32`, state behind plain loads
 and pairs, code without `LDTR`. The JIT picks the layout when long
-mode starts or ends (`Jit::set_long`). It then drops the code cache and the shadow tables, sets up
+mode starts or ends (`Jit::set_long`). It then drops all translations and the shadow tables, sets up
 the system registers and goes on. A guest does that once per boot.
 
 In the translator the difference is one abstraction for "load or store a field
