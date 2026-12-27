@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use x86::decode::Insn;
+
 pub type Val = u32;
 pub type Blk = u32;
 
@@ -23,6 +25,8 @@ pub enum Alu {
     Shl,
     Shr,
     Sar,
+    /// Rotates right.
+    Ror,
     /// The low half of a 32x32 product.
     Mul,
     /// The high half of a signed or unsigned product. As a `Flags` op: the
@@ -70,8 +74,9 @@ pub enum Op {
     /// A 32-bit operation. ADC and SBB take the carry from the flags value `c`.
     Bin(Alu, Val, Val, Option<Val>),
     /// The x86 flags of `op` on `a` and `b`, with `c` as in `Bin` and the
-    /// result `r`. 8- and 16-bit operations work on operands shifted left by
-    /// `shift`, so NZCV come out right; `bits` are the flags anything reads.
+    /// result `r`. 8- and 16-bit operations only define the low bits of
+    /// these: NZCV come from them shifted left by `shift`. `bits` are the
+    /// flags anything reads, here and in the other flags values.
     Flags {
         op: Alu,
         a: Val,
@@ -87,18 +92,47 @@ pub enum Op {
         a: Val,
         r: Val,
         old: Val,
+        shift: u8,
+        bits: u8,
     },
-    /// Flags of a 32-bit SHL, SHR or SAR of `a` by `n` (1 to 31) giving `r`:
-    /// AF stays as in `old`.
+    /// Flags of a SHL, SHR or SAR of `a` by `n` (1 to its width minus 1)
+    /// giving `r`: AF stays as in `old`. Narrow operands take the low
+    /// `32 - shift` bits.
     ShiftFlags {
         op: Alu,
         a: Val,
         n: u8,
         r: Val,
         old: Val,
+        shift: u8,
+        bits: u8,
+    },
+    /// Flags of a 32-bit shift by the low five bits of `n`: all stay as in
+    /// `old` when those are 0.
+    ShiftVarFlags {
+        op: Alu,
+        a: Val,
+        n: Val,
+        r: Val,
+        old: Val,
+        bits: u8,
+    },
+    /// Flags of a 32-bit ROL or ROR giving `r`: only CF and OF change.
+    RotateFlags {
+        left: bool,
+        r: Val,
+        old: Val,
+        bits: u8,
     },
     /// 1 when x86 condition `cc` (the low nibble of a Jcc) holds for the flags.
     Cond(u8, Val),
+    /// `t` when x86 condition `cc` holds for `flags`, else `f`.
+    Select {
+        cc: u8,
+        flags: Val,
+        t: Val,
+        f: Val,
+    },
     /// `v` with bits `lsb..lsb + width` sign- or zero-extended.
     Extract {
         v: Val,
@@ -115,10 +149,20 @@ pub enum Op {
     },
     Load {
         w: Width,
+        signed: bool,
         addr: Val,
     },
     Store {
         w: Width,
+        addr: Val,
+        val: Val,
+    },
+    /// A load or store at a constant address that is the APIC's TPR if its
+    /// page is the APIC's.
+    LoadTpr {
+        addr: Val,
+    },
+    StoreTpr {
         addr: Val,
         val: Val,
     },
@@ -170,8 +214,21 @@ pub enum Op {
         a: u8,
         b: u8,
     },
+    /// Slot `dst` gets slot `src` when x86 condition `cc` holds for `flags`.
+    FSelect {
+        cc: u8,
+        flags: Val,
+        dst: u8,
+        src: u8,
+    },
     /// The status word.
     FSw,
+    /// `Func::sse`'s instruction `i`, emitted by tier 1's translator. The
+    /// value is the general register it writes, or with `flags` the x86 flags.
+    Sse {
+        i: u32,
+        flags: bool,
+    },
     /// TOP is now `d` slots from where it was at entry; `set` and `clear`
     /// are slots that became full or empty.
     FTop {
@@ -188,11 +245,14 @@ impl Op {
             Op::Bin(_, a, b, c) => [Some(a), Some(b), c].into_iter().flatten().collect(),
             Op::Flags { a, b, c, r, .. } => [Some(a), Some(b), c, Some(r)].into_iter().flatten().collect(),
             Op::IncDecFlags { a, r, old, .. } | Op::ShiftFlags { a, r, old, .. } => vec![a, r, old],
-            Op::Cond(_, f) => vec![f],
+            Op::ShiftVarFlags { a, n, r, old, .. } => vec![a, n, r, old],
+            Op::RotateFlags { r, old, .. } => vec![r, old],
+            Op::Cond(_, f) | Op::FSelect { flags: f, .. } => vec![f],
+            Op::Select { flags, t, f, .. } => vec![flags, t, f],
             Op::Extract { v, .. } => vec![v],
             Op::Insert { dst, src, .. } => vec![dst, src],
-            Op::Load { addr, .. } => vec![addr],
-            Op::Store { addr, val, .. } => vec![addr, val],
+            Op::Load { addr, .. } | Op::LoadTpr { addr } => vec![addr],
+            Op::Store { addr, val, .. } | Op::StoreTpr { addr, val } => vec![addr, val],
             Op::FLoad { addr, .. } | Op::FStore { addr, .. } => vec![addr],
             Op::FArith { b: FOperand::Mem(_, addr), .. } | Op::FCom { b: FOperand::Mem(_, addr), .. } => vec![addr],
             Op::FCopy { .. }
@@ -203,8 +263,73 @@ impl Op {
             | Op::FCom { .. }
             | Op::FComi { .. }
             | Op::FSw
+            | Op::Sse { .. }
             | Op::FTop { .. } => vec![],
         }
+    }
+
+    /// The operands needed to compute the value given which flags are read:
+    /// all of them but for flags values.
+    pub fn used_args(&self) -> Vec<Val> {
+        use super::opt::{AF, CF, OF, PF};
+        let nzcv = |bits: u8| bits & !(PF | AF) != 0;
+        let mut v = Vec::new();
+        match *self {
+            Op::Flags { op, a, b, c, r, shift, bits } => {
+                if nzcv(bits) && (op.mul() || !op.logic() || op == Alu::And && shift == 0) {
+                    v.extend([a, b]);
+                    v.extend(c);
+                }
+                if nzcv(bits) && (op.mul() || op.logic() && !(op == Alu::And && shift == 0)) || bits & PF != 0 {
+                    v.push(r);
+                }
+                if bits & AF != 0 && !op.logic() && !op.mul() {
+                    v.extend([a, b, r]);
+                }
+            }
+            Op::IncDecFlags { a, r, old, bits, .. } => {
+                if nzcv(bits) || bits & AF != 0 {
+                    v.push(a);
+                }
+                if bits & (PF | AF) != 0 {
+                    v.push(r);
+                }
+                if bits & CF != 0 {
+                    v.push(old);
+                }
+            }
+            Op::ShiftFlags { a, r, old, bits, .. } => {
+                if bits & (CF | OF) != 0 {
+                    v.push(a);
+                }
+                if nzcv(bits) || bits & PF != 0 {
+                    v.push(r);
+                }
+                if bits & AF != 0 {
+                    v.push(old);
+                }
+            }
+            Op::ShiftVarFlags { a, n, r, old, bits, .. } if bits != 0 => {
+                v.extend([n, old]);
+                if bits & (CF | OF) != 0 {
+                    v.push(a);
+                }
+                if bits & !AF != 0 {
+                    v.push(r);
+                }
+            }
+            Op::ShiftVarFlags { .. } => {}
+            Op::RotateFlags { r, old, bits, .. } => {
+                if bits & (CF | OF) != 0 {
+                    v.push(r);
+                }
+                if bits & !(CF | OF) != 0 {
+                    v.push(old);
+                }
+            }
+            _ => return self.args(),
+        }
+        v
     }
 
     /// Replaces every operand with `f(operand)`.
@@ -231,14 +356,29 @@ impl Op {
                 *r = f(*r);
                 *old = f(*old);
             }
-            Op::Cond(_, fl) => *fl = f(*fl),
+            Op::ShiftVarFlags { a, n, r, old, .. } => {
+                *a = f(*a);
+                *n = f(*n);
+                *r = f(*r);
+                *old = f(*old);
+            }
+            Op::RotateFlags { r, old, .. } => {
+                *r = f(*r);
+                *old = f(*old);
+            }
+            Op::Cond(_, fl) | Op::FSelect { flags: fl, .. } => *fl = f(*fl),
+            Op::Select { flags, t, f: e, .. } => {
+                *flags = f(*flags);
+                *t = f(*t);
+                *e = f(*e);
+            }
             Op::Extract { v, .. } => *v = f(*v),
             Op::Insert { dst, src, .. } => {
                 *dst = f(*dst);
                 *src = f(*src);
             }
-            Op::Load { addr, .. } => *addr = f(*addr),
-            Op::Store { addr, val, .. } => {
+            Op::Load { addr, .. } | Op::LoadTpr { addr } => *addr = f(*addr),
+            Op::Store { addr, val, .. } | Op::StoreTpr { addr, val } => {
                 *addr = f(*addr);
                 *val = f(*val);
             }
@@ -254,7 +394,17 @@ impl Op {
     }
 
     pub fn has_effect(&self) -> bool {
-        matches!(self, Op::Store { .. } | Op::Load { .. }) || self.is_x87()
+        matches!(self, Op::Store { .. } | Op::Load { .. } | Op::LoadTpr { .. } | Op::StoreTpr { .. } | Op::Sse { .. }) || self.is_x87()
+    }
+
+    /// The x87 slots whose value the operation changes.
+    pub fn x87_written(&self) -> u8 {
+        match *self {
+            Op::FLoad { slot, .. } | Op::FConst { slot, .. } | Op::FUnary { slot, .. } => 1 << slot,
+            Op::FCopy { dst, .. } | Op::FArith { dst, .. } | Op::FSelect { dst, .. } => 1 << dst,
+            Op::FXch { a, b } => 1 << a | 1 << b,
+            _ => 0,
+        }
     }
 
     pub fn is_x87(&self) -> bool {
@@ -269,13 +419,17 @@ impl Op {
                 | Op::FXch { .. }
                 | Op::FCom { .. }
                 | Op::FComi { .. }
+                | Op::FSelect { .. }
                 | Op::FSw
                 | Op::FTop { .. }
         )
     }
 
     pub fn is_flags(&self) -> bool {
-        matches!(self, Op::Flags { .. } | Op::IncDecFlags { .. } | Op::ShiftFlags { .. } | Op::FComi { .. })
+        matches!(
+            self,
+            Op::Flags { .. } | Op::IncDecFlags { .. } | Op::ShiftFlags { .. } | Op::ShiftVarFlags { .. } | Op::RotateFlags { .. } | Op::FComi { .. } | Op::Sse { flags: true, .. }
+        )
     }
 }
 
@@ -297,6 +451,43 @@ pub enum Term {
     },
     /// Leaves the region for tier 1 at `eip`.
     Exit(u32),
+    /// A CALL whose return address `next` is pushed already. The return comes
+    /// back to `inside` when that is in the region.
+    Call {
+        to: Target,
+        next: u32,
+        inside: Option<Blk>,
+    },
+    /// A RET to the address in a value, or another indirect jump.
+    Ret(Val),
+    Indirect(Val),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Target {
+    Eip(u32),
+    Reg(Val),
+}
+
+impl Term {
+    /// The value the terminator itself reads.
+    pub fn arg(&self) -> Option<Val> {
+        match *self {
+            Term::Branch { cond: v, .. } | Term::Call { to: Target::Reg(v), .. } | Term::Ret(v) | Term::Indirect(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn arg_mut(&mut self) -> Option<&mut Val> {
+        match self {
+            Term::Branch { cond: v, .. } | Term::Call { to: Target::Reg(v), .. } | Term::Ret(v) | Term::Indirect(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn leaves(&self) -> bool {
+        !matches!(self, Term::Jump(_) | Term::Branch { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -312,7 +503,7 @@ pub struct Block {
     pub term: Term,
     /// x87 TOP relative to the entry's and the full slots, at the block's start.
     pub x87_in: (u8, u8),
-    /// For an exit, the flags the code at its EIP may read before writing.
+    /// Where the block leaves the region, the flags the code after it may read.
     pub exit_flags: u8,
 }
 
@@ -324,6 +515,16 @@ pub struct Func {
     /// instruction found them: what a fault there must leave in place.
     pub snaps: std::collections::HashMap<Val, [Val; PARAMS]>,
     pub x87: Option<X87Info>,
+    pub sse: Option<SseInfo>,
+}
+
+/// The SSE code of a region. XMM registers it touches stay in V0..V7 from
+/// its entry on.
+#[derive(Clone, Debug, Default)]
+pub struct SseInfo {
+    pub insns: Vec<Insn>,
+    pub touched: u8,
+    pub written: u8,
 }
 
 /// What a region with x87 code assumes and touches.
@@ -333,6 +534,7 @@ pub struct X87Info {
     pub entry_full: u8,
     /// Slots the region reads or writes.
     pub touched: u8,
+    pub written: u8,
 }
 
 impl Func {
@@ -349,7 +551,8 @@ impl Func {
         match self.blocks[b as usize].term {
             Term::Jump(t) => vec![t],
             Term::Branch { t, f, .. } => vec![t, f],
-            Term::Exit(_) => vec![],
+            Term::Call { inside, .. } => inside.into_iter().collect(),
+            Term::Exit(_) | Term::Ret(_) | Term::Indirect(_) => vec![],
         }
     }
 }

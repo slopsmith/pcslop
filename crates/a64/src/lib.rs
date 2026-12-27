@@ -248,6 +248,19 @@ impl Asm {
         self.emit(word);
     }
 
+    /// `finish`, or None when a branch does not reach its label.
+    pub fn try_finish(self) -> Option<Vec<u32>> {
+        let reaches = |&(at, l, ref fix): &(usize, Label, Fix)| {
+            let bits = match fix {
+                Fix::Imm26 => 25,
+                Fix::Imm19 | Fix::Adr => 18,
+                Fix::Imm14 => 13,
+            };
+            self.labels[l.0].is_none_or(|target| (-(1i64 << bits)..1 << bits).contains(&(target as i64 - at as i64)))
+        };
+        self.fixups.iter().all(reaches).then(|| self.finish())
+    }
+
     /// Resolves label references and returns the code. Panics on unbound
     /// labels or out-of-range branches.
     pub fn finish(mut self) -> Vec<u32> {
@@ -695,6 +708,11 @@ impl Asm {
     #[allow(clippy::too_many_arguments)]
     fn csel_like(&mut self, sz: Size, op: u32, o2: u32, rd: Reg, rn: Reg, rm: Reg, c: Cond) {
         self.emit(sz.sf() | op << 30 | 0x1a80_0000 | reg(rm) << 16 | (c as u32) << 12 | o2 << 10 | reg(rn) << 5 | reg(rd));
+    }
+
+    /// FCSEL on doubles.
+    pub fn fcsel_d(&mut self, rd: V, rn: V, rm: V, c: Cond) {
+        self.emit(0x1e60_0c00 | (rm.0 as u32) << 16 | (c as u32) << 12 | (rn.0 as u32) << 5 | rd.0 as u32);
     }
 
     pub fn csel(&mut self, sz: Size, rd: Reg, rn: Reg, rm: Reg, c: Cond) {

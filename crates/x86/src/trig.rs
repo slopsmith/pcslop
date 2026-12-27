@@ -1,12 +1,14 @@
-//! sin, cos and tan for FSIN, FCOS, FPTAN and FSINCOS, and atan2 for FPATAN,
-//! as fixed sequences of double operations the JIT repeats exactly, so both
+//! sin, cos and tan for FSIN, FCOS, FPTAN and FSINCOS, atan2 for FPATAN,
+//! 2^x - 1 for F2XM1 and log2 for FYL2X, as fixed sequences of double operations the JIT repeats exactly, so both
 //! agree to the bit.
 //!
 //! # Attribution
 //!
 //! The kernels and coefficients are fdlibm's `__kernel_sin` and `__kernel_cos`
 //! from FreeBSD msun (lib/msun/src/k_sin.c, k_cos.c), and the reduction and
-//! coefficients of `atan` from s_atan.c, reached as in e_atan2.c:
+//! coefficients of `atan` from s_atan.c, reached as in e_atan2.c. The
+//! coefficients and kernels of 2^x - 1 and log2 are those of s_expm1.c,
+//! k_log.h and e_log2.c:
 //!
 //! > Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 //! >
@@ -177,6 +179,83 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     if y.is_sign_negative() { -r } else { r }
 }
 
+pub const LN_2: u64 = 0x3fe6_2e42_fefa_39ef;
+pub const EXPM1_Q: [u64; 5] =
+    [0xbfa1_1111_1111_10f4, 0x3f5a_01a0_19fe_5585, 0xbf14_ce19_9eaa_dbb7, 0x3ed0_cfca_86e6_5239, 0xbe8a_fdb7_6e09_c32d];
+/// Below 2^-54, F2XM1 stays with the host's libm.
+pub const EXP2M1_MIN_EXP: u64 = 1023 - 54;
+
+/// True when `exp2m1` handles `x`: F2XM1's defined range but tiny values.
+pub fn exp2m1_fast(x: f64) -> bool {
+    x.abs().to_bits() >> 52 >= EXP2M1_MIN_EXP && x.abs() <= 1.0
+}
+
+/// 2^x - 1 as scale * ((r + bias) - e), from expm1(r) = r - e where
+/// r = (x - k) ln 2 and k is -1, 0 or 1.
+pub fn exp2m1(x: f64) -> f64 {
+    let (k1, bias, scale) = if x.abs() <= 0.5 {
+        (0.0, 0.0, 1.0)
+    } else if x > 0.0 {
+        (1.0, 0.5, 2.0)
+    } else {
+        (-1.0, -1.0, 0.5)
+    };
+    let r = (x - k1) * k(LN_2);
+    let half = 0.5 * r;
+    let hxs = r * half;
+    let mut r1 = hxs.mul_add(k(EXPM1_Q[4]), k(EXPM1_Q[3]));
+    for c in [EXPM1_Q[2], EXPM1_Q[1], EXPM1_Q[0]] {
+        r1 = hxs.mul_add(r1, k(c));
+    }
+    r1 = hxs.mul_add(r1, 1.0);
+    let t = (-r1).mul_add(half, 3.0);
+    let e = hxs * ((r1 - t) / (-r).mul_add(t, 6.0));
+    let e = r.mul_add(e, -hxs);
+    scale * ((r + bias) - e)
+}
+
+pub const LG: [u64; 7] = [
+    0x3fe5_5555_5555_5593,
+    0x3fd9_9999_9997_fa04,
+    0x3fd2_4924_9422_9359,
+    0x3fcc_71c5_1d8e_78af,
+    0x3fc7_4664_96cb_03de,
+    0x3fc3_9a09_d078_c69f,
+    0x3fc2_f112_df3e_5244,
+];
+pub const IVLN2_HI: u64 = 0x3ff7_1547_6520_0000;
+pub const IVLN2_LO: u64 = 0x3de7_05fc_2eef_a200;
+/// The high half of the double nearest to sqrt(1/2), where the mantissas
+/// `log2` works on start.
+pub const SQRT_HALF_HI: u64 = 0x3fe6_a09e << 32;
+
+/// True when `log2` handles `x`: positive, normal and finite.
+pub fn log2_fast(x: f64) -> bool {
+    (1..0x7ff).contains(&(x.to_bits() >> 52))
+}
+
+pub fn log2(x: f64) -> f64 {
+    let bits = x.to_bits() + (1.0f64.to_bits() - SQRT_HALF_HI);
+    let y = ((bits >> 52) as i64 - 1023) as f64;
+    let f = f64::from_bits((bits & ((1 << 52) - 1)) + SQRT_HALF_HI) - 1.0;
+    let hfsq = 0.5 * f * f;
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let w = z * z;
+    let mut t1 = w.mul_add(k(LG[5]), k(LG[3]));
+    t1 = w.mul_add(t1, k(LG[1]));
+    let mut t2 = w.mul_add(k(LG[6]), k(LG[4]));
+    t2 = w.mul_add(t2, k(LG[2]));
+    t2 = w.mul_add(t2, k(LG[0]));
+    let r = s * (z.mul_add(t2, w * t1) + hfsq);
+    let hi = f64::from_bits((f - hfsq).to_bits() & !0xffff_ffff);
+    let lo = ((f - hi) - hfsq) + r;
+    let val_hi = hi * k(IVLN2_HI);
+    let val_lo = (lo + hi).mul_add(k(IVLN2_LO), lo * k(IVLN2_HI));
+    let sum = y + val_hi;
+    (val_lo + ((y - sum) + val_hi)) + sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +284,40 @@ mod tests {
             for (op, want) in [(Op::Sin, x.sin()), (Op::Cos, x.cos()), (Op::Tan, x.tan())] {
                 assert_eq!(eval(x, op).unwrap().0.to_bits(), want.to_bits(), "{x:e}: correctly rounded result");
             }
+        }
+    }
+
+    fn ulps(a: f64, b: f64) -> i64 {
+        (a.to_bits() as i64 - b.to_bits() as i64).abs()
+    }
+
+    #[test]
+    fn exp2m1_stays_within_two_ulps_of_libm() {
+        let mut inputs: Vec<f64> = (1..=4096).map(|i| i as f64 / 4096.0).collect();
+        inputs.extend((1..53).map(|i| 1.37 * 0.5f64.powi(i + 1)));
+        for x in inputs.into_iter().flat_map(|x| [x, -x]) {
+            assert!(exp2m1_fast(x), "{x:e}");
+            let (got, want) = (exp2m1(x), (x * std::f64::consts::LN_2).exp_m1());
+            assert!(ulps(got, want) <= 2, "2^{x:e} - 1: {got:e} vs {want:e}");
+        }
+        assert_eq!((exp2m1(1.0), exp2m1(-1.0)), (1.0, -0.5));
+    }
+
+    #[test]
+    fn log2_stays_within_one_ulp_of_libm() {
+        let mut x = f64::MIN_POSITIVE;
+        while x < 1.0e308 {
+            assert!(log2_fast(x), "{x:e}");
+            assert!(ulps(log2(x), x.log2()) <= 1, "log2 {x:e}: {:e} vs {:e}", log2(x), x.log2());
+            x *= 1.0937;
+        }
+        for i in 1..4096 {
+            for x in [1.0 + i as f64 / 4096.0, 1.0 - i as f64 / 8192.0, 1.0 + i as f64 * 1.0e-13] {
+                assert!(ulps(log2(x), x.log2()) <= 1, "log2 {x:e}: {:e} vs {:e}", log2(x), x.log2());
+            }
+        }
+        for n in -1022..1024 {
+            assert_eq!(log2(2.0f64.powi(n)), n as f64);
         }
     }
 

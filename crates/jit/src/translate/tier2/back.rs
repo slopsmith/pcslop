@@ -13,10 +13,11 @@ use a64::{Cond, Label, Logic, Reg, Shift, Size, Width as AW};
 
 use a64::V;
 
-use super::super::x87::{Snap, X87Block, cv};
-use super::super::{Emit, ICOUNT, x86_cond};
+use super::super::sse::{is_arith, uses};
+use super::super::x87::{Snap, Stack, X87Block, cv};
+use super::super::{Emit, FpMode, ICOUNT, XmmCache, x86_cond};
 use super::ir::*;
-use super::opt::{AF, CF, OF, PF, SF, ZF, cond_reads};
+use super::opt::{AF, CF, OF, PF, SF, ZF};
 use crate::runtime::{AF_AUX, PF_RESULT, STATE, guest_reg};
 use crate::state;
 
@@ -26,6 +27,7 @@ const NZCV_BITS: u8 = CF | ZF | SF | OF;
 const TEMPS: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13];
 const SCRATCH: Reg = Reg(9);
 const SCRATCH2: Reg = Reg(14);
+const ZR: Reg = Reg(31);
 
 pub struct Lowered {
     pub boundaries: Vec<(u32, u32)>,
@@ -36,28 +38,27 @@ pub struct Lowered {
 const FA: V = V(18);
 const FB: V = V(19);
 
-/// Emits `f` into `e`, or None when the allocator ran out of registers.
 /// Emits `f` into `e`, or None when the allocator ran out of registers. A
 /// region whose entry checks can fail branches to `fallback` then: the tier-1
 /// translation of the same code, placed right after the region.
 pub fn lower(e: &mut Emit, f: &Func, fallback: Label) -> Option<Lowered> {
     let labels: Vec<Label> = (0..f.blocks.len()).map(|_| e.a.label()).collect();
     let mut boundaries = Vec::new();
+    let mut x87 = Vec::new();
     let mut insns = 0;
     if let Some(x) = f.x87 {
         x87_prologue(e, &x, fallback);
+    }
+    if let Some(s) = &f.sse {
+        sse_prologue(e, s, fallback);
     }
     let order = layout(f);
     for (i, &b) in order.iter().enumerate() {
         e.a.bind(labels[b]);
         let next = order.get(i + 1).map(|&n| labels[n]);
-        BlockLower::new(e, f, b, &labels, next, &mut boundaries).run()?;
+        BlockLower::new(e, f, b, &labels, next, &mut boundaries, &mut x87).run()?;
         insns += f.blocks[b].insns as usize;
     }
-    let x87 = match f.x87 {
-        Some(x) => boundaries.iter().map(|&(w, _)| (w, Snap { dirty: x.touched, xmm: 0, meta: true, note: (0, 0) })).collect(),
-        None => Vec::new(),
-    };
     Some(Lowered { boundaries, insns, x87 })
 }
 
@@ -76,7 +77,8 @@ fn layout(f: &Func) -> Vec<usize> {
                 Term::Jump(t) => vec![t],
                 Term::Branch { t, f: fb, .. } if back(t) && !back(fb) => vec![t, fb],
                 Term::Branch { t, f: fb, .. } => vec![fb, t],
-                Term::Exit(_) => vec![],
+                Term::Call { inside, .. } => inside.into_iter().collect(),
+                Term::Exit(_) | Term::Ret(_) | Term::Indirect(_) => vec![],
             };
             match likely.into_iter().find(|&t| !placed[t as usize]) {
                 Some(t) => b = t as usize,
@@ -113,7 +115,25 @@ fn x87_prologue(e: &mut Emit, x: &X87Info, fallback: Label) {
         e.a.bind(bail);
         e.a.b(fallback);
     });
-    e.x87 = X87Block::region_body(x.touched);
+}
+
+/// Checks that SSE code may run and loads the XMM registers the region uses.
+fn sse_prologue(e: &mut Emit, s: &SseInfo, fallback: Label) {
+    e.enter_sse();
+    let arith = s.insns.iter().any(|i| is_arith(i.op));
+    e.a.ldr(AW::W, Reg(15), STATE, if arith { state::SSE_FP_OK } else { state::SSE_OK } as i32);
+    e.a.cbz(Size::W, Reg(15), fallback);
+    for n in (0..8).filter(|n| s.touched & 1 << n != 0) {
+        e.xreg(n);
+    }
+    sse_ready(e, s);
+}
+
+/// What tier 1's translator may assume anywhere in the region.
+fn sse_ready(e: &mut Emit, s: &SseInfo) {
+    e.fp_mode = FpMode::Sse;
+    e.sse_checked = 3;
+    e.xmm = XmmCache { cached: s.touched, dirty: s.written, ..XmmCache::default() };
 }
 
 struct BlockLower<'a> {
@@ -123,6 +143,10 @@ struct BlockLower<'a> {
     labels: &'a [Label],
     next: Option<Label>,
     boundaries: &'a mut Vec<(u32, u32)>,
+    x87_snaps: &'a mut Vec<(u32, Snap)>,
+    /// The x87 stack at the instruction being lowered: `d` and the full
+    /// slots, as in `Block::x87_in`.
+    stack: (u8, u8),
     /// Index in the block of each value's last use; `END` for live-out.
     last: HashMap<Val, usize>,
     temp_of: HashMap<Val, Reg>,
@@ -130,8 +154,9 @@ struct BlockLower<'a> {
     home: [Val; 8],
     /// `Cond` values the branch at the end consumes from NZCV directly.
     fused_cond: Option<Val>,
-    /// Flags values the instruction computing their result has set.
-    flags_done: Vec<Val>,
+    /// Flags values whose NZCV the instruction computing their result sets,
+    /// by that result.
+    fused_flags: HashMap<Val, Val>,
     /// `base + constant` values used only as addresses: each access adds the
     /// constant itself, so they are never computed.
     folded: HashMap<Val, (Val, i32)>,
@@ -149,7 +174,7 @@ struct BlockLower<'a> {
 const END: usize = usize::MAX;
 
 impl<'a> BlockLower<'a> {
-    fn new(e: &'a mut Emit, f: &'a Func, b: usize, labels: &'a [Label], next: Option<Label>, boundaries: &'a mut Vec<(u32, u32)>) -> Self {
+    fn new(e: &'a mut Emit, f: &'a Func, b: usize, labels: &'a [Label], next: Option<Label>, boundaries: &'a mut Vec<(u32, u32)>, x87_snaps: &'a mut Vec<(u32, Snap)>) -> Self {
         let blk = &f.blocks[b];
         let mut home = [0; 8];
         home.copy_from_slice(&blk.params[..8]);
@@ -160,13 +185,21 @@ impl<'a> BlockLower<'a> {
             labels,
             next,
             boundaries,
+            x87_snaps,
+            stack: blk.x87_in,
             last: HashMap::new(),
             temp_of: HashMap::new(),
             // x2..x4 hold TOP, TAGS and SW in regions with x87 code, as in tier 1.
-            free: TEMPS.iter().rev().filter(|&&n| f.x87.is_none() || !(2..=4).contains(&n)).map(|&n| Reg(n)).collect(),
+            // Tier 1's SSE code uses x9 to x15.
+            free: TEMPS
+                .iter()
+                .rev()
+                .filter(|&&n| (f.x87.is_none() || !(2..=4).contains(&n)) && (f.sse.is_none() || n < 9))
+                .map(|&n| Reg(n))
+                .collect(),
             home,
             fused_cond: None,
-            flags_done: Vec::new(),
+            fused_flags: HashMap::new(),
             folded: HashMap::new(),
             split: HashMap::new(),
             shifted: HashMap::new(),
@@ -196,7 +229,7 @@ impl<'a> BlockLower<'a> {
                 _ => Width::B,
             };
             let addr = match op {
-                Op::Load { addr, w } | Op::Store { addr, w, .. } => Some((addr, w)),
+                Op::Load { addr, w, .. } | Op::Store { addr, w, .. } => Some((addr, w)),
                 Op::FLoad { addr, src, .. }
                 | Op::FStore { addr, dst: src, .. }
                 | Op::FArith { b: FOperand::Mem(src, addr), .. }
@@ -224,7 +257,7 @@ impl<'a> BlockLower<'a> {
         let fits =
             |v: Val, d: i32| widths.get(&v).is_some_and(|ws| ws.iter().all(|&n| (-256..256).contains(&d) || (d >= 0 && d % n == 0 && d / n < 4096)));
         let escapes = |v: Val| {
-            blk.outs.contains(&v) || self.f.snaps.values().any(|s| s.contains(&v)) || matches!(blk.term, Term::Branch { cond, .. } if cond == v)
+            blk.outs.contains(&v) || self.f.snaps.values().any(|s| s.contains(&v)) || blk.term.arg() == Some(v)
         };
         for &v in &blk.insts {
             if let Op::Bin(Alu::Add, x, y, None) = self.op(v)
@@ -276,8 +309,16 @@ impl<'a> BlockLower<'a> {
     fn liveness(&mut self) {
         self.find_folds();
         let blk = self.blk();
+        self.fused_flags = blk.insts.iter().enumerate().filter_map(|(i, &v)| Some((v, self.fusable_flags(v, i)?))).collect();
+        let done: Vec<Val> = self.fused_flags.values().copied().collect();
         for (i, &v) in blk.insts.iter().enumerate() {
-            for a in self.op(v).args() {
+            let mut op = self.op(v);
+            if done.contains(&v)
+                && let Op::Flags { bits, .. } | Op::IncDecFlags { bits, .. } = &mut op
+            {
+                *bits &= !NZCV_BITS;
+            }
+            for a in op.used_args() {
                 let a = self.folded.get(&a).map_or(a, |&(x, _)| x);
                 let a = self.shifted.get(&a).map_or(a, |&(z, _)| z);
                 self.last.insert(a, i);
@@ -299,15 +340,15 @@ impl<'a> BlockLower<'a> {
                 }
             }
         }
-        if let Term::Branch { cond, .. } = blk.term {
-            self.last.insert(cond, END);
-            if let Some(&lastv) = blk.insts.last()
-                && lastv == cond
-                && x86_cond(self.cond_cc(cond) as u16).is_some()
-                && blk.insts.iter().filter(|&&v| self.op(v).args().contains(&cond)).count() == 0
-            {
-                self.fused_cond = Some(cond);
-            }
+        if let Some(v) = blk.term.arg() {
+            self.last.insert(v, END);
+        }
+        if let Term::Branch { cond, .. } = blk.term
+            && blk.insts.last() == Some(&cond)
+            && x86_cond(self.cond_cc(cond) as u16).is_some()
+            && !blk.insts.iter().any(|&v| self.op(v).args().contains(&cond))
+        {
+            self.fused_cond = Some(cond);
         }
     }
 
@@ -329,7 +370,7 @@ impl<'a> BlockLower<'a> {
             let at = self.f.insts[v as usize].eip;
             if eip != Some(at) {
                 eip = Some(at);
-                self.boundaries.push((self.e.a.pos() as u32, at));
+                self.boundary(at);
                 self.e.at = at;
             }
             if let Some(snap) = self.f.snaps.get(&v) {
@@ -339,13 +380,34 @@ impl<'a> BlockLower<'a> {
                 }
             }
             self.cur = i;
-            self.inst(v, i)?;
+            self.inst(v)?;
             self.release(i);
         }
         if eip.is_none() {
-            self.boundaries.push((self.e.a.pos() as u32, blk.eip));
+            self.boundary(blk.eip);
         }
         self.term()
+    }
+
+    /// Notes that instruction `eip` starts here and how to leave the region at it.
+    fn boundary(&mut self, eip: u32) {
+        let at = self.e.a.pos() as u32;
+        self.boundaries.push((at, eip));
+        if let Some(s) = &self.f.sse {
+            self.x87_snaps.push((at, Snap { dirty: 0, xmm: s.written, mm: 0, meta: false, note: (0, 0), stack: None }));
+        }
+        if let Some((dirty, stack)) = self.x87_here() {
+            self.x87_snaps.push((at, Snap { dirty, xmm: 0, mm: 0, meta: true, note: (0, 0), stack: Some(stack) }));
+        }
+    }
+
+    /// The slots whose registers are newer than the state, and the stack.
+    /// Registers of slots empty by now are not worth writing back.
+    fn x87_here(&self) -> Option<(u8, Stack)> {
+        let x = self.f.x87?;
+        let (d, full) = self.stack;
+        let stack = Stack { d, full: full & x.touched, known: x.touched, entry_full: x.entry_full & x.touched };
+        Some((stack.full & x.written, stack))
     }
 
     fn release(&mut self, i: usize) {
@@ -404,18 +466,43 @@ impl<'a> BlockLower<'a> {
         }
     }
 
-    /// Puts `v` into guest register `r`'s home before instruction `i`.
-    fn commit(&mut self, r: usize, v: Val, i: usize) -> Option<()> {
+    /// Saves the value in guest register `r`'s home if anything from
+    /// instruction `i` on needs it.
+    fn vacate(&mut self, r: usize, i: usize) -> Option<()> {
         let old = self.home[r];
-        if old == v {
-            return Some(());
-        }
         let elsewhere = self.temp_of.contains_key(&old) || self.home.iter().enumerate().any(|(h, &x)| h != r && x == old);
         let needed = self.last.get(&old).is_some_and(|&l| l == END || l >= i);
         if needed && !elsewhere && self.konst(old).is_none() {
             let t = self.alloc_temp(old)?;
             self.e.a.mov(Size::W, t, guest_reg(r));
         }
+        Some(())
+    }
+
+    fn sse(&mut self, v: Val, i: u32) -> Option<()> {
+        let s = self.f.sse.as_ref()?;
+        let insn = s.insns[i as usize];
+        let written = uses(&insn).gpr_written;
+        if let Some(r) = written {
+            self.vacate(r, self.cur + 1)?;
+        }
+        let at = self.e.at;
+        let translated = self.e.sse(&insn, at);
+        let x = self.e.xmm;
+        assert!(translated && (x.cached & !s.touched) | (x.dirty & !s.written) == 0, "tier 2 misjudged SSE opcode {:#x}", insn.op);
+        sse_ready(self.e, s);
+        if let Some(r) = written {
+            self.home[r] = v;
+        }
+        Some(())
+    }
+
+    /// Puts `v` into guest register `r`'s home before instruction `i`.
+    fn commit(&mut self, r: usize, v: Val, i: usize) -> Option<()> {
+        if self.home[r] == v {
+            return Some(());
+        }
+        self.vacate(r, i)?;
         if let Some(c) = self.konst(v) {
             self.e.a.mov_imm(Size::W, guest_reg(r), c as u64);
         } else {
@@ -437,36 +524,73 @@ impl<'a> BlockLower<'a> {
         Some(())
     }
 
-    /// The Flags value right after `bin` in the block that takes its result
+    /// The flags value right after `bin` in the block that takes its result
     /// with NZCV demanded and nothing in between that forbids setting them early.
     fn fusable_flags(&self, bin: Val, i: usize) -> Option<Val> {
         let Op::Bin(bop, ba, bb, _) = self.op(bin) else { return None };
+        if !matches!(bop, Alu::Add | Alu::Sub | Alu::Adc | Alu::Sbb | Alu::And) {
+            return None;
+        }
         let insts = &self.blk().insts;
         for (j, &v) in insts.iter().enumerate().skip(i + 1) {
             match self.op(v) {
-                Op::Flags { r, op, a, b, .. } if r == bin && (op != bop || a != ba || b != bb) => return None,
-                Op::Flags { r, bits, op, .. } if r == bin => {
-                    let stores_between = insts[i + 1..j].iter().any(|&w| matches!(self.op(w), Op::Store { .. }));
-                    return (bits & NZCV_BITS != 0 && !(stores_between && matches!(op, Alu::Adc | Alu::Sbb))).then_some(v);
+                Op::Flags { op, a, b, r, shift, bits, .. } if r == bin => {
+                    let stores_between = insts[i + 1..j].iter().any(|&w| matches!(self.op(w), Op::Store { .. } | Op::StoreTpr { .. }));
+                    let same = op == bop && a == ba && b == bb && shift == 0;
+                    return (same && bits & NZCV_BITS != 0 && !(stores_between && matches!(op, Alu::Adc | Alu::Sbb))).then_some(v);
+                }
+                Op::IncDecFlags { dec, a, r, shift, bits, .. } if r == bin => {
+                    let same = bop == (if dec { Alu::Sub } else { Alu::Add }) && a == ba && self.konst(bb) == Some(1) && shift == 0;
+                    return (same && bits & NZCV_BITS != 0 && bits & CF == 0).then_some(v);
                 }
                 op if op.is_flags() => return None,
-                Op::Cond(..) => return None,
+                Op::Cond(..) | Op::Select { .. } | Op::FSelect { .. } | Op::Bin(_, _, _, Some(_)) => return None,
                 _ => {}
             }
         }
         None
     }
 
-    fn inst(&mut self, v: Val, i: usize) -> Option<()> {
+    fn inst(&mut self, v: Val) -> Option<()> {
         if self.op(v).is_x87() {
             return self.x87(v);
         }
         match self.op(v) {
             Op::Const(_) | Op::Param(_) | Op::FsBase => {}
-            Op::Bin(op, a, b, c) => self.bin(v, i, op, a, b, c)?,
-            Op::Flags { op, a, b, r, shift, bits, .. } => self.flags(v, op, a, b, r, shift, bits),
-            Op::IncDecFlags { dec, a, r, .. } => self.inc_dec_flags(v, dec, a, r),
-            Op::ShiftFlags { op, a, n, r, .. } => self.shift_flags(v, op, a, n, r),
+            Op::Sse { i, .. } => self.sse(v, i)?,
+            Op::Bin(op, a, b, c) => self.bin(v, op, a, b, c)?,
+            Op::Flags { .. } => self.flags(v),
+            Op::IncDecFlags { .. } => self.inc_dec_flags(v),
+            Op::ShiftFlags { op, a, n, r, shift, bits, .. } => self.shift_flags(op, a, n, r, shift, bits),
+            Op::ShiftVarFlags { .. } => self.shift_var_flags(v),
+            Op::RotateFlags { left, r, bits, .. } => {
+                if bits & (CF | OF) != 0 {
+                    let rr = self.get(r, SCRATCH);
+                    let e = &mut self.e.a;
+                    let (cf, other) = if left { (0, 31) } else { (31, 30) };
+                    e.ubfx(Size::W, SCRATCH2, rr, cf, 1);
+                    e.ubfx(Size::W, SCRATCH, rr, other, 1);
+                    e.eor(Size::W, SCRATCH, SCRATCH, SCRATCH2);
+                    self.set_cf_of();
+                }
+            }
+            Op::Select { cc, t, f, .. } => {
+                let x = self.get(t, SCRATCH);
+                let y = self.get(f, SCRATCH2);
+                let d = self.alloc(v)?;
+                if let Some(c) = x86_cond(cc as u16) {
+                    self.e.a.csel(Size::W, d, x, y, c);
+                } else {
+                    // y ^ ((x ^ y) & -condition), as NZCV may hold live flags.
+                    let (mask, diff) = (Reg(15), Reg(16));
+                    self.cond_to_reg(cc, mask);
+                    let e = &mut self.e.a;
+                    e.sub(Size::W, mask, ZR, mask);
+                    e.eor(Size::W, diff, x, y);
+                    e.and(Size::W, diff, diff, mask);
+                    e.eor(Size::W, d, y, diff);
+                }
+            }
             Op::Cond(cc, _) => {
                 if self.fused_cond != Some(v) {
                     let d = self.alloc(v)?;
@@ -483,25 +607,51 @@ impl<'a> BlockLower<'a> {
                 }
             }
             Op::Insert { dst, src, lsb, width } => {
-                let mut s = self.get(src, SCRATCH2);
+                let mut s = match self.konst(src) {
+                    Some(c) => {
+                        let c = c & (((1u64 << width) - 1) as u32);
+                        if c != 0 {
+                            self.e.a.mov_imm(Size::W, SCRATCH2, c as u64);
+                        }
+                        if c == 0 { ZR } else { SCRATCH2 }
+                    }
+                    None => self.get(src, SCRATCH2),
+                };
                 let dreg = self.get(dst, SCRATCH);
                 let d = self.alloc(v)?;
                 if s == d && dreg != d {
                     self.e.a.mov(Size::W, SCRATCH2, s);
                     s = SCRATCH2;
                 }
-                self.e.a.mov(Size::W, d, dreg);
+                if d != dreg {
+                    self.e.a.mov(Size::W, d, dreg);
+                }
                 self.e.a.bfi(Size::W, d, s, lsb as u32, width as u32);
             }
-            Op::Load { w, addr } => {
+            Op::Load { w, signed, addr } => {
                 let (base, off) = self.address(addr);
                 let d = self.alloc(v)?;
-                self.e.a.ldst(true, aw(w), false, false, d, base, off);
+                self.e.a.ldst(true, aw(w), signed, false, d, base, off);
             }
             Op::Store { w, addr, val } => {
-                let s = self.get(val, SCRATCH2);
+                let s = if self.konst(val) == Some(0) { ZR } else { self.get(val, SCRATCH2) };
                 let (base, off) = self.address(addr);
                 self.e.a.ldst(false, aw(w), false, false, s, base, off);
+            }
+            op @ (Op::LoadTpr { addr } | Op::StoreTpr { addr, .. }) => {
+                let load = matches!(op, Op::LoadTpr { .. });
+                let r = match op {
+                    Op::StoreTpr { val, .. } => self.get(val, SCRATCH),
+                    _ => self.alloc(v)?,
+                };
+                let disp = self.konst(addr).expect("the front end gives a constant address");
+                let (normal, done) = (self.e.a.label(), self.e.a.label());
+                self.e.tpr_access(load, r, disp, [Reg(15), Reg(16)], normal);
+                self.e.a.b(done);
+                self.e.a.bind(normal);
+                self.e.a.mov_imm(Size::W, SCRATCH2, disp as u64);
+                self.e.a.ldst(load, AW::W, false, false, r, SCRATCH2, 0);
+                self.e.a.bind(done);
             }
             _ => unreachable!("x87 operations are lowered by x87"),
         }
@@ -595,14 +745,13 @@ impl<'a> BlockLower<'a> {
                         // FRINTI rounds by FPCR, which x87_fpcr set from RC.
                         self.e.a.fp1(true, 15, FA, src);
                         self.e.a.fcvtzs(true, Size::X, Reg(15), FA);
-                        if dst == FSrc::I32 {
-                            self.e.a.sxtw(Reg(16), Reg(15));
-                        } else {
-                            self.e.a.sxth(Size::X, Reg(16), Reg(15));
-                        }
-                        self.e.a.sub(Size::X, Reg(16), Reg(16), Reg(15));
-                        self.e.a.cbz(Size::X, Reg(16), ok);
-                        self.e.a.mov_imm(Size::W, Reg(15), if dst == FSrc::I32 { 0x8000_0000 } else { 0x8000 });
+                        // From 2^31 or 2^15 up, and for NaNs: the integer indefinite.
+                        let (top, indefinite) = if dst == FSrc::I32 { (31, 0x8000_0000) } else { (15, 0x8000) };
+                        self.e.a.fmov_xd(Reg(16), FA);
+                        self.e.a.ubfx(Size::X, Reg(16), Reg(16), 52, 11);
+                        self.e.a.sub_imm(Size::W, Reg(16), Reg(16), 1023 + top);
+                        self.e.a.tbnz(Reg(16), 31, ok);
+                        self.e.a.mov_imm(Size::W, Reg(15), indefinite);
                         self.e.a.bind(ok);
                     }
                 }
@@ -660,18 +809,20 @@ impl<'a> BlockLower<'a> {
                 let x = s(a);
                 let sw = Reg(4);
                 let e = &mut self.e.a;
-                e.mov_imm(Size::W, SCRATCH, (1 << 8 | 1 << 9 | 1 << 10 | 1 << 14) as u64);
-                e.bic(Size::W, sw, sw, SCRATCH);
-                e.fcm(a64::Fcm::Eq, true, FA, x, y);
-                e.fmov_xd(SCRATCH, FA);
-                let ok = e.logic_imm(Logic::And, Size::W, SCRATCH, SCRATCH, 1);
-                assert!(ok, "and with 1 must encode");
-                e.logic_shift(Logic::Orr, false, Size::W, sw, sw, SCRATCH, a64::Shift::Lsl, 14);
-                e.fcm(a64::Fcm::Gt, true, FA, y, x);
-                e.fmov_xd(SCRATCH, FA);
-                let ok = e.logic_imm(Logic::And, Size::W, SCRATCH, SCRATCH, 1);
-                assert!(ok, "and with 1 must encode");
-                e.logic_shift(Logic::Orr, false, Size::W, sw, sw, SCRATCH, a64::Shift::Lsl, 8);
+                let (below, le) = (SCRATCH, SCRATCH2);
+                e.fcm(a64::Fcm::Ge, true, FA, x, y);
+                e.fmov_xd(below, FA);
+                e.mvn(Size::W, below, below);
+                e.fcm(a64::Fcm::Ge, true, FA, y, x);
+                e.fmov_xd(le, FA);
+                // C1 clears; C0 is below or unordered, C2 unordered, C3 equal or unordered.
+                let ok = e.logic_imm(Logic::And, Size::W, sw, sw, !(1u32 << 9) as u64);
+                assert!(ok, "all but one bit must encode");
+                e.bfi(Size::W, sw, below, 8, 1);
+                e.bic(Size::W, Reg(15), below, le);
+                e.bfi(Size::W, sw, Reg(15), 10, 1);
+                e.eor(Size::W, Reg(15), below, le);
+                e.bfi(Size::W, sw, Reg(15), 14, 1);
             }
             Op::FComi { a, b } => {
                 let e = &mut self.e.a;
@@ -680,25 +831,16 @@ impl<'a> BlockLower<'a> {
                 e.movz(Size::W, PF_RESULT, 1, 0);
                 e.movz(Size::W, AF_AUX, 0, 0);
             }
+            Op::FSelect { cc, dst, src, .. } => self.e.fselect(s(dst), cc as u16, s(src), s(dst), SCRATCH),
             Op::FSw => {
                 let d = self.alloc(v)?;
                 self.e.a.mov(Size::W, d, Reg(4));
-            }
-            Op::FTop { d, set, clear } => {
-                let e = &mut self.e.a;
-                e.add_imm(Size::W, SCRATCH, Reg(2), d as u32);
-                let ok = e.logic_imm(Logic::And, Size::W, SCRATCH, SCRATCH, 7);
-                assert!(ok, "and with 7 must encode");
-                e.bfi(Size::W, Reg(4), SCRATCH, 11, 3);
-                if set != 0 {
-                    let ok = e.logic_imm(Logic::Orr, Size::W, Reg(3), Reg(3), set as u64);
-                    assert!(ok, "a single tag bit must encode");
-                }
-                if clear != 0 {
-                    let ok = e.logic_imm(Logic::And, Size::W, Reg(3), Reg(3), !(clear as u32) as u64);
-                    assert!(ok, "all but one tag bit must encode");
+                if self.stack.0 != 0 {
+                    self.e.a.add_imm(Size::W, SCRATCH, Reg(2), self.stack.0 as u32);
+                    self.e.a.bfi(Size::W, d, SCRATCH, 11, 3);
                 }
             }
+            Op::FTop { d, set, clear } => self.stack = (d, (self.stack.1 | set) & !clear),
             _ => unreachable!("not an x87 operation"),
         }
         Some(())
@@ -716,10 +858,10 @@ impl<'a> BlockLower<'a> {
         (self.get(addr, SCRATCH), 0)
     }
 
-    fn bin(&mut self, v: Val, i: usize, op: Alu, a: Val, b: Val, c: Option<Val>) -> Option<()> {
+    fn bin(&mut self, v: Val, op: Alu, a: Val, b: Val, c: Option<Val>) -> Option<()> {
         if self.folded.contains_key(&v)
             || self.shifted.contains_key(&v)
-            || (!self.last.contains_key(&v) && self.fusable_flags(v, i).is_none() && c.is_none())
+            || (!self.last.contains_key(&v) && !self.fused_flags.contains_key(&v) && c.is_none())
         {
             return Some(());
         }
@@ -731,7 +873,7 @@ impl<'a> BlockLower<'a> {
             debug_assert_eq!(lo as u32, k & 0xfff);
             return Some(());
         }
-        let fused = self.fusable_flags(v, i);
+        let fused = self.fused_flags.get(&v).copied();
         if op == Alu::Add && fused.is_none() {
             let sh = [(a, b), (b, a)].into_iter().find_map(|(o, s)| self.shifted.get(&s).map(|&(z, n)| (o, z, n)));
             if let Some((o, z, n)) = sh {
@@ -744,19 +886,23 @@ impl<'a> BlockLower<'a> {
         }
         let flags = fused.is_some();
         let cf = fused.is_some_and(|fl| matches!(self.op(fl), Op::Flags { bits, .. } if bits & CF != 0));
-        self.flags_done.extend(fused);
         let imm = self.konst(b);
         if let (Alu::Add | Alu::Sub, Some(k)) = (op, imm)
-            && !flags
             && k > 0x8000_0000
             && k.wrapping_neg() < 4096
         {
             let x = self.get(a, SCRATCH);
             let d = self.alloc(v)?;
-            if op == Alu::Add {
-                self.e.a.sub_imm(Size::W, d, x, k.wrapping_neg())
-            } else {
-                self.e.a.add_imm(Size::W, d, x, k.wrapping_neg())
+            let k = k.wrapping_neg();
+            let e = &mut self.e.a;
+            match (op, flags) {
+                (Alu::Add, false) => e.sub_imm(Size::W, d, x, k),
+                (Alu::Add, true) => e.subs_imm(Size::W, d, x, k),
+                (_, false) => e.add_imm(Size::W, d, x, k),
+                (_, true) => e.adds_imm(Size::W, d, x, k),
+            }
+            if op == Alu::Add && cf {
+                e.cfinv();
             }
             return Some(());
         }
@@ -782,7 +928,7 @@ impl<'a> BlockLower<'a> {
         let imm_ok = match op {
             Alu::Add | Alu::Sub => imm.is_some_and(|k| k < 4096 || (k & 0xfff == 0 && k >> 12 < 4096)),
             Alu::And | Alu::Or | Alu::Xor => imm.is_some_and(|k| a64::encode_bitmask(k as u64, Size::W).is_some()),
-            Alu::Shl | Alu::Shr | Alu::Sar => imm.is_some(),
+            Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror => imm.is_some(),
             _ => false,
         };
         let y = if imm_ok { SCRATCH2 } else { self.get(b, SCRATCH2) };
@@ -805,24 +951,23 @@ impl<'a> BlockLower<'a> {
             }
             Alu::And | Alu::Or | Alu::Xor if imm.is_some() && a64::encode_bitmask(imm.unwrap() as u64, Size::W).is_some() => {
                 let kind = match op {
+                    Alu::And if flags => Logic::Ands,
                     Alu::And => Logic::And,
                     Alu::Or => Logic::Orr,
                     _ => Logic::Eor,
                 };
                 let ok = e.logic_imm(kind, Size::W, d, x, imm.unwrap() as u64);
                 assert!(ok, "an encodable logical immediate was refused");
-                if flags {
-                    e.tst(Size::W, d, d);
-                    if cf {
-                        e.cfinv();
-                    }
+                if cf {
+                    e.cfinv();
                 }
             }
-            Alu::Shl | Alu::Shr | Alu::Sar if imm.is_some() => {
+            Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror if imm.is_some() => {
                 let k = imm.unwrap() & 31;
                 match op {
                     Alu::Shl => e.lsl_imm(Size::W, d, x, k),
                     Alu::Shr => e.lsr_imm(Size::W, d, x, k),
+                    Alu::Ror => e.ror_imm(Size::W, d, x, k),
                     _ => e.asr_imm(Size::W, d, x, k),
                 }
             }
@@ -840,15 +985,13 @@ impl<'a> BlockLower<'a> {
                     Alu::Sub => e.sub(Size::W, d, x, y),
                     Alu::And | Alu::Or | Alu::Xor => {
                         match op {
+                            Alu::And if flags => e.ands(Size::W, d, x, y),
                             Alu::And => e.and(Size::W, d, x, y),
                             Alu::Or => e.orr(Size::W, d, x, y),
                             _ => e.eor(Size::W, d, x, y),
                         }
-                        if flags {
-                            e.tst(Size::W, d, d);
-                            if cf {
-                                e.cfinv();
-                            }
+                        if cf {
+                            e.cfinv();
                         }
                     }
                     Alu::Adc => {
@@ -870,6 +1013,7 @@ impl<'a> BlockLower<'a> {
                     Alu::Shl => e.lslv(Size::W, d, x, y),
                     Alu::Shr => e.lsrv(Size::W, d, x, y),
                     Alu::Sar => e.asrv(Size::W, d, x, y),
+                    Alu::Ror => e.rorv(Size::W, d, x, y),
                     Alu::Mul => e.mul(Size::W, d, x, y),
                     Alu::SMulHi | Alu::UMulHi => {
                         if op == Alu::SMulHi {
@@ -885,36 +1029,67 @@ impl<'a> BlockLower<'a> {
         Some(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn flags(&mut self, v: Val, op: Alu, a: Val, b: Val, r: Val, shift: u8, bits: u8) {
-        if bits == 0 {
+    /// Sets NZCV from `a - b`, or `a + b` with CF not yet inverted, on the
+    /// operands shifted left by `shift`.
+    fn compare(&mut self, sub: bool, a: Val, b: Val, shift: u8) {
+        let mut x = self.get(a, SCRATCH);
+        if shift > 0 {
+            self.e.a.lsl_imm(Size::W, SCRATCH, x, shift as u32);
+            x = SCRATCH;
+        }
+        if let Some(k) = self.konst(b) {
+            let k = k << shift;
+            let neg = k.wrapping_neg();
+            let (sub, k) = if k > 0x8000_0000 && neg < 4096 { (!sub, neg) } else { (sub, k) };
+            if k < 4096 || (k & 0xfff == 0 && k >> 12 < 4096) {
+                if sub { self.e.a.subs_imm(Size::W, ZR, x, k) } else { self.e.a.adds_imm(Size::W, ZR, x, k) }
+                return;
+            }
+            self.e.a.mov_imm(Size::W, SCRATCH2, k as u64);
+            if sub { self.e.a.subs(Size::W, ZR, x, SCRATCH2) } else { self.e.a.adds(Size::W, ZR, x, SCRATCH2) }
             return;
         }
-        if bits & NZCV_BITS != 0 && !self.flags_done.contains(&v) {
-            // Set NZCV again from the operands, after a store that had to come first.
-            let x = self.get(a, SCRATCH);
-            let y = self.get(b, SCRATCH2);
-            let e = &mut self.e.a;
+        let y = self.get(b, SCRATCH2);
+        let e = &mut self.e.a;
+        if sub {
+            e.subs_shift(Size::W, ZR, x, y, Shift::Lsl, shift as u32)
+        } else {
+            e.adds_shift(Size::W, ZR, x, y, Shift::Lsl, shift as u32)
+        }
+    }
+
+    fn flags(&mut self, v: Val) {
+        let Op::Flags { op, a, b, r, shift, bits, .. } = self.op(v) else { unreachable!("not a flags value") };
+        if bits & NZCV_BITS != 0 && !self.fused_flags.values().any(|&f| f == v) {
             let cf = bits & CF != 0;
             match op {
                 Alu::Add => {
-                    e.adds(Size::W, Reg(31), x, y);
+                    self.compare(false, a, b, shift);
                     if cf {
-                        e.cfinv();
+                        self.e.a.cfinv();
                     }
                 }
-                Alu::Sub => e.subs(Size::W, Reg(31), x, y),
-                Alu::Adc => {
-                    e.cfinv();
-                    e.adcs(Size::W, Reg(31), x, y);
-                    e.cfinv();
+                Alu::Sub => self.compare(true, a, b, shift),
+                Alu::Adc | Alu::Sbb => {
+                    let x = self.get(a, SCRATCH);
+                    let y = self.get(b, SCRATCH2);
+                    let e = &mut self.e.a;
+                    if op == Alu::Adc {
+                        e.cfinv();
+                        e.adcs(Size::W, ZR, x, y);
+                        e.cfinv();
+                    } else {
+                        e.sbcs(Size::W, ZR, x, y);
+                    }
                 }
-                Alu::Sbb => e.sbcs(Size::W, Reg(31), x, y),
                 Alu::SMulHi | Alu::UMulHi => {
                     // CF and OF: the product needs its high half. NZ from the low half.
+                    let x = self.get(a, SCRATCH);
+                    let y = self.get(b, SCRATCH2);
+                    let e = &mut self.e.a;
                     if op == Alu::SMulHi {
                         e.smull(SCRATCH, x, y);
-                        e.addsub_ext(Size::X, true, true, Reg(31), SCRATCH, SCRATCH, a64::Extend::Sxtw, 0);
+                        e.addsub_ext(Size::X, true, true, ZR, SCRATCH, SCRATCH, a64::Extend::Sxtw, 0);
                     } else {
                         e.umull(SCRATCH, x, y);
                         e.lsr_imm(Size::X, SCRATCH, SCRATCH, 32);
@@ -928,10 +1103,25 @@ impl<'a> BlockLower<'a> {
                     e.sub(Size::W, SCRATCH, SCRATCH, SCRATCH2);
                     e.rmif(SCRATCH, 0, 0b0011);
                 }
+                Alu::And if shift == 0 => {
+                    let x = self.get(a, SCRATCH);
+                    let done = self.konst(b).is_some_and(|k| self.e.a.logic_imm(Logic::Ands, Size::W, ZR, x, k as u64));
+                    if !done {
+                        let y = self.get(b, SCRATCH2);
+                        self.e.a.tst(Size::W, x, y);
+                    }
+                    if cf {
+                        self.e.a.cfinv();
+                    }
+                }
                 _ => {
                     let rr = self.get(r, SCRATCH);
                     let e = &mut self.e.a;
-                    e.tst(Size::W, rr, rr);
+                    if shift > 0 {
+                        e.adds_shift(Size::W, ZR, ZR, rr, Shift::Lsl, shift as u32);
+                    } else {
+                        e.tst(Size::W, rr, rr);
+                    }
                     if cf {
                         e.cfinv();
                     }
@@ -939,48 +1129,52 @@ impl<'a> BlockLower<'a> {
             }
         }
         if bits & PF != 0 {
-            let rr = self.get(r, SCRATCH);
-            if shift > 0 {
-                self.e.a.lsr_imm(Size::W, PF_RESULT, rr, shift as u32);
-            } else {
-                self.e.a.mov(Size::W, PF_RESULT, rr);
-            }
+            self.parity_of(r);
         }
         if bits & AF != 0 {
             if op.logic() || op.mul() {
-                self.e.a.mov(Size::W, AF_AUX, Reg(31));
+                self.e.a.mov(Size::W, AF_AUX, ZR);
             } else {
                 let x = self.get(a, SCRATCH);
                 let y = self.get(b, SCRATCH2);
                 self.e.a.eor(Size::W, AF_AUX, x, y);
                 let rr = self.get(r, SCRATCH);
                 self.e.a.eor(Size::W, AF_AUX, AF_AUX, rr);
-                if shift > 0 {
-                    self.e.a.lsr_imm(Size::W, AF_AUX, AF_AUX, shift as u32);
-                }
             }
         }
     }
 
-    fn inc_dec_flags(&mut self, v: Val, dec: bool, a: Val, r: Val) {
-        let bits = self.demanded(v);
-        if bits == 0 {
-            return;
-        }
-        if bits & NZCV_BITS != 0 {
-            let x = self.get(a, SCRATCH);
+    /// Makes `r` the result PF is taken from; only its low byte counts.
+    fn parity_of(&mut self, r: Val) {
+        let rr = self.get(r, SCRATCH);
+        self.e.a.mov(Size::W, PF_RESULT, rr);
+    }
+
+    fn inc_dec_flags(&mut self, v: Val) {
+        let Op::IncDecFlags { dec, a, r, shift, bits, .. } = self.op(v) else { unreachable!("not an INC or DEC") };
+        if bits & NZCV_BITS != 0 && !self.fused_flags.values().any(|&f| f == v) {
+            let mut x = self.get(a, SCRATCH);
+            let cf = bits & CF != 0;
             let e = &mut self.e.a;
-            e.cset(Size::W, SCRATCH2, Cond::Hs);
-            if dec {
-                e.subs_imm(Size::W, Reg(31), x, 1)
-            } else {
-                e.adds_imm(Size::W, Reg(31), x, 1)
+            if cf {
+                e.cset(Size::W, SCRATCH2, Cond::Hs);
             }
-            e.rmif(SCRATCH2, 63, 0b0010);
+            if shift > 0 {
+                e.lsl_imm(Size::W, SCRATCH, x, shift as u32);
+                e.mov_imm(Size::W, Reg(15), 1 << shift);
+                x = SCRATCH;
+                if dec { e.subs(Size::W, ZR, x, Reg(15)) } else { e.adds(Size::W, ZR, x, Reg(15)) }
+            } else if dec {
+                e.subs_imm(Size::W, ZR, x, 1)
+            } else {
+                e.adds_imm(Size::W, ZR, x, 1)
+            }
+            if cf {
+                e.rmif(SCRATCH2, 63, 0b0010);
+            }
         }
         if bits & PF != 0 {
-            let rr = self.get(r, SCRATCH);
-            self.e.a.mov(Size::W, PF_RESULT, rr);
+            self.parity_of(r);
         }
         if bits & AF != 0 {
             let x = self.get(a, SCRATCH);
@@ -992,25 +1186,27 @@ impl<'a> BlockLower<'a> {
     }
 
     /// CF is the last bit shifted out; OF is SHL's CF ^ SF, SHR's old sign, SAR's 0.
-    fn shift_flags(&mut self, v: Val, op: Alu, a: Val, n: u8, r: Val) {
-        let bits = self.demanded(v);
-        if bits & NZCV_BITS != 0 {
+    fn shift_flags(&mut self, op: Alu, a: Val, n: u8, r: Val, shift: u8, bits: u8) {
+        let top = 31 - shift as u32;
+        if bits & (ZF | SF) != 0 && bits & (CF | OF) == 0 {
+            self.test_result(r, shift);
+        } else if bits & NZCV_BITS != 0 {
             let n = n as u32;
-            let rr = self.get(r, SCRATCH);
-            self.e.a.tst(Size::W, rr, rr);
+            self.test_result(r, shift);
             match op {
                 Alu::Shl => {
-                    self.e.a.lsr_imm(Size::W, SCRATCH, rr, 31);
+                    let rr = self.get(r, SCRATCH);
+                    self.e.a.ubfx(Size::W, SCRATCH, rr, top, 1);
                     let x = self.get(a, SCRATCH2);
                     let e = &mut self.e.a;
-                    e.ubfx(Size::W, SCRATCH2, x, 32 - n, 1);
+                    e.ubfx(Size::W, SCRATCH2, x, top + 1 - n, 1);
                     e.eor(Size::W, SCRATCH, SCRATCH, SCRATCH2);
                 }
                 Alu::Shr => {
                     let x = self.get(a, SCRATCH);
                     let e = &mut self.e.a;
                     e.ubfx(Size::W, SCRATCH2, x, n - 1, 1);
-                    e.lsr_imm(Size::W, SCRATCH, x, 31);
+                    e.ubfx(Size::W, SCRATCH, x, top, 1);
                 }
                 _ => {
                     let x = self.get(a, SCRATCH);
@@ -1019,37 +1215,74 @@ impl<'a> BlockLower<'a> {
                     e.mov(Size::W, SCRATCH, Reg(31));
                 }
             }
-            let e = &mut self.e.a;
-            let ok = e.logic_imm(Logic::Eor, Size::W, SCRATCH2, SCRATCH2, 1);
-            assert!(ok, "eor with 1 must encode");
-            e.logic_shift(Logic::Orr, false, Size::W, SCRATCH, SCRATCH, SCRATCH2, Shift::Lsl, 1);
-            e.rmif(SCRATCH, 0, 0b0011);
+            self.set_cf_of();
         }
         if bits & PF != 0 {
-            let rr = self.get(r, SCRATCH);
-            self.e.a.mov(Size::W, PF_RESULT, rr);
+            self.parity_of(r);
         }
     }
 
-    /// Flags of INC/DEC values carry no `bits`; anything reading them counts.
-    fn demanded(&self, v: Val) -> u8 {
-        let mut bits = 0;
-        for blk in &self.f.blocks {
-            for &w in &blk.insts {
-                match self.op(w) {
-                    Op::Cond(cc, fl) if fl == v => bits |= cond_reads(cc),
-                    Op::Bin(_, _, _, Some(c)) if c == v => bits |= CF,
-                    Op::Flags { c: Some(c), bits: b, .. } if c == v && b != 0 => bits |= CF,
-                    Op::IncDecFlags { old, .. } if old == v => bits |= CF,
-                    Op::ShiftFlags { old, .. } if old == v => bits |= AF,
-                    _ => {}
-                }
-            }
-            if blk.outs[FLAGS] == v {
-                bits |= super::opt::ALL;
-            }
+    /// Sets NZ from the low `32 - shift` bits of `r`; C and V change.
+    fn test_result(&mut self, r: Val, shift: u8) {
+        let rr = self.get(r, SCRATCH);
+        if shift > 0 {
+            self.e.a.adds_shift(Size::W, ZR, ZR, rr, Shift::Lsl, shift as u32);
+        } else {
+            self.e.a.tst(Size::W, rr, rr);
         }
-        bits
+    }
+
+    /// Takes CF from SCRATCH2 and OF from SCRATCH, both 0 or 1.
+    fn set_cf_of(&mut self) {
+        let e = &mut self.e.a;
+        let ok = e.logic_imm(Logic::Eor, Size::W, SCRATCH2, SCRATCH2, 1);
+        assert!(ok, "eor with 1 must encode");
+        e.logic_shift(Logic::Orr, false, Size::W, SCRATCH, SCRATCH, SCRATCH2, Shift::Lsl, 1);
+        e.rmif(SCRATCH, 0, 0b0011);
+    }
+
+    fn shift_var_flags(&mut self, v: Val) {
+        let Op::ShiftVarFlags { op, a, n, r, bits, .. } = self.op(v) else { unreachable!("not a shift by CL") };
+        if bits & !AF == 0 {
+            return;
+        }
+        let (count, keep) = (Reg(15), self.e.a.label());
+        let nr = self.get(n, SCRATCH);
+        let ok = self.e.a.logic_imm(Logic::And, Size::W, count, nr, 31);
+        assert!(ok, "and with 31 must encode");
+        self.e.a.cbz(Size::W, count, keep);
+        if bits & NZCV_BITS != 0 {
+            self.test_result(r, 0);
+        }
+        if bits & (CF | OF) != 0 {
+            if op == Alu::Shl {
+                let rr = self.get(r, SCRATCH);
+                self.e.a.lsr_imm(Size::W, SCRATCH, rr, 31);
+                let x = self.get(a, SCRATCH2);
+                let e = &mut self.e.a;
+                e.sub(Size::W, count, ZR, count);
+                e.lsrv(Size::W, SCRATCH2, x, count);
+                e.and_imm1(SCRATCH2);
+                e.eor(Size::W, SCRATCH, SCRATCH, SCRATCH2);
+            } else {
+                let x = self.get(a, SCRATCH);
+                let e = &mut self.e.a;
+                e.sub_imm(Size::W, count, count, 1);
+                if op == Alu::Shr {
+                    e.lsrv(Size::W, SCRATCH2, x, count);
+                    e.lsr_imm(Size::W, SCRATCH, x, 31);
+                } else {
+                    e.asrv(Size::W, SCRATCH2, x, count);
+                    e.mov(Size::W, SCRATCH, ZR);
+                }
+                e.and_imm1(SCRATCH2);
+            }
+            self.set_cf_of();
+        }
+        if bits & PF != 0 {
+            self.parity_of(r);
+        }
+        self.e.a.bind(keep);
     }
 
     /// Sets `d` to 1 when x86 condition `cc` holds for the flags in tier 1's form.
@@ -1121,8 +1354,28 @@ impl<'a> BlockLower<'a> {
 
     fn term(&mut self) -> Option<()> {
         self.commit_outs()?;
+        self.e.x87 = self.x87_here().map_or_else(X87Block::default, |(dirty, stack)| X87Block::region_body(dirty, stack));
         match self.blk().term.clone() {
             Term::Exit(eip) => self.e.goto(eip),
+            Term::Ret(v) => {
+                let eip = self.get(v, SCRATCH);
+                self.e.ret_predicted(eip);
+            }
+            Term::Indirect(v) => {
+                let eip = self.get(v, SCRATCH);
+                self.e.goto_indirect(eip);
+            }
+            Term::Call { to, next, inside } => {
+                let inside = inside.map(|b| self.labels[b as usize]);
+                match to {
+                    Target::Eip(t) => self.e.call_predicted(next, inside, |e| e.goto(t)),
+                    Target::Reg(v) => {
+                        let eip = self.get(v, SCRATCH);
+                        self.e.a.mov(Size::W, Reg(0), eip);
+                        self.e.call_predicted(next, inside, |e| e.goto_indirect(Reg(0)));
+                    }
+                }
+            }
             Term::Jump(t) => self.jump(t),
             Term::Branch { cond, t, f } => {
                 let cc = self.cond_cc(cond);

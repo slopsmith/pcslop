@@ -69,6 +69,47 @@ pub(super) fn is_sse(insn: &Insn) -> bool {
     }
 }
 
+/// Whether the operation depends on FPCR or changes FPSR.
+pub(super) fn is_arith(op: u16) -> bool {
+    matches!(op, 0x17c | 0x17d | 0x158 | 0x159 | 0x15c | 0x15e | 0x15d | 0x15f | 0x151 | 0x1c2 | 0x12e | 0x12f | 0x12a | 0x12c | 0x12d | 0x15a | 0x152 | 0x153 | 0x15b)
+}
+
+/// The registers an instruction `is_sse` accepts uses.
+pub(super) struct Uses {
+    /// XMM registers it reads or writes, and those it writes.
+    pub touched: u8,
+    pub written: u8,
+    pub gpr_written: Option<usize>,
+    /// It reads general registers, or can leave for the interpreter.
+    pub guest: bool,
+    pub flags: bool,
+}
+
+pub(super) fn uses(insn: &Insn) -> Uses {
+    let (op, mem) = (insn.op, insn.mem.is_some());
+    let reg_gpr = matches!(op, 0x150 | 0x1c5 | 0x1d7 | 0x12c | 0x12d);
+    let shift_imm = matches!(op, 0x171..=0x173);
+    let movd_store = op == 0x17e && prefix(insn) == P66;
+    let rm_gpr = matches!(op, 0x16e | 0x12a | 0x1c4) || movd_store;
+    let store = matches!(op, 0x129 | 0x12b | 0x17f | 0x1d6 | 0x1e7 | 0x111 | 0x113 | 0x117) || movd_store;
+    let flags = matches!(op, 0x12e | 0x12f);
+    let reg = if reg_gpr || shift_imm { 0 } else { 1 << insn.reg() };
+    let rm = if mem || rm_gpr { 0 } else { 1 << insn.rm() };
+    Uses {
+        touched: reg | rm,
+        written: if store || shift_imm {
+            rm
+        } else if flags {
+            0
+        } else {
+            reg
+        },
+        gpr_written: if reg_gpr { Some(insn.reg()) } else { (movd_store && !mem).then(|| insn.rm()) },
+        guest: mem || (rm_gpr && !movd_store) || matches!(op, 0x152 | 0x153),
+        flags,
+    }
+}
+
 impl Emit {
     /// Translates an SSE instruction that `is_sse` accepted; false leaves it
     /// to the interpreter.
@@ -82,28 +123,7 @@ impl Emit {
         let (op, reg, rm) = (insn.op, insn.reg(), insn.rm());
         let scalar = pfx >= F3;
         let double = pfx == P66 || pfx == F2;
-        let arith = matches!(
-            op,
-            0x17c
-                | 0x17d
-                | 0x158
-                | 0x159
-                | 0x15c
-                | 0x15e
-                | 0x15d
-                | 0x15f
-                | 0x151
-                | 0x1c2
-                | 0x12e
-                | 0x12f
-                | 0x12a
-                | 0x12c
-                | 0x12d
-                | 0x15a
-                | 0x152
-                | 0x153
-                | 0x15b
-        );
+        let arith = is_arith(op);
         let bail = self.a.label();
         let done = self.a.label();
         if let Some(m) = insn.mem
@@ -569,7 +589,7 @@ impl Emit {
     }
 
     /// The host register caching XMM `n` for the rest of the straight-line path.
-    fn xreg(&mut self, n: usize) -> V {
+    pub(super) fn xreg(&mut self, n: usize) -> V {
         let r = V(n as u8);
         if self.xmm.cached & 1 << n == 0 {
             self.a.ldr_q(r, STATE, xmm(n));
@@ -599,8 +619,9 @@ impl Emit {
         }
     }
 
-    /// Writes every newer XMM register back, on the path being emitted.
+    /// Writes every newer XMM and MMX register back, on the path being emitted.
     pub(super) fn xmm_flush(&mut self) {
+        self.mm_flush();
         for n in 0..8 {
             if self.xmm.dirty & 1 << n != 0 {
                 self.a.str_q(V(n as u8), STATE, xmm(n));

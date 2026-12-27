@@ -236,20 +236,43 @@ fn a_repeated_compare_sets_its_flags_again_in_tier_2() {
     in_tier2(test);
 }
 
+#[test]
+fn an_addition_done_early_leaves_the_carry_to_an_adc_in_tier_2() {
+    fn test() {
+        let code = [
+            0x39, 0xf7, // cmp edi, esi
+            0x8d, 0x04, 0x0b, // lea eax, [ebx+ecx]
+            0x11, 0xf2, // adc edx, esi
+            0x01, 0xcb, // add ebx, ecx
+            0x0f, 0x92, 0xc0, // setc al
+            0xf4, // hlt
+        ];
+        for (edi, ebx) in [(0, 5), (9, 0xffff_fff0)] {
+            let stats = compare(&code, |c| {
+                let esp = c.regs[4];
+                c.regs[..8].copy_from_slice(&[0, 0x20, 0x100, ebx, esp, 0, 3, edi]);
+            });
+            assert!(stats.tier2_regions > 0, "the code never reached tier 2, so this tests nothing: {stats:?}");
+        }
+    }
+    in_tier2(test);
+}
+
 /// Few distinct operands, so that tier 2 finds the same compare or
 /// arithmetic several times with other flags set in between.
 #[test]
 fn random_repeated_compares_match_the_interpreter_in_tier_2() {
     fn test() {
         let mut rng = Rng(0xc0_4a2e);
-        for round in 0..400 {
+        for round in 0..600 {
             let mut code = Vec::new();
             for _ in 0..60 {
                 let (a, b) = (1 + rng.below(3) as u8, 1 + rng.below(3) as u8);
                 let cc = rng.below(16) as u8;
                 // EAX, ESI and EDI take results; ECX, EDX and EBX seldom change.
                 let to = [0, 6, 7][rng.below(3) as usize];
-                match rng.below(14) {
+                match rng.below(20) {
+                    18 => code.extend([0x66, 0x0f, 0x40 + cc, modrm_rr(to, a)]),
                     0 | 1 => code.extend([0x39, modrm_rr(a, b)]),
                     2 => code.extend([0x38, modrm_rr(a, b)]),
                     3 | 4 => code.extend([0x80, modrm_rr(7, a), 9]),
@@ -261,6 +284,11 @@ fn random_repeated_compares_match_the_interpreter_in_tier_2() {
                     10 => code.extend([0x0f, 0x40 + cc, modrm_rr(to, a)]),
                     11 => code.extend([[0x11, 0x19][rng.below(2) as usize], modrm_rr(a, to)]),
                     12 => code.extend([0x0f, 0x90 + cc, 0x45, rng.below(32) as u8]),
+                    13 => code.extend([0x89, modrm_rr(a, to), 0xd3, modrm_rr([4, 5, 7][rng.below(3) as usize], to)]),
+                    14 => code.extend([0x89, modrm_rr(a, to), 0xc1, modrm_rr(rng.below(2) as u8, to), rng.below(33) as u8]),
+                    15 => code.extend([0x66, 0xc1, modrm_rr([4, 5, 7][rng.below(3) as usize], to), rng.below(18) as u8]),
+                    16 => code.extend([0xc0, modrm_rr([4, 5, 7][rng.below(3) as usize], rng.below(8) as u8), rng.below(10) as u8]),
+                    17 => code.extend([0x8d, modrm_rr(to, 4) & 0x3f, b << 3 | a, 0x11 + 8 * rng.below(2) as u8, modrm_rr(a, 7), 0x01, modrm_rr(b, a)]),
                     _ => code.extend([0x0f, 0x90 + cc, modrm_rr(0, rng.below(8) as u8)]),
                 }
             }
@@ -483,6 +511,57 @@ fn integer_stores_of_nans_infinities_and_huge_values_match_the_interpreter() {
         // FST m64 overflows past the double range, and FISTP m64 of -2^63 is exact; the interpreter does both.
         if !matches!(name, "the largest finite value" | "-2^63") {
             assert!(stats.interp_exits <= 1, "storing {name} left translated code: {stats:?}");
+        }
+    }
+}
+
+#[test]
+fn compares_and_integer_stores_of_nans_and_huge_values_match_the_interpreter_in_tier_2() {
+    TIER2.with(|t| t.set(true));
+    let mut code = Vec::new();
+    for (k, y) in [0x3000u32, 0x3008].into_iter().enumerate() {
+        let out = 0x3020 + 0x20 * k as u32;
+        mem_abs(&mut code, 0xdd, 0, 0x3000); // fld qword [0x3000]
+        mem_abs(&mut code, 0xdd, 0, 0x3008); // fld qword [0x3008]
+        code.extend([0xd8, 0xd1, 0xdf, 0xe0, 0x0f, 0xb7, 0xd8]); // fcom st1; fnstsw ax; movzx ebx, ax
+        mem_abs(&mut code, 0xdc, 2, y); // fcom qword [y]
+        code.extend([0xdf, 0xe0, 0x0f, 0xb7, 0xc8]); // fnstsw ax; movzx ecx, ax
+        mem_abs(&mut code, 0xdb, 2, out); // fist dword [out]
+        mem_abs(&mut code, 0xdf, 3, out + 4); // fistp word [out+4]
+        code.extend([0xdd, 0xd8]); // fstp st0
+        code.extend([0x89, 0x1d]); // mov [out+8], ebx
+        code.extend((out + 8).to_le_bytes());
+        code.extend([0x89, 0x0d]); // mov [out+12], ecx
+        code.extend((out + 12).to_le_bytes());
+    }
+    code.push(0xf4);
+    let values = [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30, -1e10, -2147483648.0, 2147483647.5, 40000.0, -32768.0, 0.0, 1.5];
+    for x in values {
+        for y in values {
+            let mut a = flat_cpu(0x1000, 0x8000);
+            let mut b = a.clone();
+            let mut bus_a = bus_with(0x1000, &code);
+            let mut bus_b = bus_with(0x1000, &code);
+            for bus in [&mut bus_a, &mut bus_b] {
+                let m = bus.ram.as_mut_slice();
+                m[0x3000..0x3008].copy_from_slice(&x.to_le_bytes());
+                m[0x3008..0x3010].copy_from_slice(&y.to_le_bytes());
+            }
+            run_interp(&mut a, &mut bus_a);
+            let stats = run_jit(&mut b, &mut bus_b);
+            assert!(stats.tier2_regions > 0, "the code never reached tier 2, so this tests nothing: {stats:?}");
+            for out in [0x3020, 0x3040] {
+                let at = |bus: &FlatBus| {
+                    let mut v: Vec<u8> = bus.ram.as_slice()[out..out + 16].to_vec();
+                    // Tier 2 leaves the exception bits and C1 out.
+                    for sw in [8, 12] {
+                        v[sw] = 0;
+                        v[sw + 1] &= !2;
+                    }
+                    v
+                };
+                assert_eq!(at(&bus_a), at(&bus_b), "stores and status words for {x} and {y}");
+            }
         }
     }
 }
@@ -725,6 +804,128 @@ fn a_return_after_its_caller_was_rewritten_runs_the_new_code() {
 }
 
 #[test]
+fn a_caller_rewritten_and_put_back_during_the_call_goes_on_as_before() {
+    let mut code = vec![
+        0xb9, 0x05, 0, 0, 0, // mov ecx, 5
+        0xe8, 0xf6, 0x0f, 0, 0, // call 0x2000
+        0x05, 0x01, 0, 0, 0,    // add eax, 1
+        0x49, // dec ecx
+        0x75, 0xf3, // jnz 0x1005
+        0xf4, // hlt
+    ];
+    code.resize(0x1000, 0x90);
+    code.extend([
+        0x01, 0xc3, // add ebx, eax
+        0xf6, 0xc1, 0x01, // test cl, 1
+        0x74, 0x0e, // jz ret
+        0xc6, 0x05, 0x0b, 0x10, 0, 0, 0x02, // mov byte [0x100b], 2
+        0xc6, 0x05, 0x0b, 0x10, 0, 0, 0x01, // mov byte [0x100b], 1
+        0xc3, // ret
+    ]);
+    compare(&code, |_| {});
+}
+
+#[test]
+fn returns_into_rewritten_callers_match_the_interpreter_in_tier_2() {
+    in_tier2(a_return_after_its_caller_was_rewritten_runs_the_new_code);
+    in_tier2(a_caller_rewritten_and_put_back_during_the_call_goes_on_as_before);
+    in_tier2(returns_deeper_than_the_prediction_ring_or_to_a_changed_address);
+    in_tier2(calls_and_returns_with_x87_values_in_registers);
+}
+
+#[test]
+fn random_calls_match_the_interpreter() {
+    const FUNCS: u32 = 8;
+    const TABLE: u32 = 0x3800;
+    let mut rng = Rng(0xca11_0f0e);
+    let place = |i: u32| if i < 5 { 0x1200 + i * 0x2a0 } else { 0x2000 + (i - 5) * 0x2a0 };
+    for round in 0..150 {
+        let mut code = vec![0x90; 0x2000];
+        // Every function calls only later ones, so the program ends.
+        let body = |rng: &mut Rng, at: u32, next: u32, len: u32| {
+            let mut out: Vec<u8> = Vec::new();
+            for _ in 0..len {
+                if next < FUNCS && rng.below(4) == 0 {
+                    let to = next + rng.below(FUNCS - next);
+                    out.push(0x68);
+                    out.extend(rng.next().to_le_bytes());
+                    match rng.below(3) {
+                        0 => {
+                            out.extend([0xff, 0x15]);
+                            out.extend((TABLE + to * 4).to_le_bytes());
+                        }
+                        1 => {
+                            out.extend([0xbf, to as u8, 0, 0, 0, 0xff, 0x14, 0xbd]);
+                            out.extend(TABLE.to_le_bytes());
+                        }
+                        _ => {
+                            out.push(0xe8);
+                            out.extend(place(to).wrapping_sub(at + out.len() as u32 + 4).to_le_bytes());
+                        }
+                    }
+                } else {
+                    let mut one = Vec::new();
+                    random_insn(rng, &mut one);
+                    if rng.below(3) == 0 {
+                        out.extend([0x70 + rng.below(16) as u8, one.len() as u8]);
+                    }
+                    out.extend(one);
+                }
+            }
+            out
+        };
+        for i in 0..FUNCS {
+            let len = 1 + rng.below(9);
+            // A frame, as some random instructions move ESP.
+            let saved = (0x3a00 + i * 4).to_le_bytes();
+            let mut f = vec![0x89, 0x25];
+            f.extend(saved);
+            f.extend([0x83, 0xec, 0x40]);
+            f.extend(body(&mut rng, place(i) + f.len() as u32, i + 1, len));
+            f.extend([0x8b, 0x25]);
+            f.extend(saved);
+            // Each caller pushed one argument.
+            f.extend([0xc2, 4, 0]);
+            assert!(f.len() <= 0x2a0, "function {i} runs into the next one");
+            let at = (place(i) - 0x1000) as usize;
+            code[at..at + f.len()].copy_from_slice(&f);
+        }
+        let mut main = Vec::new();
+        for i in 0..FUNCS {
+            main.extend([0xc7, 0x05]);
+            main.extend((TABLE + i * 4).to_le_bytes());
+            main.extend(place(i).to_le_bytes());
+        }
+        main.extend([0xc7, 0x05, 0x00, 0x39, 0, 0, 3, 0, 0, 0]);
+        let top = main.len();
+        let calls = body(&mut rng, 0x1000 + top as u32, 0, 8);
+        main.extend(calls);
+        main.extend([0xff, 0x0d, 0x00, 0x39, 0, 0, 0x0f, 0x85]);
+        main.extend((top as u32).wrapping_sub(main.len() as u32 + 4).to_le_bytes());
+        main.push(0xf4);
+        assert!(main.len() <= 0x200, "the main program runs into the first function");
+        code[..main.len()].copy_from_slice(&main);
+        let regs: Vec<u32> = (0..8).map(|_| rng.next()).collect();
+        let run = || {
+            compare(&code, |c| {
+                for (i, v) in regs.iter().enumerate().filter(|(i, _)| *i != 4) {
+                    c.regs[i] = (*v).into();
+                }
+                c.cr4 |= x86::cpu::cr4::OSFXSR;
+            })
+        };
+        if let Err(e) = std::panic::catch_unwind(run) {
+            panic!("round {round} differs: {:?}\nmain: {main:02x?}", e.downcast_ref::<String>());
+        }
+    }
+}
+
+#[test]
+fn random_calls_match_the_interpreter_in_tier_2() {
+    in_tier2(random_calls_match_the_interpreter);
+}
+
+#[test]
 fn x87_loops_keep_values_in_registers_and_check_the_stack_on_entry() {
     let mut code = vec![
         0xd9, 0xe8, // fld1
@@ -903,15 +1104,40 @@ fn lazy_fpu_switches_of_cr0_ts_stay_translated() {
 
 #[test]
 fn setting_cr0_ts_between_sse_instructions_of_one_block_faults_the_second() {
+    sse_after_setting_ts(&[0x0f, 0x29, 0x05, 0x00, 0x30, 0, 0]); // movaps [0x3000], xmm0
+}
+
+#[test]
+fn sse_arithmetic_faults_once_cr0_ts_is_set() {
+    sse_after_setting_ts(&[0x0f, 0x58, 0xc1]); // addps xmm0, xmm1
+    in_tier2(|| sse_after_setting_ts(&[0xeb, 0x00, 0x0f, 0x58, 0xc1])); // jmp to the next instruction first
+}
+
+#[test]
+fn sse_arithmetic_stays_translated_after_clts() {
+    let code = [
+        0x0f, 0x20, 0xc0, // mov eax, cr0
+        0x83, 0xc8, 0x08, // or eax, 8: TS
+        0x0f, 0x22, 0xc0, // mov cr0, eax
+        0x0f, 0x06, // clts
+        0x0f, 0x58, 0xc0, // addps xmm0, xmm0
+        0xf4, // hlt
+    ];
+    let stats = compare(&code, |c| c.cr4 |= x86::cpu::cr4::OSFXSR);
+    assert!(stats.interp_exits <= 1, "arithmetic after CLTS left translated code: {stats:?}");
+}
+
+/// Runs `sse`, which must raise #NM, after SSE code and a MOV CR0 that sets TS.
+fn sse_after_setting_ts(sse: &[u8]) {
     let mut code = vec![0u8; 0x100];
-    code[..20].copy_from_slice(&[
+    let set_ts = [
         0x0f, 0x28, 0xc1, // movaps xmm0, xmm1
         0x0f, 0x20, 0xc0, // mov eax, cr0
         0x83, 0xc8, 0x08, // or eax, 8: TS
         0x0f, 0x22, 0xc0, // mov cr0, eax
-        0x0f, 0x29, 0x05, 0x00, 0x30, 0, 0,    // movaps [0x3000], xmm0: #NM now
-        0xf4, // hlt
-    ]);
+    ];
+    let program = [&set_ts[..], sse, &[0x43, 0xf4]].concat(); // inc ebx; hlt
+    code[..program.len()].copy_from_slice(&program);
     code[0x40] = 0xf4;
     code[0x88..0x98].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0, 0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0]);
     code[0xf8..0x100].copy_from_slice(&[0x40, 0x10, 0x08, 0, 0, 0x8e, 0, 0]);
@@ -2264,6 +2490,28 @@ fn random_mmx_programs_match_the_interpreter() {
     }
 }
 
+#[test]
+fn mmx_results_survive_a_store_into_the_running_code() {
+    let mut code = Vec::new();
+    code.extend([0x0f, 0x6e, 0xc8]); // movd mm1, eax
+    code.extend([0x0f, 0x6e, 0xd3]); // movd mm2, ebx
+    code.extend([0x0f, 0xfc, 0xca]); // paddb mm1, mm2
+    code.extend([0x0f, 0x62, 0xd1]); // punpckldq mm2, mm1
+    let after = 0x1000 + code.len() as u32 + 7;
+    code.extend([0xc6, 0x05]); // mov byte [after], 0x90
+    code.extend(after.to_le_bytes());
+    code.extend([0x90, 0x90]);
+    code.extend([0x0f, 0xef, 0xca, 0xf4]); // pxor mm1, mm2; hlt
+    let mut a = flat_cpu(0x1000, 0x8000);
+    (a.regs[0], a.regs[3]) = (0x1234_5678, 0x9abc_def0);
+    let mut b = a.clone();
+    let mut buses = [bus_with(0x1000, &code), bus_with(0x1000, &code)];
+    run_interp(&mut a, &mut buses[0]);
+    let stats = run_jit(&mut b, &mut buses[1]);
+    assert!(stats.smc_invalidations > 0, "the store did not hit the running block: {stats:?}");
+    assert_eq!(a.fpu, b.fpu);
+}
+
 const THREE_D_NOW: [u8; 24] = [
     0x0c, 0x0d, 0x1c, 0x1d, 0x8a, 0x8e, 0x90, 0x94, 0x96, 0x97, 0x9a, 0x9e, 0xa0, 0xa4, 0xa6, 0xa7, 0xaa, 0xae, 0xb0, 0xb4, 0xb6, 0xb7, 0xbb, 0xbf,
 ];
@@ -2436,7 +2684,9 @@ fn mem_abs(out: &mut Vec<u8>, op: u8, reg: u8, addr: u32) {
 fn random_x87(rng: &mut Rng, out: &mut Vec<u8>) {
     let i = rng.below(8) as u8;
     let k = rng.below(8);
-    match rng.below(29) {
+    match rng.below(31) {
+        30 => out.extend([0xd9, [0xf0, 0xf1, 0xfd][rng.below(3) as usize]]),
+        29 => out.extend([0x80, 0xf9, rng.below(4) as u8, [0xda, 0xdb][rng.below(2) as usize], 0xc0 | (rng.below(4) as u8) << 3 | i]),
         27 => out.extend([0xd9, 0xf3]),
         28 => out.extend([0xd9, [0xfe, 0xff, 0xf2, 0xfb][rng.below(4) as usize]]),
         24 => mem_abs(out, 0xdb, [5, 7][rng.below(2) as usize], 0x3540 + 10 * k),
@@ -2454,7 +2704,7 @@ fn random_x87(rng: &mut Rng, out: &mut Vec<u8>) {
         7 => out.extend([0xd9, 0xc8 | i]),
         8 => out.extend([0xd9, 0xc0 | i]),
         9 => out.extend([0xdd, [0xd0, 0xd8][rng.below(2) as usize] | i]),
-        10 => out.extend([0xd9, [0xe0, 0xe1, 0xee, 0xe8, 0xfa, 0xfc, 0xe4, 0xe5, 0xf8][rng.below(9) as usize]]),
+        10 => out.extend([0xd9, [0xe0, 0xe1, 0xe8 + (k as u8).min(6), 0xe8 + (i & 3), 0xfa, 0xfc, 0xe4, 0xe5, 0xf8][rng.below(9) as usize]]),
         11 => out.extend([0xd8, 0xd0 | i]),
         12 => out.extend([0xd8, 0xd8 | i]),
         13 => out.extend([[0xde, 0xd9], [0xda, 0xe9]][rng.below(2) as usize]),
@@ -2656,6 +2906,57 @@ fn fpatan_matches_the_interpreter_without_leaving_translated_code() {
 }
 
 #[test]
+fn f2xm1_fyl2x_and_fscale_match_the_interpreter_without_leaving_translated_code() {
+    let run = |op: u8, below: f64, top: f64, name: &str| {
+        let mut code = vec![];
+        mem_abs(&mut code, 0xdd, 0, 0x3000);
+        mem_abs(&mut code, 0xdd, 0, 0x3008);
+        code.extend([0xd9, op]);
+        code.extend([0x40; 16]);
+        mem_abs(&mut code, 0xdd, 3, 0x3010);
+        code.extend([0xdf, 0xe0, 0xf4]); // fnstsw ax; hlt
+        let data: Vec<u8> = [below, top].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let name = format!("{name} of {top:e} and {below:e}");
+        (compare_x87(&code, &data, &name).interp_exits, name)
+    };
+    let stays = |(exits, name): (u64, String)| assert_eq!(exits, 1, "{name} should stay translated");
+    let mut rng = Rng(0xf2f1);
+    let mut unit = || (rng.next() as f64 / u32::MAX as f64) * 2.0 - 1.0;
+    let mut powers = vec![0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 0.5 + f64::EPSILON, -0.5 - f64::EPSILON, 1.0e-16, -3.0e-9];
+    powers.extend((0..150).map(|_| unit()));
+    for x in powers {
+        stays(run(0xf0, 1.0, x, "f2xm1"));
+    }
+    let mut logs = vec![1.0, 2.0, 0.5, 1.0e300, 1.0e-300, f64::MIN_POSITIVE, 1.0 + f64::EPSILON, 1.0 - f64::EPSILON, 0.7, std::f64::consts::SQRT_2];
+    logs.extend((0..150).map(|_| (unit() * 40.0).exp()));
+    for x in logs {
+        for y in [1.0, -0.3, 0.0] {
+            stays(run(0xf1, y, x, "fyl2x"));
+        }
+    }
+    for n in [0.0, 1.0, -1.0, 0.99, -0.99, 7.5, -7.5, 1000.0, -1000.0] {
+        for x in [1.0, -0.75, 3.0e5, 0.0, -0.0] {
+            stays(run(0xfd, n, x, "fscale"));
+        }
+    }
+    for (op, below, top) in [
+        (0xf0, 1.0, 1.5),
+        (0xf0, 1.0, -2.0),
+        (0xf0, 1.0, 1.0e-30),
+        (0xf1, 1.0, 0.0),
+        (0xf1, 1.0, -2.0),
+        (0xf1, 1.0e308, 1.0e-300),
+        (0xf1, 1.0e-300, 1.0 + f64::EPSILON),
+        (0xfd, 1024.0, 1.0),
+        (0xfd, -1023.0, 1.0),
+        (0xfd, 1.0e18, 1.0),
+        (0xfd, -1.0e300, 2.0),
+    ] {
+        run(op, below, top, "edge case");
+    }
+}
+
+#[test]
 fn trig_of_tiny_angles_stays_translated() {
     for &x in &[1.0e-9f64, -3.0e-15, 7.0e-300, -2.0e-20] {
         for op in [0xfe, 0xff, 0xf2, 0xfb] {
@@ -2689,6 +2990,87 @@ fn fld_of_a_float_denormal_stays_translated_and_flags_de() {
         data.extend(3.0f32.to_le_bytes());
         let stats = compare_x87(&code, &data, &format!("{bits:#x}"));
         assert_eq!(stats.interp_exits, 1, "FLD of {bits:#x} should stay translated: {stats:?}");
+    }
+}
+
+#[test]
+fn sixteen_bit_cmov_runs_translated_on_every_condition() {
+    let mut code = vec![0x9e]; // sahf
+    for cc in 0..16u8 {
+        code.extend([0x66, 0x0f, 0x40 + cc, 0xd1]); // cmovcc dx, cx
+        mem_abs(&mut code, 0x89, 2, 0x3000 + 8 * cc as u32); // mov [...], edx
+        code.extend([0x66, 0x0f, 0x40 + cc, 0x15]); // cmovcc dx, [0x3100]
+        code.extend(0x3100u32.to_le_bytes());
+        mem_abs(&mut code, 0x89, 2, 0x3004 + 8 * cc as u32); // mov [...], edx
+        code.extend([0xc1, 0xc2, 0x05, 0x9e]); // rol edx, 5; sahf
+    }
+    code.push(0xf4);
+    for test in [|| {}, || TIER2.with(|t| t.set(true))] {
+        test();
+        for ah in [0u32, 0x01, 0x04, 0x40, 0x80, 0xc5] {
+            let stats = compare(&code, |c| {
+                c.regs[0] = u64::from(ah) << 8;
+                c.regs[1] = 0x1111_2222;
+                c.regs[2] = 0x89ab_cdef;
+            });
+            assert!(stats.interp_exits <= 1, "CMOVcc r16 left translated code: {stats:?}");
+        }
+    }
+}
+
+#[test]
+fn fcmov_on_every_condition_runs_translated() {
+    let mut code = vec![0xd9, 0xe8, 0xd9, 0xee]; // fld1; fldz
+    for (k, op) in [0xda, 0xdb].into_iter().enumerate() {
+        for cc in 0..4u8 {
+            code.extend([0xd9, 0xc0]); // fld st0
+            code.extend([0x9e, op, 0xc2 | cc << 3]); // sahf; fcmovcc st0, st2
+            mem_abs(&mut code, 0xd9, 3, 0x3000 + 4 * (4 * k as u32 + cc as u32)); // fstp dword [...]
+        }
+    }
+    code.push(0xf4);
+    for test in [|| {}, || TIER2.with(|t| t.set(true))] {
+        test();
+        for ah in [0u32, 0x01, 0x04, 0x40, 0x45] {
+            let stats = compare(&code, |c| c.regs[0] = u64::from(ah) << 8);
+            assert!(stats.interp_exits <= 1, "FCMOVcc left translated code: {stats:?}");
+        }
+    }
+}
+
+#[test]
+fn a_block_of_long_x87_sequences_splits_where_its_branches_no_longer_reach() {
+    let mut code = vec![0xd9, 0xe8]; // fld1
+    code.extend([0xd9, 0xfe, 0xd9, 0xff].repeat(40)); // fsin; fcos
+    mem_abs(&mut code, 0xdd, 3, 0x3000);
+    code.push(0xf4);
+    let stats = compare(&code, |c| c.fpu.cw = 0x27f);
+    assert!(stats.interp_exits <= 1, "left translated code: {stats:?}");
+}
+
+#[test]
+fn arithmetic_on_constants_wider_than_a_double_stays_translated() {
+    let mut code = vec![0xd9, 0xe8]; // fld1
+    for (k, constant) in (0xe9..=0xedu8).enumerate() {
+        let slot = 0x3000 + 0x40 * k as u32;
+        code.extend([0xd9, constant, 0xd8, 0xc9]); // fldXX; fmul st0, st1
+        mem_abs(&mut code, 0xdd, 3, slot);
+        code.extend([0xd9, constant, 0xd8, 0xe9]); // fldXX; fsubr st0, st1
+        mem_abs(&mut code, 0xdd, 3, slot + 8);
+        code.extend([0xd9, constant, 0xd9, 0xc1]); // fldXX; fld st1
+        code.extend([0xd8, 0xc1, 0xdc, 0xc1, 0xde, 0xc9]); // fadd st0, st1; fadd st1, st0; fmulp
+        mem_abs(&mut code, 0xdd, 3, slot + 16);
+        code.extend([0xd9, constant]);
+        mem_abs(&mut code, 0xdb, 7, slot + 24); // fstp tbyte
+        mem_abs(&mut code, 0xdb, 5, slot + 24);
+        mem_abs(&mut code, 0xd8, 0, slot); // fadd dword
+        code.extend([0xd9, 0xfa]); // fsqrt
+        mem_abs(&mut code, 0xdd, 3, slot + 40);
+    }
+    code.push(0xf4);
+    for cw in [0x37f, 0x27f, 0x07f, 0x77f, 0xb7f, 0xf7f] {
+        let stats = compare(&code, |c| c.fpu.cw = cw);
+        assert!(stats.interp_exits <= 1, "control word {cw:x}: left translated code: {stats:?}");
     }
 }
 
@@ -2737,7 +3119,8 @@ fn random_tier2_x87(rng: &mut Rng, out: &mut Vec<u8>, depth: &mut u32) {
     let i = rng.below((*depth).max(1)) as u8;
     let push = *depth < 8;
     let pop = *depth > 1;
-    match rng.below(14) {
+    match rng.below(15) {
+        14 => out.extend([0x80, 0xf9, rng.below(4) as u8, [0xda, 0xdb][rng.below(2) as usize], 0xc0 | (rng.below(4) as u8) << 3 | i]),
         0 if push => {
             let (op, base) = [(0xdd, 0x3000), (0xd9, 0x3100), (0xdb, 0x3200)][rng.below(3) as usize];
             mem_abs(out, op, 0, base + if op == 0xdd { 8 * k } else { 4 * k });
@@ -3065,6 +3448,89 @@ fn random_sse3_and_ssse3_programs_match_the_interpreter() {
     assert!(exits * 3 < insns, "{exits} interpreter exits for {insns} SSE instructions");
 }
 
+/// SSE among integer instructions, compares that decide branches, and short loops.
+fn random_sse_with_control_flow(rng: &mut Rng, out: &mut Vec<u8>) {
+    let some = |rng: &mut Rng| {
+        let mut body = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            if rng.below(3) == 0 {
+                random_insn(rng, &mut body);
+            } else {
+                random_sse(rng, &mut body);
+            }
+        }
+        body
+    };
+    let body = some(rng);
+    match rng.below(5) {
+        0 | 1 => {
+            if rng.below(2) == 0 {
+                sse_op(out, [0, 0x66][rng.below(2) as usize], 0x2e, rng.below(8) as u8, Some(rng.below(8) as u8), 0);
+            }
+            out.extend([0x70 + rng.below(16) as u8, body.len() as u8]);
+            out.extend(body);
+        }
+        2 => {
+            let counter = 0x3190u32.to_le_bytes();
+            out.extend([0xc7, 0x05]); // mov dword [counter], 1 to 4
+            out.extend(counter);
+            out.extend((1 + rng.below(4)).to_le_bytes());
+            let top = out.len();
+            out.extend(body);
+            out.extend([0xff, 0x0d]); // dec dword [counter]
+            out.extend(counter);
+            let back = top as i32 - (out.len() as i32 + 2);
+            out.extend([0x75, i8::try_from(back).unwrap() as u8]);
+        }
+        _ => out.extend(body),
+    }
+}
+
+#[test]
+fn random_sse_programs_with_control_flow_match_the_interpreter() {
+    fuzz_sse(0x55e4, 600, random_sse_with_control_flow);
+}
+
+#[test]
+fn random_sse_programs_with_control_flow_match_the_interpreter_in_tier_2() {
+    in_tier2(random_sse_programs_with_control_flow_match_the_interpreter);
+}
+
+#[test]
+fn abandoning_a_tier_2_region_restores_the_xmm_registers() {
+    TIER2.with(|t| t.set(true));
+    let mut code = Vec::new();
+    code.extend([0xe9, 0xfb, 0x0f, 0x00, 0x00]); // jmp to the next page
+    let start = 0x2000u32;
+    let mut region = Vec::new();
+    sse_op(&mut region, 0x66, 0x58, 0, Some(1), 0); // addpd xmm0, xmm1
+    sse_op(&mut region, 0xf2, 0x59, 2, Some(0), 0); // mulsd xmm2, xmm0
+    sse_op(&mut region, 0x66, 0x6e, 3, Some(0), 0); // movd xmm3, eax
+    let store = start + region.len() as u32;
+    region.extend([0xc6, 0x05]); // mov byte [the nop after it], 0x90
+    region.extend((store + 7).to_le_bytes());
+    region.extend([0x90, 0x90]);
+    sse_op(&mut region, 0x66, 0x58, 4, Some(2), 0); // addpd xmm4, xmm2
+    region.push(0xf4);
+    let mut a = flat_cpu(0x1000, 0x8000);
+    a.cr4 |= x86::cpu::cr4::OSFXSR;
+    a.regs[0] = 0x1234_5678;
+    for i in 0..8 {
+        a.xmm[i] = (1.5f64 + i as f64).to_bits() as u128 | ((2.25f64 * i as f64).to_bits() as u128) << 64;
+    }
+    let mut b = a.clone();
+    let (mut bus_a, mut bus_b) = (bus_with(0x1000, &code), bus_with(0x1000, &code));
+    for bus in [&mut bus_a, &mut bus_b] {
+        bus.ram.as_mut_slice()[start as usize..start as usize + region.len()].copy_from_slice(&region);
+    }
+    run_interp(&mut a, &mut bus_a);
+    let stats = run_jit(&mut b, &mut bus_b);
+    assert!(stats.tier2_regions > 0, "{stats:?}");
+    assert!(stats.smc_invalidations > 0, "the store did not hit the running block: {stats:?}");
+    assert_eq!(a.xmm, b.xmm);
+    assert_eq!(a.regs, b.regs);
+}
+
 #[test]
 fn mixed_x87_and_sse_keep_their_own_flags_and_rounding() {
     let mut rng = Rng(0x8787_55e2);
@@ -3317,6 +3783,49 @@ fn x87_results_survive_a_store_into_the_running_code() {
     assert_eq!(a.fpu, b.fpu);
 }
 
+/// A store into the running code abandons a region in the middle, where the
+/// stack is deeper or shallower than at the region's entry.
+#[test]
+fn abandoning_a_tier_2_region_restores_the_x87_stack() {
+    TIER2.with(|t| t.set(true));
+    let steps: [&[&[u8]]; 4] = [
+        &[&[0xd9, 0xe8], &[0xd8, 0xc1]],                         // fld1; fadd st0, st1
+        &[&[0xde, 0xc1], &[0xdd, 0xd8]],                         // faddp; fstp st0
+        &[&[0xd9, 0xc9], &[0xd9, 0xc2], &[0xde, 0xcb]],          // fxch; fld st2; fmulp st3
+        &[&[0xdd, 0xd8], &[0xdd, 0xd8], &[0xd9, 0xee, 0xd9, 0xe8]], // fstp st0; fstp st0; fldz; fld1
+    ];
+    for (n, step) in steps.iter().enumerate() {
+        let mut code = Vec::new();
+        for k in 0..3 {
+            mem_abs(&mut code, 0xdd, 0, 0x3000 + 8 * k);
+        }
+        code.extend([0xe9, 0x00, 0x10, 0x00, 0x00]); // jmp to the next page
+        let start = 0x1000 + code.len() as u32 + 0x1000;
+        let mut region = step.concat();
+        let store = start + region.len() as u32;
+        region.extend([0xc6, 0x05]); // mov byte [the nop after it], 0x90
+        region.extend((store + 7).to_le_bytes());
+        region.extend([0x90, 0x90]);
+        region.extend([0xdf, 0xe0, 0xd9, 0xe1, 0xf4]); // fnstsw ax; fabs; hlt
+        let mut a = flat_cpu(0x1000, 0x8000);
+        let mut bus_a = bus_with(0x1000, &code);
+        let ram = bus_a.ram.as_mut_slice();
+        ram[start as usize..start as usize + region.len()].copy_from_slice(&region);
+        for (k, v) in [1.5f64, -2.25, 7.0].into_iter().enumerate() {
+            ram[0x3000 + 8 * k..0x3008 + 8 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut b = a.clone();
+        let mut bus_b = FlatBus { ram: GuestMemory::new(RAM).unwrap(), gart: None, a20: true };
+        bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
+        run_interp(&mut a, &mut bus_a);
+        let stats = run_jit(&mut b, &mut bus_b);
+        assert!(stats.smc_invalidations > 0, "case {n}: the store did not hit the running block: {stats:?}");
+        assert_eq!(a.regs, b.regs, "case {n}");
+        let stack = |c: &Cpu| (0..8).map(|i| (!c.fpu.is_empty(i)).then(|| c.fpu.st(i))).collect::<Vec<_>>();
+        assert_eq!((a.fpu.top(), stack(&a)), (b.fpu.top(), stack(&b)), "case {n}");
+    }
+}
+
 #[test]
 fn code_mapped_at_two_linear_addresses_pushes_each_return_address() {
     let code = [
@@ -3555,6 +4064,7 @@ fn run_apic(cpu: &mut Cpu, bus: &mut ApicBus) -> (Stats, usize) {
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut jit = unsafe { Jit::new(bus.flat.ram.as_ptr(), RAM).unwrap() };
     jit.vm_fill = true;
+    jit.tier2_eager |= TIER2.with(|t| t.get());
     let mut runs = 0;
     while !cpu.halted && runs < 1000 {
         runs += 1;
@@ -3629,6 +4139,7 @@ fn an_absolute_tpr_store_below_a_held_back_interrupt_leaves_the_vm() {
     bus.threshold = 0x40;
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut jit = unsafe { Jit::new(bus.flat.ram.as_ptr(), RAM).unwrap() };
+    jit.tier2_eager |= TIER2.with(|t| t.get());
     let kicker = jit.kicker();
     let watchdog = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -3644,6 +4155,34 @@ fn an_absolute_tpr_store_below_a_held_back_interrupt_leaves_the_vm() {
     assert!(matches!(exit, RunExit::Kicked), "the guest never got to run on after lowering the TPR: {exit:?}");
     assert!(took < std::time::Duration::from_secs(1), "an interrupt unmasked by a TPR write waited {took:?} for delivery");
     assert_eq!(bus.tpr, 0x20);
+}
+
+#[test]
+fn tpr_movs_match_the_apic_in_tier_2() {
+    in_tier2(tpr_movs_with_absolute_addresses_match_the_apic);
+    in_tier2(an_absolute_tpr_store_below_a_held_back_interrupt_leaves_the_vm);
+}
+
+/// Page offset 0x80 on any other page is plain memory.
+#[test]
+fn movs_at_the_offset_of_the_tpr_outside_the_apic_reach_memory_in_tier_2() {
+    fn test() {
+        let mut code = vec![0x01, 0xc8]; // add eax, ecx
+        mem_abs(&mut code, 0x89, 0, 0x3080); // mov [0x3080], eax
+        mem_abs(&mut code, 0x8b, 3, 0x3080); // mov ebx, [0x3080]
+        code.push(0xa3); // mov [0x4080], eax
+        code.extend(0x4080u32.to_le_bytes());
+        code.extend([0x11, 0xc3]); // adc ebx, eax
+        code.push(0xa1); // mov eax, [0x4080]
+        code.extend(0x4080u32.to_le_bytes());
+        code.extend([0x13, 0xc3, 0xf4]); // adc eax, ebx; hlt
+        let stats = compare(&code, |c| {
+            c.regs[0] = 0xffff_fff0;
+            c.regs[1] = 0x20;
+        });
+        assert!(stats.tier2_regions > 0, "the code never reached tier 2, so this tests nothing: {stats:?}");
+    }
+    in_tier2(test);
 }
 
 #[test]

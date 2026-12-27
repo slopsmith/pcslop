@@ -15,6 +15,63 @@ representation (IR), on a background thread, and may take as long as it
 needs. Tier 1 stays as it is: it runs everything first, it profiles, and it
 is where tier 2 falls back to.
 
+## What is built
+
+The rest of this document is the design. The code follows it, with these
+differences and details. Compilation is still synchronous, on the vCPU thread.
+
+**Regions.** One page, at most 32 blocks and 512 instructions. A region is an
+integer, an x87 or an SSE region, by what its entry block runs. An instruction
+it does not handle ends it there with an exit to tier 1. `PCSLOP_TIER2_WHY=1`
+prints those instructions, `PCSLOP_TIER2_DUMP=1` prints the IR, and
+`scripts/jit-blocks` shows the tier of each hot block.
+
+**Integer code.** Besides the common arithmetic, moves and branches: CMOVcc,
+SETcc, shifts by a constant in all sizes, 32-bit shifts by CL and rotates by a
+constant, and operations on AL to BH without copying the byte out first.
+
+**Calls and returns.** CALL, CALL through a register or memory, RET and JMP
+through a register or memory end an IR block, not the region. They use the
+return prediction of tier 1. When the code after a CALL is in the same region,
+the predicted return goes straight into it. A write to the page can remove the
+region while the callee runs, so the host records the branch behind each such
+return site, points it at the dispatcher when the region is dropped and puts it
+back when the region is revived. x87 and SSE regions have no such entry, as a
+return cannot run their entry checks.
+
+**APIC task priority.** A CPL 0 MOV between a register and a constant address
+at page offset 0x80 may be the APIC's TPR. It compares the page with the APIC's
+and serves the access in the VM, as tier 1 does, instead of faulting.
+
+**x87.** TOP and the tags are known at compile time from the entry check on, so
+nothing keeps them up to date while the region runs. Each boundary has a `Snap`
+with the stack as it is there, and `x87_deopt` in lib.rs rebuilds TOP and the
+tags from it when the host abandons the region. Slots the region does not write
+are not written back. Compares set C0, C2 and C3 for NaNs as the FPU does, and
+FIST gives the integer indefinite for NaNs and values out of range.
+
+**SSE.** `sse::uses` says which XMM registers, general registers and flags an
+instruction touches, and tier 1's translation of it is placed in the region.
+The entry loads the XMM registers the region uses into V0 to V7, where they
+stay until it is left. Each `Snap` names those that the host has to save. The
+entry checks only `SSE_FP_OK` when the region has arithmetic, so everything that
+changes CR0.TS has to keep that field right along with `SSE_OK`. MMX
+instructions stay with tier 1, which keeps MMX registers in V8 to V15 along a
+block.
+
+**Long blocks.** TBZ reaches 32 KiB. `Asm::try_finish` reports a branch that
+does not reach its target. Tier 1 then translates the block again with half the
+instructions, and tier 2 leaves the entry to tier 1.
+
+**Not built, by expected gain:**
+
+- MMX in regions.
+- FCOM, FNSTSW AX and TEST AH fused into one compare and branch.
+- FLDCW, FNSTCW and FILD or FISTP of 64 bits in x87 regions (C code converting
+  floats to integers uses them).
+- Guest registers kept away from their pinned registers between faults, regions
+  across pages, and inlined callees. These need deopt locations per register.
+
 ## Goals and the exactness bar
 
 - Speed of the generated code first. Compile time matters only in that tier 2

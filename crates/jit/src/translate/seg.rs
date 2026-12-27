@@ -161,7 +161,7 @@ impl Emit {
                 let Some(t) = target(insn.imm) else { return Some(Step::Unsupported) };
                 self.a.mov_imm(Size::W, T_B, next as u64);
                 self.push_n(T_B, w);
-                self.call_predicted(next, |e| e.goto(t));
+                self.call_predicted(next, None, |e| e.goto(t));
                 Step::End
             }
             0xc2 | 0xc3 if insn.op32 && code16 => {
@@ -207,7 +207,7 @@ impl Emit {
                     self.a.mov_imm(Size::W, T_B, next as u64);
                     self.push_n(T_B, w);
                     self.a.mov(Size::W, r(0), T_C);
-                    self.call_predicted(next, |e| e.goto_indirect(r(0)));
+                    self.call_predicted(next, None, |e| e.goto_indirect(r(0)));
                 } else {
                     self.goto_indirect(T_C);
                 }

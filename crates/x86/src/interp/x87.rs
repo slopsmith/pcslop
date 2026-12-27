@@ -749,6 +749,7 @@ impl<B: Bus> Ctx<'_, B> {
                         return r;
                     }
                     match modrm {
+                        0xf0 if trig::exp2m1_fast(v) => (trig::exp2m1(v), 0.0),
                         0xf0 => ((v * std::f64::consts::LN_2).exp_m1(), 0.0),
                         0xf2 => (v.tan(), 1.0),
                         0xfb => (v.sin(), v.cos()),
@@ -805,7 +806,7 @@ impl<B: Bus> Ctx<'_, B> {
                             if x == 0.0 && y.is_finite() && y != 0.0 {
                                 e |= exc::ZE;
                             }
-                            y * x.log2()
+                            y * if trig::log2_fast(x) { trig::log2(x) } else { x.log2() }
                         }
                         0xf9 => y * x.ln_1p() * std::f64::consts::LOG2_E,
                         _ if trig::atan2_fast(y, x) => trig::atan2(y, x),

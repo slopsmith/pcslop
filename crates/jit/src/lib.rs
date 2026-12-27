@@ -72,6 +72,7 @@ struct BlockInfo {
     verified: u32,
     /// Chain sites as (code word, target EIP), all on the block's page.
     chains: Vec<(u32, u32)>,
+    returns: Vec<(u32, u32)>,
     /// The block's first execution counter (entries) and its exits' targets,
     /// whose counters follow.
     counters: Option<(usize, Vec<u32>)>,
@@ -821,7 +822,7 @@ impl Jit {
         hot.sort_by_key(|h| std::cmp::Reverse(h.1));
         let total: u64 = if by_count { hot.iter().map(|h| h.1).sum() } else { self.pc_samples.values().sum() };
         let what = if by_count { "x86 instructions run" } else { "samples" };
-        let mut index = format!("# rank weight share eip phys user insns host_bytes entries (weight: {what}, of {total})\n");
+        let mut index = format!("# rank weight share eip phys user insns host_bytes entries tier (weight: {what}, of {total})\n");
         for (rank, (key, samples)) in hot.iter().take(n).enumerate() {
             let Some(b) = self.blocks.get(key) else { continue };
             if let Some((i, exits)) = &b.counters {
@@ -845,13 +846,16 @@ impl Jit {
                 }
             }
             std::fs::write(dir.join(format!("{rank:02}.hits")), hits)?;
+            let map: String = b.boundaries.iter().map(|(w, eip)| format!("{w} {eip:08x}\n")).collect();
+            std::fs::write(dir.join(format!("{rank:02}.map")), map)?;
             index += &format!(
-                "{rank:02} {samples} {:.1}% {first:08x} {phys:08x} {} {} {} {}\n",
+                "{rank:02} {samples} {:.1}% {first:08x} {phys:08x} {} {} {} {} {}\n",
                 *samples as f64 * 100.0 / total.max(1) as f64,
                 (key >> 32) & 1,
                 b.insns,
                 host.len(),
-                entries(b)
+                entries(b),
+                1 + b.tier2 as u8
             );
         }
         std::fs::write(dir.join("index.txt"), &index)?;
@@ -881,11 +885,14 @@ impl Jit {
         let b = &self.blocks[&key];
         let word = ((pc - va) / 4) as u32;
         let Some(&(start, _)) = b.boundaries.iter().rev().find(|(w, _)| *w <= word) else { return Ok(()) };
-        let Some(&(_, snap)) = b.x87.iter().find(|(w, _)| *w == start) else { return Ok(()) };
+        let Some(&(_, snap)) = b.x87.iter().rev().find(|(w, _)| *w == start) else { return Ok(()) };
         for n in 0..8 {
             if snap.xmm & 1 << n != 0 {
                 let v = self.vcpu.simd_reg(n as u32)?;
                 self.state().xmm[n] = v;
+            }
+            if snap.mm & 1 << n != 0 {
+                self.state().mm[n] = self.vcpu.simd_reg(8 + n as u32)? as u64;
             }
         }
         let top = xregs[0] as usize & 7;
@@ -901,9 +908,13 @@ impl Jit {
             }
         }
         if snap.meta {
+            let (mut tags, mut sw) = (xregs[1] as u32, xregs[2] as u32);
+            if let Some(stack) = snap.stack {
+                (sw, tags) = stack.apply(top as u32, sw, tags);
+            }
             let s = self.state();
-            s.ftags = ((((xregs[1] as u32 & 0xff) * 0x101) << top) >> 8) & 0xff;
-            s.fsw = xregs[2] as u32;
+            s.ftags = ((((tags & 0xff) * 0x101) << top) >> 8) & 0xff;
+            s.fsw = sw;
             if snap.note.1 != 0 {
                 s.fip = snap.note.0;
                 s.fnote = snap.note.1;
@@ -1724,6 +1735,9 @@ impl Jit {
         if let Some(b) = &info {
             self.by_va.remove(&b.va);
             self.forget_dispatch(key_eip(key), b.va);
+            for &(word, _) in &b.returns {
+                self.patch_chain((b.va - layout::RUNTIME_VA) as usize + word as usize * 4, None);
+            }
         }
         self.clear_lookup(key);
         info
@@ -1901,6 +1915,7 @@ impl Jit {
             x87: compiled.x87,
             verified,
             chains: compiled.chains,
+            returns: compiled.returns,
             counters: counter_base.map(|n| (n, compiled.exits.clone())),
             tier2: tier2_done,
             x87_entry,
@@ -2115,6 +2130,9 @@ impl Jit {
                 }
             }
             self.chain_wanted.remove(&block_key(dead.page | (start & 0xfff), start, user));
+            for &(word, branch) in &b.returns {
+                self.mem.write_words(site_base + word as usize * 4, &[branch]);
+            }
             self.by_va.insert(b.va, key);
             self.insert_lookup(key, b.va);
             revived.push((key, b.va, b.chains.clone()));
