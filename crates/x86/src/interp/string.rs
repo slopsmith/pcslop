@@ -16,7 +16,7 @@ pub(crate) enum StrOp {
 }
 
 impl<B: Bus> Ctx<'_, B> {
-    fn index(&self, r: usize) -> u64 {
+    pub(super) fn index(&self, r: usize) -> u64 {
         self.cpu.regs[r] & self.addr_mask()
     }
 

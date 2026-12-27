@@ -60,6 +60,8 @@ impl Exception {
 pub(crate) enum Trap {
     Fault(Exception),
     Unimplemented(String),
+    /// `step_cold` does not run this instruction.
+    Left,
 }
 
 impl From<Exception> for Trap {
@@ -98,19 +100,40 @@ pub(crate) struct Ctx<'a, B: Bus> {
     pub start_eip: u64,
     /// What an SMI reports about this instruction's port access.
     pub port_access: u32,
+    /// What `step_cold` leaves alone, if this is one.
+    pub leave: Option<Leave>,
 }
+
+/// The instructions `step_cold` does not run, besides long string operations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Leave {
+    Strings,
+    /// Also those that hold up other CPUs.
+    Locked,
+}
+
+/// Repetitions of a string instruction that `step_cold` still runs.
+const SHORT_REP: u64 = 32;
 
 /// Executes one instruction, or delivers one pending interrupt.
 pub fn step<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Exit {
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0, leave: None };
     ctx.step()
+}
+
+/// `step` for code that may get translated instead: None, with nothing done,
+/// for an instruction that would take much longer here than there.
+pub fn step_cold<B: Bus>(cpu: &mut Cpu, bus: &mut B, leave: Leave) -> Option<Exit> {
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0, leave: Some(leave) };
+    let e = ctx.step();
+    ctx.leave.is_some().then_some(e)
 }
 
 /// Executes the instruction at EIP and returns the exception it raises, without
 /// delivering it.
 pub fn raised_by<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Option<Exception> {
     let start_eip = cpu.eip;
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip, port_access: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip, port_access: 0, leave: None };
     match ctx.exec() {
         Err(Trap::Fault(e)) => Some(e),
         _ => None,
@@ -135,24 +158,24 @@ pub fn translate_global<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: impl Into<u64>,
 }
 
 fn translate_for<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u64, acc: mem::Access) -> Result<(u32, bool), Exception> {
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0, leave: None };
     let user = ctx.cpu.cpl() == 3;
     match ctx.translate_full(lin, acc, user) {
         Ok((p, perms)) => Ok((p, perms & crate::cpu::tlb_perm::GLOBAL != 0)),
         Err(Trap::Fault(e)) => Err(e),
-        Err(Trap::Unimplemented(_)) => unreachable!("page walks are fully implemented"),
+        Err(Trap::Unimplemented(_) | Trap::Left) => unreachable!("page walks are fully implemented"),
     }
 }
 
 /// Loads data segment register `seg` with `sel` as MOV would, reading the descriptor.
 pub fn load_segment<B: Bus>(cpu: &mut Cpu, bus: &mut B, seg: usize, sel: u16) -> bool {
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0, leave: None };
     ctx.load_seg(seg, sel).is_ok()
 }
 
 /// Delivers `e` as a fault raised by the instruction at `cpu.eip`.
 pub fn deliver_fault<B: Bus>(cpu: &mut Cpu, bus: &mut B, e: Exception) -> Exit {
-    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0 };
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0, leave: None };
     ctx.start_eip = ctx.cpu.eip;
     ctx.deliver(e, Source::Fault)
 }
@@ -227,6 +250,11 @@ impl<B: Bus> Ctx<'_, B> {
                 self.cpu.eip = self.start_eip;
                 Exit::Unimplemented { eip: self.start_eip, what }
             }
+            Err(Trap::Left) => {
+                self.cpu.eip = self.start_eip;
+                self.leave = None;
+                Exit::Continue
+            }
         }
     }
 
@@ -245,6 +273,7 @@ impl<B: Bus> Ctx<'_, B> {
                 Ok(()) => return Exit::Continue,
                 Err(Trap::Unimplemented(what)) => return Exit::Unimplemented { eip: self.cpu.eip, what },
                 Err(Trap::Fault(second)) => second,
+                Err(Trap::Left) => unreachable!("only instructions are left alone"),
             };
             if e.vector == vector::DF {
                 return Exit::Shutdown;

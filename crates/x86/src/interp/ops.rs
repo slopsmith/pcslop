@@ -1,11 +1,11 @@
 use super::mem::{Access, Loc, canonical, mask, sext, sign};
 use super::string::StrOp;
-use super::{Ctx, Exception, Res, Source, Trap, alu, gp, ud, vector};
+use super::{Ctx, Exception, Leave, Res, SHORT_REP, Source, Trap, alu, gp, ud, vector};
 use crate::bus::Bus;
 use crate::cpu::{CS, DS, EAX, EBP, EBX, ECX, EDX, ES, FS, GS, Monitor, SS, attr, cr0, cr4, flags};
 use crate::cpuid::Model;
 use crate::msr;
-use crate::decode::{CodeSize, DecodeError, Insn, decode_as};
+use crate::decode::{CodeSize, DecodeError, Insn, Rep, decode_as};
 use crate::isa::Isa;
 
 /// IA32_DEBUGCTL bits a family 15 CPU has: LBR, BTF, TR, BTS, BTINT, BTS_OFF_OS, BTS_OFF_USR.
@@ -256,6 +256,9 @@ impl<B: Bus> Ctx<'_, B> {
         if bad_lock(&insn) {
             return ud();
         }
+        if self.leave.is_some_and(|l| self.leaves(l)) {
+            return Err(Trap::Left);
+        }
         if insn.lock || matches!(insn.op, 0x86 | 0x87) && insn.mem.is_some() {
             self.bus.lock();
         }
@@ -267,6 +270,13 @@ impl<B: Bus> Ctx<'_, B> {
             1 => self.exec_0f(),
             _ => self.ssse3(),
         }
+    }
+
+    fn leaves(&self, what: Leave) -> bool {
+        let i = &self.insn;
+        let locked = i.lock || matches!(i.op, 0x86 | 0x87) && i.mem.is_some();
+        let string = i.rep != Rep::None && matches!(i.op, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf);
+        string && self.index(ECX) > SHORT_REP || locked && what == Leave::Locked
     }
 
     fn exec_1(&mut self) -> Res<()> {

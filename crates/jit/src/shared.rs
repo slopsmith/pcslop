@@ -47,11 +47,22 @@ struct Inner {
     code_pages: HashMap<u32, u32>,
 }
 
+/// More than this never gave a guest anything in measurements.
+pub const MAX_CODE_CACHE: usize = 512 << 20;
+
+/// What `cpus` CPUs keep each: enough for a web browser and its pages, and
+/// less for more CPUs, since each translates for itself.
+pub fn default_code_cache(cpus: usize) -> usize {
+    ((512 << 20) / cpus).clamp(96 << 20, 256 << 20)
+}
+
 pub struct SharedVm {
     vm: Vm,
     ram: usize,
     ram_len: usize,
     cpus: Vec<Slot>,
+    /// Bytes of translated code each CPU keeps.
+    code_cache: usize,
     inner: Mutex<Inner>,
 }
 
@@ -80,8 +91,19 @@ impl SharedVm {
             ram: ram as usize,
             ram_len,
             cpus: (0..cpus).map(|_| slot()).collect(),
+            code_cache: default_code_cache(cpus),
             inner: Mutex::new(Inner { fb: None, shadowed_rom: [None; 16], hidden_ram: 0..0, code_pages: HashMap::default() }),
         })
+    }
+
+    /// Has the CPUs keep `bytes` of translated code each.
+    pub fn with_code_cache(self, bytes: usize) -> SharedVm {
+        assert!(bytes <= MAX_CODE_CACHE, "a code cache has at most {MAX_CODE_CACHE} bytes");
+        SharedVm { code_cache: bytes, ..self }
+    }
+
+    pub(crate) fn code_cache(&self) -> usize {
+        self.code_cache
     }
 
     pub(crate) fn vm(&self) -> &Vm {

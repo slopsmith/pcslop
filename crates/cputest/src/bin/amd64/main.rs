@@ -114,6 +114,7 @@ fn run_jit(image: &[u8], cpus: usize) -> GuestMemory {
     let vm = unsafe { SharedVm::new(bus.mem.as_ptr(), RAM_SIZE, cpus) }.expect("a VM");
     let mut jit = Jit::for_cpu(Arc::new(vm), 0).expect("a vCPU");
     jit.interp_runs = false;
+    jit.warmup = 1;
     while !bus.done {
         let exit = if supported(&cpu) {
             match jit.run(&mut cpu, &mut bus).expect("running the vCPU") {

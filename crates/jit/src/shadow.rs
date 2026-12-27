@@ -48,7 +48,7 @@ pub fn build_ttbr1(mem: &mut [u8], ipa: u64, shared: bool, space: Space) {
     mem[l1..l1 + PAGE_SIZE].fill(0);
     mem[l2..l2 + PAGE_SIZE].fill(0);
     write_desc(mem, l1, (ipa + l2 as u64) | TABLE | VALID);
-    for i in 0..layout::RUNTIME_SIZE >> 21 {
+    for i in 0..mem.len() >> 21 {
         let block = (ipa + (i << 21) as u64) | ng | AF | SH_INNER | UXN | VALID;
         write_desc(mem, l2 + i * 8, block);
     }
@@ -69,13 +69,13 @@ fn build_hidden_ttbr1(mem: &mut [u8], ipa: u64, ng: u64) {
     }
     write_desc(mem, l0, (ipa + l1 as u64) | TABLE | VALID);
     write_desc(mem, l1, (ipa + l2 as u64) | TABLE | VALID);
-    let is_code = |at: usize| (layout::VECTORS..layout::STATE).contains(&at) || (layout::CODE_CACHE..layout::CODE_CACHE_END).contains(&at);
+    let is_code = |at: usize| (layout::VECTORS..layout::STATE).contains(&at) || at >= layout::CODE_CACHE;
     let desc = |at: usize| {
         let access = if is_code(at) { AP_RO } else { PXN };
         (ipa + at as u64) | access | ng | AF | SH_INNER | UXN | AP_EL0 | VALID
     };
     let mut l3 = layout::TTBR1_L3.into_iter();
-    for start in (0..layout::RUNTIME_SIZE).step_by(BLOCK) {
+    for start in (0..mem.len()).step_by(BLOCK) {
         let entry = l2 + start / BLOCK * 8;
         if (start..start + BLOCK).step_by(PAGE_SIZE).all(|at| is_code(at) == is_code(start)) {
             write_desc(mem, entry, desc(start));

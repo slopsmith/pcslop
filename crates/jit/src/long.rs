@@ -9,10 +9,10 @@ use x86::bus::Bus;
 use x86::cpu::{CS, Cpu, DS, ES, FS, GS, SS, Segment, attr, cr0, cr4, flags};
 use x86::{interp, msr};
 
-use super::{BlockInfo, Ctx, FxHasher, Jit, MAX_BLOCK_BYTES, VERIFY_RUNS, probe_code};
+use super::{BLOCK_BYTES, BlockInfo, Ctx, FxHasher, Jit, VERIFY_RUNS, probe_code};
 use crate::layout::{self, Space};
 use crate::runtime::long::{EPOCHS, HASH_SHIFT, KEY_CODE32, KEY_USER, TAG_CODE32, TAG_EPOCH, TAG_GLOBAL, TAG_USER};
-use crate::state::{self, ctl, switched, walk};
+use crate::state::{self, switched, walk};
 use crate::translate::long::{Params, canonical, compile};
 
 const KEY_PAGE: u32 = 34;
@@ -71,10 +71,10 @@ fn star_selectors(star: u64, user: bool) -> [u16; 2] {
 }
 
 impl Jit {
-    /// `interp::step`, which shows where IRETQ goes to.
-    pub(super) fn step_long<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> interp::Exit {
+    /// Takes a `step` of the interpreter, which shows where IRETQ goes to.
+    pub(super) fn watch_iret<B: Bus, E>(&mut self, cpu: &mut Cpu, bus: &mut B, step: impl FnOnce(&mut Cpu, &mut B) -> E) -> E {
         let kernel = (cpu.cpl() == 0).then_some([cpu.segs[CS], cpu.segs[SS]]);
-        let e = interp::step(cpu, bus);
+        let e = step(cpu, bus);
         if let Some(kernel) = kernel
             && cpu.code64()
             && cpu.cpl() == 3
@@ -309,9 +309,10 @@ impl Jit {
     }
 
     pub(super) fn translate_long<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, rip: u64, phys: u32, user: bool) {
-        if self.code_next + MAX_BLOCK_BYTES > layout::CODE_CACHE_END || self.pages.rips.len() >= MAX_PAGES {
+        if self.pages.rips.len() >= MAX_PAGES {
             self.reset_code_cache();
         }
+        self.make_room(BLOCK_BYTES);
         let key = self.long_key(phys, rip, user);
         if self.interp_profile.is_some() {
             *self.translated_at.entry(rip as u32).or_default() += 1;
@@ -321,17 +322,18 @@ impl Jit {
         if !self_check {
             self.claim(page);
         }
-        let block_va = self.space.va(self.code_next);
+        let block_va = self.space.va(self.cache.next());
         let lin_page = rip & !0xfff;
         let next_lin = lin_page.wrapping_add(0x1000);
         let mut next_phys: Option<Option<u32>> = None;
         let isa = cpu.model.isa();
+        let entries = self.near_entries();
         let params = Params {
             rip,
             isa,
             block_va,
             rt_va: self.space.runtime_va(),
-            rt: &self.entries,
+            rt: &entries,
             chain: !self.verify,
             user,
             code64: self.key_ctx & KEY_CODE32 == 0,
@@ -346,9 +348,14 @@ impl Jit {
             _ => None,
         });
         let bytes = compiled.code.len() * 4;
-        assert!(bytes <= MAX_BLOCK_BYTES, "a block of {bytes} bytes");
-        self.mem.write_words(self.code_next, &compiled.code);
-        self.code_next += bytes.next_multiple_of(16);
+        if self.make_room(bytes) {
+            return self.translate_long(cpu, bus, rip, phys, user);
+        }
+        let code_off = self.cache.next();
+        let site = self.cache.site(code_off);
+        self.mem.write_words(code_off, &compiled.code);
+        self.code_changed(code_off, bytes);
+        self.cache.put(bytes, key);
         self.link_chains(key, block_va, page, user, &compiled.chains);
         let trusted = compiled.unverifiable || self.verify_seg_only;
         if !self.verify || trusted {
@@ -361,21 +368,20 @@ impl Jit {
         self.stats.translated_insns += compiled.insns as u64;
         let info = BlockInfo {
             va: block_va,
-            boundaries: compiled.boundaries,
-            insns: compiled.insns,
-            interp_after: compiled.interp_after,
-            x87: Vec::new(),
+            site,
+            boundaries: compiled.boundaries.into(),
+            insns: compiled.insns as u32,
+            interp_after: compiled.interp_after.map(|n| n as u32),
+            x87: Box::default(),
             verified: if trusted { VERIFY_RUNS } else { 0 },
-            chains: compiled.chains,
-            returns: Vec::new(),
+            chains: compiled.chains.into(),
+            returns: Box::default(),
             counters: None,
             tier2: false,
             x87_entry: None,
             source: None,
         };
-        self.blocks.insert(key, info);
-        self.by_va.insert(block_va, key);
-        self.state().ctl |= ctl::IC_IALLU;
+        self.blocks.insert(key, Box::new(info));
         if !self_check {
             self.add_code_page(bus, key, phys);
         }

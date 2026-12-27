@@ -355,6 +355,22 @@ fn mixed_code_matches_the_interpreter_in_tier_2() {
     in_tier2(loop_with_memory_and_stack);
 }
 
+thread_local! {
+    /// Bytes of code cache, where a test does not want the usual size.
+    static CODE_CACHE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Translate to where no branch reaches the runtime.
+    static FAR_CODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `Jit::warmup`, where a test does not want the usual count.
+    static WARMUP: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+fn sized(vm: SharedVm) -> SharedVm {
+    match CODE_CACHE.with(|c| c.get()) {
+        Some(bytes) => vm.with_code_cache(bytes),
+        None => vm,
+    }
+}
+
 fn run_jit(cpu: &mut Cpu, bus: &mut FlatBus) -> Stats {
     run_jit_with(cpu, bus, |_| {}, |_| {})
 }
@@ -362,10 +378,21 @@ fn run_jit(cpu: &mut Cpu, bus: &mut FlatBus) -> Stats {
 fn run_jit_with(cpu: &mut Cpu, bus: &mut FlatBus, before: impl FnOnce(&mut Jit), after: impl FnOnce(&mut Jit)) -> Stats {
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vm = unsafe { SharedVm::new(bus.ram.as_ptr(), RAM, if SMP.with(|s| s.get()) { 2 } else { 1 }).unwrap() };
+    let vm = sized(vm);
     let space = if FULL48.with(|f| f.get()) { Space::Full48 } else { default_space() };
     let mut jit = Jit::with_space(vm.into(), 0, space).unwrap();
     jit.vm_fill = true;
     jit.tier2_eager |= TIER2.with(|t| t.get());
+    jit.warmup = WARMUP.with(|w| w.get()).unwrap_or(jit.warmup);
+    if FAR_CODE.with(|f| f.get()) {
+        if cpu.long_mode {
+            jit.set_long(true);
+        }
+        while jit.cache.current().start < super::BRANCH_REACH + (4 << 20) {
+            jit.cache.advance();
+        }
+        jit.open_chunk();
+    }
     before(&mut jit);
     let kicker = jit.kicker();
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4027,7 +4054,7 @@ fn framebuffer_writes_skip_the_host_and_are_reported_once() {
 }
 
 #[test]
-fn a_block_compiled_at_the_end_of_the_code_cache_still_reaches_the_runtime() {
+fn a_long_block_moves_on_when_its_chunk_of_the_code_cache_is_nearly_full() {
     let mut code = Vec::new();
     for _ in 0..31 {
         code.extend([0xd9, 0x03, 0xd9, 0x5b, 0x04]); // fld dword [ebx]; fstp dword [ebx+4]
@@ -4036,8 +4063,8 @@ fn a_block_compiled_at_the_end_of_the_code_cache_still_reaches_the_runtime() {
     let mut cpu = flat_cpu(0x1000, 0x8000);
     cpu.regs[3] = 0x3000;
     let mut bus = bus_with(0x1000, &code);
-    run_jit_with(&mut cpu, &mut bus, |j| j.code_next = crate::layout::CODE_CACHE_END - 16, |_| {});
-    assert_eq!(bus.ram.as_slice()[0x3008], 1, "a long block near the end of the cache must translate and run");
+    run_jit_with(&mut cpu, &mut bus, |j| j.cache.take(j.cache.current().len() - super::BLOCK_BYTES), |_| {});
+    assert_eq!(bus.ram.as_slice()[0x3008], 1, "a long block near the end of its chunk must translate and run");
 }
 
 #[test]
@@ -4163,6 +4190,10 @@ impl Bus for ApicBus {
 
     fn tpr_threshold(&self) -> u8 {
         self.threshold
+    }
+
+    fn smi_due(&self) -> bool {
+        self.other.iter().any(|&(at, written)| at == APIC + 0x300 && written.is_some())
     }
 }
 
@@ -5858,15 +5889,17 @@ fn run_together(programs: &[(u32, &[u8])], cpus: Vec<Cpu>) -> GuestMemory {
     for (at, code) in programs {
         ram.as_mut_slice()[*at as usize..*at as usize + code.len()].copy_from_slice(code);
     }
-    let vm = std::sync::Arc::new(unsafe { SharedVm::new(ram.as_ptr(), RAM, cpus.len()).unwrap() });
+    let vm = std::sync::Arc::new(sized(unsafe { SharedVm::new(ram.as_ptr(), RAM, cpus.len()).unwrap() }));
     let turn = std::sync::Arc::new(AtomicBool::new(false));
     let running = std::sync::atomic::AtomicUsize::new(cpus.len());
     std::thread::scope(|s| {
         for (n, mut cpu) in cpus.into_iter().enumerate() {
             let mut bus = TurnBus { turn: turn.clone(), vm: vm.clone(), ram: ram.as_ptr(), cpu: n };
-            let running = &running;
+            let (running, turn) = (&running, &turn);
             s.spawn(move || {
                 let _done = scopeguard(|| {
+                    // After a panic nobody else would let the other CPU go on.
+                    turn.store(false, Ordering::Release);
                     running.fetch_sub(1, Ordering::Relaxed);
                 });
                 let mut jit = Jit::for_cpu(bus.vm.clone(), n).unwrap();
@@ -6102,4 +6135,5 @@ fn a_cpu_runs_the_code_another_one_wrote() {
     assert_eq!(word(&ram, 0x1_0008), 0, "a CPU ran a stale translation of code another one replaced");
 }
 
+mod cache;
 mod long;

@@ -1,6 +1,8 @@
 //! Runs x86 code by translating it to ARM64 and executing it inside a
 //! Hypervisor.framework VM. See docs/architecture.md, "VM runtime layout".
 
+mod cache;
+mod heat;
 pub mod layout;
 mod long;
 mod opkey;
@@ -10,7 +12,6 @@ mod shared;
 pub mod state;
 mod translate;
 
-use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
@@ -56,7 +57,8 @@ impl Hasher for FxHasher {
 type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>;
 type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 use shadow::Shadow;
-pub use shared::SharedVm;
+pub use shared::{MAX_CODE_CACHE, SharedVm};
+use cache::{CodeCache, Site};
 use shared::Request;
 use state::{State, ctl, reason, resume};
 
@@ -69,18 +71,19 @@ const ALIGNMENT_FAULT: u64 = 0x21;
 
 struct BlockInfo {
     va: u64,
-    boundaries: Vec<(u32, u32)>,
-    insns: usize,
-    interp_after: Option<usize>,
-    x87: Vec<(u32, translate::X87Snap)>,
+    site: Site,
+    boundaries: Box<[(u32, u32)]>,
+    insns: u32,
+    interp_after: Option<u32>,
+    x87: Box<[(u32, translate::X87Snap)]>,
     /// Executions checked against the interpreter in verify mode.
     verified: u32,
     /// Chain sites as (code word, target EIP), all on the block's page.
-    chains: Vec<(u32, u32)>,
-    returns: Vec<(u32, u32)>,
+    chains: Box<[(u32, u32)]>,
+    returns: Box<[(u32, u32)]>,
     /// The block's first execution counter (entries) and its exits' targets,
     /// whose counters follow.
-    counters: Option<(usize, Vec<u32>)>,
+    counters: Option<Box<(usize, Vec<u32>)>>,
     /// Whether tier 2 compiled it.
     tier2: bool,
     /// The x87 control word and full slots when it was first translated,
@@ -88,25 +91,104 @@ struct BlockInfo {
     x87_entry: Option<(u16, u8)>,
     /// Every guest byte the translation read, by page offset; None when it
     /// read the next page too, so the block cannot move to a copy of its page.
-    source: Option<Box<[(u16, u8)]>>,
+    source: Option<Source>,
 }
+
+/// Bytes of one page.
+struct Source {
+    bytes: Box<[u8]>,
+    /// Where on the page the bytes are, as (offset, length).
+    first: (u16, u16),
+    rest: Box<[(u16, u16)]>,
+}
+
+/// The bytes of a page that a translation read.
+struct Reads {
+    /// A bit for each offset.
+    seen: [u64; 64],
+    bytes: [u8; 0x1000],
+}
+
+impl Reads {
+    /// False when the byte changed since it was last read.
+    fn note(&mut self, at: u32, byte: u8) -> bool {
+        let at = at as usize & 0xfff;
+        let (word, bit) = (&mut self.seen[at >> 6], 1 << (at & 63));
+        let same = *word & bit == 0 || self.bytes[at] == byte;
+        *word |= bit;
+        self.bytes[at] = byte;
+        same
+    }
+
+    /// The first offset from `at` on that was read, or was not.
+    fn next(&self, mut at: usize, read: bool) -> usize {
+        while at < 0x1000 {
+            let word = if read { self.seen[at >> 6] } else { !self.seen[at >> 6] } >> (at & 63);
+            if word != 0 {
+                return at + word.trailing_zeros() as usize;
+            }
+            at = (at | 63) + 1;
+        }
+        0x1000
+    }
+}
+
+impl Source {
+    fn new(reads: &Reads) -> Source {
+        let (mut first, mut rest) = ((0, 0), Vec::new());
+        let mut bytes = Vec::with_capacity(64);
+        let mut start = reads.next(0, true);
+        while start < 0x1000 {
+            let end = reads.next(start, false);
+            let run = (start as u16, (end - start) as u16);
+            if first.1 == 0 { first = run } else { rest.push(run) }
+            bytes.extend_from_slice(&reads.bytes[start..end]);
+            start = reads.next(end, true);
+        }
+        Source { bytes: bytes.into(), first, rest: rest.into() }
+    }
+
+    fn matches(&self, page: &[u8; 0x1000]) -> bool {
+        let mut left = &self.bytes[..];
+        std::iter::once(&self.first).chain(&self.rest).all(|&(at, len)| {
+            let (run, after) = left.split_at(len as usize);
+            left = after;
+            page[at as usize..][..len as usize] == *run
+        })
+    }
+}
+
+/// Blocks by their start EIP.
+type DeadBlocks = Vec<(u32, Box<BlockInfo>)>;
 
 /// Blocks of a code page that was written, kept in case an identical page
 /// shows up elsewhere (a copy-on-write copy of the same code).
 struct DeadPage {
     page: u32,
-    /// By start EIP.
-    blocks: Vec<(u32, BlockInfo)>,
+    blocks: DeadBlocks,
 }
+
+/// Copies of one page of code whose blocks `revive` moved between them.
+#[derive(Default)]
+struct Moves {
+    /// The physical pages that lost their blocks.
+    from: Vec<u32>,
+    /// Times one of those ran again.
+    back: u8,
+}
+
+/// Times blocks may move back before every copy of the page gets its own.
+const MOVES_BACK: u8 = 2;
 
 /// Dead pages kept for `revive`.
 const DEAD_PAGES: usize = 4096;
 
 /// Invalidations after which a page switches to self-checking blocks.
 const SELF_CHECK_AFTER: u32 = 4;
-/// More than any block's code. Blocks branch to the runtime with B, which
-/// reaches 128 MiB, so none may start closer than this to the cache's end.
-const MAX_BLOCK_BYTES: usize = 256 << 10;
+/// Room for nearly every block's code; the rest are translated again in the next chunk.
+const BLOCK_BYTES: usize = 8 << 10;
+/// How far B and BL reach.
+const BRANCH_REACH: usize = 128 << 20;
 
 /// Executions of each block that verify mode checks before running it freely.
 const VERIFY_RUNS: u32 = 3;
@@ -188,6 +270,13 @@ pub struct Stats {
     /// Shadow entries filled inside the VM without an exit.
     pub vm_fills: u64,
     pub flushes: u64,
+    /// Chunks of the code cache emptied for new code, and the blocks that were in them.
+    pub cache_evictions: u64,
+    pub evicted_blocks: u64,
+    /// Times every translation was dropped at once.
+    pub cache_resets: u64,
+    /// Blocks the interpreter ran because they were not reached often yet.
+    pub cold_blocks: u64,
     pub flush_tlb_gen: u64,
     pub nonglobal_flushes: u64,
     /// MOV CR3 done in the VM.
@@ -272,27 +361,27 @@ pub struct Jit {
     /// Physical APIC page and whether its x86 mapping is global, while
     /// `State::apic_va` is set.
     apic: Option<(u32, bool)>,
-    code_next: usize,
-    blocks: HashMap<u64, BlockInfo>,
+    cache: CodeCache,
+    blocks: HashMap<u64, Box<BlockInfo>>,
     ahead_cache: HashMap<u64, Ahead>,
     /// Blocks translated while their first instruction could not be read.
     retry: HashSet<u64>,
-    by_va: BTreeMap<u64, u64>,
     code_pages: HashMap<u32, Vec<u64>>,
     /// Dead pages by (linear page, user), oldest first.
     dead: HashMap<(u32, bool), Vec<DeadPage>>,
     dead_order: std::collections::VecDeque<(u32, bool)>,
     /// Physical code pages by the (linear page, user) of their blocks.
     code_by_lin: HashMap<(u32, bool), Vec<u32>>,
+    moves: HashMap<(u32, bool), Moves>,
     /// Times each physical page lost its translations to writes.
     smc_counts: HashMap<u32, u32>,
     /// Pages written too often to write-protect: their blocks check their own
     /// code bytes on entry instead.
     self_check: HashSet<u32>,
     /// Chain sites (code cache offsets) waiting for a block at a physical address.
-    chain_wanted: HashMap<u64, Vec<usize>>,
+    chain_wanted: HashMap<u64, Vec<Site>>,
     /// Chain sites patched to jump straight into the block at a physical address.
-    chain_in: HashMap<u64, Vec<usize>>,
+    chain_in: HashMap<u64, Vec<Site>>,
     /// Shadow leaf entries for non-global x86 mappings, cleared on CR3 loads.
     /// Linear pages mapped writable in the shadow tables, by physical page.
     writable: [HashMap<u32, Vec<u64>>; 2],
@@ -305,6 +394,9 @@ pub struct Jit {
     pub verify: bool,
     /// Whether the interpreter goes on where translated code would soon come back to it. Off in tests.
     pub interp_runs: bool,
+    /// Visits after which a block is translated; the interpreter runs it before that.
+    pub warmup: u8,
+    heat: heat::Heat,
     /// Fills shadow entries inside the VM; PCSLOP_JIT_NO_VM_FILL turns it off.
     pub vm_fill: bool,
     /// FEAT_AFP works in the guest, so SSE arithmetic can run on the A64 FPU.
@@ -386,6 +478,12 @@ enum Ahead {
     In(u8),
 }
 
+/// Firmware expects an SMI that it sends itself to come at once.
+fn interrupt_due<B: Bus>(cpu: &Cpu, bus: &mut B) -> bool {
+    cpu.flag(x86::cpu::flags::IF) && bus.intr() || !cpu.smm && bus.smi_due()
+}
+
+const WARMUP: u8 = 2;
 const INTERP_RUN_MAX: usize = 4096;
 /// Lists of a page's writable mappings this long are checked before they grow.
 const WRITERS_PRUNE_MIN: usize = 16;
@@ -465,6 +563,12 @@ fn seg_enabled() -> bool {
 /// The address space new CPUs start with; PCSLOP_JIT_SPACE=48 picks the one for 64-bit guests.
 fn default_space() -> Space {
     if std::env::var("PCSLOP_JIT_SPACE").is_ok_and(|v| v == "48") { Space::Full48 } else { Space::Low32 }
+}
+
+/// PCSLOP_JIT_WARMUP=N translates blocks when they are reached for the Nth time.
+fn default_warmup() -> u8 {
+    let usual = if cfg!(test) { 1 } else { WARMUP };
+    std::env::var("PCSLOP_JIT_WARMUP").ok().and_then(|v| v.parse().ok()).unwrap_or(usual)
 }
 
 fn ctx(cpu: &Cpu) -> Ctx {
@@ -600,13 +704,15 @@ impl Jit {
     fn with_space(shared: Arc<SharedVm>, cpu: usize, space: Space) -> hvf::Result<Jit> {
         let (vm, smp, ram_len) = (shared.vm(), shared.smp(), shared.ram().1);
         let ipa = layout::ipa(cpu);
-        let mut rt = GuestMemory::new(layout::RUNTIME_SIZE).expect("runtime memory");
+        let cache = CodeCache::new(shared.code_cache());
+        let size = cache.end().next_multiple_of(2 << 20);
+        let mut rt = GuestMemory::new(size).expect("runtime memory");
         let (_, entries) = runtime::build(smp, space);
         rt.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         rt.as_mut_slice()[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
         rt.as_mut_slice()[layout::FAULT_SITES..layout::FAULT_SITES_END].fill(0xff);
         rt.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
-        unsafe { vm.map(rt.as_ptr(), ipa, layout::RUNTIME_SIZE, mem::RWX)? };
+        unsafe { vm.map(rt.as_ptr(), ipa, size, mem::RWX)? };
 
         let vcpu = Vcpu::new(vm)?;
         let mut jit = Jit {
@@ -634,15 +740,15 @@ impl Jit {
             tier2_tried: HashSet::default(),
             shadow_paged: false,
             apic: None,
-            code_next: layout::CODE_CACHE,
+            cache,
             blocks: HashMap::default(),
             ahead_cache: HashMap::default(),
             retry: HashSet::default(),
-            by_va: BTreeMap::new(),
             code_pages: HashMap::default(),
             dead: HashMap::default(),
             dead_order: Default::default(),
             code_by_lin: HashMap::default(),
+            moves: HashMap::default(),
             smc_counts: HashMap::default(),
             self_check: Default::default(),
             writable: [HashMap::default(), HashMap::default()],
@@ -666,6 +772,8 @@ impl Jit {
             seg_gen: SEG_EPOCH0,
             epoch_ctx: None,
             interp_runs: true,
+            warmup: default_warmup(),
+            heat: heat::Heat::new(),
             vm_fill: std::env::var_os("PCSLOP_JIT_NO_VM_FILL").is_none(),
             afp: false,
             fpcr: 0,
@@ -912,7 +1020,7 @@ impl Jit {
             let at = layout::COUNTERS + 4 * i;
             u32::from_le_bytes(self.mem.as_slice()[at..at + 4].try_into().unwrap()) as u64
         };
-        let entries = |b: &BlockInfo| b.counters.as_ref().map_or(0, |(i, _)| counter(*i));
+        let entries = |b: &BlockInfo| b.counters.as_ref().map_or(0, |c| counter(c.0));
         let mut hot: Vec<(u64, u64)> = if by_count {
             self.blocks.iter().map(|(k, b)| (*k, entries(b) * b.insns as u64)).filter(|(_, w)| *w > 0).collect()
         } else {
@@ -924,13 +1032,12 @@ impl Jit {
         let mut index = format!("# rank weight share eip phys user insns host_bytes entries tier (weight: {what}, of {total})\n");
         for (rank, (key, samples)) in hot.iter().take(n).enumerate() {
             let Some(b) = self.blocks.get(key) else { continue };
-            if let Some((i, exits)) = &b.counters {
+            if let Some((i, exits)) = b.counters.as_deref() {
                 let lines: String = exits.iter().enumerate().map(|(k, t)| format!("{t:08x} {}\n", counter(i + 1 + k))).collect();
                 std::fs::write(dir.join(format!("{rank:02}.exits")), lines)?;
             }
-            let end = self.by_va.range(b.va + 1..).next().map_or(self.space.va(self.code_next), |(va, _)| *va);
-            let off = (b.va - self.space.runtime_va()) as usize;
-            let host = &self.mem.as_slice()[off..off + (end - b.va) as usize];
+            let off = b.site.at();
+            let host = &self.mem.as_slice()[off..self.cache.block_end(off)];
             let phys = *key as u32;
             let first = b.boundaries.first().map_or(0, |(_, e)| *e);
             let last = b.boundaries.last().map_or(first, |(_, e)| *e);
@@ -970,7 +1077,7 @@ impl Jit {
         self.blocks
             .values()
             .filter_map(|b| {
-                let (i, exits) = b.counters.as_ref()?;
+                let (i, exits) = b.counters.as_deref()?;
                 let eip = b.boundaries.first()?.1;
                 Some((eip, counter(*i), exits.iter().enumerate().map(|(k, &t)| (t, counter(i + 1 + k))).collect()))
             })
@@ -979,9 +1086,8 @@ impl Jit {
 
     /// The x87, MMX and SSE state held in registers at the boundary before `pc`.
     fn snap_at(&self, pc: u64) -> Option<translate::X87Snap> {
-        let (&va, &key) = self.by_va.range(..=pc).next_back()?;
-        let b = &self.blocks[&key];
-        let word = ((pc - va) / 4) as u32;
+        let (_, b) = self.block_at(pc)?;
+        let word = ((pc - b.va) / 4) as u32;
         let &(start, _) = b.boundaries.iter().rev().find(|(w, _)| *w <= word)?;
         b.x87.iter().rev().find(|(w, _)| *w == start).map(|&(_, snap)| snap)
     }
@@ -1054,8 +1160,8 @@ impl Jit {
     fn tier2_sample(&mut self) -> hvf::Result<()> {
         const HOT: u32 = 8;
         let pc = self.vcpu.reg(reg::PC)?;
-        let Some((_, &key)) = self.by_va.range(..=pc).next_back() else { return Ok(()) };
-        if self.tier2_tried.contains(&key) || !self.blocks.get(&key).is_some_and(|b| !b.tier2 && b.source.is_some()) {
+        let Some((key, b)) = self.block_at(pc) else { return Ok(()) };
+        if self.tier2_tried.contains(&key) || b.tier2 || b.source.is_none() {
             return Ok(());
         }
         let n = self.tier2_samples.entry(key).or_default();
@@ -1082,9 +1188,9 @@ impl Jit {
 
     fn sample_pc(&mut self) -> hvf::Result<()> {
         let pc = self.vcpu.reg(reg::PC)?;
-        let code = self.space.va(layout::CODE_CACHE)..self.space.va(layout::CODE_CACHE_END);
+        let code = self.space.va(layout::CODE_CACHE)..self.space.va(self.cache.end());
         let key = if code.contains(&pc) {
-            if let Some((_, &block)) = self.by_va.range(..=pc).next_back() {
+            if let Some((block, _)) = self.block_at(pc) {
                 *self.block_samples.entry(block).or_default() += 1;
             }
             *self.host_samples.entry(pc).or_default() += 1;
@@ -1112,6 +1218,11 @@ impl Jit {
         self.shadow_key = None;
         self.shadow_paged = false;
         self.state().ctl |= ctl::IC_IALLU;
+    }
+
+    /// Bytes of the code cache that hold translations, and its size.
+    pub fn code_cache(&self) -> (usize, usize) {
+        (self.cache.used(), self.cache.end() - layout::CODE_CACHE)
     }
 
     /// x86 instructions retired by translated code so far.
@@ -1828,17 +1939,43 @@ impl Jit {
         leaf
     }
 
-    /// Points the `b` at `site` to `target_va`, or back to the slow path right after it.
+    /// Points the `b` at `site` to `target_va`, or back to the slow path right
+    /// after it, which also takes over when the target is out of reach.
     fn patch_chain(&mut self, site: usize, target_va: Option<u64>) {
         let word = match target_va {
-            Some(va) => {
+            Some(va) if va.abs_diff(self.space.va(site)) < BRANCH_REACH as u64 => {
                 let delta = (va as i64 - self.space.va(site) as i64) / 4;
                 0x1400_0000 | (delta as u32 & 0x03ff_ffff)
             }
-            None => 0x1400_0001,
+            _ => 0x1400_0001,
         };
         self.mem.write_words(site, &[word]);
-        self.state().ctl |= ctl::IC_IALLU;
+        self.code_changed(site, 4);
+    }
+
+    /// Has the runtime drop `len` bytes of code at offset `at` from the
+    /// instruction cache. Flushing all of it makes the guest fetch its code again.
+    fn code_changed(&mut self, at: usize, len: usize) {
+        let (first, last) = (at / state::IC_LINE, (at + len - 1) / state::IC_LINE);
+        let base = self.space.va(0);
+        let s = self.state();
+        if s.ctl & ctl::IC_IALLU != 0 {
+            return;
+        }
+        for line in first..=last {
+            let (n, va) = (s.ic_count as usize, base + (line * state::IC_LINE) as u64);
+            if n > 0 && s.ic_lines[n - 1] == va {
+                continue;
+            }
+            if n == state::IC_LINES_MAX {
+                s.ctl = s.ctl & !ctl::IC_LINES | ctl::IC_IALLU;
+                s.ic_count = 0;
+                return;
+            }
+            s.ic_lines[n] = va;
+            s.ic_count += 1;
+            s.ctl |= ctl::IC_LINES;
+        }
     }
 
     /// Drops the blocks of memory below 1 MiB that can be RAM or ROM.
@@ -1873,7 +2010,7 @@ impl Jit {
         if self.shared.release(self.cpu, page) {
             self.set_code_bit(page, false);
         }
-        let mut dead: HashMap<(u32, bool), Vec<(u32, BlockInfo)>> = HashMap::default();
+        let mut dead: HashMap<(u32, bool), DeadBlocks> = HashMap::default();
         for key in keys {
             let start = self.key_eip(key) as u32;
             let slot = (start & !0xfff, key >> 32 & 1 != 0);
@@ -1902,18 +2039,21 @@ impl Jit {
     }
 
     /// Forgets the block for `key`: unlinks chains into it and clears its lookup slot.
-    fn remove_block(&mut self, key: u64) -> Option<BlockInfo> {
+    fn remove_block(&mut self, key: u64) -> Option<Box<BlockInfo>> {
         self.retry.remove(&key);
         for site in self.chain_in.remove(&key).unwrap_or_default() {
-            self.patch_chain(site, None);
-            self.chain_wanted.entry(key).or_default().push(site);
+            if self.cache.holds(site) {
+                self.patch_chain(site.at(), None);
+                self.chain_wanted.entry(key).or_default().push(site);
+            }
         }
         let info = self.blocks.remove(&key);
         if let Some(b) = &info {
-            self.by_va.remove(&b.va);
             self.forget_dispatch(self.key_eip(key) as u32, b.va);
-            for &(word, _) in &b.returns {
-                self.patch_chain((b.va - self.space.runtime_va()) as usize + word as usize * 4, None);
+            if self.cache.holds(b.site) {
+                for &(word, _) in &b.returns {
+                    self.patch_chain(b.site.at() + word as usize * 4, None);
+                }
             }
         }
         self.clear_lookup(key);
@@ -1944,14 +2084,15 @@ impl Jit {
     }
 
     fn reset_code_cache(&mut self) {
+        self.stats.cache_resets += 1;
         self.bump_vcache();
         self.retry.clear();
+        self.moves.clear();
         // Freeing what describes a full cache takes about 50 ms.
         let old = (
             std::mem::take(&mut self.chain_wanted),
             std::mem::take(&mut self.chain_in),
             std::mem::take(&mut self.blocks),
-            std::mem::take(&mut self.by_va),
             std::mem::take(&mut self.code_pages),
             std::mem::take(&mut self.dead),
             std::mem::take(&mut self.dead_order),
@@ -1966,10 +2107,98 @@ impl Jit {
         self.tier2_tried.clear();
         self.mem.as_mut_slice()[layout::COUNTERS..layout::COUNTERS_END].fill(0);
         self.mem.as_mut_slice()[layout::CODE_BITMAP..layout::CODE_BITMAP_END].fill(0);
-        self.code_next = layout::CODE_CACHE;
+        self.cache.reset();
+        self.open_chunk();
         self.mem.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         self.mem.as_mut_slice()[layout::FAULT_SITES..layout::FAULT_SITES_END].fill(0xff);
         self.flush_shadow();
+    }
+
+    /// Moves on to the next chunk unless `bytes` of code fit. True when it did.
+    fn make_room(&mut self, bytes: usize) -> bool {
+        if self.cache.fits(bytes) {
+            return false;
+        }
+        let old = self.cache.advance();
+        self.open_chunk();
+        if self.cache.at_start() {
+            self.forget_old_sites();
+        }
+        if !old.is_empty() {
+            self.evict(old);
+        }
+        true
+    }
+
+    /// Drops the blocks that were put at these offsets. No translated code may
+    /// be running, since it returns there.
+    fn evict(&mut self, old: Vec<(u32, u64)>) {
+        self.stats.cache_evictions += 1;
+        let mut pages = HashSet::default();
+        self.forget_fault_sites(self.cache.current());
+        for (at, key) in old {
+            let live = self.blocks.get(&key).map(|b| b.site.at() == at as usize);
+            if live != Some(false) {
+                self.tier2_tried.remove(&key);
+                self.tier2_samples.remove(&key);
+            }
+            if live == Some(true) {
+                self.remove_block(key);
+                pages.insert(key as u32 & !0xfff);
+                self.stats.evicted_blocks += 1;
+            }
+        }
+        for page in pages {
+            let Some(keys) = self.code_pages.get_mut(&page) else { continue };
+            if keys.iter().any(|k| self.blocks.contains_key(k)) {
+                keys.retain(|k| self.blocks.contains_key(k));
+            } else {
+                self.drop_code_page(page);
+            }
+        }
+        // Predicted returns and the dispatcher's cache still name the code.
+        self.bump_vcache();
+    }
+
+    /// Forgets the page faults of the code in `gone`, whose place other code takes.
+    fn forget_fault_sites(&mut self, gone: std::ops::Range<usize>) {
+        let sites = &mut self.mem.as_mut_slice()[layout::FAULT_SITES..layout::FAULT_SITES_END];
+        for site in sites.as_chunks_mut::<{ state::site::BYTES }>().0 {
+            let word = u32::from_le_bytes(site[state::site::WORD as usize..][..4].try_into().unwrap());
+            if gone.contains(&(word as usize * 4)) {
+                site.fill(0xff);
+            }
+        }
+    }
+
+    /// Drops the records of code whose chunk has been emptied since.
+    fn forget_old_sites(&mut self) {
+        let cache = &self.cache;
+        for sites in [&mut self.chain_wanted, &mut self.chain_in] {
+            sites.retain(|_, list| {
+                list.retain(|&s| cache.holds(s));
+                !list.is_empty()
+            });
+        }
+        for page in self.dead.values_mut().flatten() {
+            page.blocks.retain(|(_, b)| cache.holds(b.site));
+        }
+    }
+
+    /// Where blocks in the current chunk branch to: the runtime, or if that is
+    /// too far, jumps to it at the start of the chunk.
+    fn near_entries(&self) -> Entries {
+        if self.cache.current().end <= BRANCH_REACH { self.entries } else { self.entries.moved_to(self.cache.current().start) }
+    }
+
+    fn open_chunk(&mut self) {
+        let chunk = self.cache.current();
+        if chunk.end > BRANCH_REACH {
+            let code = self.entries.far_jumps(chunk.start);
+            self.mem.write_words(chunk.start, &code);
+            self.code_changed(chunk.start, code.len() * 4);
+            self.cache.take(code.len() * 4);
+        }
     }
 
     fn translate_block<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, eip: u32, phys: u32, user: bool) {
@@ -1978,9 +2207,7 @@ impl Jit {
 
     /// `tier2` sends the block through tier 2 with that x87 entry state.
     fn translate_block_as<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, eip: u32, phys: u32, user: bool, tier2: Option<Option<(u16, u8)>>) {
-        if self.code_next + MAX_BLOCK_BYTES > layout::CODE_CACHE_END {
-            self.reset_code_cache();
-        }
+        self.make_room(BLOCK_BYTES);
         let key = block_key(phys, eip, user) | self.key_ctx;
         let seg = self.seg;
         if self.interp_profile.is_some() {
@@ -1988,9 +2215,6 @@ impl Jit {
         }
         let page = phys & !0xfff;
         let lin_page = self.lin(eip.into()) as u32 & !0xfff;
-        let block_va = self.space.va(self.code_next);
-        let rt_va = self.space.runtime_va();
-        let entries = self.entries;
         if !self.self_check.contains(&page) {
             self.claim(page);
         }
@@ -2005,6 +2229,9 @@ impl Jit {
             self.reset_code_cache();
         }
         let counter_base = self.counting.then_some(self.counters_next);
+        let block_va = self.space.va(self.cache.next());
+        let rt_va = self.space.runtime_va();
+        let entries = self.near_entries();
         let exact_x87 = self.tier2_exact_x87;
         let x87_entry = {
             let st = self.state();
@@ -2013,20 +2240,19 @@ impl Jit {
             (!exact_x87).then_some((st.fcw as u16, rel))
         };
         // Only flat blocks are revived or go to tier 2, which need their source.
-        let mut source = seg.is_none().then(Vec::new);
+        let mut reads = Reads { seen: [0; 64], bytes: [0; 0x1000] };
+        let mut movable = seg.is_none();
         let isa = cpu.model.isa();
         let mut byte = |a: u32| {
             if a & !0xfff == lin_page {
                 let b = bus.read8(page | (a & 0xfff));
-                if let Some(v) = &mut source {
-                    v.push(((a & 0xfff) as u16, b));
-                }
+                movable &= reads.note(a, b);
                 return Some(b);
             }
             if a & !0xfff != next_lin || next_lin == 0 {
                 return None;
             }
-            source = None;
+            movable = false;
             let p = *next_phys.get_or_insert_with(|| probe_code(cpu, bus, next_lin.into()));
             p.map(|p| bus.read8(p | (a & 0xfff)))
         };
@@ -2034,6 +2260,7 @@ impl Jit {
             Some(x) => (true, x),
             None => (self.tier2_eager, x87_entry),
         };
+        let tier2_asked = tier2;
         let tier2 = (want_tier2 && !self.verify && !self_check && seg.is_none())
             .then(|| translate::tier2::compile_region(eip, isa, &mut byte, block_va, rt_va, &entries, user, tier2_x87))
             .flatten();
@@ -2064,13 +2291,13 @@ impl Jit {
         assert!(compiled.exits.len() < MAX_COUNTERS, "a block has more exits than counters were set aside for");
         self.stats.x87_loops += compiled.x87_loop as u64;
         let bytes = compiled.code.len() * 4;
-        if self.code_next + bytes > layout::CODE_CACHE_END {
-            self.reset_code_cache();
-            return self.translate_block(cpu, bus, eip, phys, user);
+        if self.make_room(bytes) {
+            return self.translate_block_as(cpu, bus, eip, phys, user, tier2_asked);
         }
-        let code_off = self.code_next;
+        let code_off = self.cache.next();
+        let site = self.cache.site(code_off);
         self.mem.write_words(code_off, &compiled.code);
-        self.code_next += bytes.next_multiple_of(16);
+        self.cache.put(bytes, key);
         self.link_chains(key, block_va, page, user, &compiled.chains);
         if !self.verify {
             self.insert_lookup(key, block_va);
@@ -2084,21 +2311,18 @@ impl Jit {
         if compiled.retry {
             self.retry.insert(key);
         }
-        let source = source.filter(|_| !compiled.retry).map(|mut v| {
-            v.sort_unstable();
-            v.dedup();
-            v.into_boxed_slice()
-        });
+        let source = (movable && !compiled.retry).then(|| Source::new(&reads));
         let info = BlockInfo {
             va: block_va,
-            boundaries: compiled.boundaries,
-            insns: compiled.insns,
-            interp_after: compiled.interp_after,
-            x87: compiled.x87,
+            site,
+            boundaries: compiled.boundaries.into(),
+            insns: compiled.insns as u32,
+            interp_after: compiled.interp_after.map(|n| n as u32),
+            x87: compiled.x87.into(),
             verified,
-            chains: compiled.chains,
-            returns: compiled.returns,
-            counters: counter_base.map(|n| (n, compiled.exits.clone())),
+            chains: compiled.chains.into(),
+            returns: compiled.returns.into(),
+            counters: counter_base.map(|n| Box::new((n, compiled.exits.clone()))),
             tier2: tier2_done,
             x87_entry,
             source,
@@ -2106,11 +2330,10 @@ impl Jit {
         if counter_base.is_some() {
             self.counters_next += 1 + compiled.exits.len();
         }
-        self.blocks.insert(key, info);
-        self.by_va.insert(block_va, key);
+        self.blocks.insert(key, Box::new(info));
         self.stats.blocks += 1;
         self.stats.translated_insns += compiled.insns as u64;
-        self.state().ctl |= ctl::IC_IALLU;
+        self.code_changed(code_off, bytes);
         if self_check {
             return;
         }
@@ -2247,25 +2470,28 @@ impl Jit {
             } else {
                 block_key(page | (target.wrapping_add(cs_low) & 0xfff), target, user) | ctx_bits
             };
-            let site = code_off + word as usize * 4;
+            let at = code_off + word as usize * 4;
+            let site = self.cache.site(at);
             match self.blocks.get(&target).map(|b| b.va) {
                 Some(va) if target != key => {
-                    self.patch_chain(site, Some(va));
+                    self.patch_chain(at, Some(va));
                     self.chain_in.entry(target).or_default().push(site);
                 }
                 _ if target == key => {
-                    self.patch_chain(site, Some(block_va));
+                    self.patch_chain(at, Some(block_va));
                     self.chain_in.entry(key).or_default().push(site);
                 }
                 _ => {
-                    self.patch_chain(site, None);
+                    self.patch_chain(at, None);
                     self.chain_wanted.entry(target).or_default().push(site);
                 }
             }
         }
         for site in self.chain_wanted.remove(&key).unwrap_or_default() {
-            self.patch_chain(site, Some(block_va));
-            self.chain_in.entry(key).or_default().push(site);
+            if self.cache.holds(site) {
+                self.patch_chain(site.at(), Some(block_va));
+                self.chain_in.entry(key).or_default().push(site);
+            }
         }
     }
 
@@ -2279,11 +2505,12 @@ impl Jit {
         }
         // SAFETY: the page lies inside guest RAM, which outlives the Jit.
         let ram = unsafe { &*((ram + page as usize) as *const [u8; 0x1000]) };
-        let matches = |b: &BlockInfo| b.source.as_ref().is_some_and(|src| src.iter().all(|&(o, v)| ram[o as usize] == v));
-        let find =
-            |dead: &HashMap<(u32, bool), Vec<DeadPage>>| dead.get(&slot)?.iter().rposition(|d| d.blocks.iter().any(|(e, b)| *e == eip && matches(b)));
-        let mut found = find(&self.dead);
-        if found.is_none() {
+        let matches = |cache: &CodeCache, b: &BlockInfo| cache.holds(b.site) && b.source.as_ref().is_some_and(|src| src.matches(ram));
+        let find = |dead: &HashMap<(u32, bool), Vec<DeadPage>>, cache: &CodeCache| {
+            dead.get(&slot)?.iter().rposition(|d| d.blocks.iter().any(|(e, b)| *e == eip && matches(cache, b)))
+        };
+        let mut found = find(&self.dead, &self.cache);
+        if found.is_none() && self.moves.get(&slot).is_none_or(|m| m.back < MOVES_BACK) {
             // A copy of the page that is still live, likely left by an exited
             // process: its blocks move here and come back if it runs again.
             let live = self
@@ -2292,10 +2519,15 @@ impl Jit {
                 .into_iter()
                 .flatten()
                 .copied()
-                .find(|&q| q != page && self.blocks.get(&block_key(q | (eip & 0xfff), eip, user)).is_some_and(matches));
+                .find(|&q| q != page && self.blocks.get(&block_key(q | (eip & 0xfff), eip, user)).is_some_and(|b| matches(&self.cache, b)));
             if let Some(q) = live {
+                let moves = self.moves.entry(slot).or_default();
+                moves.back += moves.from.contains(&page) as u8;
+                if !moves.from.contains(&q) {
+                    moves.from.push(q);
+                }
                 self.drop_code_page(q);
-                found = find(&self.dead);
+                found = find(&self.dead, &self.cache);
             }
         }
         let Some(i) = found else { return false };
@@ -2310,21 +2542,23 @@ impl Jit {
         let mut revived = Vec::new();
         for (start, b) in dead.blocks {
             let key = block_key(page | (start & 0xfff), start, user);
-            if !matches(&b) || self.blocks.contains_key(&key) {
+            if !matches(&self.cache, &b) || self.blocks.contains_key(&key) {
                 continue;
             }
-            let site_base = (b.va - self.space.runtime_va()) as usize;
+            let site_base = b.site.at();
             for &(word, target) in &b.chains {
                 let site = site_base + word as usize * 4;
                 if let Some(v) = self.chain_wanted.get_mut(&block_key(dead.page | (target & 0xfff), target, user)) {
-                    v.retain(|&s| s != site);
+                    v.retain(|s| s.at() != site);
                 }
             }
             self.chain_wanted.remove(&block_key(dead.page | (start & 0xfff), start, user));
             for &(word, branch) in &b.returns {
-                self.mem.write_words(site_base + word as usize * 4, &[branch]);
+                let site = site_base + word as usize * 4;
+                self.mem.write_words(site, &[branch]);
+                self.code_changed(site, 4);
             }
-            self.by_va.insert(b.va, key);
+            self.cache.rename(site_base, key);
             self.insert_lookup(key, b.va);
             revived.push((key, b.va, b.chains.clone()));
             self.blocks.insert(key, b);
@@ -2334,7 +2568,6 @@ impl Jit {
             self.add_code_page(bus, *key, page);
         }
         self.stats.revived_blocks += revived.len() as u64;
-        self.state().ctl |= ctl::IC_IALLU;
         true
     }
 
@@ -2356,10 +2589,16 @@ impl Jit {
         m[b + 8..b + 16].copy_from_slice(&va.to_le_bytes());
     }
 
+    /// The block whose code `va` is in, with its key.
+    fn block_at(&self, va: u64) -> Option<(u64, &BlockInfo)> {
+        let (at, key) = self.cache.block_at(va.checked_sub(self.space.runtime_va())? as usize)?;
+        let b = self.blocks.get(&key).filter(|b| b.site.at() == at)?;
+        Some((key, b))
+    }
+
     fn eip_at(&self, elr: u64) -> Option<u32> {
-        let (&va, &key) = self.by_va.range(..=elr).next_back()?;
-        let b = &self.blocks[&key];
-        let word = ((elr - va) / 4) as u32;
+        let (_, b) = self.block_at(elr)?;
+        let word = ((elr - b.va) / 4) as u32;
         b.boundaries.iter().rev().find(|(w, _)| *w <= word).or(b.boundaries.first()).map(|(_, e)| *e)
     }
 
@@ -2369,7 +2608,7 @@ impl Jit {
         if !self.long {
             return Some(low);
         }
-        let (_, &key) = self.by_va.range(..=elr).next_back()?;
+        let (key, _) = self.block_at(elr)?;
         Some(self.long_key_rip(key) >> 32 << 32 | low)
     }
 
@@ -2520,7 +2759,26 @@ impl Jit {
                 Exit::Exception { .. } if exit.ec() == Some(0x16) => {
                     let why = self.state().reason;
                     match why {
-                        reason::MISS => self.on_miss(cpu, bus),
+                        reason::MISS => {
+                            // Bounded, since only the VM notices a kick.
+                            for _ in 0..2 {
+                                if !self.on_miss(cpu, bus) {
+                                    break;
+                                }
+                                self.store_state(cpu);
+                                if let Some(e) = self.interp_cold(cpu, bus) {
+                                    return Ok(RunExit::Interp(e));
+                                }
+                                if interrupt_due(cpu, bus) || !self.back_from_interp(cpu, bus) {
+                                    return Ok(RunExit::Kicked);
+                                }
+                                // A block that just became worth it is translated without a trip through the VM.
+                                let untranslated = |j: &mut Self, (key, ..): (u64, u32, _)| !j.blocks.contains_key(&key);
+                                if !self.key_at(cpu, bus).is_some_and(|k| untranslated(self, k)) {
+                                    break;
+                                }
+                            }
+                        }
                         reason::INTERP => {
                             self.stats.interp_exits += 1;
                             self.store_state(cpu);
@@ -2539,17 +2797,9 @@ impl Jit {
                                     return Ok(RunExit::Interp(e));
                                 }
                             }
-                            if bus.take_remapped() || !bus.ram_in_place() {
-                                self.drop_legacy_code();
+                            if !self.back_from_interp(cpu, bus) {
                                 return Ok(RunExit::Kicked);
                             }
-                            if !bus.a20() {
-                                return Ok(RunExit::Kicked);
-                            }
-                            self.check_shadow(cpu, bus);
-                            self.load_state(cpu);
-                            self.set_root(cpu);
-                            self.state().irq = bus.intr() as u32;
                         }
                         reason::PENDING => {
                             self.tier_up(cpu, bus);
@@ -2579,6 +2829,22 @@ impl Jit {
                 other => panic!("unexpected VM exit {other:?}"),
             }
         }
+    }
+
+    /// Gets ready to run translated code again. False if the caller of `run` has to act first.
+    fn back_from_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> bool {
+        if bus.take_remapped() || !bus.ram_in_place() {
+            self.drop_legacy_code();
+            return false;
+        }
+        if !bus.a20() {
+            return false;
+        }
+        self.check_shadow(cpu, bus);
+        self.load_state(cpu);
+        self.set_root(cpu);
+        self.state().irq = bus.intr() as u32;
+        true
     }
 
     /// Runs the block at the current EIP in the interpreter on an overlay and
@@ -2686,7 +2952,9 @@ impl Jit {
     /// about to grow first loses the pages that have moved elsewhere.
     fn note_writable(&mut self, r: usize, phys: u32, lin: u64) {
         let list = self.writable[r].entry(phys).or_default();
-        if list.contains(&lin) {
+        if let Some(i) = list.iter().position(|&l| l == lin) {
+            // The next search for it is shorter.
+            list.swap(i, i / 2);
             return;
         }
         if list.len() == list.capacity() && list.len() >= WRITERS_PRUNE_MIN {
@@ -2754,6 +3022,41 @@ impl Jit {
         None
     }
 
+    /// Interprets from the start of a block that is not worth translating yet
+    /// up to one that is, or that has a translation.
+    fn interp_cold<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Option<interp::Exit> {
+        let leave = if self.shared.smp() { interp::Leave::Locked } else { interp::Leave::Strings };
+        for _ in 0..INTERP_RUN_MAX {
+            loop {
+                if interrupt_due(cpu, bus) {
+                    return None;
+                }
+                let (eip, cs) = (cpu.eip, cpu.segs[CS].base);
+                let e = self.step_cold(cpu, bus, leave)?;
+                if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
+                    return Some(e);
+                }
+                // A jump to itself waits for an interrupt, so it must get out, too.
+                if !(1..=x86::decode::MAX_LEN as u64).contains(&cpu.eip.wrapping_sub(eip)) || (cpu.eip ^ eip) >> 12 != 0 || cpu.segs[CS].base != cs {
+                    break;
+                }
+            }
+            if !self.is_cold(cpu, bus) {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Counts a visit to the block at EIP and says whether the interpreter
+    /// should run it.
+    fn is_cold<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> bool {
+        let Some((key, _, _)) = self.key_at(cpu, bus) else { return false };
+        let cold = !self.blocks.contains_key(&key) && self.heat.visit(key) < self.warmup;
+        self.stats.cold_blocks += cold as u64;
+        cold
+    }
+
     /// Drops the block at EIP if it was translated while its first instruction
     /// could not be read, so the next visit translates it properly.
     fn drop_retry_block<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) {
@@ -2767,24 +3070,33 @@ impl Jit {
         }
     }
 
-    /// What the code at EIP would do in the translator.
-    fn ahead<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Ahead {
+    /// The key of a block at EIP, its physical address and segmented context.
+    /// None if translated code cannot go on there without `load_state` changing everything.
+    fn key_at<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Option<(u64, u32, Option<translate::Seg>)> {
         let seg = match ctx(cpu) {
             // The next `load_state` changes everything about blocks.
-            c if matches!(c, Ctx::Long { .. }) != self.long => return Ahead::Stop,
+            c if matches!(c, Ctx::Long { .. }) != self.long => return None,
             Ctx::Flat => None,
             Ctx::Seg(g) => Some(g),
             Ctx::Long { code64 } => {
                 self.key_ctx = if code64 { 0 } else { runtime::long::KEY_CODE32 };
                 None
             }
-            Ctx::Unsupported => return Ahead::Stop,
+            Ctx::Unsupported => return None,
         };
         let eip = cpu.eip as u32;
         let lin = if self.long { cpu.eip } else { eip.wrapping_add(seg.map_or(0, |g| g.cs_base)).into() };
-        let Some(phys) = probe_code(cpu, bus, lin) else { return Ahead::Stop };
+        let phys = probe_code(cpu, bus, lin)?;
         let user = cpu.cpl() == 3;
         let key = if self.long { self.long_key(phys, lin, user) } else { block_key(phys, eip, user) | seg.map_or(0, |g| seg_key(&g)) };
+        Some((key, phys, seg))
+    }
+
+    /// What the code at EIP would do in the translator.
+    fn ahead<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Ahead {
+        let Some((key, phys, seg)) = self.key_at(cpu, bus) else { return Ahead::Stop };
+        let (eip, user) = (cpu.eip as u32, cpu.cpl() == 3);
+        let lin = if self.long { cpu.eip } else { eip.wrapping_add(seg.map_or(0, |g| g.cs_base)).into() };
         let insn = match self.ahead_cache.get(&key) {
             Some(&a) => a,
             None => {
@@ -2806,7 +3118,7 @@ impl Jit {
                 a
             }
         };
-        let block_exits = self.blocks.get(&key).and_then(|b| b.interp_after).is_some_and(|n| n <= INTERP_RUN_SHORT);
+        let block_exits = self.blocks.get(&key).and_then(|b| b.interp_after).is_some_and(|n| n as usize <= INTERP_RUN_SHORT);
         match insn {
             Ahead::Runs if block_exits => Ahead::Exits,
             Ahead::In(4) if self.pm_timer.is_some_and(|(port, ..)| port == cpu.regs[EDX] as u16) => Ahead::Runs,
@@ -2863,8 +3175,25 @@ impl Jit {
     /// Steps the interpreter, and once more while an STI, MOV SS or POP SS
     /// holds off interrupts, since the dispatcher does not know about that.
     fn step_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> interp::Exit {
+        self.stepped(cpu, bus, |j, cpu, bus| Some(if j.long { j.watch_iret(cpu, bus, interp::step) } else { interp::step(cpu, bus) })).expect("nothing is left alone")
+    }
+
+    /// `step_interp`, or None where `interp::step_cold` leaves the instruction alone.
+    fn step_cold<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, leave: interp::Leave) -> Option<interp::Exit> {
+        self.stepped(cpu, bus, |j, cpu, bus| {
+            let step = |cpu: &mut Cpu, bus: &mut B| interp::step_cold(cpu, bus, leave);
+            if j.long { j.watch_iret(cpu, bus, step) } else { step(cpu, bus) }
+        })
+    }
+
+    fn stepped<B: Bus>(
+        &mut self,
+        cpu: &mut Cpu,
+        bus: &mut B,
+        step: impl FnOnce(&mut Jit, &mut Cpu, &mut B) -> Option<interp::Exit>,
+    ) -> Option<interp::Exit> {
         let cs = cpu.segs[CS].base;
-        let mut e = if self.long { self.step_long(cpu, bus) } else { interp::step(cpu, bus) };
+        let mut e = step(self, cpu, bus)?;
         while e == interp::Exit::Continue && cpu.interrupt_shadow && !cpu.halted {
             e = interp::step(cpu, bus);
         }
@@ -2872,10 +3201,11 @@ impl Jit {
             self.register_ctx(cpu);
         }
         self.take_written_code(bus);
-        e
+        Some(e)
     }
 
-    fn on_miss<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) {
+    /// Finds or makes the block at EIP. True if the interpreter should run it instead.
+    fn on_miss<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> bool {
         self.stats.miss_exits += 1;
         if self.audit && self.root != (cpu.cpl() == 3) as usize {
             let (root, eip) = (self.root, self.state().eip);
@@ -2887,7 +3217,10 @@ impl Jit {
         let fetched = if self.long { interp::translate_code(cpu, bus, lin).map(|_| ()) } else { Ok(()) };
         match fetched.and_then(|()| interp::translate_global(cpu, bus, lin, false)) {
             Ok((phys, global)) => {
-                self.map_shadow(lin, phys, false, global);
+                // In long mode the entry also says whether the page may be executed.
+                if self.long || self.shadow[self.root].phys(self.mem.as_slice(), lin) != Some(phys & !0xfff) {
+                    self.map_shadow(lin, phys, false, global);
+                }
                 let user = cpu.cpl() == 3;
                 let key = self.key(phys, eip, user);
                 match self.blocks.get(&key) {
@@ -2897,6 +3230,10 @@ impl Jit {
                             let va = b.va;
                             self.insert_lookup(key, va);
                         }
+                    }
+                    None if self.warmup > 1 && !self.verify && self.heat.visit(key) < self.warmup => {
+                        self.stats.cold_blocks += 1;
+                        return true;
                     }
                     None if self.long => self.translate_long(cpu, bus, eip, phys, user),
                     None => self.translate_block(cpu, bus, eip as u32, phys, user),
@@ -2911,6 +3248,7 @@ impl Jit {
                 self.set_root(cpu);
             }
         }
+        false
     }
 
     /// Handles a fault in translated code. Some(exit) means the CPU must leave

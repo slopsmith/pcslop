@@ -51,6 +51,45 @@ pub struct Entries {
     pub iret: usize,
 }
 
+/// Words of each of `Entries::far_jumps`.
+const FAR_JUMP: usize = 4;
+
+impl Entries {
+    /// The entries translated code branches to, and a register each leaves its callers.
+    fn used_by_blocks(&mut self) -> [(&mut usize, Reg); 7] {
+        [
+            (&mut self.dispatch, Reg(30)),
+            (&mut self.exit, Reg(30)),
+            (&mut self.syscall, Reg(30)),
+            (&mut self.sysret, Reg(30)),
+            (&mut self.iret, Reg(30)),
+            (&mut self.unstale, Reg(15)),
+            (&mut self.desc_read, Reg(16)),
+        ]
+    }
+
+    /// Code for offset `at` that jumps to the entries from out of a branch's reach.
+    pub fn far_jumps(mut self, at: usize) -> Vec<u32> {
+        let mut a = Asm::new();
+        for (i, (entry, tmp)) in self.used_by_blocks().into_iter().enumerate() {
+            let pc = at + 4 * FAR_JUMP * i;
+            a.adrp_offset(tmp, (*entry >> 12) as i64 - (pc >> 12) as i64);
+            a.add_imm(Size::X, tmp, tmp, *entry as u32 & 0xfff);
+            a.br(tmp);
+            a.nop();
+        }
+        a.finish()
+    }
+
+    /// The entries as `far_jumps` at offset `at` has them.
+    pub fn moved_to(mut self, at: usize) -> Entries {
+        for (i, (entry, _)) in self.used_by_blocks().into_iter().enumerate() {
+            *entry = at + 4 * FAR_JUMP * i;
+        }
+        self
+    }
+}
+
 /// Where `STATE` and `STATE_FAR` point in `Space::Full48`, as offsets in the state.
 pub const STATE_AT: i32 = 256;
 pub const STATE_FAR_AT: i32 = 768;
@@ -75,6 +114,7 @@ fn replace(a: &mut Asm, at: Reg, old: Reg, new: Reg, t: Reg, changed: Label) {
     a.cbnz(Size::W, t, changed);
 }
 
+/// Does what `State::ctl` asks for. Clobbers x0..x2; NZCV stays.
 fn ctl_maintenance(a: &mut Asm) {
     let done = a.label();
     let no_all = a.label();
@@ -90,6 +130,20 @@ fn ctl_maintenance(a: &mut Asm) {
     a.tlbi_vaae1(r(2));
     a.bind(no_page);
     a.dsb(0xb);
+    let (no_lines, line) = (a.label(), a.label());
+    a.tbz(r(1), 3, no_lines);
+    a.ldr(Width::W, r(0), STATE, state::IC_COUNT as i32);
+    // The host may have had `Entries::flush` do all this when a kick stopped it halfway.
+    a.cbz(Size::W, r(0), no_lines);
+    a.bind(line);
+    a.sub_imm(Size::W, r(0), r(0), 1);
+    a.add_shift(Size::X, r(2), STATE, r(0), Shift::Lsl, 3);
+    a.ldr_at(Width::X, r(2), r(2), state::IC_LINES as i32);
+    a.ic_ivau(r(2));
+    a.cbnz(Size::W, r(0), line);
+    a.str(Width::W, ZR, STATE, state::IC_COUNT as i32);
+    a.dsb(0xb);
+    a.bind(no_lines);
     a.tbz(r(1), 1, no_ic);
     a.ic_iallu();
     a.dsb(0xb);

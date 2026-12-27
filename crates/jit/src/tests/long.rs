@@ -9,12 +9,12 @@ mod page_faults;
 use x86::cpu::{cr4, flags};
 use x86::msr;
 
-const HIGH: u64 = 0xffff_8000_0000_0000;
+pub(super) const HIGH: u64 = 0xffff_8000_0000_0000;
 const HANDLER: usize = 0x2000;
 
 /// A kernel at the bottom of the upper half with `code` at 0x1000. The 4 MiB
 /// of RAM are at 0, too, and open to user code.
-fn machine(code: &[u8]) -> (Cpu, FlatBus) {
+pub(super) fn machine(code: &[u8]) -> (Cpu, FlatBus) {
     let mut cpu = flat_cpu(0x1000, 0x8000);
     let mut bus = bus_with(0x1000, code);
     let mut put = |at: usize, v: u64| bus.ram.as_mut_slice()[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -48,7 +48,7 @@ fn user(cpu: &mut Cpu) {
 
 /// Runs both until HLT and compares them. Returns the statistics and how many
 /// instructions the interpreter and translated code ran.
-fn both(make: impl Fn() -> (Cpu, FlatBus)) -> (Cpu, Stats, u64, u64) {
+pub(super) fn both(make: impl Fn() -> (Cpu, FlatBus)) -> (Cpu, Stats, u64, u64) {
     let (mut a, mut bus_a) = make();
     let (mut b, mut bus_b) = make();
     let mut steps = 0;
@@ -87,7 +87,7 @@ fn calls_and_loops_in_64_bit_code_stay_in_translated_code_and_are_counted() {
 }
 
 #[test]
-fn system_calls_and_swapgs_stay_in_translated_code() {
+pub(super) fn system_calls_and_swapgs_stay_in_translated_code() {
     let code = [
         0x41, 0xba, 0x10, 0x27, 0, 0, // mov r10d, 10000
         0x0f, 0x05, // 6: syscall
@@ -122,7 +122,7 @@ fn system_calls_and_swapgs_stay_in_translated_code() {
 }
 
 #[test]
-fn returns_to_user_code_through_iretq_stay_in_translated_code() {
+pub(super) fn returns_to_user_code_through_iretq_stay_in_translated_code() {
     let code = [
         0x41, 0xba, 0x10, 0x27, 0, 0, // mov r10d, 10000
         0x0f, 0x05, // 6: syscall

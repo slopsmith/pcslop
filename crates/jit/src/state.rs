@@ -5,6 +5,11 @@ use std::mem::offset_of;
 /// Two sectors of a CD.
 pub const PORT_DATA_LEN: usize = 4096;
 
+/// The smallest instruction cache line of an ARM64 Mac.
+pub const IC_LINE: usize = 64;
+/// More lines than this make the runtime invalidate the whole instruction cache.
+pub const IC_LINES_MAX: usize = 64;
+
 /// `State::port_key` for accesses of `size` bytes to `port`.
 pub fn port_key(port: u16, size: u8) -> u32 {
     u32::from(port) | u32::from(size) << 16
@@ -31,6 +36,8 @@ pub mod ctl {
     pub const TLBI_ALL: u32 = 1;
     pub const IC_IALLU: u32 = 2;
     pub const TLBI_PAGE: u32 = 4;
+    /// Invalidate the I-cache lines in `State::ic_lines`.
+    pub const IC_LINES: u32 = 8;
 }
 
 /// Bits of `State::walk_flags`.
@@ -133,6 +140,7 @@ pub struct State {
     pub scratch: [u64; 18],
     /// x0..x2 saved by `Entries::flush`.
     pub flush_saved: [u64; 3],
+    pub ic_count: u32,
     /// Virtual address of the root of the shadow tree TTBR0 points at.
     pub shadow_root: u64,
     /// CR3 page-directory address, for the in-VM fill.
@@ -287,6 +295,7 @@ pub struct State {
     pub port_end: u32,
     pub port_data: [u8; PORT_DATA_LEN],
     pub long: Long,
+    pub ic_lines: [u64; IC_LINES_MAX],
 }
 
 /// The state of a CPU in long mode, beside the fields of `State` that both
@@ -407,6 +416,8 @@ pub const ICOUNT: usize = offset_of!(State, icount);
 pub const BUDGET: usize = offset_of!(State, budget);
 pub const INFO: usize = offset_of!(State, info);
 pub const SCRATCH: usize = offset_of!(State, scratch);
+pub const IC_COUNT: usize = offset_of!(State, ic_count);
+pub const IC_LINES: usize = offset_of!(State, ic_lines);
 pub const FLUSH_SAVED: usize = offset_of!(State, flush_saved);
 pub const SSE_OK: usize = offset_of!(State, sse_ok);
 pub const MM: usize = offset_of!(State, mm);

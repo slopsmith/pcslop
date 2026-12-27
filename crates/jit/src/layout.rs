@@ -2,7 +2,8 @@
 
 /// Guest physical address of CPU 0's runtime region, above any x86 physical address. The other CPUs' follow it.
 pub const RUNTIME_IPA: u64 = 0x8_0000_0000;
-pub const RUNTIME_SIZE: usize = 128 << 20;
+/// The most a CPU's runtime region takes, and the alignment of all of them.
+pub const RUNTIME_SPACE: usize = 1 << 30;
 pub const IPA_BITS: u32 = 36;
 pub const MAX_CPUS: usize = 32;
 
@@ -84,18 +85,18 @@ pub const SHADOW_POOL_END: usize = 0x100_0000;
 /// The dispatcher's cache from (EIP, CPL 3) to block, ahead of the address translation.
 pub const VLOOKUP: usize = 0x200_0000;
 pub const VLOOKUP_ENTRIES: usize = 1 << 16;
-pub const CODE_CACHE: usize = VLOOKUP + VLOOKUP_ENTRIES * 16;
-pub const CODE_CACHE_END: usize = COUNTERS;
 /// Execution counters of translated code, u32 each: a block's entries and
 /// the exits it leaves through.
-pub const COUNTERS: usize = RUNTIME_SIZE - (8 << 20);
-pub const COUNTERS_END: usize = RUNTIME_SIZE;
+pub const COUNTERS: usize = 0x240_0000;
+pub const COUNTERS_END: usize = 0x2c0_0000;
+/// Translated code, to the end of the region (see `cache`).
+pub const CODE_CACHE: usize = COUNTERS_END;
 
 /// The guest physical address of CPU `cpu`'s runtime region.
 pub const fn ipa(cpu: usize) -> u64 {
-    RUNTIME_IPA + (cpu * RUNTIME_SIZE) as u64
+    RUNTIME_IPA + (cpu * RUNTIME_SPACE) as u64
 }
 
 /// The bits of a table descriptor that give the table's offset in the runtime
 /// region, which is aligned to its size.
-pub const TABLE_OFFSET: u64 = (RUNTIME_SIZE - 1) as u64 & !0xfff;
+pub const TABLE_OFFSET: u64 = (RUNTIME_SPACE - 1) as u64 & !0xfff;

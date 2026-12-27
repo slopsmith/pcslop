@@ -3532,7 +3532,7 @@ fn compile_pass(
     e.fold_ok = !self_check && seg.is_none();
     e.lp.start = eip;
     e.counters = counters;
-    let mut boundaries = Vec::new();
+    let mut boundaries = Vec::with_capacity(32);
     let mut pc = eip;
     let mut insns = 0;
     let mut unverifiable = false;

@@ -233,7 +233,7 @@ impl Asm {
 
     /// An assembler for code that runs with PAN set and `hidden` memory.
     pub fn with_hidden(hidden: Option<Hidden>) -> Self {
-        Asm { hidden, ..Self::default() }
+        Asm { code: Vec::with_capacity(512), labels: Vec::with_capacity(32), fixups: Vec::with_capacity(32), hidden, open: false }
     }
 
     pub fn emit(&mut self, word: u32) {
@@ -1088,6 +1088,11 @@ impl Asm {
 
     pub fn ic_iallu(&mut self) {
         self.sys(0, 7, 5, 0, ZR)
+    }
+
+    /// Invalidates the instruction cache line that holds the address in `va`.
+    pub fn ic_ivau(&mut self, va: Reg) {
+        self.sys(3, 7, 5, 1, va)
     }
 
     pub fn tlbi_vmalle1(&mut self) {

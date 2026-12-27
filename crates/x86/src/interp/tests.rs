@@ -1,4 +1,4 @@
-use super::{Ctx, Exception, Trap, vector};
+use super::{Ctx, Exception, Exit, Leave, Trap, step_cold, vector};
 use crate::bus::Bus;
 use crate::cpu::{Cpu, Segment, attr, cr0, cr4, flags};
 use crate::decode::Insn;
@@ -83,7 +83,7 @@ impl Machine {
         let end = CODE + code.len() as u32;
         while self.cpu.eip < end as u64 {
             let start = self.cpu.eip;
-            let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
+            let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: start, port_access: 0, leave: None };
             match ctx.exec() {
                 Ok(()) => {}
                 Err(Trap::Fault(e)) => {
@@ -91,6 +91,7 @@ impl Machine {
                     return Err(e);
                 }
                 Err(Trap::Unimplemented(what)) => panic!("unimplemented: {what}"),
+                Err(Trap::Left) => unreachable!("only asked for by step_cold"),
             }
         }
         Ok(())
@@ -99,7 +100,7 @@ impl Machine {
     /// Runs one instruction already in memory at `eip`, restoring EIP on a fault.
     fn run_at(&mut self, eip: u32) -> Result<(), Exception> {
         self.cpu.eip = eip as u64;
-        let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: eip as u64, port_access: 0 };
+        let mut ctx = Ctx { cpu: &mut self.cpu, bus: &mut self.ram, insn: Insn::default(), start_eip: eip as u64, port_access: 0, leave: None };
         match ctx.exec() {
             Ok(()) => Ok(()),
             Err(Trap::Fault(e)) => {
@@ -107,6 +108,7 @@ impl Machine {
                 Err(e)
             }
             Err(Trap::Unimplemented(what)) => panic!("unimplemented: {what}"),
+            Err(Trap::Left) => unreachable!("only asked for by step_cold"),
         }
     }
 
@@ -361,7 +363,7 @@ fn fstenv_16bit_real_mode_stores_linear_ip() {
     mc.cpu.eip = 0x1000;
     for _ in 0..2 {
         let start = mc.cpu.eip;
-        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
+        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0, leave: None };
         ctx.exec().unwrap();
     }
     let env = mc.get(0x4000, 14).to_vec();
@@ -919,7 +921,7 @@ fn double_fault_through_a_task_gate_switches_tasks_and_iret_returns() {
     assert_eq!(mc.get(GDT + 0x25, 1)[0] & 0xf, 0xb, "new TSS busy");
 
     mc.put(HANDLER, &[0xcf]);
-    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: HANDLER as u64, port_access: 0 };
+    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: HANDLER as u64, port_access: 0, leave: None };
     assert!(ctx.exec().is_ok());
     assert_eq!((mc.cpu.tr.selector, mc.cpu.eip, mc.cpu.regs[ESP]), (0x18, 0x1234, 0x8000));
     assert!(!mc.cpu.flag(flags::NT));
@@ -946,7 +948,7 @@ fn entering_protected_mode_from_a_cs_with_low_bits_set_runs_at_cpl0() {
     mc.cpu.eip = 0x100;
     for _ in 0..2 {
         let start = mc.cpu.eip;
-        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
+        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0, leave: None };
         assert_eq!(ctx.exec().map_err(|_| ()), Ok(()), "HIMEM's #GP handler makes this jump");
     }
     assert_eq!((mc.cpu.segs[CS].selector, mc.cpu.eip, mc.cpu.cpl()), (0x08, 0x6000, 0));
@@ -988,7 +990,7 @@ fn ring3_machine_with_gates() -> Machine {
 
 fn step(mc: &mut Machine) -> Result<(), ()> {
     let start = mc.cpu.eip;
-    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0 };
+    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: start, port_access: 0, leave: None };
     ctx.exec().map_err(|_| ())
 }
 
@@ -1089,10 +1091,11 @@ fn get32(mc: &Machine, addr: u32) -> u32 {
 
 fn translate(mc: &mut Machine, lin: u32, write: bool, user: bool) -> Result<u32, Exception> {
     let acc = if write { super::mem::Access::Write } else { super::mem::Access::Read };
-    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0, port_access: 0 };
+    let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0, port_access: 0, leave: None };
     ctx.translate(lin as u64, acc, user).map_err(|t| match t {
         Trap::Fault(e) => e,
         Trap::Unimplemented(w) => panic!("{w}"),
+        Trap::Left => panic!("left alone"),
     })
 }
 
@@ -1838,7 +1841,7 @@ fn a_far_jump_and_a_far_call_switch_tasks() {
 #[test]
 fn efer_nxe_makes_xd_pages_data_only() {
     let fetch = |mc: &mut Machine| {
-        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0, port_access: 0 };
+        let mut ctx = Ctx { cpu: &mut mc.cpu, bus: &mut mc.ram, insn: Insn::default(), start_eip: 0, port_access: 0, leave: None };
         match ctx.translate(0x4012_3000, super::mem::Access::Fetch, true) {
             Err(Trap::Fault(e)) => Err(e),
             r => Ok(r.is_ok()),
@@ -1929,4 +1932,20 @@ fn a_32_bit_enter_on_a_16_bit_stack_takes_all_of_esp_as_the_frame() {
     mc.run(&[0xc8, 8, 0, 1]).unwrap();
     assert_eq!((mc.cpu.regs[EBP], mc.cpu.regs[ESP]), (0x2_7ffc, 0x2_7ff0));
     assert_eq!((mc.get_u32(0x7ffc), mc.get_u32(0x7ff8)), (0x1234_5678, 0x2_7ffc));
+}
+
+#[test]
+fn step_cold_leaves_long_string_instructions_and_on_request_locked_ones_alone() {
+    let run = |code: &[u8], ecx: u64, leave| {
+        let mut mc = Machine::new();
+        mc.put(0x1000, code);
+        (mc.cpu.eip, mc.cpu.regs[1], mc.cpu.regs[7]) = (0x1000, ecx, 0x3000);
+        let e = step_cold(&mut mc.cpu, &mut mc.ram, leave);
+        (e, mc.cpu.eip, mc.cpu.regs[1])
+    };
+    let (stos, locked) = (&[0xf3, 0xaa][..], &[0xf0, 0xff, 0x07][..]); // rep stosb; lock inc dword [edi]
+    assert_eq!(run(stos, 1000, Leave::Strings), (None, 0x1000, 1000));
+    assert_eq!(run(stos, 8, Leave::Strings), (Some(Exit::Continue), 0x1002, 0));
+    assert_eq!(run(locked, 0, Leave::Locked), (None, 0x1000, 0));
+    assert_eq!(run(locked, 0, Leave::Strings), (Some(Exit::Continue), 0x1003, 0));
 }
