@@ -435,18 +435,29 @@ fn input_keys(line: &str) -> Result<Option<Vec<(u16, bool)>>, String> {
     }))
 }
 
-// Guest speed follows this thread's core: keep it off the efficiency cores.
+// Under a QoS class, macOS pauses a busy thread for up to 280 ms when the Mac
+// is loaded. Mac OS X panics if a CPU does not answer another in 250 ms.
 #[cfg(target_os = "macos")]
-fn interactive_qos() {
-    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+fn prioritize_cpu_thread() {
+    const SCHED_RR: i32 = 2;
+    #[repr(C)]
+    struct SchedParam {
+        priority: i32,
+        opaque: [u8; 4],
     }
-    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn sched_get_priority_max(policy: i32) -> i32;
+        fn pthread_setschedparam(thread: usize, policy: i32, param: *const SchedParam) -> i32;
+    }
+    unsafe {
+        let param = SchedParam { priority: sched_get_priority_max(SCHED_RR), opaque: [0; 4] };
+        pthread_setschedparam(pthread_self(), SCHED_RR, &param);
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn interactive_qos() {}
+fn prioritize_cpu_thread() {}
 
 fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: Arc<Shared>) -> ExitCode {
     let mut board = match Board::new(board_cfg) {
@@ -1627,7 +1638,7 @@ fn main() -> ExitCode {
     }
     let emu_shared = shared.clone();
     let emu = std::thread::spawn(move || {
-        interactive_qos();
+        prioritize_cpu_thread();
         emulate(args, cfg, rx, emu_shared)
     });
 

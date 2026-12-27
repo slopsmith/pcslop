@@ -501,7 +501,7 @@ fn another(first: &Cpu, n: usize) -> Another {
 }
 
 fn run(shared: Arc<Shared>, n: usize) {
-    crate::interactive_qos();
+    crate::prioritize_cpu_thread();
     let slot = &shared.slots[n];
     let state = slot.state.get().expect("`start` set the CPU up");
     let mut jit = match shared.vm.clone().map(|vm| Jit::for_cpu(vm, n)).transpose() {
