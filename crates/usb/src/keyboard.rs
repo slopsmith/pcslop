@@ -305,6 +305,10 @@ impl ControlHandler for State {
             (0x80, 0x08) => put(data, &[self.config]),
             (0x00, 0x09) if s.value <= 1 => {
                 self.config = s.value as u8;
+                self.queue.clear();
+                if self.modifiers != 0 || !self.keys.is_empty() {
+                    self.queue.push_back(self.report());
+                }
                 Some(0)
             }
             (0x80, 0x00) => put(data, &[(self.remote_wakeup as u8) << 1, 0]),
@@ -372,7 +376,7 @@ impl Keyboard {
             st.keys.retain(|&k| k != u);
             before != st.keys.len()
         };
-        if !changed {
+        if !changed || st.config == 0 {
             return;
         }
         let r = st.report();
@@ -413,8 +417,9 @@ impl Keyboard {
 impl UsbDevice for Keyboard {
     fn reset(&mut self) {
         self.pipe.reset();
-        let frame = self.st.frame;
-        self.st = State { frame, ..State::default() };
+        let State { frame, modifiers, ref mut keys, .. } = self.st;
+        let keys = std::mem::take(keys);
+        self.st = State { frame, modifiers, keys, ..State::default() };
     }
 
     fn address(&self) -> u8 {
@@ -445,6 +450,7 @@ mod tests {
     const A: u16 = 0x1e;
     const B: u16 = 0x30;
     const LSHIFT: u16 = 0x2a;
+    const LALT: u16 = 0x38;
     const UP: u16 = 0xe048;
 
     /// Runs a whole control transfer with 8-byte packets, as a host would.
@@ -508,6 +514,19 @@ mod tests {
         k.key(A, false);
         assert_eq!(poll(&mut k), Some([0, 0, 0x04, 0, 0, 0, 0, 0]));
         assert_eq!(poll(&mut k), Some([0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn keys_held_through_a_reset_are_reported_once_configured() {
+        let mut k = Keyboard::new();
+        k.key(LALT, true);
+        k.key(A, true);
+        k.key(A, false);
+        k.reset();
+        control(&mut k, [0x00, 0x09, 1, 0, 0, 0, 0, 0], &[]).unwrap();
+        control(&mut k, [0x21, 0x0a, 0, 0, 0, 0, 0, 0], &[]).unwrap();
+        assert_eq!(poll(&mut k), Some([0x04, 0, 0, 0, 0, 0, 0, 0]), "a Mac would not see Option held at its start");
+        assert_eq!(poll(&mut k), None);
     }
 
     #[test]

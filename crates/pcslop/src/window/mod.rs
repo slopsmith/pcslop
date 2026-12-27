@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -24,6 +25,8 @@ use present::Presenter;
 
 const RELEASE_HINT: &str = "mouse captured, Ctrl+Option+G releases";
 const TITLE_INTERVAL: Duration = Duration::from_millis(500);
+/// NX_DEVICERALTKEYMASK in IOKit's IOLLEvent.h.
+const RIGHT_OPTION: u64 = 0x40;
 const FIRST_SIZE: (u32, u32) = (720, 400);
 
 /// Runs the window on this (the main) thread until it is closed or the
@@ -65,6 +68,8 @@ struct App {
     mods: ModifiersState,
     /// Scancodes the guest has seen pressed and not yet released.
     held: BTreeSet<u16>,
+    /// The Option key that was already down when the window got the focus.
+    early_option: Option<u16>,
     swallow_g: bool,
     toggle: bool,
     capturing_click: bool,
@@ -97,6 +102,7 @@ impl App {
             focused: false,
             mods: ModifiersState::empty(),
             held: BTreeSet::new(),
+            early_option: None,
             swallow_g: false,
             toggle: false,
             capturing_click: false,
@@ -125,7 +131,27 @@ impl App {
         let _ = self.tx.send(Event::Key(code, down));
     }
 
+    /// Passes on an Option key that went down before the window had the focus, as
+    /// when it is held to start a Mac. winit reports neither its press nor its release.
+    fn sync_early_option(&mut self, gained_focus: bool) {
+        if !gained_focus && self.early_option.is_none() {
+            return;
+        }
+        let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+        let down = flags.contains(CGEventFlags::MaskAlternate);
+        if gained_focus && down {
+            let code = if flags.bits() & RIGHT_OPTION != 0 { KeyCode::AltRight } else { KeyCode::AltLeft };
+            self.early_option = keys::from_keycode(code);
+            if let Some(sc) = self.early_option {
+                self.send_key(sc, true);
+            }
+        } else if !down && let Some(sc) = self.early_option.take() {
+            self.send_key(sc, false);
+        }
+    }
+
     fn release_keys(&mut self) {
+        self.early_option = None;
         for code in std::mem::take(&mut self.held) {
             let _ = self.tx.send(Event::Key(code, false));
         }
@@ -352,7 +378,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
-                if !focused {
+                if focused {
+                    self.sync_early_option(true);
+                } else {
                     self.release_keys();
                     self.mods = ModifiersState::empty();
                     self.swallow_g = false;
@@ -400,6 +428,7 @@ impl ApplicationHandler for App {
         self.fit_window();
         self.sync_capture();
         self.flush_pointer();
+        self.sync_early_option(false);
         let elapsed = self.rate_at.0.elapsed();
         if elapsed >= TITLE_INTERVAL {
             let n = self.shared.instructions.load(Ordering::Relaxed);

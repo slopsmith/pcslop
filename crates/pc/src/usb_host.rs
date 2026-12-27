@@ -124,18 +124,16 @@ impl UsbHost {
         self.request_smi(irq && v & legkey::SMI_ENABLE != 0, core);
     }
 
-    /// Presses or releases a key if the guest polls a USB keyboard.
-    pub fn key(&mut self, code: u16, pressed: bool) -> bool {
-        if !self.running() {
-            return false;
+    /// Presses or releases a key on the USB keyboard if the guest polls it or it is
+    /// the `only` keyboard, and returns whether it took the key.
+    pub fn key(&mut self, code: u16, pressed: bool, only: bool) -> bool {
+        let running = self.running();
+        let Some(k) = self.device_mut::<usb::Keyboard>(KEYBOARD_PORT) else { return false };
+        let takes = only || running && k.in_use();
+        if takes || !pressed {
+            k.key(code, pressed);
         }
-        match self.device_mut::<usb::Keyboard>(KEYBOARD_PORT).filter(|k| k.in_use()) {
-            Some(k) => {
-                k.key(code, pressed);
-                true
-            }
-            None => false,
-        }
+        takes
     }
 
     pub fn tablet(&mut self, x: u16, y: u16, buttons: u8, wheel: i32) {

@@ -668,9 +668,9 @@ impl Board {
     }
 
     /// Presses or releases a key: on the USB keyboard while the guest polls
-    /// it, otherwise on the PS/2 keyboard.
+    /// it or the board has no other, otherwise on the PS/2 keyboard.
     pub fn key(&mut self, code: u16, pressed: bool) {
-        if self.devices.get_mut(self.parts.usb).key(code, pressed) {
+        if self.devices.get_mut(self.parts.usb).key(code, pressed, self.parts.keyboard.is_none()) {
             return;
         }
         if let Some(h) = self.parts.keyboard {

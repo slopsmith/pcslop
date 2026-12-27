@@ -258,6 +258,7 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 - **Fast timer:** the EFI runs the PIT at 4 kHz, so the emulator interrupts the CPU as often as the board's timer needs (`Board::timer_period_ns`).
 - **MONITOR and MWAIT:** the firmware parks the second core with interrupts masked, where it sleeps until its memory is written.
 - **Pointer:** Mac OS X leaves out the outer 15% of an absolute pointer's range. Once the guest has read the OSK, `Board::tablet` moves the whole screen into the rest.
+- **Startup keys:** hold Option while the machine starts for the Startup Manager. The USB keyboard reports keys that went down before the firmware set it up.
 - **Built-in display:** its EDID says digital, and Mac OS X then starts in 1440x900.
 - **Not there:** I/O trap SMIs, `NTOK` interrupts of the SMC, sensors and fans that change.
 
