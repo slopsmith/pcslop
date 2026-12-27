@@ -142,7 +142,8 @@ impl Guest {
         change(&mut a, &mut bus_a);
         change(&mut b, &mut bus_b);
         run_interp(&mut a, &mut bus_a);
-        let stats = run_jit(&mut b, &mut bus_b);
+        let mut count = 0;
+        let stats = run_jit_with(&mut b, &mut bus_b, |_| {}, |jit| count = jit.instructions());
         let case = format!("{:02x?} user {} {:?} entry {:x} xd {}", self.op, self.user, self.tables, self.pte, self.xd);
         if dead != 0 {
             // The frames themselves, and the handler's copies of EFLAGS.
@@ -164,6 +165,7 @@ impl Guest {
         for (i, (x, y)) in log(&bus_a).iter().zip(log(&bus_b)).enumerate() {
             assert_eq!(*x, y, "{case}: CR2, error code, EIP, CS, EFLAGS, ESP and SS of fault {i}");
         }
+        assert!(count < 100_000, "{case}: {count} instructions");
         assert_eq!(a.regs, b.regs, "{case}: registers");
         assert_eq!((a.eip, a.cr2, a.eflags), (b.eip, b.cr2, b.eflags), "{case}: EIP, CR2 and EFLAGS");
         assert_eq!(a.segs.map(|s| (s.selector, s.base)), b.segs.map(|s| (s.selector, s.base)), "{case}: segments");

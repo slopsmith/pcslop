@@ -818,6 +818,7 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
         a.mrs(r(3), sysreg::SPSR_EL1);
         a.stp(Size::X, r(0), r(1), STATE, state::INFO as i32);
         a.stp(Size::X, r(2), r(3), STATE, (state::INFO + 16) as i32);
+        a.ldr(Width::X, ICOUNT, STATE, (state::SCRATCH + 8 * ICOUNT.0 as usize) as i32);
         store_guest(&mut a, Some(r(3)));
         a.movz(Size::W, r(1), why, 0);
         a.str(Width::W, r(1), STATE, state::REASON as i32);
