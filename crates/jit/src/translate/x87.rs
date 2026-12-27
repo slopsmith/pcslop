@@ -1801,13 +1801,7 @@ impl Emit {
         if cached == 0 {
             return;
         }
-        // T_D: valid bits, T_C: stale bits.
-        self.a.movz(Size::W, T_D, 0, 0);
-        self.a.movz(Size::W, T_C, 0, 0);
-        for r in 0..8 {
-            if cached & 1 << r == 0 {
-                continue;
-            }
+        for r in (0..8).filter(|r| cached & 1 << r != 0) {
             if r == 0 {
                 self.a.mov(Size::W, P, TOP);
             } else {
@@ -1816,20 +1810,22 @@ impl Emit {
             }
             self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);
             self.a.str_d(cv(r), U, state::FP64 as i32);
-            self.a.movz(Size::W, U, 1, 0);
-            self.a.lslv(Size::W, U, U, P);
-            self.a.orr(Size::W, T_D, T_D, U);
-            if dirty & 1 << r != 0 {
-                self.a.orr(Size::W, T_C, T_C, U);
-            }
         }
-        self.a.ldr(Width::W, T_E, STATE, state::FP64_VALID as i32);
-        self.a.orr(Size::W, T_E, T_E, T_D);
-        self.a.str(Width::W, T_E, STATE, state::FP64_VALID as i32);
-        if dirty & cached != 0 {
-            self.a.ldr(Width::W, T_E, STATE, state::FP80_STALE as i32);
-            self.a.orr(Size::W, T_E, T_E, T_C);
-            self.a.str(Width::W, T_E, STATE, state::FP80_STALE as i32);
+        let mut marked = None;
+        for (mask, field) in [(cached, state::FP64_VALID), (cached & dirty, state::FP80_STALE)] {
+            if mask == 0 {
+                continue;
+            }
+            if marked != Some(mask) {
+                marked = Some(mask);
+                // Slot r is register (TOP + r) & 7.
+                self.a.movz(Size::W, T_D, mask as u32 * 0x101, 0);
+                self.a.lslv(Size::W, T_D, T_D, TOP);
+                self.a.ubfx(Size::W, T_D, T_D, 8, 8);
+            }
+            self.a.ldr(Width::W, T_E, STATE, field as i32);
+            self.a.orr(Size::W, T_E, T_E, T_D);
+            self.a.str(Width::W, T_E, STATE, field as i32);
         }
     }
 
