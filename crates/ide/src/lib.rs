@@ -177,6 +177,24 @@ impl Ide {
         None
     }
 
+    fn data_channel(&self, port: u16) -> Option<usize> {
+        (0..2).find(|&c| self.ch[c].enabled && CMD_BASE[c] == port)
+    }
+
+    /// Copies what the next `size`-byte reads of data port `port` give into
+    /// `out`, without the one that ends the data block, and returns the length.
+    pub fn data_ahead(&self, port: u16, size: u8, out: &mut [u8]) -> usize {
+        self.data_channel(port).map_or(0, |c| self.ch[c].data_ahead(size as usize, out))
+    }
+
+    /// Moves past `bytes` that `data_ahead` gave.
+    pub fn skip_data(&mut self, port: u16, size: u8, bytes: usize) {
+        self.pio_accesses += (bytes / size as usize) as u64;
+        if let Some(c) = self.data_channel(port) {
+            self.ch[c].skip_data(bytes);
+        }
+    }
+
     /// false if the port is not ours. DMA may run during this call, and a
     /// write to a channel waits for its transfer on the worker first.
     pub fn io_write(&mut self, port: u16, size: u8, value: u32, mem: &mut dyn DmaMemory) -> bool {

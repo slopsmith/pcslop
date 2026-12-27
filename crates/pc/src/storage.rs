@@ -182,6 +182,14 @@ impl Device for Ide {
         ours
     }
 
+    fn port_data(&self, at: Io, out: &mut [u8]) -> usize {
+        self.ide.data_ahead(Ide::port(at), at.size, out)
+    }
+
+    fn port_data_taken(&mut self, at: Io, bytes: usize) {
+        self.ide.skip_data(Ide::port(at), at.size, bytes);
+    }
+
     fn intx(&self) -> bool {
         (0..2).any(|ch| self.modes[ch] == Mode::Native && self.ide.irq(ch))
     }

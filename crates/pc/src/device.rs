@@ -125,6 +125,13 @@ pub(crate) trait Device: Any {
         false
     }
 
+    /// See `Bus::port_data`.
+    fn port_data(&self, _at: Io, _out: &mut [u8]) -> usize {
+        0
+    }
+
+    fn port_data_taken(&mut self, _at: Io, _bytes: usize) {}
+
     fn io_read8(&mut self, _at: Io, _core: &mut Core) -> u8 {
         0xff
     }

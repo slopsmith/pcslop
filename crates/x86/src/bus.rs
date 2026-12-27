@@ -113,6 +113,15 @@ pub trait Bus {
         0
     }
 
+    /// Copies into `out` what the next `size`-byte reads of `port` give, as far
+    /// as they do nothing but move on through the data, and returns the
+    /// length. Whoever hands that out calls `port_data_taken` afterwards.
+    fn port_data(&mut self, _port: u16, _size: u8, _out: &mut [u8]) -> usize {
+        0
+    }
+
+    fn port_data_taken(&mut self, _port: u16, _size: u8, _bytes: usize) {}
+
     /// An instruction took real time, which the devices may have to catch up with.
     fn time_passed(&mut self) {}
 

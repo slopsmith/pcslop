@@ -4734,6 +4734,102 @@ impl Bus for IrqBus {
     }
 }
 
+/// A drive's data port at 0x1F0, with a number in each word and 2 KiB in a block.
+struct DataPortBus {
+    flat: FlatBus,
+    taken: usize,
+}
+
+impl DataPortBus {
+    const BLOCK: usize = 2048;
+
+    fn byte(at: usize) -> u8 {
+        ((at / 2) as u16).to_le_bytes()[at & 1]
+    }
+}
+
+impl Bus for DataPortBus {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.flat.read8(addr)
+    }
+
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.flat.write8(addr, value)
+    }
+
+    fn io_read(&mut self, port: u16, size: u8) -> u32 {
+        assert_eq!(port, 0x1f0);
+        let v = (0..size as usize).fold(0, |v, i| v | u32::from(Self::byte(self.taken + i)) << (8 * i));
+        self.taken += size as usize;
+        v
+    }
+
+    fn io_write(&mut self, _port: u16, _size: u8, _value: u32) {}
+
+    fn port_data(&mut self, port: u16, size: u8, out: &mut [u8]) -> usize {
+        assert_eq!(port, 0x1f0);
+        let left = Self::BLOCK - self.taken % Self::BLOCK - size as usize;
+        for (i, b) in out[..left].iter_mut().enumerate() {
+            *b = Self::byte(self.taken + i);
+        }
+        left
+    }
+
+    fn port_data_taken(&mut self, _port: u16, _size: u8, bytes: usize) {
+        self.taken += bytes;
+    }
+}
+
+#[test]
+fn a_data_port_gives_each_word_once_however_often_the_vm_stops() {
+    const TO: usize = 0x10_0000;
+    const BYTES: usize = 0x8_0000;
+    for size in [2u8, 4] {
+        let mut code = vec![0xbf, 0, 0, 0x10, 0]; // mov edi, TO
+        code.push(0xb9); // mov ecx, count
+        code.extend(((BYTES / size as usize) as u32).to_le_bytes());
+        code.extend([0x66, 0xba, 0xf0, 0x01]); // mov dx, 0x1f0
+        let top = code.len();
+        let word: &[u8] = if size == 2 { &[0x66] } else { &[] };
+        code.extend(word);
+        code.push(0xed); // in (e)ax, dx
+        code.extend(word);
+        code.extend([0x89, 0x07]); // mov [edi], (e)ax
+        code.extend([0x83, 0xc7, size]); // add edi, size
+        code.extend([0x90; 12]);
+        code.push(0x49); // dec ecx
+        code.extend([0x75, (top as i32 - code.len() as i32 - 2) as u8]); // jnz top
+        code.push(0xf4);
+        let mut cpu = flat_cpu(0x1000, 0x8000);
+        let mut bus = DataPortBus { flat: bus_with(0x1000, &code), taken: 0 };
+        let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jit = unsafe { Jit::new(bus.flat.ram.as_ptr(), RAM).unwrap() };
+        let kicker = jit.kicker();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = done.clone();
+        let kicks = std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                kicker.kick();
+                for _ in 0..20_000 {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let start = std::time::Instant::now();
+        while !cpu.halted && start.elapsed() < std::time::Duration::from_secs(10) {
+            jit.run(&mut cpu, &mut bus).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        kicks.join().unwrap();
+        assert!(cpu.halted, "still at {:#x} with {} bytes read", cpu.eip, bus.taken);
+        let read = &bus.flat.ram.as_slice()[TO..TO + BYTES];
+        let wrong = (0..BYTES).find(|&i| read[i] != DataPortBus::byte(i));
+        assert_eq!((wrong, bus.taken), (None, BYTES), "a CD-ROM drive's data arrives damaged");
+        let exits = jit.stats.interp_exits;
+        assert!(exits < (BYTES / size as usize / 8) as u64, "{exits} exits: an Intel iMac loads Mac OS X this way");
+    }
+}
+
 #[test]
 fn an_interrupt_arrives_in_the_shadow_of_sti_before_a_jump() {
     let code = [

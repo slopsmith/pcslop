@@ -1684,19 +1684,38 @@ impl Emit {
             }
             0x98 if op32 => self.a.sxth(Size::W, guest_reg(0), guest_reg(0)),
             0x99 if op32 => self.a.asr_imm(Size::W, guest_reg(2), guest_reg(0), 31),
-            0xed if op32 && !self.user => {
-                let slow = self.a.label();
-                let done = self.a.label();
-                self.a.ldr(Width::W, T_A, STATE, state::PM_PORT as i32);
+            0xed if !self.user => {
+                let (slow, not_timer, done) = (self.a.label(), self.a.label(), self.a.label());
                 self.a.ubfx(Size::W, T_B, guest_reg(2), 0, 16);
-                self.a.eor(Size::W, T_B, T_B, T_A);
-                self.a.cbnz(Size::W, T_B, slow);
-                self.a.mrs(T_A, a64::sysreg::CNTVCT_EL0);
-                self.a.ldr(Width::X, T_B, STATE, state::PM_MUL as i32);
-                self.a.umulh(T_A, T_A, T_B);
-                self.a.ldr(Width::X, T_B, STATE, state::PM_ADD as i32);
-                self.a.add(Size::X, T_A, T_A, T_B);
-                self.a.ubfx(Size::W, guest_reg(0), T_A, 0, 24);
+                if op32 {
+                    self.a.ldr(Width::W, T_A, STATE, state::PM_PORT as i32);
+                    self.a.eor(Size::W, T_A, T_A, T_B);
+                    self.a.cbnz(Size::W, T_A, not_timer);
+                    self.a.mrs(T_A, a64::sysreg::CNTVCT_EL0);
+                    self.a.ldr(Width::X, T_B, STATE, state::PM_MUL as i32);
+                    self.a.umulh(T_A, T_A, T_B);
+                    self.a.ldr(Width::X, T_B, STATE, state::PM_ADD as i32);
+                    self.a.add(Size::X, T_A, T_A, T_B);
+                    self.a.ubfx(Size::W, guest_reg(0), T_A, 0, 24);
+                    self.a.b(done);
+                }
+                self.a.bind(not_timer);
+                let size = if op32 { 4 } else { 2 };
+                self.a.ldr(Width::W, T_A, STATE, state::PORT_KEY as i32);
+                self.a.eor(Size::W, T_A, T_A, T_B);
+                self.a.mov_imm(Size::W, T_B, state::port_key(0, size).into());
+                self.a.eor(Size::W, T_A, T_A, T_B);
+                self.a.cbnz(Size::W, T_A, slow);
+                self.a.ldr(Width::W, T_A, STATE, state::PORT_AT as i32);
+                self.a.ldr(Width::W, T_B, STATE, state::PORT_END as i32);
+                self.a.sub(Size::W, T_B, T_B, T_A);
+                self.a.cbz(Size::W, T_B, slow);
+                self.a.add(Size::X, T_B, STATE, T_A);
+                self.a.add_imm(Size::W, T_A, T_A, size.into());
+                self.a.str(Width::W, T_A, STATE, state::PORT_AT as i32);
+                let w = if op32 { Ow::D } else { Ow::H };
+                self.a.ldr(if op32 { Width::W } else { Width::H }, T_B, T_B, state::PORT_DATA as i32);
+                self.write_gpr(w, 0, T_B);
                 self.cold_exit(slow, eip);
                 self.a.bind(done);
             }
@@ -3418,6 +3437,9 @@ fn compile_pass(
         let x87_before = e.x87;
         e.starts.push((e.a.pos(), e.cold.len()));
         unverifiable |= (insn.rep != Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf)) || insn.op == 0x131;
+        if insn.op == 0xed && !insn.op32 {
+            interp_after.get_or_insert(insns);
+        }
         let start = e.a.pos();
         let end = pc.wrapping_add(insn.len as u32);
         code_end = code_end.max(end);
@@ -3444,7 +3466,7 @@ fn compile_pass(
                     e.truncate_to(start);
                     e.x87 = x87_before;
                     e.exit_interp(pc);
-                    interp_after = Some(insns);
+                    interp_after.get_or_insert(insns);
                     break;
                 }
             }
@@ -3522,7 +3544,7 @@ fn compile_pass(
                     e.truncate_to(start);
                     e.x87 = x87_before;
                     e.exit_interp(pc);
-                    interp_after = Some(insns);
+                    interp_after.get_or_insert(insns);
                 }
                 break;
             }

@@ -36,6 +36,35 @@ fn a_disk_attached_as_the_primary_slave_answers_identify() {
 }
 
 #[test]
+fn a_drives_data_can_be_taken_ahead_up_to_the_end_of_the_block() {
+    let path = std::env::temp_dir().join(format!("pcslop-ahead-{}.img", std::process::id()));
+    std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+    let mut b = board();
+    b.attach_disk_at(path.to_str().unwrap(), 0).unwrap();
+    let mut identify = |ahead: bool| {
+        let mut data = vec![0u8; 512];
+        b.io_write(0x1f6, 1, 0xa0);
+        b.io_write(0x1f7, 1, 0xec);
+        let mut at = 0;
+        if ahead {
+            assert_eq!(b.port_data(0x1f0, 2, &mut data), 510, "the last word ends the block, so the drive has to see it");
+            at = 300;
+            data[at..].fill(0);
+            b.port_data_taken(0x1f0, 2, at);
+        }
+        for w in data[at..].chunks_mut(2) {
+            w.copy_from_slice(&(b.io_read(0x1f0, 2) as u16).to_le_bytes());
+        }
+        assert_eq!(b.io_read(0x1f7, 1) & 0x08, 0, "the drive offers data past the end");
+        assert_eq!(b.port_data(0x1f0, 2, &mut [0; 512]), 0);
+        data
+    };
+    let (plain, ahead) = (identify(false), identify(true));
+    std::fs::remove_file(&path).unwrap();
+    assert!(plain.iter().any(|&b| b != 0) && plain == ahead, "a part of the data was skipped or came twice");
+}
+
+#[test]
 fn a_timer_that_runs_out_during_a_delay_loop_interrupts_at_its_end() {
     let mut b = board();
     b.io_write(0x43, 1, 0x30);

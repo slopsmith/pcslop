@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use hvf::{Exit, GuestMemory, Vcpu, VcpuKicker, mem, reg, sysreg};
 use x86::bus::Bus;
-use x86::cpu::{CS, Cpu, DS, ES, FS, GS, SS};
+use x86::cpu::{CS, Cpu, DS, EDX, ES, FS, GS, SS};
 use x86::interp;
 
 use runtime::Entries;
@@ -333,6 +333,8 @@ pub struct Jit {
     /// The segmented context whose epoch the state holds, or None for flat code.
     epoch_ctx: Option<u64>,
     pm_timer: Option<(u16, u64, u64)>,
+    port_loans_short: u32,
+    port_loan_pause: u32,
     /// This CPU's number in `shared`.
     cpu: usize,
     /// `Request`s that wait until no translated code is running.
@@ -362,11 +364,19 @@ enum Ahead {
     Exits,
     Runs,
     Stop,
+    /// IN from DX with this many bytes.
+    In(u8),
 }
 
 const INTERP_RUN_MAX: usize = 4096;
 const INTERP_RUN_TAIL: usize = 12;
 const INTERP_RUN_SHORT: usize = 4;
+
+/// Accesses that make up for the trip into the VM. After `PORT_LOAN_TRIES`
+/// loans in a row that saw fewer, `PORT_LOAN_PAUSE` port reads go without.
+const PORT_LOAN_WORTH: u32 = 8;
+const PORT_LOAN_TRIES: u32 = 4;
+const PORT_LOAN_PAUSE: u32 = 256;
 
 /// CPU modes, as the emulator reports where interpreted time goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -606,6 +616,8 @@ impl Jit {
             audit_tick: 0,
             audit_seen: HashSet::default(),
             pm_timer: None,
+            port_loans_short: 0,
+            port_loan_pause: 0,
             cpu,
             deferred: Vec::new(),
             shared,
@@ -2134,6 +2146,7 @@ impl Jit {
     /// Runs translated code until the CPU needs the interpreter for more than
     /// single instructions, or until the vCPU is kicked.
     pub fn run<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> hvf::Result<RunExit> {
+        self.settle_port_data(bus);
         if bus.take_remapped() {
             self.drop_legacy_code();
         }
@@ -2202,6 +2215,9 @@ impl Jit {
             mid_block = exit.ec() != Some(0x16);
             if !matches!(exit, Exit::Canceled) {
                 canceled = 0;
+            }
+            if !mid_block {
+                self.settle_port_data(bus);
             }
             bus.set_apic_tpr(self.state().tpr as u8);
             self.stats.tpr_fast = self.state().tpr_fast;
@@ -2279,17 +2295,19 @@ impl Jit {
                             self.stats.interp_exits += 1;
                             self.store_state(cpu);
                             self.drop_retry_block(cpu, bus);
-                            let site = if self.interp_profile.is_some() { self.profile_interp(cpu, bus) } else { None };
-                            let t = site.map(|_| std::time::Instant::now());
-                            let e = self.step_interp(cpu, bus);
-                            if let (Some(site), Some(t)) = (site, t) {
-                                self.interp_sites.entry(site).or_default().1 += t.elapsed().as_nanos() as u64;
-                            }
-                            if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
-                                return Ok(RunExit::Interp(e));
-                            }
-                            if let Some(e) = self.interp_run(cpu, bus) {
-                                return Ok(RunExit::Interp(e));
+                            if !self.lends_port_data(cpu, bus) {
+                                let site = if self.interp_profile.is_some() { self.profile_interp(cpu, bus) } else { None };
+                                let t = site.map(|_| std::time::Instant::now());
+                                let e = self.step_interp(cpu, bus);
+                                if let (Some(site), Some(t)) = (site, t) {
+                                    self.interp_sites.entry(site).or_default().1 += t.elapsed().as_nanos() as u64;
+                                }
+                                if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
+                                    return Ok(RunExit::Interp(e));
+                                }
+                                if let Some(e) = self.interp_run(cpu, bus) {
+                                    return Ok(RunExit::Interp(e));
+                                }
                             }
                             if bus.take_remapped() || !bus.ram_in_place() {
                                 self.drop_legacy_code();
@@ -2466,7 +2484,8 @@ impl Jit {
                 break;
             }
             since_interp = match self.ahead(cpu, bus) {
-                Ahead::Exits => 0,
+                Ahead::In(size) if self.lend_port_data(bus, cpu.regs[EDX] as u16, size) => break,
+                Ahead::Exits | Ahead::In(_) => 0,
                 Ahead::Runs => since_interp + 1,
                 Ahead::Stop => break,
             };
@@ -2510,6 +2529,8 @@ impl Jit {
                 let locked = self.shared.smp() && (insn.lock || translate::is_mem_xchg(&insn));
                 let a = if locked || insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf) {
                     Ahead::Stop
+                } else if insn.op == 0xed && !user {
+                    Ahead::In(if insn.op32 { 4 } else { 2 })
                 } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && translate::translatable(&insn, cpu.eip, user, seg) {
                     Ahead::Runs
                 } else {
@@ -2523,7 +2544,53 @@ impl Jit {
             }
         };
         let block_exits = self.blocks.get(&key).and_then(|b| b.interp_after).is_some_and(|n| n <= INTERP_RUN_SHORT);
-        if insn == Ahead::Runs && block_exits { Ahead::Exits } else { insn }
+        match insn {
+            Ahead::Runs if block_exits => Ahead::Exits,
+            Ahead::In(4) if self.pm_timer.is_some_and(|(port, ..)| port == cpu.regs[EDX] as u16) => Ahead::Runs,
+            _ => insn,
+        }
+    }
+
+    /// `lend_port_data` for the instruction at EIP, if it reads a port.
+    fn lends_port_data<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> bool {
+        matches!(self.ahead(cpu, bus), Ahead::In(size) if self.lend_port_data(bus, cpu.regs[EDX] as u16, size))
+    }
+
+    /// Gives translated code the data that `port` has ready, so it can read
+    /// it without exits. False if there is none or it was no use before.
+    fn lend_port_data<B: Bus>(&mut self, bus: &mut B, port: u16, size: u8) -> bool {
+        if self.verify {
+            return false;
+        }
+        if self.port_loan_pause > 0 {
+            self.port_loan_pause -= 1;
+            return false;
+        }
+        let s = self.state();
+        let len = bus.port_data(port, size, &mut s.port_data);
+        if len == 0 {
+            return false;
+        }
+        (s.port_key, s.port_at, s.port_end) = (state::port_key(port, size), 0, len as u32);
+        true
+    }
+
+    /// Tells the bus how much translated code read of what `lend_port_data`
+    /// gave it. The VM must not have stopped in the middle of a read.
+    fn settle_port_data<B: Bus>(&mut self, bus: &mut B) {
+        let s = self.state();
+        let key = std::mem::take(&mut s.port_key);
+        if key == 0 {
+            return;
+        }
+        let (taken, left) = (s.port_at, s.port_end - s.port_at);
+        let size = (key >> 16) as u8;
+        bus.port_data_taken(key as u16, size, taken as usize);
+        let short = left != 0 && taken < PORT_LOAN_WORTH * u32::from(size);
+        self.port_loans_short = if short { self.port_loans_short + 1 } else { 0 };
+        if self.port_loans_short == PORT_LOAN_TRIES {
+            (self.port_loans_short, self.port_loan_pause) = (0, PORT_LOAN_PAUSE);
+        }
     }
 
     /// Steps the interpreter, and once more while an STI, MOV SS or POP SS
@@ -2762,6 +2829,7 @@ impl Jit {
         let xregs = [self.vcpu.reg(reg::X0 + 2)?, self.vcpu.reg(reg::X0 + 3)?, self.vcpu.reg(reg::X0 + 4)?];
         self.x87_deopt(pc, xregs)?;
         self.store_state(cpu);
+        self.settle_port_data(bus);
         self.stats.interp_exits += 1;
         let e = self.step_interp(cpu, bus);
         if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {

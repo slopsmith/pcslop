@@ -585,6 +585,24 @@ impl Channel {
         v
     }
 
+    pub fn data_ahead(&self, size: usize, out: &mut [u8]) -> usize {
+        let d = &self.dev[self.sel];
+        if self.empty() || size < 2 || d.status & ST_DRQ == 0 || d.pio.host_writes() || d.pos >= d.end {
+            return 0;
+        }
+        let len = (d.end - d.pos - 1).min(out.len()) / size * size;
+        out[..len].copy_from_slice(&d.buf[d.pos..d.pos + len]);
+        len
+    }
+
+    pub fn skip_data(&mut self, bytes: usize) {
+        let d = &mut self.dev[self.sel];
+        // Another CPU may have reset the drive meanwhile.
+        if d.status & ST_DRQ != 0 && !d.pio.host_writes() && d.pos + bytes < d.end {
+            d.pos += bytes;
+        }
+    }
+
     pub fn write_data(&mut self, size: u8, v: u32, mem: &mut dyn DmaMemory) {
         let d = &mut self.dev[self.sel];
         if !d.present() || d.status & ST_DRQ == 0 || !d.pio.host_writes() {

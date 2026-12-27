@@ -284,7 +284,8 @@ These are the starting decisions for phase 3.
 - Returns skip the dispatcher when predicted. A translated CALL enters the callee with `bl`, so x30 and the CPU's return-address predictor point at code in the calling block that continues at the return address. It also pushes that address and the EIP onto a 64-entry ring in runtime memory, tagged like the dispatcher's cache with the user bit and `VEPOCH`. RET pops the ring and, when the tag names the EIP it loaded, jumps there with `ret`. Any mismatch, including after a VEPOCH bump, falls back to the dispatcher.
 - x87 values stay in NEON registers until the block leaves. A block that jumps back to its own start with TOP where it began is translated for the x87 state its back edge has, so the loop keeps them in registers; entry from outside loads them and checks the tags first.
 - Hot code is to be recompiled by a second, optimising tier through an IR; see [jit-tier2.md](jit-tier2.md).
-- Port I/O, unimplemented instructions and mode changes exit to the host. The interpreter runs anything the JIT does not handle: interrupts and IRET outside flat code, gates, privilege changes, task switches.
+- 16- and 32-bit reads of a drive's data port stay in the VM. The host lends translated code what the drive has ready (`Bus::port_data`, up to 4 KiB in `State::port_data`), and at the next exit outside such a read it tells the drive how much was taken. The last access of a data block always goes to the drive, which changes its state then.
+- Other port I/O, unimplemented instructions and mode changes exit to the host. The interpreter runs anything the JIT does not handle: interrupts and IRET outside flat code, gates, privilege changes, task switches.
 
 ### Segmented code
 

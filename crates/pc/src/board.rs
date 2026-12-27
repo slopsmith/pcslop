@@ -1087,6 +1087,16 @@ impl Bus for Board {
         }
     }
 
+    fn port_data(&mut self, port: u16, size: u8, out: &mut [u8]) -> usize {
+        self.map.port(port).map_or(0, |c| self.devices.at(c.dev as usize).port_data(Self::port_access(c, port, size), out))
+    }
+
+    fn port_data_taken(&mut self, port: u16, size: u8, bytes: usize) {
+        if let Some(c) = self.map.port(port) {
+            self.devices.at_mut(c.dev as usize).port_data_taken(Self::port_access(c, port, size), bytes);
+        }
+    }
+
     fn io_read(&mut self, port: u16, size: u8) -> u32 {
         let v = self.read_port(port, size);
         if traces_smm_ports() && self.core.in_smm() {

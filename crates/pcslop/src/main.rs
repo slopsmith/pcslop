@@ -852,7 +852,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             },
                             other => format!("no drive called {other}"),
                         },
-                        "regs" => format_regs(&cpu) + &others.describe(),
+                        "regs" => format_regs(&cpu) + &others.describe(&mut board),
                         "battery" => {
                             let source = if mirror_host { "mirroring the host" } else { "fixed" };
                             format!("{} ({source})", describe_power(&board.power()))
@@ -887,7 +887,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                                 cpu.halted,
                                 cpu.smm,
                                 board.post_code(),
-                                format_regs(&cpu) + &others.describe()
+                                format_regs(&cpu) + &others.describe(&mut board)
                             );
                             let [m, sl] = board.pic().registers();
                             out += &format!(

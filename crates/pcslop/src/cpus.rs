@@ -294,6 +294,14 @@ impl Bus for CpuBus {
         Bus::aperture_epoch(&**self)
     }
 
+    fn port_data(&mut self, port: u16, size: u8, out: &mut [u8]) -> usize {
+        Bus::port_data(&mut **self, port, size, out)
+    }
+
+    fn port_data_taken(&mut self, port: u16, size: u8, bytes: usize) {
+        Bus::port_data_taken(&mut **self, port, size, bytes)
+    }
+
     fn time_passed(&mut self) {
         Bus::time_passed(&mut **self)
     }
@@ -447,27 +455,23 @@ impl OtherCpus {
     }
 
     /// What each of the others is doing, a line for each.
-    pub fn describe(&self) -> String {
-        let states = self.shared.slots.iter().filter_map(|s| s.state.get());
-        let line = |(n, s): (usize, &Mutex<Another>)| match s.try_lock() {
-            Ok(a) => {
-                let c = &a.cpu;
-                format!(
-                    "\ncpu {}: eip={:08x} esp={:08x} eflags={:08x} cs={:04x} cr0={:08x} cr3={:08x} halted {} waiting {}",
-                    n + 1,
-                    c.eip,
-                    c.regs[4],
-                    c.eflags,
-                    c.segs[1].selector,
-                    c.cr0,
-                    c.cr3,
-                    c.halted,
-                    a.waiting
-                )
-            }
-            Err(_) => format!("\ncpu {}: running", n + 1),
+    pub fn describe(&self, bus: &mut CpuBus) -> String {
+        let line = |(n, a): (usize, &MutexGuard<'_, Another>)| {
+            let c = &a.cpu;
+            format!(
+                "\ncpu {}: eip={:08x} esp={:08x} eflags={:08x} cs={:04x} cr0={:08x} cr3={:08x} halted {} waiting {}",
+                n + 1,
+                c.eip,
+                c.regs[4],
+                c.eflags,
+                c.segs[1].selector,
+                c.cr0,
+                c.cr3,
+                c.halted,
+                a.waiting
+            )
         };
-        states.enumerate().map(line).collect()
+        self.with(bus, |_, others| others.iter().enumerate().map(line).collect())
     }
 
     /// Whether one of the others met something the emulator cannot do.

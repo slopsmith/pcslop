@@ -2,6 +2,14 @@
 
 use std::mem::offset_of;
 
+/// Two sectors of a CD.
+pub const PORT_DATA_LEN: usize = 4096;
+
+/// `State::port_key` for accesses of `size` bytes to `port`.
+pub fn port_key(port: u16, size: u8) -> u32 {
+    u32::from(port) | u32::from(size) << 16
+}
+
 /// Exit reasons the runtime stores in `State::reason`.
 pub mod reason {
     /// Exit to translate the block at `State::eip`.
@@ -253,6 +261,12 @@ pub struct State {
     pub idt_limit: u32,
     /// Added to a `layout::CTX_TABLE` index to give the context's epoch.
     pub seg_gen: u32,
+    /// The port whose data `port_data` holds, with the size of an access from
+    /// bit 16 up, or 0. The next access takes the bytes at `port_at`.
+    pub port_key: u32,
+    pub port_at: u32,
+    pub port_end: u32,
+    pub port_data: [u8; PORT_DATA_LEN],
 }
 
 pub const REGS: usize = offset_of!(State, regs);
@@ -330,6 +344,10 @@ pub const TSC_LAST: usize = offset_of!(State, tsc_last);
 pub const PM_MUL: usize = offset_of!(State, pm_mul);
 pub const PM_ADD: usize = offset_of!(State, pm_add);
 pub const PM_PORT: usize = offset_of!(State, pm_port);
+pub const PORT_KEY: usize = offset_of!(State, port_key);
+pub const PORT_AT: usize = offset_of!(State, port_at);
+pub const PORT_END: usize = offset_of!(State, port_end);
+pub const PORT_DATA: usize = offset_of!(State, port_data);
 pub const DR: usize = offset_of!(State, dr);
 pub const LDTR_NULLED: usize = offset_of!(State, ldtr_nulled);
 pub const LDTR_SEL: usize = offset_of!(State, ldtr_sel);
