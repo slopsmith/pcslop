@@ -166,7 +166,7 @@ macro_rules! int {
     )*};
 }
 
-int!(u8, u16, u32, u64, u128, i8, i16, i32, i64);
+int!(u8, u16, u32, u64, u128, i8, i16, i32, i64, i128, f32);
 
 impl Snap for usize {
     const SCHEMA: u64 = fnv(b"usize");
