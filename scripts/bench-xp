@@ -78,6 +78,7 @@ if [ -n "${BENCH_PROFILE:-}" ]; then
 	vm ctl "$name" profile >"$BENCH_PROFILE/profile.txt"
 	vm ctl "$name" status >"$BENCH_PROFILE/status.txt"
 	vm ctl "$name" "profile blocks $BENCH_PROFILE 60" >/dev/null
+	sed -n '/^interpreter exits by opcode/,/^by site/{/^by site/!p;}' "$BENCH_PROFILE/profile.txt" | head -n 16
 fi
 [ $done = 1 ] || echo "no BENCH-DONE after ${BENCH_WAIT:-600} s" >&2
 tr -d '\r' <"$serial" | awk -f "$root/bench/xp/summary.awk"

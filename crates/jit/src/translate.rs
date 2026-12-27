@@ -3186,7 +3186,7 @@ fn is_recent(insn: &Insn) -> bool {
 /// a linear address on the block's page or the next one, or `None` where it
 /// cannot. Only an instruction that straddles the page end reads the next page.
 /// Whether the translator handles this instruction rather than exiting to the interpreter.
-pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool {
+pub fn translatable(insn: &Insn, pc: u32, user: bool, smp: bool, seg: Option<Seg>) -> bool {
     let mut e = Emit {
         a: Asm::new(),
         block_va: 0,
@@ -3215,7 +3215,7 @@ pub fn translatable(insn: &Insn, pc: u32, user: bool, seg: Option<Seg>) -> bool 
         returns: Vec::new(),
         cold: Vec::new(),
         starts: Vec::new(),
-        smp: false,
+        smp,
         seg,
         mseg: None,
     };
@@ -3247,7 +3247,7 @@ fn flag_needs(
             break;
         }
         let mut e = flags::effect(&insn);
-        if exact && !translatable(&insn, pc, user, seg) {
+        if exact && !translatable(&insn, pc, user, false, seg) {
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };
         }
         let rel = if matches!(insn.op, 0x70..=0x7f | 0xeb) { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };

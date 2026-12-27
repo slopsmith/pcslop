@@ -105,6 +105,17 @@ pub fn step<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Exit {
     ctx.step()
 }
 
+/// Executes the instruction at EIP and returns the vector of the exception it
+/// raises, without delivering it.
+pub fn raised_by<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Option<u8> {
+    let start_eip = cpu.eip;
+    let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip, port_access: 0 };
+    match ctx.exec() {
+        Err(Trap::Fault(e)) => Some(e.vector),
+        _ => None,
+    }
+}
+
 /// Translates `lin` for an access at the current privilege level, setting the
 /// Accessed and Dirty bits as the CPU would. A failed translation sets CR2 and
 /// returns the page fault to deliver.

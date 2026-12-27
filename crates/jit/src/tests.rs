@@ -1,5 +1,7 @@
 
 use super::*;
+
+mod coverage;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use x86::cpu::{Segment, attr, cr0};
@@ -5186,7 +5188,7 @@ fn sse3_ssse3_and_fisttp_decode_and_translate_or_go_to_the_interpreter() {
     for (bytes, jit) in translated.iter().map(|b| (b, true)).chain(interpreted.iter().map(|b| (b, false))) {
         let insn = x86::decode::decode::<()>(true, |i| Ok(bytes[i as usize])).unwrap();
         assert_eq!(insn.len as usize, bytes.len(), "{bytes:x?}");
-        assert_eq!(translate::translatable(&insn, 0x1000, false, None), jit, "{bytes:x?}");
+        assert_eq!(translate::translatable(&insn, 0x1000, false, false, None), jit, "{bytes:x?}");
     }
 }
 

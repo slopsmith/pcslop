@@ -110,12 +110,7 @@ scripts/vm stop xp
   - APIC and NIC rates.
   Exits cost about 0.7 µs each, so a high exit rate is usually the first thing to look at.
 - **Profiling:** start with `PCSLOP_JIT_PROFILE=1` (pass it as an env var to `scripts/vm start`), then `ctl NAME "profile on"`, wait, then `ctl NAME status profile`. That gives time per exit kind, interpreter exits by opcode, and PC samples.
-  - **Opcode keys:**
-    - `0x1xx` is a `0F xx` opcode;
-    - `+0x2000` means REP;
-    - `+0x4000` means 16-bit operand size;
-    - `0x8000 | op<<4 | reg` is a group opcode, e.g. `8f75` = `F7 /5`, `imul r/m32`.
-    - x87: `8d9x` = `D9 /x` with a memory operand; `d9c0`..`dfff` = the opcode byte and ModRM of a register form, e.g. `d9fe` = `fsin`.
+  - **Exits by opcode:** one line for each instruction form: exits, share, how often it was interpreted right after another exit, and the form as `crates/jit/coverage.txt` writes it, e.g. `66 0f ad m` or `f7 /5 r`. A register x87 form ends in its whole ModRM byte, e.g. `d9 fe` = `fsin`. `scripts/bench-xp` and `scripts/bench-cpu` print the top ones with `BENCH_PROFILE=DIR`.
   - **PC samples:** `rt+0x980` is the `hvc` at the end of the runtime's exit path, i.e. time spent in the host handling exits, not in guest code.
 - **Hangs:** sample `ctl NAME status` a few times. `regs` gives EIP and registers, and `mem ADDR LEN` dumps guest memory at linear addresses, enough to disassemble a busy loop. Add `--gpu-trace` for the Radeon, or `--serial` for Linux.
 - **Following code:** `PCSLOP_TRACE_EXEC=LO-HI` (hex linear addresses) logs each instruction that runs there with its registers and the top of the stack, and works under the JIT (add `PCSLOP_JIT_TIER2=off`). Traced on a function's entry, the stack shows its caller and arguments.

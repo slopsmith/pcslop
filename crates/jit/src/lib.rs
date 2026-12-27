@@ -2,6 +2,7 @@
 //! Hypervisor.framework VM. See docs/architecture.md, "VM runtime layout".
 
 pub mod layout;
+mod opkey;
 mod runtime;
 pub mod shadow;
 mod shared;
@@ -17,6 +18,7 @@ use x86::bus::Bus;
 use x86::cpu::{CS, Cpu, DS, EDX, ES, FS, GS, SS};
 use x86::interp;
 
+use opkey::OpKey;
 use runtime::Entries;
 
 /// The Fx hash from rustc-hash (originally Firefox's hash, by the Rust project
@@ -304,13 +306,13 @@ pub struct Jit {
     audit_every: u32,
     audit_tick: u32,
     audit_seen: HashSet<(usize, u32, u32)>,
-    /// Interpreter exits by opcode, when profiling is on.
-    interp_profile: Option<HashMap<u16, u64>>,
+    /// Interpreter exits by opcode, and untranslated instructions interpreted
+    /// after an exit without one of their own, when profiling is on.
+    interp_profile: Option<HashMap<OpKey, (u64, u64)>>,
     /// Interpreter exits by `Mode`, when profiling is on.
     interp_modes: [u64; 5],
-    /// Interpreter exits by (opcode key, EIP), when profiling is on.
-    /// Interpreter exits and the nanoseconds their first instruction took, by (opcode key, site).
-    interp_sites: HashMap<(u16, u32), (u64, u64)>,
+    /// Interpreter exits and the nanoseconds their first instruction took, by (opcode, site), when profiling is on.
+    interp_sites: HashMap<(OpKey, u32), (u64, u64)>,
     /// Translations by block start, when profiling is on.
     translated_at: HashMap<u32, u64>,
     /// Where the vCPU was at each kick while profiling: guest EIP of the
@@ -756,12 +758,17 @@ impl Jit {
         let Some(p) = &self.interp_profile else { return "profiling is off (profile on)".into() };
         let s = &self.stats;
         let ms = |ns: u64| ns as f64 / 1e6;
+        let exits: u64 = p.values().map(|n| n.0).sum();
         let mut v: Vec<_> = p.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(a.1));
-        let top: Vec<String> = v.iter().take(40).map(|(k, n)| format!("{k:04x}:{n}")).collect();
+        v.sort_by_key(|(_, n)| std::cmp::Reverse(n.0 + n.1));
+        let top: String = v
+            .iter()
+            .take(40)
+            .map(|(k, n)| format!("{:>10} {:5.1}% {:>10}  {k}\n", n.0, n.0 as f64 * 100.0 / exits.max(1) as f64, n.1))
+            .collect();
         let mut sites: Vec<_> = self.interp_sites.iter().collect();
         sites.sort_by_key(|s| std::cmp::Reverse(s.1.0));
-        let site = |((k, eip), n): &(&(u16, u32), &(u64, u64))| format!("{k:04x}@{eip:08x}:{}", n.0);
+        let site = |((k, eip), n): &(&(OpKey, u32), &(u64, u64))| format!("[{k}]@{eip:08x}:{}", n.0);
         let by_count: Vec<String> = sites.iter().take(20).map(site).collect();
         sites.sort_by_key(|s| std::cmp::Reverse(s.1.1));
         let by_time: Vec<String> = sites.iter().take(20).map(|s| format!("{}/{:.1}ms", site(s), s.1.1 as f64 / 1e6)).collect();
@@ -776,7 +783,7 @@ impl Jit {
         let hot: Vec<String> =
             pcs.iter().take(30).map(|(k, n)| if **k < 0 { format!("rt+{:#x}:{n}", -**k - 1) } else { format!("{:#x}:{n}", **k) }).collect();
         format!(
-            "ms in vm {:.0} miss {:.0} interp {:.0} fault {:.0} mmio {:.0} (shadow flushes {:.0})\ninterpreter exits by mode: {}\ninterpreter exits by opcode: {}\nby site: {}\nby time in the exiting instruction: {}\n{} translations, {retranslated} of blocks translated before; most often: {}\n{total} samples, {runtime} in the runtime; hottest: {}",
+            "ms in vm {:.0} miss {:.0} interp {:.0} fault {:.0} mmio {:.0} (shadow flushes {:.0})\ninterpreter exits by mode: {}\ninterpreter exits by opcode (exits, share, interpreted after another exit, form):\n{}by site: {}\nby time in the exiting instruction: {}\n{} translations, {retranslated} of blocks translated before; most often: {}\n{total} samples, {runtime} in the runtime; hottest: {}",
             ms(s.vm_ns),
             ms(s.miss_ns),
             ms(s.interp_ns),
@@ -784,7 +791,7 @@ impl Jit {
             ms(s.mmio_ns),
             ms(s.shadow_ns),
             Mode::ALL.iter().map(|&m| format!("{} {}", m.name(), self.interp_modes[m as usize])).collect::<Vec<_>>().join(" "),
-            top.join(" "),
+            top,
             by_count.join(" "),
             by_time.join(" "),
             self.translated_at.values().sum::<u64>(),
@@ -2316,7 +2323,7 @@ impl Jit {
                             self.store_state(cpu);
                             self.drop_retry_block(cpu, bus);
                             if !self.lends_port_data(cpu, bus) {
-                                let site = if self.interp_profile.is_some() { self.profile_interp(cpu, bus) } else { None };
+                                let site = self.profile_interp(cpu, bus, false);
                                 let t = site.map(|_| std::time::Instant::now());
                                 let e = self.step_interp(cpu, bus);
                                 if let (Some(site), Some(t)) = (site, t) {
@@ -2449,26 +2456,26 @@ impl Jit {
         panic!("JIT block at {:#x} differs from the interpreter:\n{}\ncode: {}\nsegments: {}", exp.eip, diffs.join("\n"), bytes, segs.join(", "));
     }
 
-    fn profile_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Option<(u16, u32)> {
-        let eip = cpu.eip;
-        self.interp_modes[mode(cpu) as usize] += 1;
-        let Ok(phys) = interp::translate_code(cpu, bus, cpu.segs[CS].base.wrapping_add(eip)) else { return None };
-        let insn = x86::decode::decode::<()>(cpu.segs[CS].big(), |i| Ok(bus.read8(phys.wrapping_add(i))));
-        if let (Ok(i), Some(p)) = (insn, self.interp_profile.as_mut()) {
-            let key = if matches!(i.op, 0xd8..=0xdf) && i.mem.is_none() {
-                i.op << 8 | i.modrm as u16
-            } else if i.has_modrm && matches!(i.op, 0x80..=0x83 | 0xc0 | 0xc1 | 0xd0..=0xd3 | 0xd8..=0xdf | 0xf6 | 0xf7 | 0xfe | 0xff) {
-                i.op << 4 | i.reg() as u16 | 0x8000
-            } else {
-                i.op | if i.op32 { 0 } else { 0x4000 } | if i.rep != x86::decode::Rep::None { 0x2000 } else { 0 }
-            };
-            *p.entry(key).or_default() += 1;
-            // Port I/O through DX: the port matters more than the HAL helper's EIP.
-            let site = if matches!(i.op, 0xec..=0xef) { 0xffff_0000 | (cpu.regs[2] & 0xffff) } else { cpu.segs[CS].base.wrapping_add(eip) };
-            self.interp_sites.entry((key, site)).or_default().0 += 1;
-            return Some((key, site));
+    /// Counts the instruction at EIP as an interpreter exit, or with `after` as
+    /// one interpreted on the way.
+    fn profile_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, after: bool) -> Option<(OpKey, u32)> {
+        let p = self.interp_profile.as_mut()?;
+        let (eip, big) = (cpu.eip, cpu.segs[CS].big());
+        let at = cpu.segs[CS].base.wrapping_add(eip);
+        self.interp_modes[mode(cpu) as usize] += !after as u64;
+        let phys = interp::translate_code(cpu, bus, at).ok()?;
+        let i = x86::decode::decode::<()>(big, |i| Ok(bus.read8(phys.wrapping_add(i)))).ok()?;
+        let key = OpKey::new(&i, big);
+        let n = p.entry(key).or_default();
+        if after {
+            n.1 += 1;
+            return None;
         }
-        None
+        n.0 += 1;
+        // Port I/O through DX: the port matters more than the HAL helper's EIP.
+        let site = if matches!(i.op, 0xec..=0xef) { 0xffff_0000 | (cpu.regs[2] & 0xffff) } else { at };
+        self.interp_sites.entry((key, site)).or_default().0 += 1;
+        Some((key, site))
     }
 
     /// Remembers that shadow table `r` maps `lin` writable to `phys`. A list
@@ -2522,7 +2529,10 @@ impl Jit {
             }
             since_interp = match self.ahead(cpu, bus) {
                 Ahead::In(size) if self.lend_port_data(bus, cpu.regs[EDX] as u16, size) => break,
-                Ahead::Exits | Ahead::In(_) => 0,
+                Ahead::Exits | Ahead::In(_) => {
+                    self.profile_interp(cpu, bus, true);
+                    0
+                }
                 Ahead::Runs => since_interp + 1,
                 Ahead::Stop => break,
             };
@@ -2568,7 +2578,7 @@ impl Jit {
                     Ahead::Stop
                 } else if insn.op == 0xed && !user {
                     Ahead::In(if insn.op32 { 4 } else { 2 })
-                } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && translate::translatable(&insn, cpu.eip, user, seg) {
+                } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && translate::translatable(&insn, cpu.eip, user, false, seg) {
                     Ahead::Runs
                 } else {
                     Ahead::Exits
