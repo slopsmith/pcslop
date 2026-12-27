@@ -130,7 +130,7 @@ struct BlockLower<'a> {
     home: [Val; 8],
     /// `Cond` values the branch at the end consumes from NZCV directly.
     fused_cond: Option<Val>,
-    /// Bin results whose flags were set by the instruction computing them.
+    /// Flags values the instruction computing their result has set.
     flags_done: Vec<Val>,
     /// `base + constant` values used only as addresses: each access adds the
     /// constant itself, so they are never computed.
@@ -744,9 +744,7 @@ impl<'a> BlockLower<'a> {
         }
         let flags = fused.is_some();
         let cf = fused.is_some_and(|fl| matches!(self.op(fl), Op::Flags { bits, .. } if bits & CF != 0));
-        if flags {
-            self.flags_done.push(v);
-        }
+        self.flags_done.extend(fused);
         let imm = self.konst(b);
         if let (Alu::Add | Alu::Sub, Some(k)) = (op, imm)
             && !flags
@@ -888,11 +886,11 @@ impl<'a> BlockLower<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn flags(&mut self, _v: Val, op: Alu, a: Val, b: Val, r: Val, shift: u8, bits: u8) {
+    fn flags(&mut self, v: Val, op: Alu, a: Val, b: Val, r: Val, shift: u8, bits: u8) {
         if bits == 0 {
             return;
         }
-        if bits & NZCV_BITS != 0 && !self.flags_done.contains(&r) {
+        if bits & NZCV_BITS != 0 && !self.flags_done.contains(&v) {
             // Set NZCV again from the operands, after a store that had to come first.
             let x = self.get(a, SCRATCH);
             let y = self.get(b, SCRATCH2);

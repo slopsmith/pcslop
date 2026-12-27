@@ -216,6 +216,73 @@ fn multiplies_and_byte_tests_match_the_interpreter_in_tier_2() {
 }
 
 #[test]
+fn a_repeated_compare_sets_its_flags_again_in_tier_2() {
+    fn test() {
+        let code = [
+            0x80, 0xfa, 0x09, // cmp dl, 9
+            0x0f, 0x96, 0xc0, // setbe al
+            0x80, 0xf9, 0x2e, // cmp cl, '.'
+            0x0f, 0x94, 0xc3, // sete bl
+            0x80, 0xfa, 0x09, // cmp dl, 9
+            0x0f, 0x97, 0xc4, // seta ah
+            0xf4, // hlt
+        ];
+        let stats = compare(&code, |c| {
+            c.regs[2] = 6;
+            c.regs[1] = 0x36;
+        });
+        assert!(stats.tier2_regions > 0, "the code never reached tier 2, so this tests nothing: {stats:?}");
+    }
+    in_tier2(test);
+}
+
+/// Few distinct operands, so that tier 2 finds the same compare or
+/// arithmetic several times with other flags set in between.
+#[test]
+fn random_repeated_compares_match_the_interpreter_in_tier_2() {
+    fn test() {
+        let mut rng = Rng(0xc0_4a2e);
+        for round in 0..400 {
+            let mut code = Vec::new();
+            for _ in 0..60 {
+                let (a, b) = (1 + rng.below(3) as u8, 1 + rng.below(3) as u8);
+                let cc = rng.below(16) as u8;
+                // EAX, ESI and EDI take results; ECX, EDX and EBX seldom change.
+                let to = [0, 6, 7][rng.below(3) as usize];
+                match rng.below(14) {
+                    0 | 1 => code.extend([0x39, modrm_rr(a, b)]),
+                    2 => code.extend([0x38, modrm_rr(a, b)]),
+                    3 | 4 => code.extend([0x80, modrm_rr(7, a), 9]),
+                    5 => code.extend([0x83, modrm_rr(7, a), 9]),
+                    6 => code.extend([0x85, modrm_rr(a, b)]),
+                    7 => code.extend([0x89, modrm_rr(a, to), [0x29, 0x01, 0x21][rng.below(3) as usize], modrm_rr(b, to)]),
+                    8 => code.extend([0x89, modrm_rr(a, to), 0xff, modrm_rr(rng.below(2) as u8, to)]),
+                    9 => code.extend([0x89, modrm_rr(a, to), 0xc1, modrm_rr([4, 5, 7][rng.below(3) as usize], to), 1 + rng.below(4) as u8]),
+                    10 => code.extend([0x0f, 0x40 + cc, modrm_rr(to, a)]),
+                    11 => code.extend([[0x11, 0x19][rng.below(2) as usize], modrm_rr(a, to)]),
+                    12 => code.extend([0x0f, 0x90 + cc, 0x45, rng.below(32) as u8]),
+                    _ => code.extend([0x0f, 0x90 + cc, modrm_rr(0, rng.below(8) as u8)]),
+                }
+            }
+            code.push(0xf4);
+            let seed: Vec<u32> = (0..8).map(|_| if rng.below(2) == 0 { rng.below(12) } else { rng.next() }).collect();
+            let run = || {
+                compare(&code, |c| {
+                    for i in [0, 1, 2, 3, 6, 7] {
+                        c.regs[i] = seed[i];
+                    }
+                    c.regs[5] = 0x6000;
+                })
+            };
+            if let Err(e) = std::panic::catch_unwind(run) {
+                panic!("round {round} differs: {:?}\ncode: {code:02x?}", e.downcast_ref::<String>());
+            }
+        }
+    }
+    in_tier2(test);
+}
+
+#[test]
 fn mixed_code_matches_the_interpreter_in_tier_2() {
     in_tier2(random_mmx_programs_match_the_interpreter);
     in_tier2(random_sse_programs_match_the_interpreter);
