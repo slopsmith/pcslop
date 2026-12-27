@@ -27,11 +27,11 @@ pub fn compile_region(
     user: bool,
     x87: Option<(u16, u8)>,
 ) -> Option<Compiled> {
-    let mut f = front::build(eip, isa, byte, x87)?;
+    let mut f = front::build(eip, isa, byte, user, x87)?;
     // The x87 entry checks only pay off when the entry block runs x87 code.
     let entry_x87 = f.blocks[0].insts.iter().any(|&v| f.op(v).is_x87());
     if f.x87.is_some() && !entry_x87 {
-        f = front::build(eip, isa, byte, None)?;
+        f = front::build(eip, isa, byte, user, None)?;
     }
     opt::run(&mut f);
     let mut e = Emit {

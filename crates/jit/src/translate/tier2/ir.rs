@@ -155,6 +155,15 @@ pub enum Op {
         addr: Val,
         val: Val,
     },
+    /// A load or store at a constant address that is the APIC's TPR if its
+    /// page is the APIC's.
+    LoadTpr {
+        addr: Val,
+    },
+    StoreTpr {
+        addr: Val,
+        val: Val,
+    },
     /// The FS segment base.
     FsBase,
     // x87 operations name stack slots relative to TOP at the region's entry.
@@ -234,8 +243,8 @@ impl Op {
             Op::Select { flags, t, f, .. } => vec![flags, t, f],
             Op::Extract { v, .. } => vec![v],
             Op::Insert { dst, src, .. } => vec![dst, src],
-            Op::Load { addr, .. } => vec![addr],
-            Op::Store { addr, val, .. } => vec![addr, val],
+            Op::Load { addr, .. } | Op::LoadTpr { addr } => vec![addr],
+            Op::Store { addr, val, .. } | Op::StoreTpr { addr, val } => vec![addr, val],
             Op::FLoad { addr, .. } | Op::FStore { addr, .. } => vec![addr],
             Op::FArith { b: FOperand::Mem(_, addr), .. } | Op::FCom { b: FOperand::Mem(_, addr), .. } => vec![addr],
             Op::FCopy { .. }
@@ -359,8 +368,8 @@ impl Op {
                 *dst = f(*dst);
                 *src = f(*src);
             }
-            Op::Load { addr, .. } => *addr = f(*addr),
-            Op::Store { addr, val, .. } => {
+            Op::Load { addr, .. } | Op::LoadTpr { addr } => *addr = f(*addr),
+            Op::Store { addr, val, .. } | Op::StoreTpr { addr, val } => {
                 *addr = f(*addr);
                 *val = f(*val);
             }
@@ -376,7 +385,7 @@ impl Op {
     }
 
     pub fn has_effect(&self) -> bool {
-        matches!(self, Op::Store { .. } | Op::Load { .. }) || self.is_x87()
+        matches!(self, Op::Store { .. } | Op::Load { .. } | Op::LoadTpr { .. } | Op::StoreTpr { .. }) || self.is_x87()
     }
 
     pub fn is_x87(&self) -> bool {

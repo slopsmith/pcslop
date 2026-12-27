@@ -8,6 +8,7 @@ use a64::Width as AW;
 use x86::decode::{Insn, MemOperand, Rep};
 use x86::isa::Isa;
 
+use super::super::Emit;
 use super::super::x87::{K, classify};
 use super::ir::*;
 use super::opt::ALL;
@@ -22,7 +23,7 @@ const MAX_BLOCK_INSNS: u32 = 64;
 /// not one the front end handles.
 /// `x87` is the control word and the slots full (relative to TOP) as the
 /// region is entered, when x87 instructions may be compiled.
-pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, x87: Option<(u16, u8)>) -> Option<Func> {
+pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, user: bool, x87: Option<(u16, u8)>) -> Option<Func> {
     let page = entry & !0xfff;
     let mut f = Func::default();
     // Exceptions masked, as the region's entry checks.
@@ -38,7 +39,7 @@ pub fn build(entry: u32, isa: Isa, byte: &mut dyn FnMut(u32) -> Option<u8>, x87:
     while let Some(eip) = work.pop() {
         let b = index[&eip];
         let (xd, xfull) = f.blocks[b as usize].x87_in;
-        let mut sb = Builder { f: &mut f, cur: [0; PARAMS], blk: b, xd, xfull };
+        let mut sb = Builder { f: &mut f, cur: [0; PARAMS], blk: b, user, xd, xfull };
         sb.cur = sb.f.blocks[b as usize].params;
         let mut pc = eip;
         let mut n = 0u32;
@@ -156,6 +157,7 @@ struct Builder<'a> {
     f: &'a mut Func,
     blk: Blk,
     cur: [Val; PARAMS],
+    user: bool,
     /// x87 TOP relative to the entry's, and the full slots.
     xd: u8,
     xfull: u8,
@@ -420,6 +422,14 @@ impl Builder<'_> {
                 let a = self.reg(0, s, eip);
                 let b = self.k(if s == 1 { insn.imm & 0xff } else { insn.imm }, eip);
                 self.alu(Alu::And, a, b, s, |_, _| {}, eip)?;
+            }
+            0x89 | 0x8b | 0xa1 | 0xa3 if let Some((load, reg, disp)) = Emit::tpr_operand(insn, self.user) => {
+                let addr = self.k(disp, eip);
+                let v = self.push(if load { Op::LoadTpr { addr } } else { Op::StoreTpr { addr, val: self.cur[reg] } }, eip);
+                self.f.snaps.insert(v, self.cur);
+                if load {
+                    self.cur[reg] = v;
+                }
             }
             0x88..=0x8b => {
                 let s = size(op & 1 == 0);

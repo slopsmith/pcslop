@@ -3816,6 +3816,7 @@ fn run_apic(cpu: &mut Cpu, bus: &mut ApicBus) -> (Stats, usize) {
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut jit = unsafe { Jit::new(bus.flat.ram.as_ptr(), RAM).unwrap() };
     jit.vm_fill = true;
+    jit.tier2_eager |= TIER2.with(|t| t.get());
     let mut runs = 0;
     while !cpu.halted && runs < 1000 {
         runs += 1;
@@ -3890,6 +3891,7 @@ fn an_absolute_tpr_store_below_a_held_back_interrupt_leaves_the_vm() {
     bus.threshold = 0x40;
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut jit = unsafe { Jit::new(bus.flat.ram.as_ptr(), RAM).unwrap() };
+    jit.tier2_eager |= TIER2.with(|t| t.get());
     let kicker = jit.kicker();
     let watchdog = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -3905,6 +3907,34 @@ fn an_absolute_tpr_store_below_a_held_back_interrupt_leaves_the_vm() {
     assert!(matches!(exit, RunExit::Kicked), "the guest never got to run on after lowering the TPR: {exit:?}");
     assert!(took < std::time::Duration::from_secs(1), "an interrupt unmasked by a TPR write waited {took:?} for delivery");
     assert_eq!(bus.tpr, 0x20);
+}
+
+#[test]
+fn tpr_movs_match_the_apic_in_tier_2() {
+    in_tier2(tpr_movs_with_absolute_addresses_match_the_apic);
+    in_tier2(an_absolute_tpr_store_below_a_held_back_interrupt_leaves_the_vm);
+}
+
+/// Page offset 0x80 on any other page is plain memory.
+#[test]
+fn movs_at_the_offset_of_the_tpr_outside_the_apic_reach_memory_in_tier_2() {
+    fn test() {
+        let mut code = vec![0x01, 0xc8]; // add eax, ecx
+        mem_abs(&mut code, 0x89, 0, 0x3080); // mov [0x3080], eax
+        mem_abs(&mut code, 0x8b, 3, 0x3080); // mov ebx, [0x3080]
+        code.push(0xa3); // mov [0x4080], eax
+        code.extend(0x4080u32.to_le_bytes());
+        code.extend([0x11, 0xc3]); // adc ebx, eax
+        code.push(0xa1); // mov eax, [0x4080]
+        code.extend(0x4080u32.to_le_bytes());
+        code.extend([0x13, 0xc3, 0xf4]); // adc eax, ebx; hlt
+        let stats = compare(&code, |c| {
+            c.regs[0] = 0xffff_fff0;
+            c.regs[1] = 0x20;
+        });
+        assert!(stats.tier2_regions > 0, "the code never reached tier 2, so this tests nothing: {stats:?}");
+    }
+    in_tier2(test);
 }
 
 #[test]

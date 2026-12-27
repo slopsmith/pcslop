@@ -458,7 +458,7 @@ impl<'a> BlockLower<'a> {
         for (j, &v) in insts.iter().enumerate().skip(i + 1) {
             match self.op(v) {
                 Op::Flags { op, a, b, r, shift, bits, .. } if r == bin => {
-                    let stores_between = insts[i + 1..j].iter().any(|&w| matches!(self.op(w), Op::Store { .. }));
+                    let stores_between = insts[i + 1..j].iter().any(|&w| matches!(self.op(w), Op::Store { .. } | Op::StoreTpr { .. }));
                     let same = op == bop && a == ba && b == bb && shift == 0;
                     return (same && bits & NZCV_BITS != 0 && !(stores_between && matches!(op, Alu::Adc | Alu::Sbb))).then_some(v);
                 }
@@ -559,6 +559,21 @@ impl<'a> BlockLower<'a> {
                 let s = if self.konst(val) == Some(0) { ZR } else { self.get(val, SCRATCH2) };
                 let (base, off) = self.address(addr);
                 self.e.a.ldst(false, aw(w), false, false, s, base, off);
+            }
+            op @ (Op::LoadTpr { addr } | Op::StoreTpr { addr, .. }) => {
+                let load = matches!(op, Op::LoadTpr { .. });
+                let r = match op {
+                    Op::StoreTpr { val, .. } => self.get(val, SCRATCH),
+                    _ => self.alloc(v)?,
+                };
+                let disp = self.konst(addr).expect("the front end gives a constant address");
+                let (normal, done) = (self.e.a.label(), self.e.a.label());
+                self.e.tpr_access(load, r, disp, [Reg(15), Reg(16)], normal);
+                self.e.a.b(done);
+                self.e.a.bind(normal);
+                self.e.a.mov_imm(Size::W, SCRATCH2, disp as u64);
+                self.e.a.ldst(load, AW::W, false, false, r, SCRATCH2, 0);
+                self.e.a.bind(done);
             }
             _ => unreachable!("x87 operations are lowered by x87"),
         }
