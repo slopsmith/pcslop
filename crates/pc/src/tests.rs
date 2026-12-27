@@ -791,6 +791,16 @@ fn the_bp6_takes_two_celerons_and_has_a_second_ide_controller() {
 }
 
 #[test]
+fn flash_commands_below_1_mib_reach_the_chip() {
+    let mut b = Board::new(bp6_config()).unwrap();
+    assert_eq!(b.read8(0xfffc_0000), 0xff);
+    for (addr, v) in [(0xe_5555, 0xaa), (0xe_2aaa, 0x55), (0xe_5555, 0x90)] {
+        b.write8(addr, v);
+    }
+    assert_eq!(b.read8(0xfffc_0000), 0xda, "Winbond's maker ID");
+}
+
+#[test]
 fn the_a7v133_leaves_the_local_apic_off_across_resets() {
     let gpu = Gpu::Radeon { rom: vec![0x55, 0xaa], trace: None, metal: false };
     assert!(Board::new(Config { gpu, ..a7v133_config() }).is_ok());

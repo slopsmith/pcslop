@@ -751,7 +751,7 @@ impl Board {
             } else if core.shadow_at(addr).write_ram {
                 core.mem.ram[addr as usize] = v;
             } else if addr >= 0xe_0000 {
-                core.rom_write(core.rom_base() + core.rom.len() as u32 - 0x2_0000 + (addr - 0xe_0000), v);
+                core.rom_write(core.rom_base() + (core.rom.len() as u32 - 0x2_0000 + (addr - 0xe_0000)), v);
             }
             return;
         }
