@@ -49,7 +49,8 @@ pub fn effect(insn: &Insn) -> Effect {
     let (reads, writes, flow) = known(insn);
     let may = if flow == Flow::Unknown { ALL } else { 0 };
     let may = match insn.op {
-        0xd2 | 0xd3 => SHIFTED,
+        0xd2 | 0xd3 | 0x1a4 | 0x1a5 | 0x1ac | 0x1ad => SHIFTED,
+        0xc0 | 0xc1 if matches!(insn.reg(), 2 | 3) => CF | OF,
         0xa6 | 0xa7 | 0xae | 0xaf => ALL,
         _ => may,
     };
@@ -68,6 +69,8 @@ fn known(insn: &Insn) -> (u8, u8, Flow) {
         let carry_in = if matches!(reg, 2 | 3) { CF } else { 0 };
         match count.map(|n| n & 31) {
             Some(0) => (0, 0, Next),
+            // Nine rotates of a byte through CF change nothing.
+            Some(2..) if matches!(reg, 2 | 3) => (CF, 0, Next),
             Some(_) if reg < 4 => (carry_in, CF | OF, Next),
             Some(_) => (0, SHIFTED, Next),
             None => (carry_in, 0, Next),
@@ -101,7 +104,14 @@ fn known(insn: &Insn) -> (u8, u8, Flow) {
             _ => (ALL, 0, Unknown),
         },
         0xfe | 0xff if reg < 2 => (0, ALL & !CF, Next),
-        0x1af | 0x69 | 0x6b => (0, ALL, Next),
+        0x1af | 0x69 | 0x6b | 0xd4 | 0xd5 => (0, ALL, Next),
+        0x27 | 0x2f => (CF | AF, ALL & !OF, Next),
+        0x37 | 0x3f => (AF, CF | AF, Next),
+        0xd6 => (CF, 0, Next),
+        0x62 => (0, 0, Next),
+        0xce => (OF, 0, Next),
+        0x63 | 0x1c7 => (0, ZF, Next),
+        0x1a4 | 0x1a5 | 0x1ac | 0x1ad => (0, 0, Next),
         0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba => (0, CF, Next),
         0xf5 => (CF, CF, Next),
         0xf8 | 0xf9 => (0, CF, Next),

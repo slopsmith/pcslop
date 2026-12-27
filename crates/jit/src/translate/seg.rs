@@ -38,7 +38,8 @@ pub(super) fn seg_shared(insn: &Insn) -> bool {
         0xfe => reg < 2,
         0xff => reg < 2,
         0x131 => true,
-        0x140..=0x14f | 0x1af | 0x1bc | 0x1bd => op32,
+        0x140..=0x14f => true,
+        0x1af | 0x1bc | 0x1bd => op32,
         0x69 | 0x6b => op32,
         0x190..=0x19f | 0x1b6 | 0x1be | 0x1ba | 0x1c8..=0x1cf => true,
         0x1b7 | 0x1bf => op32,
@@ -59,9 +60,9 @@ pub(super) fn flat_shared(insn: &Insn) -> bool {
     let (op, reg) = (insn.op, insn.reg());
     let own_base = !insn.addr32 || matches!(insn.seg_override, Some(4 | 5));
     match op {
-        0x06 | 0x0e | 0x16 | 0x1e | 0x1a0 | 0x1a8 | 0x07 | 0x1f | 0x1a1 | 0x1a9 => !insn.op32,
+        0x06 | 0x0e | 0x1e | 0x1a0 | 0x1a8 | 0x07 | 0x1f | 0x1a1 | 0x1a9 => !insn.op32,
         0x50..=0x5f | 0x60 | 0x68 | 0x6a | 0x70..=0x7f | 0x180..=0x18f | 0x9c | 0x9d | 0xc2 | 0xc3 | 0xc9 | 0xe8 | 0xe9 | 0xeb => !insn.op32,
-        0x17 | 0x61 | 0xc4 | 0xc5 | 0xc8 | 0x1b2 | 0x1b4 | 0x1b5 => true,
+        0x16 | 0x17 | 0x61 | 0xc4 | 0xc5 | 0xc8 | 0x1b2 | 0x1b4 | 0x1b5 => true,
         0x8e => reg == SS,
         0x8f => reg == 0,
         0xff => !insn.op32 && matches!(reg, 2 | 4 | 6),
@@ -337,15 +338,6 @@ impl Emit {
             }
             0xa4..=0xa7 | 0xaa..=0xaf => {
                 self.seg_string(insn);
-                Step::Next
-            }
-            0xd0 | 0xd1 if matches!(insn.reg(), 2 | 3) => {
-                let bits = match (op, insn.op32) {
-                    (0xd0, _) => 8,
-                    (_, false) => 16,
-                    _ => 32,
-                };
-                self.rotate_carry1(insn, bits)?;
                 Step::Next
             }
             0x8f if insn.reg() == 0 => {
@@ -1069,7 +1061,7 @@ impl Emit {
     }
 
     /// RCL or RCR by one: only CF and OF change.
-    fn rotate_carry1(&mut self, insn: &Insn, bits: u32) -> Option<()> {
+    pub(super) fn rotate_carry1(&mut self, insn: &Insn, bits: u32) -> Option<()> {
         let w = match bits {
             8 => Ow::B,
             16 => Ow::H,

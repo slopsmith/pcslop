@@ -16,6 +16,7 @@ use crate::state::{self, reason};
 use seg::seg_shared;
 
 mod flags;
+mod int;
 mod locked;
 mod seg;
 mod sse;
@@ -1482,6 +1483,9 @@ impl Emit {
         if self.smp && (insn.lock || is_mem_xchg(insn)) {
             return if self.locked(insn) { Step::Next } else { Step::Unsupported };
         }
+        if let Some(step) = self.int_insn(insn, eip) {
+            return step;
+        }
         if self.seg.is_some() || seg::flat_shared(insn) {
             if let Some(step) = self.seg_insn(insn, eip) {
                 return step;
@@ -1888,12 +1892,12 @@ impl Emit {
                 self.goto(next.wrapping_add(rel));
                 return Step::End;
             }
-            0xf6 if insn.reg() == 0 => {
+            0xf6 if insn.reg() < 2 => {
                 let Some(a) = self.rm8(insn) else { return Step::Unsupported };
                 self.a.mov_imm(Size::W, T_B, insn.imm as u64 & 0xff);
                 self.alu8(4, a, T_B);
             }
-            0xf7 if !op32 && insn.reg() == 0 => {
+            0xf7 if !op32 && insn.reg() < 2 => {
                 let Some(a) = self.rm_w(insn, Ow::H, false) else { return Step::Unsupported };
                 self.a.mov_imm(Size::W, T_B, insn.imm as u64 & 0xffff);
                 self.alu(4, Ow::H, a, T_B);
@@ -1904,7 +1908,7 @@ impl Emit {
                         return Step::Unsupported;
                     }
                 }
-                0 => {
+                0 | 1 => {
                     let Some(a) = self.rm32(insn) else { return Step::Unsupported };
                     self.a.mov_imm(Size::W, T_B, insn.imm as u64);
                     self.alu32(4, a, T_B);
