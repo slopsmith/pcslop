@@ -126,6 +126,32 @@ fn in_tier2(test: fn()) {
     test();
 }
 
+thread_local! {
+    /// Set by the variants of tests that run in the address space for 64-bit guests.
+    static FULL48: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_full48(test: fn()) {
+    FULL48.with(|f| f.set(true));
+    test();
+}
+
+#[test]
+fn random_programs_match_the_interpreter_in_48_bit_space() {
+    in_full48(random_programs_match_the_interpreter);
+    in_full48(random_calls_match_the_interpreter);
+}
+
+#[test]
+fn random_programs_with_paging_match_the_interpreter_in_48_bit_space() {
+    in_full48(random_programs_match_the_interpreter_with_paging);
+}
+
+#[test]
+fn random_programs_match_the_interpreter_in_tier_2_in_48_bit_space() {
+    in_full48(random_programs_match_the_interpreter_in_tier_2);
+}
+
 #[test]
 fn random_programs_match_the_interpreter_in_tier_2() {
     in_tier2(random_programs_match_the_interpreter);
@@ -335,7 +361,8 @@ fn run_jit(cpu: &mut Cpu, bus: &mut FlatBus) -> Stats {
 fn run_jit_with(cpu: &mut Cpu, bus: &mut FlatBus, before: impl FnOnce(&mut Jit), after: impl FnOnce(&mut Jit)) -> Stats {
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vm = unsafe { SharedVm::new(bus.ram.as_ptr(), RAM, if SMP.with(|s| s.get()) { 2 } else { 1 }).unwrap() };
-    let mut jit = Jit::for_cpu(vm.into(), 0).unwrap();
+    let space = if FULL48.with(|f| f.get()) { Space::Full48 } else { default_space() };
+    let mut jit = Jit::with_space(vm.into(), 0, space).unwrap();
     jit.vm_fill = true;
     jit.tier2_eager |= TIER2.with(|t| t.get());
     before(&mut jit);
@@ -1193,7 +1220,7 @@ fn a_run_of_sse_instructions_checks_once_and_keeps_xmm_in_registers() {
         }
     }
     code.push(0xf4);
-    let (_, entries) = runtime::build(false);
+    let (_, entries) = runtime::build(false, Space::Low32);
     let c = translate::compile(
         0x1000,
         x86::cpuid::Model::Core2.isa(),
@@ -1233,7 +1260,7 @@ fn sse_code_between_x87_instructions_keeps_the_x87_state_in_registers() {
         0xd9, 0x1d, 0x08, 0x30, 0, 0,    // fstp dword [0x3008]
         0xf4, // hlt
     ];
-    let (_, entries) = runtime::build(false);
+    let (_, entries) = runtime::build(false, Space::Low32);
     let c = translate::compile(
         0x1000,
         x86::cpuid::Model::Core2.isa(),
@@ -1868,15 +1895,24 @@ fn user_mode_code_matches_the_interpreter() {
 }
 
 #[test]
-fn long_mode_is_left_to_the_interpreter() {
+fn long_mode_runs_with_64_bit_code_and_flat_compatibility_mode() {
     let mut cpu = flat_cpu(0x1000, 0x8000);
     assert!(supported(&cpu));
     cpu.model = x86::cpuid::Model::Athlon64;
     assert!(supported(&cpu));
     cpu.long_mode = true;
-    assert!(!supported(&cpu), "compatibility mode");
-    cpu.segs[1].attr |= x86::cpu::attr::L;
-    assert!(!supported(&cpu), "64-bit mode");
+    assert!(!supported(&cpu), "compatibility mode in the kernel");
+    for seg in &mut cpu.segs {
+        seg.selector |= 3;
+        seg.attr |= 3 << 5;
+    }
+    assert!(supported(&cpu), "compatibility mode");
+    cpu.segs[x86::cpu::DS].base = 0x1000;
+    assert!(!supported(&cpu), "compatibility mode with a segment base");
+    cpu.segs[1].attr = cpu.segs[1].attr & !x86::cpu::attr::DB | x86::cpu::attr::L;
+    assert!(supported(&cpu), "64-bit mode");
+    cpu.eip = 1 << 47;
+    assert!(!supported(&cpu), "RIP that is not canonical");
 }
 
 #[test]
@@ -4508,7 +4544,7 @@ fn code_rewritten_through_the_aperture_is_translated_again() {
 #[test]
 #[ignore]
 fn dump_runtime_code() {
-    let (code, e) = crate::runtime::build(false);
+    let (code, e) = crate::runtime::build(false, default_space());
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(std::env::var("RT_OUT").unwrap(), bytes).unwrap();
     eprintln!("resume {:#x} dispatch {:#x} exit {:#x}", e.resume, e.dispatch, e.exit);
@@ -6049,3 +6085,5 @@ fn a_cpu_runs_the_code_another_one_wrote() {
     assert_eq!(word(&ram, 0x1_0004), ROUNDS);
     assert_eq!(word(&ram, 0x1_0008), 0, "a CPU ran a stale translation of code another one replaced");
 }
+
+mod long;

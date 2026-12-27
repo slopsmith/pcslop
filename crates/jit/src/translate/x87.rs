@@ -1758,7 +1758,7 @@ impl Emit {
             self.a.lsrv(Size::W, T_E, T_E, P);
             self.a.tbz(T_E, 0, convert);
             self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);
-            self.a.ldr_d(cv(r), U, state::FP64 as i32);
+            self.a.ldr_d_at(cv(r), U, state::FP64 as i32);
             self.defer(move |e| {
                 e.a.bind(convert);
                 e.fget(i, M, S);
@@ -1824,10 +1824,10 @@ impl Emit {
             self.and_imm(Size::W, P, P, 7);
         }
         self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);
-        self.a.str(Width::X, M, U, state::MM as i32);
-        self.a.str_d(cv(r), U, state::FP64 as i32);
+        self.a.str_at(Width::X, M, U, state::MM as i32);
+        self.a.str_d_at(cv(r), U, state::FP64 as i32);
         self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 1);
-        self.a.str(Width::H, S, U, state::FSE as i32);
+        self.a.str_at(Width::H, S, U, state::FSE as i32);
         self.a.movz(Size::W, U, 1, 0);
         self.a.lslv(Size::W, U, U, P);
         self.a.ldr(Width::W, T_E, STATE, state::FP64_VALID as i32);
@@ -1924,7 +1924,7 @@ impl Emit {
                 self.and_imm(Size::W, P, P, 7);
             }
             self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);
-            self.a.str_d(cv(r), U, state::FP64 as i32);
+            self.a.str_d_at(cv(r), U, state::FP64 as i32);
         }
         let mut marked = None;
         for (mask, field) in [(cached, state::FP64_VALID), (cached & dirty, state::FP80_STALE)] {
@@ -2124,14 +2124,14 @@ impl Emit {
         self.a.lsrv(Size::W, T_E, T_E, P);
         self.a.tbnz(T_E, 0, stale);
         self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);
-        self.a.ldr(Width::X, m, U, state::MM as i32);
+        self.a.ldr_at(Width::X, m, U, state::MM as i32);
         self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 1);
-        self.a.ldr(Width::H, s, U, state::FSE as i32);
+        self.a.ldr_at(Width::H, s, U, state::FSE as i32);
         self.a.b(done);
         // Only zeros and normal doubles reach `fp64`.
         self.a.bind(stale);
         self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);
-        self.a.ldr(Width::X, T_C, U, state::FP64 as i32);
+        self.a.ldr_at(Width::X, T_C, U, state::FP64 as i32);
         self.a.ubfx(Size::X, T_E, T_C, 52, 11);
         self.a.cbz(Size::W, T_E, zero);
         self.a.lsl_imm(Size::X, m, T_C, 11);
@@ -2151,9 +2151,9 @@ impl Emit {
 
     fn write_phys(&mut self, m: Reg, s: Reg) {
         self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 3);
-        self.a.str(Width::X, m, U, state::MM as i32);
+        self.a.str_at(Width::X, m, U, state::MM as i32);
         self.a.add_shift(Size::X, U, STATE, P, Shift::Lsl, 1);
-        self.a.str(Width::H, s, U, state::FSE as i32);
+        self.a.str_at(Width::H, s, U, state::FSE as i32);
         self.a.movz(Size::W, U, 1, 0);
         self.a.lslv(Size::W, U, U, P);
         self.set_tag(7, true);
@@ -2638,14 +2638,14 @@ impl Emit {
             self.a.lsrv(Size::W, T_C, T_D, r4);
             self.a.tbnz(T_C, 0, stale);
             self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 3);
-            self.a.ldr(Width::X, T_A, T_C, state::MM as i32);
+            self.a.ldr_at(Width::X, T_A, T_C, state::MM as i32);
             self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 1);
-            self.a.ldr(Width::H, T_B, T_C, state::FSE as i32);
+            self.a.ldr_at(Width::H, T_B, T_C, state::FSE as i32);
             self.a.b(done);
             // Only zeros and normal doubles reach `fp64`.
             self.a.bind(stale);
             self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 3);
-            self.a.ldr(Width::X, T_C, T_C, state::FP64 as i32);
+            self.a.ldr_at(Width::X, T_C, T_C, state::FP64 as i32);
             self.a.ubfx(Size::X, T_B, T_C, 52, 11);
             self.a.cbz(Size::W, T_B, zero);
             self.a.lsl_imm(Size::X, T_A, T_C, 11);
@@ -2718,9 +2718,9 @@ impl Emit {
             self.a.add_imm(Size::W, r4, T_E, i);
             self.and_imm(Size::W, r4, r4, 7);
             self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 3);
-            self.a.str(Width::X, r5, T_C, state::MM as i32);
+            self.a.str_at(Width::X, r5, T_C, state::MM as i32);
             self.a.add_shift(Size::X, T_C, STATE, r4, Shift::Lsl, 1);
-            self.a.str(Width::H, r6, T_C, state::FSE as i32);
+            self.a.str_at(Width::H, r6, T_C, state::FSE as i32);
         }
         for n in 0..8 {
             self.a.ldr_q(W0, T_ADDR, 160 + 16 * n as i32);

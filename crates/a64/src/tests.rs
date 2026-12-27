@@ -308,8 +308,42 @@ const CASES: &[Case] = &[
     ("mrs x1, par_el1", |a| a.mrs(r(1), sysreg::PAR_EL1)),
 ];
 
+const HIDDEN: Hidden = Hidden { base: Reg(28), base_at: 256, far: Reg(29), far_at: 768, tmp: Reg(30) };
+
+#[allow(clippy::type_complexity)]
+const HIDDEN_CASES: &[(&str, fn(&mut Asm))] = &[
+    ("ldtr w1, [x28, #-256]", |a| a.ldr(Width::W, r(1), r(28), 0)),
+    ("ldtr x1, [x28, #255]", |a| a.ldr(Width::X, r(1), r(28), 511)),
+    ("ldtr w1, [x29, #-256]", |a| a.ldr(Width::W, r(1), r(28), 512)),
+    ("add x1, x28, #0x300\nldtr w1, [x1]", |a| a.ldr(Width::W, r(1), r(28), 1024)),
+    ("add x30, x28, #1, lsl #12\nadd x30, x30, #8\nsttr x1, [x30]", |a| a.str(Width::X, r(1), r(28), 0x1108)),
+    ("ldtrb w1, [x28]", |a| a.ldr(Width::B, r(1), r(28), 256)),
+    ("ldtrh w1, [x28]", |a| a.ldr(Width::H, r(1), r(28), 256)),
+    ("ldtrsb x1, [x28]", |a| a.ldrs(Width::B, X, r(1), r(28), 256)),
+    ("ldtrsh w1, [x28]", |a| a.ldrs(Width::H, W, r(1), r(28), 256)),
+    ("ldtrsw x1, [x28]", |a| a.ldrs(Width::W, X, r(1), r(28), 256)),
+    ("sttrb w1, [x28]", |a| a.str(Width::B, r(1), r(28), 256)),
+    ("sttr wzr, [x28]", |a| a.str(Width::W, ZR, r(28), 256)),
+    ("ldtr x1, [x28]\nldtr x2, [x28, #8]", |a| a.ldp(X, r(1), r(2), r(28), 256)),
+    ("sttr w1, [x28]\nsttr w2, [x28, #4]", |a| a.stp(W, r(1), r(2), r(28), 256)),
+    ("ldtr x30, [x28]\nfmov d1, x30", |a| a.ldr_d(V(1), r(28), 256)),
+    ("fmov x30, d1\nsttr x30, [x28]", |a| a.str_d(V(1), r(28), 256)),
+    ("ldtr x30, [x28]\nfmov d1, x30\nldtr x30, [x28, #8]\nfmov v1.d[1], x30", |a| a.ldr_q(V(1), r(28), 256)),
+    ("fmov x30, d1\nsttr x30, [x28]\nfmov x30, v1.d[1]\nsttr x30, [x28, #8]", |a| a.str_q(V(1), r(28), 256)),
+    ("ldr w1, [x2, #4]", |a| a.ldr(Width::W, r(1), r(2), 4)),
+    ("ldtr w1, [x2, #4]", |a| a.ldr_h(Width::W, r(1), r(2), 4)),
+    ("ldtr w1, [x2, #4]", |a| a.ldr_at(Width::W, r(1), r(2), 260)),
+    ("add x30, x2, w3, uxtw #2\nldtr w1, [x30]", |a| a.ldst_reg_h(true, Width::W, r(1), r(2), r(3), Extend::Uxtw, true)),
+    ("msr pan, #0\nldr w1, [x28, #0x300]\nmsr pan, #1\nldtr w1, [x28]", |a| {
+        a.pan(false);
+        a.ldr(Width::W, r(1), r(28), 1024);
+        a.pan(true);
+        a.ldr(Width::W, r(1), r(28), 256)
+    }),
+];
+
 fn assemble(text: &str) -> Vec<u32> {
-    let dir = std::env::temp_dir().join(format!("a64-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("a64-test-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("t.s");
     let obj = dir.join("t.o");
@@ -331,12 +365,22 @@ fn assemble(text: &str) -> Vec<u32> {
 
 #[test]
 fn encodings_match_clang() {
-    let text: Vec<&str> = CASES.iter().map(|c| c.0).collect();
+    check(CASES, None);
+}
+
+#[test]
+fn code_with_pan_set_reaches_hidden_memory_through_unprivileged_accesses() {
+    check(HIDDEN_CASES, Some(HIDDEN));
+}
+
+#[allow(clippy::type_complexity)]
+fn check(cases: &[(&str, fn(&mut Asm))], hidden: Option<Hidden>) {
+    let text: Vec<&str> = cases.iter().map(|c| c.0).collect();
     let expected = assemble(&text.join("\n"));
     let mut got = Vec::new();
     let mut spans = Vec::new();
-    for (name, f) in CASES {
-        let mut a = Asm::new();
+    for (name, f) in cases {
+        let mut a = Asm::with_hidden(hidden);
         f(&mut a);
         let words = a.finish();
         spans.push((*name, got.len(), words.len()));

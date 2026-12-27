@@ -5,10 +5,8 @@ mod front;
 pub mod ir;
 mod opt;
 
-use a64::Asm;
-
 use super::{Compiled, Emit, FpMode, X87Loop, flags, x87};
-use crate::runtime::Entries;
+use crate::runtime::{self, Entries};
 
 /// Whether tier 2 handles the instruction at `eip`.
 #[cfg(test)]
@@ -45,7 +43,8 @@ pub fn compile_region(
     };
     opt::run(&mut f);
     let mut e = Emit {
-        a: Asm::new(),
+        a: runtime::asm(rt.space),
+        space: rt.space,
         block_va,
         dispatch_va: rt_va + rt.dispatch as u64,
         exit_va: rt_va + rt.exit as u64,

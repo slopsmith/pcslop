@@ -1,15 +1,26 @@
 #!/bin/sh
 # Compares the interpreter in long mode with QEMU's TCG on random instructions.
-# Usage: scripts/amd64-test [--seed N] [--count N] [--only integer|sse|string|branch|system|anything] [-v N]
+# With --jit first, compares the JIT with the interpreter instead, set up for one CPU and for two.
+# Usage: scripts/amd64-test [--jit] [--seed N] [--count N] [--only integer|sse|string|branch|system|anything|sequence] [-v N]
 # Files go to $AMD64_TEST_DIR, or target/amd64-test. Runs in `nix develop`, with QEMU from nixpkgs.
 set -e
 cd "$(dirname "$0")/.."
+jit=
+[ "$1" != --jit ] || { jit=1; shift; }
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/work}"
 dir=${AMD64_TEST_DIR:-$PWD/target/amd64-test}
 mkdir -p "$dir"
 nix develop . -c sh -c "nasm -f bin -w-all -o '$dir/harness.bin' crates/cputest/src/bin/amd64/harness.asm && cargo build -q --release -p cputest --bin amd64"
 test="$CARGO_TARGET_DIR/release/amd64"
 "$test" build "$dir/harness.bin" "$dir/image" "$@"
+if [ -n "$jit" ]; then
+    codesign -s - -f --entitlements scripts/hypervisor.entitlements "$test" 2> /dev/null
+    "$test" jit "$dir/image" --cpus 1 "$@" & one=$!
+    status=0
+    "$test" jit "$dir/image" --cpus 2 "$@" || status=1
+    wait $one || status=1
+    exit $status
+fi
 rm -f "$dir/ram"
 qemu=${QEMU:-$(nix build --no-link --print-out-paths nixpkgs#qemu)/bin/qemu-system-x86_64}
 # The harness ends with a write to the exit device, which makes QEMU's exit status 1.

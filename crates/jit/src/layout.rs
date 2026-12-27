@@ -6,17 +6,53 @@ pub const RUNTIME_SIZE: usize = 128 << 20;
 pub const IPA_BITS: u32 = 36;
 pub const MAX_CPUS: usize = 32;
 
-/// Virtual address of the CPU's own runtime region (TTBR1, first 1 GiB slot).
-pub const RUNTIME_VA: u64 = 0xffff_ff80_0000_0000;
-/// Virtual address of the linear view of x86 physical memory (TTBR1, slots 256..260).
-pub const PHYS_VA: u64 = 0xffff_ffc0_0000_0000;
+/// How the VM's virtual addresses are divided between the guest and the runtime.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Space {
+    /// The guest has the first 4 GiB, and no guest address names the runtime.
+    Low32,
+    /// 48-bit addresses with the runtime where x86 has none that are
+    /// canonical, hidden from the guest's accesses by PAN. See docs/amd64.md.
+    Full48,
+}
+
+impl Space {
+    /// Virtual address of the CPU's own runtime region (first 1 GiB of TTBR1's half).
+    pub const fn runtime_va(self) -> u64 {
+        match self {
+            Space::Low32 => 0xffff_ff80_0000_0000,
+            Space::Full48 => 0xffff_0000_0000_0000,
+        }
+    }
+
+    /// Virtual address of the linear view of x86 physical memory (`PHYS_SLOT` GiB further).
+    pub const fn phys_va(self) -> u64 {
+        self.runtime_va() + ((PHYS_SLOT as u64) << 30)
+    }
+
+    pub const fn va(self, offset: usize) -> u64 {
+        self.runtime_va() + offset as u64
+    }
+}
+
+pub const PHYS_SLOT: usize = 256;
 
 pub const VECTORS: usize = 0x0;
 pub const RUNTIME_CODE: usize = 0x800;
+/// The vectors and runtime for long mode (`runtime::long`), next to the other's.
+pub const LONG_VECTORS: usize = 0x8000;
 pub const STATE: usize = 0x1_0000;
 pub const STACK_TOP: usize = 0x2_0000;
 pub const TTBR1_L1: usize = 0x2_0000;
 pub const TTBR1_L2: usize = 0x2_1000;
+/// Top tables of `Space::Full48`: TTBR1's, then TTBR0's for each shadow tree.
+pub const TTBR1_L0: usize = 0x2_2000;
+pub const TTBR0_L0: [usize; 2] = [0x2_3000, 0x2_4000];
+/// Top tables of each shadow tree in long mode: TTBR0's, then TTBR1's, which
+/// has the runtime in its first entry.
+pub const LONG_TOP: [usize; 2] = [0x2_8000, 0x2_a000];
+/// Page tables for the parts of the region that hold both code and data.
+pub const TTBR1_L3: [usize; 2] = [0x2_5000, 0x2_6000];
 pub const LOOKUP: usize = 0x100_0000;
 pub const LOOKUP_ENTRIES: usize = 1 << 20;
 /// Shadow fills done inside the VM, for the host to account for (`FILL_LOG_ENTRIES` of 32 bytes).
@@ -48,10 +84,6 @@ pub const CODE_CACHE_END: usize = COUNTERS;
 /// the exits it leaves through.
 pub const COUNTERS: usize = RUNTIME_SIZE - (8 << 20);
 pub const COUNTERS_END: usize = RUNTIME_SIZE;
-
-pub const fn va(offset: usize) -> u64 {
-    RUNTIME_VA + offset as u64
-}
 
 /// The guest physical address of CPU `cpu`'s runtime region.
 pub const fn ipa(cpu: usize) -> u64 {

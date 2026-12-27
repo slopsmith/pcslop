@@ -46,7 +46,7 @@ impl OpKey {
             op: i.op,
             seg: i.seg_override.filter(|s| *s >= 4),
             opsize: i.opsize_prefix,
-            addrsize: i.addr32 != code32,
+            addrsize: if i.code64 { !i.addr64 } else { i.addr32 != code32 },
             lock: i.lock,
             rep: match i.rep {
                 Rep::None => 0,

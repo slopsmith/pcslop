@@ -16,12 +16,12 @@ pub(super) const XB: V = V(23);
 pub(super) const XR: V = V(24);
 pub(super) const XT: V = V(25);
 
-const NP: u8 = 0;
-const P66: u8 = 1;
-const F3: u8 = 2;
-const F2: u8 = 3;
+pub(super) const NP: u8 = 0;
+pub(super) const P66: u8 = 1;
+pub(super) const F3: u8 = 2;
+pub(super) const F2: u8 = 3;
 
-fn prefix(insn: &Insn) -> u8 {
+pub(super) fn prefix(insn: &Insn) -> u8 {
     match insn.rep {
         Rep::Rep => F3,
         Rep::Repne => F2,

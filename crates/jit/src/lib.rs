@@ -2,6 +2,7 @@
 //! Hypervisor.framework VM. See docs/architecture.md, "VM runtime layout".
 
 pub mod layout;
+mod long;
 mod opkey;
 mod runtime;
 pub mod shadow;
@@ -16,8 +17,10 @@ use std::sync::Arc;
 use hvf::{Exit, GuestMemory, Vcpu, VcpuKicker, mem, reg, sysreg};
 use x86::bus::Bus;
 use x86::cpu::{CS, Cpu, DS, EDX, ES, FS, GS, SS};
+use x86::decode::CodeSize;
 use x86::interp;
 
+use layout::Space;
 use opkey::OpKey;
 use runtime::Entries;
 
@@ -158,7 +161,7 @@ impl Drop for ExitTimer {
 struct Expected {
     cpu: Cpu,
     writes: HashMap<u32, u8>,
-    eip: u32,
+    eip: u64,
     key: u64,
 }
 
@@ -232,6 +235,14 @@ pub enum RunExit {
 pub struct Jit {
     vcpu: Vcpu,
     mem: GuestMemory,
+    space: Space,
+    /// The space for code outside long mode.
+    home: Space,
+    /// Whether everything is set up for long mode (see `long.rs`).
+    long: bool,
+    /// In long mode, what block keys have in place of EIP's page.
+    pages: long::Pages,
+    iret: Option<long::Iret>,
     entries: Entries,
     /// Shadow trees for CPL 0 and CPL 3 (only x86 user pages).
     shadow: [Shadow; 2],
@@ -282,7 +293,7 @@ pub struct Jit {
     chain_in: HashMap<u64, Vec<usize>>,
     /// Shadow leaf entries for non-global x86 mappings, cleared on CR3 loads.
     /// Linear pages mapped writable in the shadow tables, by physical page.
-    writable: [HashMap<u32, Vec<u32>>; 2],
+    writable: [HashMap<u32, Vec<u64>>; 2],
     /// Shadow leaf entries for physical addresses above RAM (the aperture
     /// among them), cleared when `Bus::aperture_epoch` changes.
     aperture_leaves: [HashSet<usize>; 2],
@@ -290,6 +301,8 @@ pub struct Jit {
     pub stats: Stats,
     /// Runs each block against the interpreter and stops at the first difference.
     pub verify: bool,
+    /// Whether the interpreter goes on where translated code would soon come back to it. Off in tests.
+    pub interp_runs: bool,
     /// Fills shadow entries inside the VM; PCSLOP_JIT_NO_VM_FILL turns it off.
     pub vm_fill: bool,
     /// FEAT_AFP works in the guest, so SSE arithmetic can run on the A64 FPU.
@@ -305,7 +318,7 @@ pub struct Jit {
     /// Audit every this many runs (the value of PCSLOP_JIT_AUDIT).
     audit_every: u32,
     audit_tick: u32,
-    audit_seen: HashSet<(usize, u32, u32)>,
+    audit_seen: HashSet<(usize, u64, u32)>,
     /// Interpreter exits by opcode, and untranslated instructions interpreted
     /// after an exit without one of their own, when profiling is on.
     interp_profile: Option<HashMap<OpKey, (u64, u64)>>,
@@ -434,6 +447,10 @@ enum Ctx {
     /// 32-bit protected mode at CPL 0 or 3 with flat CS, SS, DS and ES.
     Flat,
     Seg(translate::Seg),
+    /// Long mode, with 64-bit code or in compatibility mode.
+    Long {
+        code64: bool,
+    },
     Unsupported,
 }
 
@@ -443,12 +460,19 @@ fn seg_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var("PCSLOP_JIT_SEG").is_ok_and(|v| v == "off"))
 }
 
+/// The address space new CPUs start with; PCSLOP_JIT_SPACE=48 picks the one for 64-bit guests.
+fn default_space() -> Space {
+    if std::env::var("PCSLOP_JIT_SPACE").is_ok_and(|v| v == "48") { Space::Full48 } else { Space::Low32 }
+}
+
 fn ctx(cpu: &Cpu) -> Ctx {
     use translate::SegKind;
-    // SMRAM decodes only in SMM, which translated code knows nothing about, and
-    // neither does it about long mode.
-    if cpu.smm || cpu.long_mode {
+    // SMRAM decodes only in SMM, which translated code knows nothing about.
+    if cpu.smm {
         return Ctx::Unsupported;
+    }
+    if cpu.long_mode {
+        return long::ctx(cpu);
     }
     let cs = &cpu.segs[CS];
     let flat = |s: usize| cpu.segs[s].base == 0 && cpu.segs[s].limit == 0xffff_ffff;
@@ -475,6 +499,22 @@ fn ctx(cpu: &Cpu) -> Ctx {
         return Ctx::Unsupported;
     }
     Ctx::Seg(translate::Seg { kind, code16, stack16: !cpu.segs[SS].big(), cs_base: cs.base as u32 })
+}
+
+/// `interp::translate_code` for a page that nothing may be fetched from: CR2 stays as it is.
+fn probe_code<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u64) -> Option<u32> {
+    let cr2 = cpu.cr2;
+    let phys = interp::translate_code(cpu, bus, lin).ok();
+    cpu.cr2 = cr2;
+    phys
+}
+
+fn code_size(cpu: &Cpu) -> CodeSize {
+    match (cpu.code64(), cpu.segs[CS].big()) {
+        (true, _) => CodeSize::Bits64,
+        (_, true) => CodeSize::Bits32,
+        _ => CodeSize::Bits16,
+    }
 }
 
 /// True for CPU states whose code the translator can run.
@@ -552,22 +592,28 @@ impl Jit {
 
     /// The JIT of CPU `cpu`, for the thread that runs it.
     pub fn for_cpu(shared: Arc<SharedVm>, cpu: usize) -> hvf::Result<Jit> {
+        Jit::with_space(shared, cpu, default_space())
+    }
+
+    fn with_space(shared: Arc<SharedVm>, cpu: usize, space: Space) -> hvf::Result<Jit> {
         let (vm, smp, ram_len) = (shared.vm(), shared.smp(), shared.ram().1);
         let ipa = layout::ipa(cpu);
         let mut rt = GuestMemory::new(layout::RUNTIME_SIZE).expect("runtime memory");
-        let (code, entries) = runtime::build(smp);
-        rt.write_words(layout::VECTORS, &code);
-        shadow::build_ttbr1(rt.as_mut_slice(), ipa, smp);
+        let (_, entries) = runtime::build(smp, space);
         rt.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         rt.as_mut_slice()[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
         rt.as_mut_slice()[layout::CTX_TABLE..layout::CTX_TABLE + layout::CTX_ENTRIES * 16].fill(0xff);
         unsafe { vm.map(rt.as_ptr(), ipa, layout::RUNTIME_SIZE, mem::RWX)? };
 
         let vcpu = Vcpu::new(vm)?;
-        let tcr: u64 = 32 | 1 << 8 | 1 << 10 | 3 << 12 | 25 << 16 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 1 << 32;
         let mut jit = Jit {
             vcpu,
             mem: rt,
+            space,
+            home: space,
+            long: false,
+            pages: Default::default(),
+            iret: None,
             entries,
             shadow: {
                 let mid = (layout::SHADOW_POOL + layout::SHADOW_POOL_END) / 2;
@@ -616,6 +662,7 @@ impl Jit {
             seg_index: HashMap::default(),
             seg_gen: SEG_EPOCH0,
             epoch_ctx: None,
+            interp_runs: true,
             vm_fill: std::env::var_os("PCSLOP_JIT_NO_VM_FILL").is_none(),
             afp: false,
             fpcr: 0,
@@ -636,10 +683,7 @@ impl Jit {
         for t in &mut jit.shadow {
             t.flush(jit.mem.as_mut_slice());
         }
-        let root = jit.shadow[0].root_va();
-        jit.state().shadow_root = root;
         jit.state().ram_size = ram_len as u32;
-        let ttbr0 = jit.ttbr0(0);
         let pending = &mut jit.state().pending as *mut u32;
         jit.shared.plug_in(cpu, jit.vcpu.kicker(), pending);
         let v = &jit.vcpu;
@@ -647,17 +691,10 @@ impl Jit {
             v.set_tso(true)?;
         }
         v.set_sys_reg(sysreg::MAIR_EL1, 0xff)?;
-        v.set_sys_reg(sysreg::TCR_EL1, tcr)?;
-        v.set_sys_reg(sysreg::TTBR0_EL1, ttbr0)?;
-        v.set_sys_reg(sysreg::TTBR1_EL1, ipa + layout::TTBR1_L1 as u64)?;
-        v.set_sys_reg(sysreg::VBAR_EL1, layout::va(layout::VECTORS))?;
-        v.set_sys_reg(sysreg::SP_EL1, layout::va(layout::STACK_TOP))?;
         v.set_sys_reg(sysreg::CPACR_EL1, 3 << 20)?;
         v.set_vtimer_offset(0)?;
         v.set_sys_reg(sysreg::SCTLR_EL1, 0x30d0_0800 | 1 | 1 << 2 | 1 << 12)?;
         v.set_reg(reg::CPSR, 0x3c5)?;
-        v.set_reg(reg::PC, layout::va(entries.resume))?;
-        v.set_reg(reg::X0 + 28, layout::va(layout::STATE))?;
         let probe = state::fpcr_for(x86::cpu::mxcsr::RESET);
         v.set_reg(reg::FPCR, probe)?;
         jit.afp = v.reg(reg::FPCR)? == probe && std::env::var_os("PCSLOP_JIT_NO_SSE").is_none();
@@ -666,9 +703,55 @@ impl Jit {
             v.set_reg(reg::FPCR, 0)?;
         }
         jit.state().fpcr_mode = (jit.fpcr & state::FPCR_MODE_MASK) as u32;
-        jit.state().lookup = layout::va(layout::LOOKUP);
-        jit.state().vlookup = layout::va(layout::VLOOKUP);
+        jit.set_up_space()?;
         Ok(jit)
+    }
+
+    /// Puts the runtime where `space` has it and points the vCPU there.
+    fn set_up_space(&mut self) -> hvf::Result<()> {
+        const BOTH: u64 = 1 << 8 | 1 << 10 | 3 << 12 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 1 << 32;
+        let (space, smp, ipa) = (self.space, self.shared.smp(), layout::ipa(self.cpu));
+        let (code, entries) = runtime::build(smp, space);
+        assert!(layout::VECTORS + code.len() * 4 <= layout::LONG_VECTORS);
+        self.entries = entries;
+        self.mem.write_words(layout::VECTORS, &code);
+        let long = self.long;
+        if long {
+            let (code, entries) = runtime::long::build(smp);
+            self.entries = entries;
+            self.mem.write_words(layout::LONG_VECTORS, &code);
+        }
+        shadow::build_ttbr1(self.mem.as_mut_slice(), ipa, smp, space);
+        let (sizes, top, state_at) = match space {
+            Space::Low32 => (32 | 25 << 16, layout::TTBR1_L1, 0),
+            Space::Full48 => {
+                for (tree, top) in self.shadow.iter().zip(layout::TTBR0_L0) {
+                    tree.link_top(self.mem.as_mut_slice(), top);
+                }
+                (16 | 16 << 16 | 1 << 36, layout::TTBR1_L0, runtime::STATE_AT as u64)
+            }
+        };
+        let (vectors, ttbr1, far_at) = if long {
+            (layout::LONG_VECTORS, self.ttbr1(self.root), runtime::long::STATE_FAR_AT)
+        } else {
+            (layout::VECTORS, ipa + top as u64, runtime::STATE_FAR_AT)
+        };
+        let (root, ttbr0) = (self.shadow[self.root].root_va(space), self.ttbr0(self.root));
+        let s = self.state();
+        s.shadow_root = root;
+        s.lookup = space.va(layout::LOOKUP);
+        s.vlookup = space.va(layout::VLOOKUP);
+        s.ctl |= ctl::TLBI_ALL | ctl::IC_IALLU;
+        let v = &self.vcpu;
+        v.set_sys_reg(sysreg::TCR_EL1, BOTH | sizes)?;
+        v.set_sys_reg(sysreg::TTBR0_EL1, ttbr0)?;
+        v.set_sys_reg(sysreg::TTBR1_EL1, ttbr1)?;
+        v.set_sys_reg(sysreg::VBAR_EL1, space.va(vectors))?;
+        v.set_sys_reg(sysreg::SP_EL1, space.va(layout::STACK_TOP))?;
+        v.set_reg(reg::PC, space.va(self.entries.resume))?;
+        let state = space.va(layout::STATE);
+        v.set_reg(reg::X0 + u32::from(runtime::STATE.0), state + state_at)?;
+        v.set_reg(reg::X0 + u32::from(runtime::STATE_FAR.0), state + far_at as u64)
     }
 
     pub fn shared(&self) -> &Arc<SharedVm> {
@@ -677,7 +760,12 @@ impl Jit {
 
     /// TTBR0 for shadow tree `r`. Each tree of each CPU has its own ASID.
     fn ttbr0(&self, r: usize) -> u64 {
-        self.shadow[r].root_ipa() | ((2 * self.cpu + r + 1) as u64) << 48
+        let root = match self.space {
+            _ if self.long => layout::ipa(self.cpu) + layout::LONG_TOP[r] as u64,
+            Space::Low32 => self.shadow[r].root_ipa(),
+            Space::Full48 => layout::ipa(self.cpu) + layout::TTBR0_L0[r] as u64,
+        };
+        root | ((2 * self.cpu + r + 1) as u64) << 48
     }
 
     /// Compares every shadow mapping with the x86 page tables and reports
@@ -695,7 +783,8 @@ impl Jit {
         let mut reported = 0;
         for r in 0..2 {
             let tracked: HashSet<usize> = self.nonglobal_leaves(r).into_iter().collect();
-            for (lin, phys, writable, off) in self.shadow[r].leaves(self.mem.as_slice()) {
+            for (lin64, phys, writable, off) in self.shadow[r].leaves(self.mem.as_slice()) {
+                let lin = lin64 as u32;
                 let pde = bus.read32((cpu.cr3 as u32 & !0xfff) + (lin >> 22) * 4);
                 let want = if pde & 1 == 0 {
                     None
@@ -706,7 +795,7 @@ impl Jit {
                     (pte & 1 != 0).then_some((pte & !0xfff, pde & pte, pte))
                 };
                 if writable && self.code_pages.contains_key(&phys) {
-                    let listed = self.writable[r].get(&phys).is_some_and(|l| l.contains(&lin));
+                    let listed = self.writable[r].get(&phys).is_some_and(|l| l.contains(&lin64));
                     eprintln!("AUDIT writable code page: root {r} lin {lin:#010x} phys {phys:#x} listed {listed} x86 {want:x?}");
                 }
                 let want = want.map(|(p, perms, leaf)| (if p != phys { bus.aperture_page(p).unwrap_or(p) } else { p }, perms, leaf));
@@ -718,7 +807,7 @@ impl Jit {
                     Some((_, _, leaf)) if !(pge && leaf & 0x100 != 0) && !tracked.contains(&off) => "untracked non-global",
                     _ => continue,
                 };
-                if reported < 10 && self.audit_seen.insert((r, lin, phys)) {
+                if reported < 10 && self.audit_seen.insert((r, lin64, phys)) {
                     reported += 1;
                     eprintln!(
                         "AUDIT {why}: root {r} lin {lin:#010x} shadow {phys:#x}{} x86 {want:x?} gen {}",
@@ -836,8 +925,8 @@ impl Jit {
                 let lines: String = exits.iter().enumerate().map(|(k, t)| format!("{t:08x} {}\n", counter(i + 1 + k))).collect();
                 std::fs::write(dir.join(format!("{rank:02}.exits")), lines)?;
             }
-            let end = self.by_va.range(b.va + 1..).next().map_or(layout::va(self.code_next), |(va, _)| *va);
-            let off = (b.va - layout::RUNTIME_VA) as usize;
+            let end = self.by_va.range(b.va + 1..).next().map_or(self.space.va(self.code_next), |(va, _)| *va);
+            let off = (b.va - self.space.runtime_va()) as usize;
             let host = &self.mem.as_slice()[off..off + (end - b.va) as usize];
             let phys = *key as u32;
             let first = b.boundaries.first().map_or(0, |(_, e)| *e);
@@ -985,7 +1074,7 @@ impl Jit {
 
     fn sample_pc(&mut self) -> hvf::Result<()> {
         let pc = self.vcpu.reg(reg::PC)?;
-        let code = layout::va(layout::CODE_CACHE)..layout::va(layout::CODE_CACHE_END);
+        let code = self.space.va(layout::CODE_CACHE)..self.space.va(layout::CODE_CACHE_END);
         let key = if code.contains(&pc) {
             if let Some((_, &block)) = self.by_va.range(..=pc).next_back() {
                 *self.block_samples.entry(block).or_default() += 1;
@@ -993,7 +1082,7 @@ impl Jit {
             *self.host_samples.entry(pc).or_default() += 1;
             self.eip_at(pc).map_or(-1, |e| e as i64)
         } else {
-            -((pc.wrapping_sub(layout::RUNTIME_VA) & !63) as i64) - 1
+            -((pc.wrapping_sub(self.space.runtime_va()) & !63) as i64) - 1
         };
         *self.pc_samples.entry(key).or_default() += 1;
         Ok(())
@@ -1031,7 +1120,13 @@ impl Jit {
     }
 
     fn load_state(&mut self, cpu: &Cpu) {
-        let seg = match ctx(cpu) {
+        let ctx = ctx(cpu);
+        let long = matches!(ctx, Ctx::Long { .. });
+        if long != self.long {
+            self.set_long(long);
+        }
+        let seg = match ctx {
+            Ctx::Long { code64 } => return self.load_long(cpu, code64),
             Ctx::Seg(g) => Some(g),
             _ => None,
         };
@@ -1044,7 +1139,7 @@ impl Jit {
         let vm_fill = self.vm_fill;
         let afp = self.afp;
         let ttbr0 = [0, 1].map(|r| self.ttbr0(r));
-        let roots = [0, 1].map(|r| self.shadow[r].root_va());
+        let roots = [0, 1].map(|r| self.shadow[r].root_va(self.space));
         let s = self.state();
         let x87_fpcr = std::mem::take(&mut s.fpcr_x87) != 0;
         (s.x87_taint, s.fpsr_saved) = (0, 0);
@@ -1250,11 +1345,41 @@ impl Jit {
     }
 
     /// The linear address of `eip` in the context the state was loaded for.
-    fn lin(&self, eip: u32) -> u32 {
-        eip.wrapping_add(self.seg.map_or(0, |g| g.cs_base))
+    fn lin(&self, eip: u64) -> u64 {
+        if self.long {
+            return eip;
+        }
+        (eip as u32).wrapping_add(self.seg.map_or(0, |g| g.cs_base)).into()
+    }
+
+    /// RIP or EIP in the state.
+    fn eip(&mut self) -> u64 {
+        let long = self.long;
+        let s = self.state();
+        if long { s.long.rip } else { s.eip.into() }
+    }
+
+    fn set_eip(&mut self, eip: u64) {
+        let s = self.state();
+        (s.eip, s.long.rip) = (eip as u32, eip);
+    }
+
+    /// The key of the block at `eip`, in the context the state was loaded for.
+    fn key(&mut self, phys: u32, eip: u64, user: bool) -> u64 {
+        if self.long {
+            return self.long_key(phys, eip, user);
+        }
+        block_key(phys, eip as u32, user) | self.key_ctx
+    }
+
+    fn key_eip(&self, key: u64) -> u64 {
+        if self.long { self.long_key_rip(key) } else { key_eip(key).into() }
     }
 
     fn store_state(&mut self, cpu: &mut Cpu) {
+        if self.long {
+            return self.store_long(cpu);
+        }
         let s = self.state();
         cpu.set_regs32(s.regs);
         cpu.eip = s.eip as u64;
@@ -1311,6 +1436,10 @@ impl Jit {
     /// Takes in a SYSENTER, SYSEXIT or FS/GS load that translated code did,
     /// which switched CPL, segments and the shadow tree without an exit.
     fn sync_mode<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) {
+        if self.long {
+            self.root = self.state().user as usize;
+            return self.sync_long(cpu);
+        }
         use x86::cpu::{Segment, attr};
         let (user, cs, fs, gs, fs_base, gs_base) = {
             let s = self.state();
@@ -1415,11 +1544,14 @@ impl Jit {
     /// Points TTBR0 at the shadow tree for the current CPL, each with its own ASID.
     fn set_root(&mut self, cpu: &Cpu) {
         let r = (cpu.cpl() == 3) as usize;
+        if self.long {
+            return self.set_long_root(r);
+        }
         if r != self.root {
             self.root = r;
             let ttbr = self.ttbr0(r);
             self.vcpu.set_sys_reg(sysreg::TTBR0_EL1, ttbr).expect("TTBR0 write");
-            let root = self.shadow[r].root_va();
+            let root = self.shadow[r].root_va(self.space);
             self.state().shadow_root = root;
         }
         self.state().user = r as u32;
@@ -1444,6 +1576,15 @@ impl Jit {
         v = v.wrapping_add(1);
         if global {
             g = g.wrapping_add(1);
+        }
+        if self.long {
+            if Self::long_epochs_spent(v.max(g)) {
+                self.recycle_epochs();
+                (v, g) = (1, 1);
+            }
+            let s = self.state();
+            (s.vepoch, s.gepoch) = (v, g);
+            return self.set_tags();
         }
         if v.max(g) >= SEG_EPOCH0 {
             self.recycle_epochs();
@@ -1523,8 +1664,9 @@ impl Jit {
                 if !ops.pages.is_empty() {
                     self.bump_vcache();
                 }
-                for lin in ops.pages.iter().map(|&lin| lin as u32) {
-                    if self.state().apic_va == u64::from(lin) | 1 {
+                for &page in &ops.pages {
+                    let lin = if self.long { page } else { page as u32 as u64 };
+                    if self.state().apic_va == lin | 1 {
                         self.disarm_apic();
                     }
                     for t in &mut self.shadow {
@@ -1623,16 +1765,17 @@ impl Jit {
         self.stats.aperture_flushes += 1;
     }
 
-    fn tlbi_page(&mut self, lin: u32) {
+    fn tlbi_page(&mut self, lin: u64) {
+        let page = lin << 8 >> 20;
         let s = self.state();
-        if s.ctl & ctl::TLBI_PAGE != 0 && s.tlbi_page != (lin >> 12) as u64 {
+        if s.ctl & ctl::TLBI_PAGE != 0 && s.tlbi_page != page {
             s.ctl |= ctl::TLBI_ALL;
         }
-        s.tlbi_page = (lin >> 12) as u64;
+        s.tlbi_page = page;
         s.ctl |= ctl::TLBI_PAGE;
     }
 
-    fn map_shadow(&mut self, lin: u32, phys: u32, writable: bool, global: bool) -> usize {
+    fn map_shadow(&mut self, lin: u64, phys: u32, writable: bool, global: bool) -> usize {
         let r = self.root;
         // The TLB may hold the entry this replaces, possibly writable to a page
         // that is about to become code.
@@ -1664,7 +1807,7 @@ impl Jit {
     fn patch_chain(&mut self, site: usize, target_va: Option<u64>) {
         let word = match target_va {
             Some(va) => {
-                let delta = (va as i64 - layout::va(site) as i64) / 4;
+                let delta = (va as i64 - self.space.va(site) as i64) / 4;
                 0x1400_0000 | (delta as u32 & 0x03ff_ffff)
             }
             None => 0x1400_0001,
@@ -1707,7 +1850,7 @@ impl Jit {
         }
         let mut dead: HashMap<(u32, bool), Vec<(u32, BlockInfo)>> = HashMap::default();
         for key in keys {
-            let start = key_eip(key);
+            let start = self.key_eip(key) as u32;
             let slot = (start & !0xfff, key >> 32 & 1 != 0);
             if let Some(pages) = self.code_by_lin.get_mut(&slot) {
                 pages.retain(|&p| p != page);
@@ -1743,9 +1886,9 @@ impl Jit {
         let info = self.blocks.remove(&key);
         if let Some(b) = &info {
             self.by_va.remove(&b.va);
-            self.forget_dispatch(key_eip(key), b.va);
+            self.forget_dispatch(self.key_eip(key) as u32, b.va);
             for &(word, _) in &b.returns {
-                self.patch_chain((b.va - layout::RUNTIME_VA) as usize + word as usize * 4, None);
+                self.patch_chain((b.va - self.space.runtime_va()) as usize + word as usize * 4, None);
             }
         }
         self.clear_lookup(key);
@@ -1763,6 +1906,9 @@ impl Jit {
     }
 
     fn clear_lookup(&mut self, key: u64) {
+        if self.long {
+            return self.clear_long(key);
+        }
         let b = bucket(key);
         for off in [b, b + 16] {
             let slot = &mut self.mem.as_mut_slice()[off..off + 16];
@@ -1787,6 +1933,7 @@ impl Jit {
             std::mem::take(&mut self.code_by_lin),
         );
         std::thread::spawn(move || drop(old));
+        self.forget_pages();
         self.shared.release_all(self.cpu);
         self.counters_next = 0;
         self.tier2_samples.clear();
@@ -1814,9 +1961,9 @@ impl Jit {
             *self.translated_at.entry(eip).or_default() += 1;
         }
         let page = phys & !0xfff;
-        let lin_page = self.lin(eip) & !0xfff;
-        let block_va = layout::va(self.code_next);
-        let rt_va = layout::RUNTIME_VA;
+        let lin_page = self.lin(eip.into()) as u32 & !0xfff;
+        let block_va = self.space.va(self.code_next);
+        let rt_va = self.space.runtime_va();
         let entries = self.entries;
         if !self.self_check.contains(&page) {
             self.claim(page);
@@ -1854,7 +2001,7 @@ impl Jit {
                 return None;
             }
             source = None;
-            let p = *next_phys.get_or_insert_with(|| interp::translate_code(cpu, bus, next_lin).ok());
+            let p = *next_phys.get_or_insert_with(|| probe_code(cpu, bus, next_lin.into()));
             p.map(|p| bus.read8(p | (a & 0xfff)))
         };
         let (want_tier2, tier2_x87) = match tier2 {
@@ -1884,7 +2031,7 @@ impl Jit {
                 user,
                 self_check,
                 self.verify,
-                counter_base.map(|n| layout::va(layout::COUNTERS + 4 * n)),
+                counter_base.map(|n| self.space.va(layout::COUNTERS + 4 * n)),
                 seg,
             ),
         };
@@ -1948,7 +2095,7 @@ impl Jit {
     /// watched for writes if it is the page's first.
     fn add_code_page(&mut self, bus: &mut impl Bus, key: u64, phys: u32) {
         let page = phys & !0xfff;
-        if key >> 63 == 0 {
+        if key >> 63 == 0 && !self.long {
             let by_lin = self.code_by_lin.entry(((key >> 33 << 12) as u32, key >> 32 & 1 != 0)).or_default();
             if !by_lin.contains(&page) {
                 by_lin.push(page);
@@ -2036,7 +2183,9 @@ impl Jit {
     /// a block, which the runtime would only do at the next dispatch.
     fn flush_tlb_now(&mut self) -> hvf::Result<()> {
         let pc = self.vcpu.reg(reg::PC)?;
-        self.vcpu.set_reg(reg::PC, layout::va(self.entries.flush))?;
+        // The vCPU may have stopped in the runtime, where PAN can be clear.
+        let cpsr = if self.space == Space::Full48 { Some(self.vcpu.reg(reg::CPSR)?) } else { None };
+        self.vcpu.set_reg(reg::PC, self.space.va(self.entries.flush))?;
         loop {
             match self.vcpu.run()? {
                 Exit::Canceled => {}
@@ -2048,13 +2197,16 @@ impl Jit {
         for (i, v) in saved.into_iter().enumerate() {
             self.vcpu.set_reg(reg::X0 + i as u32, v)?;
         }
+        if let Some(cpsr) = cpsr {
+            self.vcpu.set_reg(reg::CPSR, cpsr)?;
+        }
         self.vcpu.set_reg(reg::PC, pc)
     }
 
     /// Points the block's chain sites at the blocks they jump to, or queues
     /// them until those exist, and points waiting sites at the block.
     fn link_chains(&mut self, key: u64, block_va: u64, page: u32, user: bool, chains: &[(u32, u32)]) {
-        let code_off = (block_va - layout::RUNTIME_VA) as usize;
+        let code_off = (block_va - self.space.runtime_va()) as usize;
         // Chains stay within a block's context, whose bits its key carries.
         let (ctx_bits, cs_low) = if key >> 63 == 0 {
             (0, 0)
@@ -2064,7 +2216,11 @@ impl Jit {
             (key & (1 << 63 | 0xf << 53), 0)
         };
         for &(word, target) in chains {
-            let target = block_key(page | (target.wrapping_add(cs_low) & 0xfff), target, user) | ctx_bits;
+            let target = if self.long {
+                key & !0xfff | (target & 0xfff) as u64
+            } else {
+                block_key(page | (target.wrapping_add(cs_low) & 0xfff), target, user) | ctx_bits
+            };
             let site = code_off + word as usize * 4;
             match self.blocks.get(&target).map(|b| b.va) {
                 Some(va) if target != key => {
@@ -2131,7 +2287,7 @@ impl Jit {
             if !matches(&b) || self.blocks.contains_key(&key) {
                 continue;
             }
-            let site_base = (b.va - layout::RUNTIME_VA) as usize;
+            let site_base = (b.va - self.space.runtime_va()) as usize;
             for &(word, target) in &b.chains {
                 let site = site_base + word as usize * 4;
                 if let Some(v) = self.chain_wanted.get_mut(&block_key(dead.page | (target & 0xfff), target, user)) {
@@ -2158,6 +2314,9 @@ impl Jit {
 
     /// Puts `key` first in its bucket; the entry it displaces moves to the second slot.
     fn insert_lookup(&mut self, key: u64, va: u64) {
+        if self.long {
+            return self.insert_long(key, va);
+        }
         let b = bucket(key);
         let m = self.mem.as_mut_slice();
         let first = u64::from_le_bytes(m[b..b + 8].try_into().unwrap());
@@ -2176,6 +2335,16 @@ impl Jit {
         let b = &self.blocks[&key];
         let word = ((elr - va) / 4) as u32;
         b.boundaries.iter().rev().find(|(w, _)| *w <= word).or(b.boundaries.first()).map(|(_, e)| *e)
+    }
+
+    /// `eip_at` with all of RIP.
+    fn rip_at(&self, elr: u64) -> Option<u64> {
+        let low = self.eip_at(elr)? as u64;
+        if !self.long {
+            return Some(low);
+        }
+        let (_, &key) = self.by_va.range(..=elr).next_back()?;
+        Some(self.long_key_rip(key) >> 32 << 32 | low)
     }
 
     /// Runs translated code until the CPU needs the interpreter for more than
@@ -2282,7 +2451,7 @@ impl Jit {
             if let Some(exp) = expected {
                 let why = self.state().reason;
                 let budget_spent = self.state().budget == 0;
-                let left_early = self.state().eip != exp.cpu.eip as u32;
+                let left_early = self.eip() != exp.cpu.eip;
                 if exit.ec() == Some(0x16) && ((why == reason::PENDING && budget_spent) || why == reason::INTERP) && !left_early {
                     self.check_block(cpu, bus, exp);
                     if why == reason::PENDING {
@@ -2363,9 +2532,10 @@ impl Jit {
                         }
                         reason::STALE => {
                             self.stats.stale_blocks += 1;
-                            let eip = self.state().eip;
+                            let eip = self.eip();
                             if let Ok(phys) = interp::translate_code(cpu, bus, self.lin(eip)) {
-                                self.remove_block(block_key(phys, eip, cpu.cpl() == 3) | self.key_ctx);
+                                let key = self.key(phys, eip, cpu.cpl() == 3);
+                                self.remove_block(key);
                             }
                         }
                         reason::FAULT => {
@@ -2394,14 +2564,14 @@ impl Jit {
         }
         let mut c = cpu.clone();
         self.store_state(&mut c);
-        let phys = interp::translate_code(&mut c.clone(), bus, self.lin(c.eip as u32)).ok()?;
-        let key = block_key(phys, c.eip as u32, cpu.cpl() == 3) | self.key_ctx;
+        let phys = interp::translate_code(&mut c.clone(), bus, self.lin(c.eip)).ok()?;
+        let key = self.key(phys, c.eip, cpu.cpl() == 3);
         let block = self.blocks.get(&key)?;
         if block.verified >= VERIFY_RUNS {
             return None;
         }
         let (n, va) = (block.insns, block.va);
-        let eip = c.eip as u32;
+        let eip = c.eip;
         let mut ov = Overlay { inner: bus, writes: HashMap::default() };
         for _ in 0..n {
             if interp::step(&mut c, &mut ov) != interp::Exit::Continue {
@@ -2472,7 +2642,7 @@ impl Jit {
         let at = cpu.segs[CS].base.wrapping_add(eip);
         self.interp_modes[mode(cpu) as usize] += !after as u64;
         let phys = interp::translate_code(cpu, bus, at).ok()?;
-        let i = x86::decode::decode::<()>(big, |i| Ok(bus.read8(phys.wrapping_add(i)))).ok()?;
+        let i = x86::decode::decode_as::<()>(code_size(cpu), |i| Ok(bus.read8(phys.wrapping_add(i)))).ok()?;
         let key = OpKey::new(&i, big);
         let n = p.entry(key).or_default();
         if after {
@@ -2488,7 +2658,7 @@ impl Jit {
 
     /// Remembers that shadow table `r` maps `lin` writable to `phys`. A list
     /// about to grow first loses the pages that have moved elsewhere.
-    fn note_writable(&mut self, r: usize, phys: u32, lin: u32) {
+    fn note_writable(&mut self, r: usize, phys: u32, lin: u64) {
         let list = self.writable[r].entry(phys).or_default();
         if list.contains(&lin) {
             return;
@@ -2506,7 +2676,10 @@ impl Jit {
         for i in 0..n {
             let off = layout::FILL_LOG + i * 32;
             let word = |j: usize| u32::from_le_bytes(self.mem.as_slice()[off + 4 * j..off + 4 * j + 4].try_into().unwrap());
-            let (lin, phys_flags) = (word(1), word(2));
+            let (mut lin, phys_flags) = (word(1) as u64, word(2));
+            if self.long {
+                lin |= (word(3) as u64) << 32;
+            }
             let phys = phys_flags & !0xfff;
             let r = (phys_flags & state::fill::USER != 0) as usize;
             if phys_flags & state::fill::WRITABLE != 0 {
@@ -2530,6 +2703,9 @@ impl Jit {
     /// Interprets on while the blocks ahead would soon exit to the interpreter
     /// again, since a VM round trip costs more than a dozen interpreted steps.
     fn interp_run<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Option<interp::Exit> {
+        if !self.interp_runs {
+            return None;
+        }
         let mut since_interp = 0;
         for _ in 0..INTERP_RUN_MAX {
             if since_interp >= INTERP_RUN_TAIL || (cpu.flag(x86::cpu::flags::IF) && bus.intr()) {
@@ -2558,8 +2734,8 @@ impl Jit {
         if self.retry.is_empty() {
             return;
         }
-        let Ok(phys) = interp::translate_code(&mut cpu.clone(), bus, self.lin(cpu.eip as u32)) else { return };
-        let key = block_key(phys, cpu.eip as u32, cpu.cpl() == 3) | self.key_ctx;
+        let Ok(phys) = interp::translate_code(&mut cpu.clone(), bus, self.lin(cpu.eip)) else { return };
+        let key = self.key(phys, cpu.eip, cpu.cpl() == 3);
         if self.retry.contains(&key) {
             self.remove_block(key);
         }
@@ -2568,26 +2744,31 @@ impl Jit {
     /// What the code at EIP would do in the translator.
     fn ahead<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> Ahead {
         let seg = match ctx(cpu) {
+            // The next `load_state` changes everything about blocks.
+            c if matches!(c, Ctx::Long { .. }) != self.long => return Ahead::Stop,
             Ctx::Flat => None,
             Ctx::Seg(g) => Some(g),
+            Ctx::Long { code64 } => {
+                self.key_ctx = if code64 { 0 } else { runtime::long::KEY_CODE32 };
+                None
+            }
             Ctx::Unsupported => return Ahead::Stop,
         };
         let eip = cpu.eip as u32;
-        let lin = eip.wrapping_add(seg.map_or(0, |g| g.cs_base));
-        let Ok(phys) = interp::translate_code(cpu, bus, lin) else { return Ahead::Stop };
+        let lin = if self.long { cpu.eip } else { eip.wrapping_add(seg.map_or(0, |g| g.cs_base)).into() };
+        let Some(phys) = probe_code(cpu, bus, lin) else { return Ahead::Stop };
         let user = cpu.cpl() == 3;
-        let key = block_key(phys, eip, user) | seg.map_or(0, |g| seg_key(&g));
+        let key = if self.long { self.long_key(phys, lin, user) } else { block_key(phys, eip, user) | seg.map_or(0, |g| seg_key(&g)) };
         let insn = match self.ahead_cache.get(&key) {
             Some(&a) => a,
             None => {
-                let code32 = seg.is_none_or(|g| !g.code16);
-                let Ok(insn) = x86::decode::decode::<()>(code32, |i| Ok(bus.read8(phys.wrapping_add(i)))) else { return Ahead::Stop };
+                let Ok(insn) = x86::decode::decode_as::<()>(code_size(cpu), |i| Ok(bus.read8(phys.wrapping_add(i)))) else { return Ahead::Stop };
                 let locked = self.shared.smp() && (insn.lock || translate::is_mem_xchg(&insn));
                 let a = if locked || insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf) {
                     Ahead::Stop
-                } else if insn.op == 0xed && !user {
+                } else if insn.op == 0xed && !user && !self.long {
                     Ahead::In(if insn.op32 { 4 } else { 2 })
-                } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && translate::translatable(&insn, eip, user, false, seg) {
+                } else if cpu.model.isa().runs(x86::isa::needs(&insn)) && self.translates(&insn, lin, user, seg) {
                     Ahead::Runs
                 } else {
                     Ahead::Exits
@@ -2605,6 +2786,10 @@ impl Jit {
             Ahead::In(4) if self.pm_timer.is_some_and(|(port, ..)| port == cpu.regs[EDX] as u16) => Ahead::Runs,
             _ => insn,
         }
+    }
+
+    fn translates(&self, insn: &x86::decode::Insn, eip: u64, user: bool, seg: Option<translate::Seg>) -> bool {
+        if self.long { translate::long::translatable(insn, eip, user, &self.entries) } else { translate::translatable(insn, eip as u32, user, false, seg) }
     }
 
     /// `lend_port_data` for the instruction at EIP, if it reads a port.
@@ -2653,7 +2838,7 @@ impl Jit {
     /// holds off interrupts, since the dispatcher does not know about that.
     fn step_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) -> interp::Exit {
         let cs = cpu.segs[CS].base;
-        let mut e = interp::step(cpu, bus);
+        let mut e = if self.long { self.step_long(cpu, bus) } else { interp::step(cpu, bus) };
         while e == interp::Exit::Continue && cpu.interrupt_shadow && !cpu.halted {
             e = interp::step(cpu, bus);
         }
@@ -2670,13 +2855,15 @@ impl Jit {
             let (root, eip) = (self.root, self.state().eip);
             eprintln!("AUDIT miss with root {root} at cpl {} eip {eip:#x}", cpu.cpl());
         }
-        let eip = self.state().eip;
+        let eip = self.eip();
         let lin = self.lin(eip);
-        match interp::translate_global(cpu, bus, lin, false) {
+        // Only this tells whether the page may be executed.
+        let fetched = if self.long { interp::translate_code(cpu, bus, lin).map(|_| ()) } else { Ok(()) };
+        match fetched.and_then(|()| interp::translate_global(cpu, bus, lin, false)) {
             Ok((phys, global)) => {
                 self.map_shadow(lin, phys, false, global);
                 let user = cpu.cpl() == 3;
-                let key = block_key(phys, eip, user) | self.key_ctx;
+                let key = self.key(phys, eip, user);
                 match self.blocks.get(&key) {
                     Some(b) => {
                         self.stats.lookup_misses += 1;
@@ -2685,7 +2872,8 @@ impl Jit {
                             self.insert_lookup(key, va);
                         }
                     }
-                    None => self.translate_block(cpu, bus, eip, phys, user),
+                    None if self.long => self.translate_long(cpu, bus, eip, phys, user),
+                    None => self.translate_block(cpu, bus, eip as u32, phys, user),
                 }
             }
             Err(e) => {
@@ -2707,35 +2895,40 @@ impl Jit {
         }
         let ec = esr >> 26;
         assert!(ec == 0x25, "unhandled fault in translated code: ESR {esr:#x} FAR {far:#x} ELR {elr:#x}");
-        if far >> 32 != 0 {
-            // A folded address went past 4 GiB, where x86 wraps around.
+        let outside = if self.long && self.key_ctx == 0 { !translate::long::canonical(far) } else { far >> 32 != 0 };
+        if outside {
+            // An address that is not canonical, or that went past 4 GiB, where x86 wraps around.
             let eip = self
-                .eip_at(elr)
+                .rip_at(elr)
                 .unwrap_or_else(|| panic!("translated code faulted outside the x86 address space: FAR {far:#x} ELR {elr:#x} ESR {esr:#x}"));
             self.stats.wrapped_accesses += 1;
             self.deopt_at_fault(elr);
             return self.interpret_at_fault(cpu, bus, eip);
         }
         if esr & 0x3f == ALIGNMENT_FAULT {
-            let eip = self.eip_at(elr).expect("fault outside any translated block");
+            let eip = self.rip_at(elr).expect("fault outside any translated block");
             self.stats.split_locks += 1;
             self.deopt_at_fault(elr);
             return self.interpret_at_fault(cpu, bus, eip);
         }
         let write = esr & (1 << 6) != 0;
-        let mut lin = far as u32;
+        let mut lin = far;
         if self.shadow[self.root].maps(self.mem.as_slice(), lin, write) {
             // FAR can name the start of an access that faulted on the following page.
             lin = (lin | 0xfff).wrapping_add(1);
+            if !self.long {
+                lin &= 0xffff_ffff;
+            }
         }
+        let cr2 = cpu.cr2;
         match interp::translate_global(cpu, bus, lin, write) {
             Ok((x86_phys, global)) => {
                 let above_ram = x86_phys >= self.state().ram_size;
                 let gart = if above_ram { bus.aperture_page(x86_phys) } else { None };
                 let phys = gart.map_or(x86_phys, |p| p | (x86_phys & 0xfff));
                 let page = phys & !0xfff;
-                if bus.apic_page() == Some(page) && cpu.cpl() == 0 && lin == far as u32 {
-                    let at = elr.wrapping_sub(layout::va(0)) as usize;
+                if bus.apic_page() == Some(page) && cpu.cpl() == 0 && lin == far {
+                    let at = elr.wrapping_sub(self.space.va(0)) as usize;
                     let insn = u32::from_le_bytes(self.mem.as_slice()[at..at + 4].try_into().unwrap());
                     if let Some(access) = decode_access(insn) {
                         self.apic_access(bus, access, phys, global);
@@ -2746,7 +2939,7 @@ impl Jit {
                 if write && self.is_code_page(page) {
                     // The store may rewrite the running block, so finish it in the
                     // interpreter and continue from fresh translations.
-                    let eip = self.eip_at(elr).expect("fault outside any translated block");
+                    let eip = self.rip_at(elr).expect("fault outside any translated block");
                     self.deopt_at_fault(elr);
                     if self.shared.smp() {
                         self.shared.code_written(page >> 12);
@@ -2755,20 +2948,31 @@ impl Jit {
                         self.invalidate_code_page(page);
                     }
                     let leaf = self.map_shadow(lin, phys, write, global);
+                    if self.long {
+                        self.shadow[self.root].set_nx(self.mem.as_mut_slice(), leaf);
+                    }
                     self.note_aperture_leaf(leaf, above_ram, gart.is_some());
                     self.tlbi_page(lin);
                     return self.interpret_at_fault(cpu, bus, eip);
                 }
                 let leaf = self.map_shadow(lin, phys, write, global);
+                if self.long && probe_code(cpu, bus, lin).is_none() {
+                    self.shadow[self.root].set_nx(self.mem.as_mut_slice(), leaf);
+                }
                 self.note_aperture_leaf(leaf, above_ram, gart.is_some());
                 self.tlbi_page(lin);
                 self.state().resume = resume::RETRY;
             }
             Err(e) => {
                 self.stats.page_faults += 1;
-                let eip = self.eip_at(elr).expect("fault outside any translated block");
+                let eip = self.rip_at(elr).expect("fault outside any translated block");
                 self.deopt_at_fault(elr);
-                self.state().eip = eip;
+                if self.long {
+                    // The first byte that faults and the kind of access are the instruction's to tell.
+                    cpu.cr2 = cr2;
+                    return self.interpret_at_fault(cpu, bus, eip);
+                }
+                self.set_eip(eip);
                 self.store_state(cpu);
                 let _ = interp::deliver_fault(cpu, bus, e);
                 self.load_state(cpu);
@@ -2781,8 +2985,8 @@ impl Jit {
 
     /// Runs the instruction at `eip` in the interpreter after a fault, once
     /// `deopt_at_fault` wrote back the block's x87 state, and resumes at the dispatcher.
-    fn interpret_at_fault<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, eip: u32) -> Option<interp::Exit> {
-        self.state().eip = eip;
+    fn interpret_at_fault<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, eip: u64) -> Option<interp::Exit> {
+        self.set_eip(eip);
         self.store_state(cpu);
         let e = self.step_interp(cpu, bus);
         if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
@@ -2809,14 +3013,14 @@ impl Jit {
     /// the in-VM TPR path for its linear page, which stays unmapped.
     fn apic_access<B: Bus>(&mut self, bus: &mut B, access: Access, phys: u32, global: bool) {
         let [_, far, elr, _] = self.state().info;
-        let lin = far as u32;
+        let lin = far;
         for t in &mut self.shadow {
             t.unmap(self.mem.as_mut_slice(), lin);
         }
         self.tlbi_page(lin);
         self.apic = Some((phys & !0xfff, global));
         self.state().apic_global = global as u32;
-        self.state().apic_va = u64::from(lin & !0xfff) | 1;
+        self.state().apic_va = lin & !0xfff | 1;
 
         self.stats.mmio_exits += 1;
         let Access { load, size, sign, rt: srt } = access;
@@ -2857,14 +3061,39 @@ impl Jit {
     /// (SIMD accesses carry no syndrome). Some(Some(exit)): leave translated code.
     fn finish_in_interp<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, any: bool) -> hvf::Result<Option<Option<interp::Exit>>> {
         let pc = self.vcpu.reg(reg::PC)?;
-        let Some(eip) = self.eip_at(pc) else { return Ok(None) };
+        let Some(eip) = self.rip_at(pc) else { return Ok(None) };
         let Ok(phys) = interp::translate_code(&mut cpu.clone(), bus, eip) else { return Ok(None) };
-        let insn = x86::decode::decode::<()>(true, |i| Ok(bus.read8(phys.wrapping_add(i))));
+        let size = if self.long { code_size(cpu) } else { CodeSize::Bits32 };
+        let insn = x86::decode::decode_as::<()>(size, |i| Ok(bus.read8(phys.wrapping_add(i))));
         let Ok(insn) = insn else { return Ok(None) };
         let string = insn.rep != x86::decode::Rep::None && matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf);
         if !string && !any {
             return Ok(None);
         }
+        if self.long {
+            self.take_long_regs(eip)?;
+        } else {
+            self.take_regs(pc, eip as u32)?;
+        }
+        self.store_state(cpu);
+        self.settle_port_data(bus);
+        self.stats.interp_exits += 1;
+        let e = self.step_interp(cpu, bus);
+        if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
+            return Ok(Some(Some(e)));
+        }
+        self.check_shadow(cpu, bus);
+        self.load_state(cpu);
+        self.set_root(cpu);
+        self.state().irq = bus.intr() as u32;
+        self.vcpu.set_reg(reg::CPSR, 0x3c5)?;
+        self.vcpu.set_reg(reg::PC, self.space.va(self.entries.resume))?;
+        Ok(Some(None))
+    }
+
+    /// Reads the guest state out of the vCPU's registers, which stopped at
+    /// `pc` in the middle of a block.
+    fn take_regs(&mut self, pc: u64, eip: u32) -> hvf::Result<()> {
         let mut regs = [0u32; 8];
         for (i, r) in regs.iter_mut().enumerate() {
             *r = self.vcpu.reg(reg::X0 + 19 + i as u32)? as u32;
@@ -2887,21 +3116,7 @@ impl Jit {
             s.icount = icount;
         }
         let xregs = [self.vcpu.reg(reg::X0 + 2)?, self.vcpu.reg(reg::X0 + 3)?, self.vcpu.reg(reg::X0 + 4)?];
-        self.x87_deopt(pc, xregs)?;
-        self.store_state(cpu);
-        self.settle_port_data(bus);
-        self.stats.interp_exits += 1;
-        let e = self.step_interp(cpu, bus);
-        if e != interp::Exit::Continue || cpu.halted || !supported(cpu) {
-            return Ok(Some(Some(e)));
-        }
-        self.check_shadow(cpu, bus);
-        self.load_state(cpu);
-        self.set_root(cpu);
-        self.state().irq = bus.intr() as u32;
-        self.vcpu.set_reg(reg::CPSR, 0x3c5)?;
-        self.vcpu.set_reg(reg::PC, layout::va(self.entries.resume))?;
-        Ok(Some(None))
+        self.x87_deopt(pc, xregs)
     }
 
     /// Notes what a device access in the middle of a block raised. Firmware expects an SMI that it sends

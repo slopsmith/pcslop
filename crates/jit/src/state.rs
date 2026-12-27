@@ -268,6 +268,88 @@ pub struct State {
     pub port_at: u32,
     pub port_end: u32,
     pub port_data: [u8; PORT_DATA_LEN],
+    pub long: Long,
+}
+
+/// The state of a CPU in long mode, beside the fields of `State` that both
+/// share: flags, `user`, `icount`, `if_flag`, `df`, `eflags_rest`, `mxcsr`,
+/// the TSC, the TPR and what the dispatcher and the fill handler use.
+#[repr(C, align(16))]
+#[derive(Debug)]
+pub struct Long {
+    pub regs: [u64; 16],
+    pub rip: u64,
+    /// What the dispatcher XORs a RIP with to get its tag, for code on pages
+    /// that are not global and on those that are (see `runtime::long`).
+    pub tag_v: u64,
+    pub tag_g: u64,
+    /// The bits of a block's key that say how it was translated.
+    pub key_mode: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+    pub kernel_gs: u64,
+    pub lstar: u64,
+    pub sfmask: u64,
+    /// Virtual address of the current tree's `layout::LONG_TOP`, and of both.
+    pub top: u64,
+    pub tops: [u64; 2],
+    pub ttbr0: [u64; 2],
+    pub ttbr1: [u64; 2],
+    pub cr: [u64; 5],
+    /// Whether SYSCALL and SYSRET may run here: EFER.SCE is set and LSTAR is canonical.
+    pub syscall_ok: u32,
+    pub sse_ok: u32,
+    pub sse_fp_ok: u32,
+    /// One of `switched` below, when CS and SS are for the host to load.
+    pub switched: u32,
+    /// The selectors SYSCALL and SYSRET put into CS and SS.
+    pub sys_sels: [[u32; 2]; 2],
+    /// CS and SS << 16 of the user code that IRETQ may go to, or 0, and their
+    /// descriptors when the interpreter last did so.
+    pub iret_sels: u32,
+    /// Bit n is set if segment register n is null, so loading 0 does nothing.
+    pub nulls: u32,
+    pub iret_descs: [u64; 2],
+    pub gdt: u64,
+    pub xmm: [u128; 16],
+}
+
+pub mod long {
+    use super::{Long, State};
+    use std::mem::offset_of;
+
+    pub const AT: usize = offset_of!(State, long);
+    pub const REGS: usize = AT + offset_of!(Long, regs);
+    pub const RIP: usize = AT + offset_of!(Long, rip);
+    pub const TAG_V: usize = AT + offset_of!(Long, tag_v);
+    pub const TAG_G: usize = AT + offset_of!(Long, tag_g);
+    pub const KEY_MODE: usize = AT + offset_of!(Long, key_mode);
+    pub const FS_BASE: usize = AT + offset_of!(Long, fs_base);
+    pub const GS_BASE: usize = AT + offset_of!(Long, gs_base);
+    pub const KERNEL_GS: usize = AT + offset_of!(Long, kernel_gs);
+    pub const LSTAR: usize = AT + offset_of!(Long, lstar);
+    pub const SFMASK: usize = AT + offset_of!(Long, sfmask);
+    pub const TOP: usize = AT + offset_of!(Long, top);
+    pub const TOPS: usize = AT + offset_of!(Long, tops);
+    pub const TTBR0: usize = AT + offset_of!(Long, ttbr0);
+    pub const TTBR1: usize = AT + offset_of!(Long, ttbr1);
+    pub const CR: usize = AT + offset_of!(Long, cr);
+    pub const SYSCALL_OK: usize = AT + offset_of!(Long, syscall_ok);
+    pub const SSE_OK: usize = AT + offset_of!(Long, sse_ok);
+    pub const SSE_FP_OK: usize = AT + offset_of!(Long, sse_fp_ok);
+    pub const SWITCHED: usize = AT + offset_of!(Long, switched);
+    pub const SYS_SELS: usize = AT + offset_of!(Long, sys_sels);
+    pub const IRET_SELS: usize = AT + offset_of!(Long, iret_sels);
+    pub const NULLS: usize = AT + offset_of!(Long, nulls);
+    pub const IRET_DESCS: usize = AT + offset_of!(Long, iret_descs);
+    pub const GDT: usize = AT + offset_of!(Long, gdt);
+    pub const XMM: usize = AT + offset_of!(Long, xmm);
+}
+
+/// How CS and SS changed inside the VM.
+pub mod switched {
+    pub const SYSCALL: u32 = 1;
+    pub const IRETQ: u32 = 2;
 }
 
 pub const REGS: usize = offset_of!(State, regs);

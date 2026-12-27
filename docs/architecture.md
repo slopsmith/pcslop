@@ -10,7 +10,7 @@ pcslop emulates a 2003-era x86-32 PC well enough to run Windows XP SP3, and aims
 | device models (chipset, IDE,  |  hvc /  | EL1 runtime (hand-written asm):     |
 |   VGA, PIT, PIC, ...)         | <-----> |   exception vectors, shadow-page    |
 | x86 decoder + translator      |  exits  |   fault handler, dispatcher         |
-| code cache manager            |         | translated code (EL0 or EL1)        |
+| code cache manager            |         | translated code (EL1)               |
 | interpreter (reference/slow)  |         | x86 RAM, mapped in two places       |
 +-------------------------------+         +-------------------------------------+
 ```
@@ -44,7 +44,7 @@ Design rule from these numbers: **anything hot must be handled inside the VM**. 
 ## CPU model
 
 - **Models** (`x86/src/cpuid.rs`): Pentium II, Pentium III, Pentium 4 (Northwood) and Core 2, each with one core. `pentium4-ht` has two threads, which the emulator runs as two CPUs (`Model::threads`). A model has its own CPUID, MSRs (`msr.rs`) and SIMD extensions (`isa.rs`): instructions it lacks raise #UD, and the JIT leaves them to the interpreter. The Athlon 64 is the one with long mode; see [amd64.md](amd64.md). XP needs at most PSE, `CMPXCHG8B`, `SYSENTER`, `FXSAVE`, and SSE/SSE2.
-- **Privilege mapping:** x86 CPL 3 runs at ARM EL0, and CPL 0 at EL1. The shadow PTE's AP bits then enforce the x86 U/S bit in hardware, and CR0.WP maps onto read-only AP. Changing CPL means switching exception level, which costs about 17 ns.
+- **Privilege mapping:** all translated code runs at ARM EL1. CPL 0 and CPL 3 have a shadow page table tree each, and the one for CPL 3 has only x86 user pages. CR0.WP decides whether a leaf in the tree for CPL 0 is read-only. Changing CPL means switching trees (`TTBR0`), which costs about 12 ns.
 - **Segmentation:** XP uses flat 4 GiB segments, except FS (the TEB in user mode, the KPCR in kernel mode). Flat code (32-bit protected mode at CPL 0 or 3, flat CS, SS, DS and ES) costs nothing, and FS gets a base add. Everything else Windows 98 runs is *segmented code*, translated through a general path (`translate/seg.rs`): real mode, V86 mode, 16-bit protected mode, and 32-bit protected mode with segment bases or limits, which is how Windows 98 runs Win32 code (DS, ES and SS on an expand-down segment above 64 KiB that catches null pointers). See "Segmented code" below.
 - **Flags:** arithmetic flags live in ARM NZCV wherever possible, using FlagM (`CFINV`, `RMIF`, `SETF8/16`) and storing the carry inverted for subtraction, as Rosetta 2 does. PF and AF come from a saved result and operands only when something reads them. Flag-liveness analysis inside a block removes dead flag work.
 - **FPU:** x87 runs on 64-bit doubles in NEON registers (agreed default), and an accurate 80-bit mode built on SoftFloat 3 may come later. FEAT_AFP covers the x86 denormal and flush-to-zero cases. SSE/SSE2 maps onto NEON.
@@ -65,7 +65,8 @@ Design rule from these numbers: **anything hot must be handled inside the VM**. 
 A plain host-side interpreter comes first, for three reasons:
 
 - It is the correctness oracle. We check it against the SingleStepTests suites and test386, and its 64-bit code against QEMU (`scripts/amd64-test`), and then use it to differential-test the JIT.
-- It is the fallback for rare instructions and odd modes (CPL 1 and 2, task switches, privilege changes), and for now for all of [long mode](amd64.md).
+- It is the fallback for rare instructions and odd modes (CPL 1 and 2, task switches, privilege changes).
+- [Long mode](amd64.md) has a translator, a runtime and an address space of its own in the JIT.
 - It boots firmware before the JIT exists.
 
 ## Platform and firmware (LLE)
@@ -290,7 +291,8 @@ These are the starting decisions for phase 3.
 - TTBR1 maps the runtime and a linear view of x86 physical memory, for the page walker.
 - Shadow entries are filled lazily by the EL1 data-abort handler, which walks the non-PAE x86 page tables itself (4 KiB and 4 MiB pages), sets Accessed and Dirty as the CPU would, and logs each fill. The host takes the log in at the next exit, for its CR3-switch and self-modifying-code bookkeeping. A missing shadow table, an x86 page fault, a write to a code page or a full log go to the host instead. `PCSLOP_JIT_NO_VM_FILL` sends every fill to the host. Pages start read-only so the first write can set the x86 Dirty bit (the hardware does no A/D updates here). Pages holding translated code stay read-only to catch self-modifying code. Linear pages in the 440BX's AGP aperture map straight to the RAM page their GATT entry names, until the guest flushes the chipset's GART TLB (see [gpu.md](gpu.md#bus-agp-on-a-440bx)).
 - There are two shadow trees, one for CPL 0 and one for CPL 3, each with its own ASID. A CR3 load clears only the non-global leaves and keeps the tables and global (kernel) entries. A full flush (XP turns CR4.PGE off and on again, Windows 98 reloads CR3 thousands of times a second) clears every leaf and keeps the tables, so the in-VM fill maps pages again. Leaves must go even when their x86 entry still matches: after a flush an OS may point an entry it has not touched since at another page without INVLPG, as Windows 98's pager does with its copy window.
-- x86 user pages are EL0-accessible and supervisor pages EL1-only. CPL 3 runs at EL0, so the MMU enforces U/S and CR0.WP.
+- Translated code runs at EL1 for both CPLs, so the trees and not the exception level enforce U/S and CR0.WP.
+- `PCSLOP_JIT_SPACE=48` starts the JIT in the address space for 64-bit guests instead: both halves have 48-bit addresses, and PAN hides the runtime. See [amd64.md](amd64.md#the-jits-address-space).
 
 **Register assignment in translated code**
 - `w19..w26`: EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI (callee-saved, so runtime calls do not spill them).

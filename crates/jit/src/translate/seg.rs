@@ -687,14 +687,14 @@ impl Emit {
         self.a.lsr_imm(Size::W, epoch, base, 4);
         self.a.logic_shift(Logic::Eor, false, Size::W, epoch, epoch, base, Shift::Lsr, 16);
         self.andw(epoch, epoch, layout::CTX_ENTRIES as u32 - 1);
-        self.a.add_imm(Size::X, r(6), STATE, (layout::CTX_TABLE - layout::STATE) as u32);
+        self.runtime_page(r(6), layout::CTX_TABLE);
         self.a.add_shift(Size::X, r(6), r(6), epoch, Shift::Lsl, 4);
         self.a.ldr(Width::X, T_C, STATE, state::EKEY_MODE as i32);
         self.a.orr(Size::X, T_C, T_C, base);
-        self.a.ldr(Width::X, T_D, r(6), 0);
+        self.a.ldr_h(Width::X, T_D, r(6), 0);
         self.a.eor(Size::X, T_D, T_D, T_C);
         self.a.cbnz(Size::X, T_D, slow);
-        self.a.ldr(Width::W, epoch, r(6), 8);
+        self.a.ldr_h(Width::W, epoch, r(6), 8);
         self.a.ldr(Width::W, T_D, STATE, state::SEG_GEN as i32);
         self.a.add(Size::W, epoch, epoch, T_D);
     }

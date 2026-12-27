@@ -48,7 +48,7 @@ By default the guest runs translated code in the VM and gets an AC'97 sound card
 cargo run --release -p pcslop -- --board p4b --nvram p4b-nvram
 ```
 
-`--cpu athlon64` also works on the virtual boards and is the one CPU that runs 64-bit systems. Their 64-bit code runs in the interpreter so far, at about 20 million instructions a second, so expect Windows to be slow. [docs/amd64.md](docs/amd64.md) has the plan for the JIT.
+`--cpu athlon64` also works on the virtual boards and is the one CPU that runs 64-bit systems. The JIT translates their integer and SSE code but not x87 and MMX. [docs/amd64.md](docs/amd64.md) has the details.
 
 A real board finds its BIOS in the ROM folders: each `--roms DIR`, the folders in `PCSLOP_ROMS`, and `~/Library/Application Support/pcslop/roms`. Files are recognized by their contents. [pcslop-roms](https://github.com/slopsmith/pcslop-roms) has the images; clone it into the last of those folders. `--nvram DIR` keeps the CMOS and flash chip, so that BIOS settings last; with `--machine` they go to `nvram` next to the file. On its first start the P4B asks for the CPU speed: pick 2400MHz, then F10 to save. The P3B-F, the BP6, the A7V133, the VAIO, the i945GTm-VHL and the GA-K8N51GMF report a CMOS checksum error once: press F1. On the P4P800 press F2, which loads the defaults. The BP6 leaves the CD-ROM drive out until you set Secondary Master to Auto under Standard CMOS Setup. If you save its settings, pick 533(66) as the speed under CPU Soft Menu, too, or it complains about the CPU on every start. Boot order is in the BIOS setup (Del). The iMac has no setup and starts the disk or CD that it finds. Mac OS X on it needs the SMC's key in `PCSLOP_SMC_OSK` (or `--smc-osk`).
 
