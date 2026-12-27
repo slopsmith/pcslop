@@ -446,6 +446,8 @@ fn a_vcpu_goes_in_and_out_of_long_mode() {
         }
         assert_eq!(cpu.regs[0], 7);
         assert_eq!(std::mem::take(&mut bus.ram.as_mut_slice()[0x5000]), 7);
+        // Flat code written right before the switch, as when a cold block enters long mode.
+        jit.code_changed(crate::layout::CODE_CACHE, 4);
         let (mut cpu, _) = machine(&CALLS);
         while !cpu.halted {
             jit.run(&mut cpu, &mut bus).unwrap();

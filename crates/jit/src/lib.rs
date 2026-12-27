@@ -862,7 +862,9 @@ impl Jit {
         s.shadow_root = root;
         s.lookup = space.va(layout::LOOKUP);
         s.vlookup = space.va(layout::VLOOKUP);
-        s.ctl |= ctl::TLBI_ALL | ctl::IC_IALLU;
+        // The lines noted so far have addresses of the old space.
+        s.ctl = s.ctl & !ctl::IC_LINES | ctl::TLBI_ALL | ctl::IC_IALLU;
+        s.ic_count = 0;
         let v = &self.vcpu;
         v.set_sys_reg(sysreg::TCR_EL1, BOTH | sizes)?;
         v.set_sys_reg(sysreg::TTBR0_EL1, ttbr0)?;
