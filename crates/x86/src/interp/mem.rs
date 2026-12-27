@@ -392,8 +392,9 @@ impl<B: Bus> Ctx<'_, B> {
         if (lin ^ end) & !0xfff == 0 {
             return Ok((first, first.wrapping_add(sz - 1)));
         }
-        let last = self.translate(end, acc, user)?;
-        Ok((first, last))
+        // A fault on the second page reports the first byte there.
+        let last = self.translate(end & !0xfff, acc, user)?;
+        Ok((first, last | (end & 0xfff) as u32))
     }
 
     /// Outside long mode, linear addresses wrap at 4 GiB.
