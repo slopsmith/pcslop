@@ -1280,17 +1280,17 @@ impl<B: Bus> Ctx<'_, B> {
                 let (seg, off) = self.require_mem()?;
                 let loc = Loc::Mem(seg, off);
                 self.probe_write(loc, 4)?;
-                self.probe_write(Loc::Mem(seg, self.off_add(off, 4)), 4)?;
+                self.probe_write(Loc::Mem(seg, off.wrapping_add(4)), 4)?;
                 let lo = self.read_seg(seg, off, 4)?;
-                let hi = self.read_seg(seg, self.off_add(off, 4), 4)?;
+                let hi = self.read_seg(seg, off.wrapping_add(4), 4)?;
                 if lo == self.cpu.regs[EAX] && hi == self.cpu.regs[EDX] {
                     let (nlo, nhi) = (self.cpu.regs[EBX], self.cpu.regs[ECX]);
                     self.write_seg(seg, off, 4, nlo)?;
-                    self.write_seg(seg, self.off_add(off, 4), 4, nhi)?;
+                    self.write_seg(seg, off.wrapping_add(4), 4, nhi)?;
                     self.cpu.set_flag(flags::ZF, true);
                 } else {
                     self.write_seg(seg, off, 4, lo)?;
-                    self.write_seg(seg, self.off_add(off, 4), 4, hi)?;
+                    self.write_seg(seg, off.wrapping_add(4), 4, hi)?;
                     self.cpu.regs[EAX] = lo;
                     self.cpu.regs[EDX] = hi;
                     self.cpu.set_flag(flags::ZF, false);

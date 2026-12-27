@@ -33,7 +33,7 @@ impl<B: Bus> Ctx<'_, B> {
                 2 | 3 => 2,
                 _ => 1,
             };
-            let part = self.read_seg(seg, self.off_add(off, i), sz)?;
+            let part = self.read_seg(seg, off.wrapping_add(i), sz)?;
             v |= (part as u128) << (8 * i);
             i += sz;
         }
@@ -50,7 +50,7 @@ impl<B: Bus> Ctx<'_, B> {
                 2 | 3 => 2,
                 _ => 1,
             };
-            self.write_seg(seg, self.off_add(off, i), sz, (v >> (8 * i)) as u32)?;
+            self.write_seg(seg, off.wrapping_add(i), sz, (v >> (8 * i)) as u32)?;
             i += sz;
         }
         Ok(())
@@ -59,7 +59,7 @@ impl<B: Bus> Ctx<'_, B> {
     /// Checks that the first and last byte of an `n`-byte store are writable.
     pub(super) fn probe_span(&mut self, seg: usize, off: u32, n: u32) -> Res<()> {
         self.probe_write(Loc::Mem(seg, off), 1)?;
-        self.probe_write(Loc::Mem(seg, self.off_add(off, n - 1)), 1)
+        self.probe_write(Loc::Mem(seg, off.wrapping_add(n - 1)), 1)
     }
 
     pub(super) fn fwait(&mut self) -> Res<()> {
