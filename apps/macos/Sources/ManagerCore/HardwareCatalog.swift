@@ -54,6 +54,7 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         // A real board always has drive A connected, because its BIOS stops at every start without it.
         public var hasFixedFloppy: Bool { ownBIOS && drives.contains("floppy-a") }
         public var networkSlots: [Slot] { slots.filter { HardwareCatalog.isNetworkSlot($0.id) } }
+        public var takesVoodoo2: Bool { slot(for: CardID.voodoo2) != nil }
         public var soundCards: [String] { slots.first { $0.id == "sound" }?.cards ?? [] }
     }
 
@@ -105,6 +106,33 @@ extension MachineConfig {
         hardware.slots[slot] = SlotCard(card: card)
     }
 
+    public var voodoo2Slot: String? { hardware.slots.first { $0.value.card == CardID.voodoo2 }?.key }
+
+    // The slot that a Voodoo 2 would go into: the last free one, because network cards fill them from the first.
+    public func freeVoodoo2Slot(on board: HardwareCatalog.Board) -> String? {
+        board.slots.last { hardware.slots[$0.id] == nil && $0.cards.contains(CardID.voodoo2) }?.id
+    }
+
+    public mutating func setVoodoo2(_ on: Bool, on board: HardwareCatalog.Board) {
+        if !on {
+            hardware.slots = hardware.slots.filter { $0.value.card != CardID.voodoo2 }
+        } else if voodoo2Slot == nil, let slot = freeVoodoo2Slot(on: board) {
+            hardware.slots[slot] = SlotCard(card: CardID.voodoo2)
+        }
+    }
+
+    // Moves a network card out of the Voodoo 2's way, such as to the board's own network chip.
+    private mutating func clearVoodoo2Slot(on board: HardwareCatalog.Board) {
+        for slot in board.slots where slot.cards.contains(CardID.voodoo2) {
+            guard let card = hardware.slots[slot.id],
+                let free = board.networkSlots.first(where: { hardware.slots[$0.id] == nil && $0.cards.contains(card.card) })
+            else { continue }
+            hardware.slots[free.id] = card
+            hardware.slots[slot.id] = nil
+            return
+        }
+    }
+
     // Puts the machine's parts on another board, without those that do not fit there.
     public mutating func move(to board: HardwareCatalog.Board) {
         let display = displayCard
@@ -119,6 +147,7 @@ extension MachineConfig {
         let cpus = min(cpuCount, board.sockets)
         if let cpu = hardware.cpu?.model, !board.cpus.contains(cpu) { hardware.cpu = board.cpus.first.map { CPUConfig(model: $0) } }
         hardware.cpu?.count = cpus > 1 ? cpus : nil
+        let voodoo2 = voodoo2Slot != nil
         let cards = networkSlots.compactMap { id in hardware.slots[id].map { (id, $0) } }
         hardware.slots = hardware.slots.filter { slot, card in
             board.networkSlots.contains { $0.id == slot && $0.cards.contains(card.card) }
@@ -126,6 +155,10 @@ extension MachineConfig {
         for (slot, card) in cards where hardware.slots[slot] == nil {
             let free = board.networkSlots.first { hardware.slots[$0.id] == nil && $0.cards.contains(card.card) }
             if let free { hardware.slots[free.id] = card }
+        }
+        if voodoo2, voodoo2Slot == nil {
+            if freeVoodoo2Slot(on: board) == nil { clearVoodoo2Slot(on: board) }
+            setVoodoo2(true, on: board)
         }
         setDisplay(board.slot(for: display) == nil ? board.defaultDisplay : display, on: board)
         if let card = sound?.card ?? board.soundCards.first, board.soundCards.contains(card) {

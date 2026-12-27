@@ -185,7 +185,8 @@ extension String {
 extension MachineConfig {
     @MainActor var summary: String {
         let board = Hardware.shared.catalog.board(hardware.board.model)?.name.firstUppercased ?? hardware.board.model
-        return [board, displayName, Self.memory(ramMiB)].joined(separator: " · ")
+        let voodoo = voodoo2Slot == nil ? nil : "Voodoo 2"
+        return [board, displayName, voodoo, Self.memory(ramMiB)].compactMap { $0 }.joined(separator: " · ")
     }
 
     @MainActor private var displayName: String {

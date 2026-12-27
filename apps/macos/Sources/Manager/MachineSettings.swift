@@ -394,6 +394,7 @@ struct MachineSettings: View {
                     if !missing.isEmpty { SettingsLink { Text("Open Settings…") } }
                 }
             }
+            voodoo2
             if machine.config.hasRadeon {
                 Section {
                     Picker("3D rendering", selection: Binding(
@@ -406,6 +407,32 @@ struct MachineSettings: View {
                 } footer: {
                     Text("Metal draws on this Mac's GPU. The CPU renderer is much slower and only useful for comparing against Metal.")
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private var voodoo2: some View {
+        if let board, board.takesVoodoo2 {
+            let slot = machine.config.voodoo2Slot
+            let full = slot == nil && machine.config.freeVoodoo2Slot(on: board) == nil
+            Section {
+                Toggle(catalog.cardName(CardID.voodoo2), isOn: Binding(
+                    get: { machine.config.voodoo2Slot != nil }, set: { machine.config.setVoodoo2($0, on: board) }))
+                    .disabled(full)
+                if let slot {
+                    Picker("Slot", selection: Binding(get: { slot }, set: { move(slot, to: $0) })) {
+                        ForEach(board.slots.filter {
+                            $0.id == slot || machine.config.hardware.slots[$0.id] == nil && $0.cards.contains(CardID.voodoo2)
+                        }) {
+                            Text($0.name).tag($0.id)
+                        }
+                    }
+                }
+            } footer: {
+                Text(
+                    full
+                        ? "Every PCI slot holds a network card. Remove one on the Network page to make room."
+                        : "A second card, only for 3D, for Glide games. While a game uses it, its picture replaces the graphics card's. The guest needs 3dfx's driver.")
             }
         }
     }
@@ -427,6 +454,8 @@ struct MachineSettings: View {
                 .disabled(freeSlots.isEmpty)
             } footer: {
                 Text(
+                    freeSlots.isEmpty && machine.config.voodoo2Slot != nil
+                        ? "No PCI slot is free. The Voodoo 2 on the Display page uses one." :
                     machine.config.networkSlots.isEmpty
                         ? "The machine has no network card."
                         : "User mode reaches the internet through this Mac. A hub joins every machine, here or elsewhere on this network, that uses the same group, as an Ethernet hub would; give each one its own MAC address. QEMU's -nic socket,mcast= joins it too."
@@ -455,7 +484,7 @@ struct MachineSettings: View {
                 }
             }
             Picker("Model", selection: card.card) {
-                ForEach(here?.cards ?? [], id: \.self) { Text(catalog.cardName($0)).tag($0) }
+                ForEach((here?.cards ?? []).filter { $0 != CardID.voodoo2 }, id: \.self) { Text(catalog.cardName($0)).tag($0) }
             }
             Picker("Connected to", selection: Binding(
                 get: { card.wrappedValue.network?.kind },
