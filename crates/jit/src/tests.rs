@@ -4941,6 +4941,30 @@ fn lar_and_lsl_read_descriptors_in_the_vm() {
 }
 
 #[test]
+fn lldt_with_a_null_selector_hides_the_old_table() {
+    let code = [
+        0x0f, 0x02, 0xd9, // lar ebx, ecx
+        0x0f, 0x00, 0xd0, // lldt ax
+        0x0f, 0x02, 0xd1, // lar edx, ecx
+        0x0f, 0x94, 0xc0, // sete al
+        0xf4, // hlt
+    ];
+    let mut a = flat_cpu(0x1000, 0x8000);
+    let mut bus_a = bus_with(0x1000, &code);
+    bus_a.ram.as_mut_slice()[0x4000..0x4008].copy_from_slice(&0x00cf_9300_0000_ffffu64.to_le_bytes());
+    a.ldtr = x86::cpu::Segment { selector: 0x28, base: 0x4000, limit: 7, attr: 0x82 };
+    a.regs[0] = 0;
+    a.regs[1] = 4;
+    let mut b = a.clone();
+    let mut bus_b = bus_with(0, &[]);
+    bus_b.ram.as_mut_slice().copy_from_slice(bus_a.ram.as_slice());
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    assert_eq!((a.regs[3] >> 8 & 0xff, a.regs[0] & 1), (0x93, 0));
+    assert_eq!(a.regs, b.regs);
+}
+
+#[test]
 fn lar_and_lsl_read_descriptors_in_flat_code() {
     let code = [
         0xb8, 0x10, 0x00, 0x00, 0x00, // mov eax, 0x10

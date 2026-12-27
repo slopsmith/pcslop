@@ -506,6 +506,7 @@ impl Emit {
         self.a.str(Width::W, T_A, STATE, state::LDTR_SEL as i32);
         self.a.movz(Size::W, T_B, 1, 0);
         self.a.str(Width::W, T_B, STATE, state::LDTR_NULLED as i32);
+        self.a.str(Width::W, ZR, STATE, state::LDT_LIMIT as i32);
         self.cold_exit(slow, eip);
         self.a.bind(done);
         true
