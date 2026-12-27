@@ -350,8 +350,10 @@ impl OtherCpus {
     /// Makes the others like `first`, waiting to be started.
     pub fn reset(&self, bus: &mut CpuBus, first: &Cpu) {
         self.with(bus, |_, others| {
-            for (n, o) in others.iter_mut().enumerate() {
-                **o = another(first, n + 1);
+            for o in others.iter_mut() {
+                o.cpu.reset();
+                (o.cpu.tsc, o.cpu.tsc_origin) = (first.tsc, first.tsc_origin);
+                o.waiting = true;
             }
         });
     }
