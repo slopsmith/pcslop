@@ -236,6 +236,27 @@ fn a_repeated_compare_sets_its_flags_again_in_tier_2() {
     in_tier2(test);
 }
 
+#[test]
+fn an_addition_done_early_leaves_the_carry_to_an_adc_in_tier_2() {
+    fn test() {
+        let code = [
+            0x39, 0xf7, // cmp edi, esi
+            0x8d, 0x04, 0x0b, // lea eax, [ebx+ecx]
+            0x11, 0xf2, // adc edx, esi
+            0x01, 0xcb, // add ebx, ecx
+            0x0f, 0x92, 0xc0, // setc al
+            0xf4, // hlt
+        ];
+        for (edi, ebx) in [(0, 5), (9, 0xffff_fff0)] {
+            let stats = compare(&code, |c| {
+                c.regs = [0, 0x20, 0x100, ebx, c.regs[4], 0, 3, edi];
+            });
+            assert!(stats.tier2_regions > 0, "the code never reached tier 2, so this tests nothing: {stats:?}");
+        }
+    }
+    in_tier2(test);
+}
+
 /// Few distinct operands, so that tier 2 finds the same compare or
 /// arithmetic several times with other flags set in between.
 #[test]

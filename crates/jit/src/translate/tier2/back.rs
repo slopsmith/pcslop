@@ -450,7 +450,7 @@ impl<'a> BlockLower<'a> {
                     return (bits & NZCV_BITS != 0 && !(stores_between && matches!(op, Alu::Adc | Alu::Sbb))).then_some(v);
                 }
                 op if op.is_flags() => return None,
-                Op::Cond(..) => return None,
+                Op::Cond(..) | Op::Bin(_, _, _, Some(_)) => return None,
                 _ => {}
             }
         }
