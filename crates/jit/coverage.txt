@@ -3,6 +3,7 @@
 # Each line: the modes, the prefixes and opcode, and the ModRM reg fields with
 # r for register and m for memory operands. Brackets hold the prefixes a form has
 # there: 64 and 65 are FS and GS overrides, 67 the other address size, f0 LOCK.
+# Tier 1's lines end with the reason, from `reason` in tests/coverage.rs.
 #
 # k flat 32-bit, CPL 0: 876 of 67535 forms
 # u flat 32-bit, CPL 3: 489 of 66389 forms
@@ -14,63 +15,65 @@
 # tier 2: 45005 of the 66659 forms that tier 1 takes at CPL 0
 
 [tier 1]
-p       0f 00 /2 m [ | 64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | f2 | f3]
-kuswp   0f 00 /3 m [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]
-kuswp   0f 00 /3 m,r [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-ksr     0f 01 /16 r0,r1; /236 m; /6 r2,r3,r4,r5,r6,r7 [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-ksr     0f 01 /236 m [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]
-r       0f 01 /7 m [ | 64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3 | f2 | f3]
-ksksrr  0f 21 /45 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-ksr     0f 21 /45 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]
-ksksrr  0f 22 /2 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-ksr     0f 22 /2 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]
-r       0f 22 /3 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]
-rr      0f 22 /3 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-kuswksrvpr0f 22 /4 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-kuswrvp 0f 22 /4 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]
-ksksrr  0f 23 /45 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-ksr     0f 23 /45 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]
-kuswrvp 0f 30  [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-kuswrvp 0f 32  [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-wrvp    0f 34  [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-uwrvp   0f 35  [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-kuswrvp 0f a2  [ | 66 | 66 f2 | 66 f3 | f2 | f3]
-s       0f ab /r m [f0 66 | f0 66 f2 | f0 66 f3]
-s       0f b3 /r m [f0 66 | f0 66 f2 | f0 66 f3]
-s       0f bb /r m [f0 66 | f0 66 f2 | f0 66 f3]
-kuswr   6c  [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]
-kuswr   6d  [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]
-kuswr   6e  [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]
-kuswr   6f  [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]
-kusw    9a  [ | f2 | f3]
-kuswrvp 9a  [66 | 66 f2 | 66 f3]
-kusw    ca  [ | f2 | f3]
-kuswrvp ca  [66 | 66 f2 | 66 f3]
-kuswrvp cb  [66 | 66 f2 | 66 f3]
-w       cb  [ | f2 | f3]
-ksr     cc  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-ks      cd  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-kuswrvp cf  [66 | 66 f2 | 66 f3]
-uwvp    cf  [ | f2 | f3]
-kuswrvp d4  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-kuswrvp d9 /46 m [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]
-kuswrvp dd /46 m [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]
-kuswrvp df /46 m [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]
-ksr     e4  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-ksr     e5  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-ksr     e6  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-ksr     e7  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-kusw    ea  [ | f2 | f3]
-kuswrvp ea  [66 | 66 f2 | 66 f3]
-ksr     ec  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-r       ed  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-ksr     ee  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-ksr     ef  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-kuswrvp f1  [66 | 66 f2 | 66 f3 |  | f2 | f3]
-ksr     f4  [66 f2 | 66 f3 | 66 | f2 | f3 | ]
-kusw    ff /35 m [64 67 f2 | 64 67 f3 | 64 67 | 64 f2 | 64 f3 | 64 | 65 f2 | 65 f3 | 65 | 67 f2 | 67 f3 | 67 | f2 | f3 | ]
-kuswrv  ff /35 m [64 66 f2 | 64 66 f3 | 64 66 | 65 66 f2 | 65 66 f3 | 65 66 | 66 f2 | 66 f3 | 66]
-kuswrvp ff /35 m [64 67 66 f2 | 64 67 66 f3 | 64 67 66 | 67 66 f2 | 67 66 f3 | 67 66]
+p       0f 00 /2 m [ | 64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | f2 | f3]  # LTR, and LLDT that faults outside CPL 0
+kuswp   0f 00 /3 m [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]  # LTR, and LLDT that faults outside CPL 0
+kuswp   0f 00 /3 m,r [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # LTR, and LLDT that faults outside CPL 0
+ksr     0f 01 /1 r0,r1 [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # MONITOR and MWAIT wait in the host
+ksr     0f 01 /23 m [ | 64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3 | f2 | f3]  # LGDT and LIDT: too rare outside firmware, and a mode change follows
+ksr     0f 01 /6 m [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]  # CR0 bits that change the mode, paging or FPU state
+ksr     0f 01 /6 m,r0,r1,r2,r3,r4,r5,r6,r7 [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # CR0 bits that change the mode, paging or FPU state
+r       0f 01 /7 m [ | 64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3 | f2 | f3]  # INVLPG in real mode, where nothing is mapped
+ksksrr  0f 21 /45 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # CR2 writes, DR4 and DR5: too rare
+ksr     0f 21 /45 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]  # CR2 writes, DR4 and DR5: too rare
+ksksrr  0f 22 /2 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # CR2 writes, DR4 and DR5: too rare
+ksr     0f 22 /2 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]  # CR2 writes, DR4 and DR5: too rare
+r       0f 22 /3 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]  # changes the shadow page tables
+rr      0f 22 /3 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # changes the shadow page tables
+kuswksrvpr0f 22 /4 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # changes the shadow page tables
+kuswrvp 0f 22 /4 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]  # changes the shadow page tables
+ksksrr  0f 23 /45 r [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # CR2 writes, DR4 and DR5: too rare
+ksr     0f 23 /45 r [64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3]  # CR2 writes, DR4 and DR5: too rare
+kuswrvp 0f 30  [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # model-specific registers are in the host
+kuswrvp 0f 32  [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # model-specific registers are in the host
+wrvp    0f 34  [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # SYSENTER and SYSEXIT between segmented and flat code
+uwrvp   0f 35  [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # SYSENTER and SYSEXIT between segmented and flat code
+kuswrvp 0f a2  [ | 66 | 66 f2 | 66 f3 | f2 | f3]  # CPUID: the tables are in the host
+s       0f ab /r m [f0 66 | f0 66 f2 | f0 66 f3]  # 16-bit LOCK bit strings with several CPUs: too rare
+s       0f b3 /r m [f0 66 | f0 66 f2 | f0 66 f3]  # 16-bit LOCK bit strings with several CPUs: too rare
+s       0f bb /r m [f0 66 | f0 66 f2 | f0 66 f3]  # 16-bit LOCK bit strings with several CPUs: too rare
+kuswr   6c  [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+kuswr   6d  [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+kuswr   6e  [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+kuswr   6f  [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+kusw    9a  [ | f2 | f3]  # far transfer that can change the code's mode, base or CPL
+kuswrvp 9a  [66 | 66 f2 | 66 f3]  # far transfer that can change the code's mode, base or CPL
+kusw    ca  [ | f2 | f3]  # far transfer that can change the code's mode, base or CPL
+kuswrvp ca  [66 | 66 f2 | 66 f3]  # far transfer that can change the code's mode, base or CPL
+kuswrvp cb  [66 | 66 f2 | 66 f3]  # far transfer that can change the code's mode, base or CPL
+w       cb  [ | f2 | f3]  # far transfer that can change the code's mode, base or CPL
+ksr     cc  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # interrupt through the IDT, which the host delivers
+ks      cd  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # interrupt through the IDT, which the host delivers
+kuswrvp cf  [66 | 66 f2 | 66 f3]  # IRET that can change the code's mode, base or CPL
+uwvp    cf  [ | f2 | f3]  # IRET that can change the code's mode, base or CPL
+kuswrvp d4  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # AAM by 0 raises #DE
+kuswrvp d9 /46 m [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]  # x87 environment and state images: too rare and long
+kuswrvp dd /46 m [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]  # x87 environment and state images: too rare and long
+kuswrvp df /46 m [64 66 | 64 66 f2 | 64 66 f3 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67 f3 | 64 | 64 f2 | 64 f3 | 65 66 | 65 66 f2 | 65 66 f3 | 65 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | 67 66 | 67 66 f2 | 67 66 f3 | 67 | 67 f2 | 67 f3 |  | f2 | f3]  # FBLD and FBSTP: too rare
+ksr     e4  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+ksr     e5  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+ksr     e6  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+ksr     e7  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+kusw    ea  [ | f2 | f3]  # far transfer that can change the code's mode, base or CPL
+kuswrvp ea  [66 | 66 f2 | 66 f3]  # far transfer that can change the code's mode, base or CPL
+ksr     ec  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+r       ed  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+ksr     ee  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+ksr     ef  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # port I/O: the devices are in the host
+kuswrvp f1  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # interrupt through the IDT, which the host delivers
+ksr     f4  [66 f2 | 66 f3 | 66 | f2 | f3 | ]  # waits for an interrupt, in the host
+kusw    ff /35 m [64 67 f2 | 64 67 f3 | 64 67 | 64 f2 | 64 f3 | 64 | 65 f2 | 65 f3 | 65 | 67 f2 | 67 f3 | 67 | f2 | f3 | ]  # far transfer that can change the code's mode, base or CPL
+kuswrv  ff /35 m [64 66 f2 | 64 66 f3 | 64 66 | 65 66 f2 | 65 66 f3 | 65 66 | 66 f2 | 66 f3 | 66]  # far transfer that can change the code's mode, base or CPL
+kuswrvp ff /35 m [64 67 66 f2 | 64 67 66 f3 | 64 67 66 | 67 66 f2 | 67 66 f3 | 67 66]  # far transfer that can change the code's mode, base or CPL
 
 [tier 2]
 k       00 /r m [64 67 | 64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 f2 | 64 67 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 67 | 67 66 | 67 66 f2 | 67 66 f3 | 67 f2 | 67 f3 | f0 | f0 66 | f0 66 f2 | f0 66 f3 | f0 f2 | f0 f3]

@@ -157,6 +157,32 @@ fn tier_2_takes(bytes: &[u8], user: bool) -> bool {
     })
 }
 
+/// Why the translator leaves `insn` to the interpreter; None makes the test fail.
+fn reason(insn: &Insn) -> Option<&'static str> {
+    Some(match (insn.op, insn.reg()) {
+        (0x6c..=0x6f | 0xe4..=0xe7 | 0xec..=0xef, _) => "port I/O: the devices are in the host",
+        (0xf4, _) => "waits for an interrupt, in the host",
+        (0xcc | 0xcd | 0xf1, _) => "interrupt through the IDT, which the host delivers",
+        (0xd4, _) => "AAM by 0 raises #DE",
+        (0x9a | 0xea | 0xca | 0xcb, _) | (0xff, 3 | 5) => "far transfer that can change the code's mode, base or CPL",
+        (0xcf, _) => "IRET that can change the code's mode, base or CPL",
+        (0x134 | 0x135, _) => "SYSENTER and SYSEXIT between segmented and flat code",
+        (0x122, 0) | (0x101, 6) => "CR0 bits that change the mode, paging or FPU state",
+        (0x122, 3 | 4) => "changes the shadow page tables",
+        (0x101, 7) => "INVLPG in real mode, where nothing is mapped",
+        (0x122, 2) | (0x121 | 0x123, 4 | 5) => "CR2 writes, DR4 and DR5: too rare",
+        (0x100, 2 | 3) => "LTR, and LLDT that faults outside CPL 0",
+        (0x101, 2 | 3) => "LGDT and LIDT: too rare outside firmware, and a mode change follows",
+        (0x101, 1) => "MONITOR and MWAIT wait in the host",
+        (0x130 | 0x132, _) => "model-specific registers are in the host",
+        (0x1a2, _) => "CPUID: the tables are in the host",
+        (0x1ab | 0x1b3 | 0x1bb, _) => "16-bit LOCK bit strings with several CPUs: too rare",
+        (0xd9 | 0xdd, 4 | 6) => "x87 environment and state images: too rare and long",
+        (0xdf, 4 | 6) => "FBLD and FBSTP: too rare",
+        _ => return None,
+    })
+}
+
 /// Joins forms that differ only in the ModRM reg field and leaves out the
 /// field when all eight are alike.
 fn ranges(forms: &[String]) -> String {
@@ -173,22 +199,26 @@ fn ranges(forms: &[String]) -> String {
     same.iter().map(|(r, rms)| format!("{} {}", regs(r), rms.join(","))).collect::<Vec<_>>().join("; ")
 }
 
+/// The modes each form is missing in, and why.
+type Gaps = BTreeMap<(String, String), (String, &'static str)>;
+
 /// Writes one line for the forms of an opcode that share their modes, with the
-/// prefixes they come with in brackets.
-fn section(out: &mut String, gaps: BTreeMap<(String, String), String>) {
-    let mut lines: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+/// prefixes they come with in brackets and the reason after a `#`.
+fn section(out: &mut String, gaps: Gaps) {
+    let mut lines: BTreeMap<(String, (String, &str)), Vec<String>> = BTreeMap::new();
     for ((op, form), letters) in gaps {
         lines.entry((op, letters)).or_default().push(form);
     }
-    let mut joined: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    let mut joined: BTreeMap<_, Vec<String>> = BTreeMap::new();
     for ((op, letters), forms) in lines {
         let bytes: Vec<&str> = op.split(' ').collect();
         let at = bytes.iter().position(|b| !matches!(*b, "64" | "65" | "66" | "67" | "f0" | "f2" | "f3")).unwrap();
         joined.entry((bytes[at..].join(" "), ranges(&forms), letters)).or_default().push(bytes[..at].join(" "));
     }
-    for ((op, forms, letters), prefixes) in joined {
+    for ((op, forms, (letters, why)), prefixes) in joined {
         let prefixes = if prefixes == [""] { String::new() } else { format!(" [{}]", prefixes.join(" | ")) };
-        writeln!(out, "{letters:8}{op} {forms}{prefixes}").unwrap();
+        let why = if why.is_empty() { String::new() } else { format!("  # {why}") };
+        writeln!(out, "{letters:8}{op} {forms}{prefixes}{why}").unwrap();
     }
 }
 
@@ -196,8 +226,9 @@ fn section(out: &mut String, gaps: BTreeMap<(String, String), String>) {
 fn the_list_of_untranslated_instructions_is_up_to_date() {
     let modes = modes();
     let mut bus = bus_with(0x1000, &[]);
-    let mut gaps: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut tier2_gaps: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut gaps = Gaps::new();
+    let mut unexplained = Vec::new();
+    let mut tier2_gaps = Gaps::new();
     let mut counts = vec![(0, 0); modes.len()];
     let mut tier2_count = (0, 0);
     let cpus: Vec<Cpu> = modes.iter().map(cpu_in).collect();
@@ -228,23 +259,31 @@ fn the_list_of_untranslated_instructions_is_up_to_date() {
                 let key = name(&bytes, &insn);
                 if !taken {
                     counts[at].1 += 1;
-                    gaps.entry(key).or_default().push(m.letter);
+                    let why = reason(&insn).unwrap_or_else(|| {
+                        unexplained.push(format!("{} {} {}", m.letter, key.0, key.1));
+                        "?"
+                    });
+                    let gap = gaps.entry(key).or_default();
+                    gap.0.push(m.letter);
+                    gap.1 = why;
                 } else if m.letter == 'k' {
                     tier2_count.0 += 1;
                     if !tier_2_takes(&bytes, false) {
                         tier2_count.1 += 1;
-                        tier2_gaps.entry(key).or_default().push('k');
+                        tier2_gaps.entry(key).or_default().0.push('k');
                     }
                 }
             }
         }
     }
+    assert!(unexplained.is_empty(), "translate these or give a reason for them: {unexplained:?}");
     let mut out = String::from(
         "# Instruction forms that the interpreter runs and the JIT leaves to it, written by\n\
          # PCSLOP_UPDATE_COVERAGE=1 cargo test -p jit untranslated_instructions\n\
          # Each line: the modes, the prefixes and opcode, and the ModRM reg fields with\n\
          # r for register and m for memory operands. Brackets hold the prefixes a form has\n\
-         # there: 64 and 65 are FS and GS overrides, 67 the other address size, f0 LOCK.\n#\n",
+         # there: 64 and 65 are FS and GS overrides, 67 the other address size, f0 LOCK.\n\
+         # Tier 1's lines end with the reason, from `reason` in tests/coverage.rs.\n#\n",
     );
     for (m, (all, left)) in modes.iter().zip(&counts) {
         writeln!(out, "# {} {}: {left} of {all} forms", m.letter, m.name).unwrap();
