@@ -2315,6 +2315,9 @@ impl Jit {
                                 self.drop_legacy_code();
                                 return Ok(RunExit::Kicked);
                             }
+                            if !bus.a20() {
+                                return Ok(RunExit::Kicked);
+                            }
                             self.check_shadow(cpu, bus);
                             self.load_state(cpu);
                             self.set_root(cpu);
