@@ -263,6 +263,7 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
   - What comes in through a root port reaches the I/O APIC's pins 16 to 19 by a fixed rule. The ICH7's route registers only cover the ports' own interrupts.
   - `PCSLOP_NIC_TRACE=1` logs every register access.
   - Tested with Linux 2.6.24's `sky2` over MSI, with Marvell's driver 10 for Windows XP over the shared interrupt line, and with Mac OS X 10.5.7's `AppleYukon2`, which gets its address by DHCP.
+- **Infrared receiver** (`crates/usb/src/ir_receiver.rs`): Apple's 05AC:8240 on the last UHCI controller. It has the real one's descriptors and never reports a button.
 - **Fast timer:** the EFI runs the PIT at 4 kHz, so the emulator interrupts the CPU as often as the board's timer needs (`Board::timer_period_ns`).
 - **MONITOR and MWAIT:** the firmware parks the second core with interrupts masked, where it sleeps until its memory is written.
 - **Pointer:** Mac OS X leaves out the outer 15% of an absolute pointer's range. Once the guest has read the OSK, `Board::tablet` moves the whole screen into the rest.

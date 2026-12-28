@@ -11,6 +11,7 @@ const UHCI_BAR: usize = 4;
 const OHCI_BAR: usize = 0;
 const TABLET_PORT: usize = 0;
 const KEYBOARD_PORT: usize = 1;
+const IR_RECEIVER_PORT: usize = 0;
 
 /// The ICH's USB legacy support register, through which firmware takes the
 /// controller's interrupts as SMIs.
@@ -73,6 +74,11 @@ impl UsbHost {
                 c.attach(KEYBOARD_PORT, Box::new(usb::Keyboard::new()));
             }
         });
+        self
+    }
+
+    pub fn with_ir_receiver(mut self) -> UsbHost {
+        either!(&mut self.controller, c => c.attach(IR_RECEIVER_PORT, Box::new(usb::IrReceiver::default())));
         self
     }
 
@@ -251,18 +257,20 @@ impl Device for UsbHost {
             Controller::Uhci(_) => usb::Uhci::SCHEMA,
             Controller::Ohci(_) => usb::Ohci::SCHEMA,
         };
-        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA])
+        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA, usb::IrReceiver::SCHEMA])
     }
 
     fn save(&mut self, w: &mut Writer) {
         either!(&self.controller, c => w.put(c));
         save_plugged(w, self.device::<usb::Tablet>(TABLET_PORT));
         save_plugged(w, self.device::<usb::Keyboard>(KEYBOARD_PORT));
+        save_plugged(w, self.device::<usb::IrReceiver>(IR_RECEIVER_PORT));
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
         either!(&mut self.controller, c => r.get(c))?;
         load_plugged(r, self.device_mut::<usb::Tablet>(TABLET_PORT), "USB tablet")?;
-        load_plugged(r, self.device_mut::<usb::Keyboard>(KEYBOARD_PORT), "USB keyboard")
+        load_plugged(r, self.device_mut::<usb::Keyboard>(KEYBOARD_PORT), "USB keyboard")?;
+        load_plugged(r, self.device_mut::<usb::IrReceiver>(IR_RECEIVER_PORT), "infrared receiver")
     }
 }

@@ -2,6 +2,7 @@
 //! controllers, and the devices plugged into their root ports.
 
 mod control;
+mod ir_receiver;
 mod keyboard;
 pub mod ohci;
 mod tablet;
@@ -9,6 +10,7 @@ mod uhci;
 
 use std::any::Any;
 
+pub use ir_receiver::IrReceiver;
 pub use keyboard::Keyboard;
 pub use ohci::Ohci;
 pub use tablet::{MAX_COORD, Tablet};

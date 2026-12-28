@@ -59,6 +59,7 @@ const GRAPHICS_BUS: u8 = 1;
 const FIRST_LINK: u8 = 2;
 const ROOT_PORTS: usize = 4;
 const PCI_BUS: u8 = 6;
+const INFRARED_UHCI: u8 = 3;
 const ETHERNET: Bdf = Bdf::new(FIRST_LINK, 0, 0);
 /// Apple's prefix, for a machine that no cable is set up for.
 const ETHERNET_MAC: [u8; 6] = [0x00, 0x16, 0xcb, 0x36, 0x00, 0x01];
@@ -154,7 +155,10 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     d.add_pci(&mut core, ich7::on_hub(ich7::SMBUS), ich7::smbus(), |f| Smbus::new(f, chips(&cfg.memory)));
     let usb = d.add_pci(&mut core, ich7::usb(0), ich7::UHCI[0](), |f| UsbHost::new(f, true).with_legacy_support());
     for (func, config) in (1..).zip(&ich7::UHCI[1..]) {
-        d.add_pci(&mut core, ich7::usb(func), config(), |f| UsbHost::empty(f).with_legacy_support());
+        d.add_pci(&mut core, ich7::usb(func), config(), |f| {
+            let host = UsbHost::empty(f).with_legacy_support();
+            if func == INFRARED_UHCI { host.with_ir_receiver() } else { host }
+        });
     }
     d.add_pci(&mut core, ich7::usb(7), ich7::ehci(), Ehci::new);
     let codec = audio::Card::Hda(hda::Hda::new(Box::new(sound::NullOut)));
