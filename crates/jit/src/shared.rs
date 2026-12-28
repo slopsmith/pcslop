@@ -7,6 +7,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use hvf::{VcpuKicker, Vm, mem};
 
+use crate::runtime::Board;
 use crate::{HashMap, LEGACY_HOLE, layout};
 
 /// Something a CPU has to do because of what another did.
@@ -43,6 +44,8 @@ struct Inner {
     fbs: [Option<Framebuffer>; 2],
     shadowed_rom: [Option<bool>; 16],
     hidden_ram: Range<u32>,
+    /// Where the ROM starts, and its memory.
+    rom: Option<(u32, usize)>,
     /// The CPUs that translated code on each physical page, a bit for each.
     /// The page is mapped read-only on every CPU.
     code_pages: HashMap<u32, u32>,
@@ -61,6 +64,8 @@ pub struct SharedVm {
     vm: Vm,
     ram: usize,
     ram_len: usize,
+    /// Translated code leaves `LEGACY_HOLE` to the bus.
+    hole: bool,
     cpus: Vec<Slot>,
     /// Bytes of translated code each CPU keeps.
     code_cache: usize,
@@ -91,9 +96,10 @@ impl SharedVm {
             vm,
             ram: ram as usize,
             ram_len,
+            hole: true,
             cpus: (0..cpus).map(|_| slot()).collect(),
             code_cache: default_code_cache(cpus),
-            inner: Mutex::new(Inner { fbs: [None, None], shadowed_rom: [None; 16], hidden_ram: 0..0, code_pages: HashMap::default() }),
+            inner: Mutex::new(Inner { fbs: [None, None], shadowed_rom: [None; 16], hidden_ram: 0..0, rom: None, code_pages: HashMap::default() }),
         })
     }
 
@@ -101,6 +107,18 @@ impl SharedVm {
     pub fn with_code_cache(self, bytes: usize) -> SharedVm {
         assert!(bytes <= MAX_CODE_CACHE, "a code cache has at most {MAX_CODE_CACHE} bytes");
         SharedVm { code_cache: bytes, ..self }
+    }
+
+    /// Has translated code use the RAM from 0xA0000 to 0xFFFFF directly, on a board without a hole there.
+    pub fn with_flat_ram(self) -> hvf::Result<SharedVm> {
+        let (start, len) = (LEGACY_HOLE.start as usize, LEGACY_HOLE.len());
+        // SAFETY: `new` got the same memory.
+        unsafe { self.vm.map((self.ram + start) as *mut u8, start as u64, len, mem::READ | mem::WRITE)? };
+        Ok(SharedVm { hole: false, ..self })
+    }
+
+    pub(crate) fn board(&self) -> Board {
+        Board { smp: self.smp(), hole: self.hole }
     }
 
     pub(crate) fn code_cache(&self) -> usize {
@@ -326,6 +344,25 @@ impl SharedVm {
             }
             inner.shadowed_rom[i] = want;
         }
+        Ok(())
+    }
+
+    /// Has translated code read the ROM directly, which repeats from the address up to 4 GiB.
+    ///
+    /// # Safety
+    /// The host memory must stay valid and 16 KiB aligned while mapped.
+    pub unsafe fn set_rom(&self, rom: Option<(u32, &mut [u8])>) -> hvf::Result<()> {
+        let mut inner = self.inner();
+        let Some((base, bytes)) = rom else { return Ok(()) };
+        let want = (base, bytes.as_mut_ptr() as usize);
+        if inner.rom == Some(want) {
+            return Ok(());
+        }
+        assert!(inner.rom.is_none(), "the ROM stays where it is");
+        for ipa in (u64::from(base)..1 << 32).step_by(bytes.len()) {
+            unsafe { self.vm.map(bytes.as_mut_ptr(), ipa, bytes.len(), mem::READ)? };
+        }
+        inner.rom = Some(want);
         Ok(())
     }
 

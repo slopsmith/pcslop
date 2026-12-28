@@ -13,6 +13,7 @@ pub(crate) mod ich7;
 mod isa;
 pub(crate) mod k8;
 pub(crate) mod mcp51;
+pub(crate) mod mcpx;
 pub(crate) mod piix;
 pub(crate) mod piix4;
 pub(crate) mod vt82c686;

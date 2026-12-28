@@ -31,6 +31,7 @@ use x86::cpu::Cpu;
 use x86::interp::{Exit, step};
 
 struct Args {
+    boot_rom: Option<String>,
     machine: machine::Machine,
     bios: Option<String>,
     seabios: Option<String>,
@@ -157,6 +158,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let renderer = machine.renderer.clone().or_else(|| std::env::var("PCSLOP_R3D").ok());
     Ok(Some(Args {
         bios: cli.bios,
+        boot_rom: cli.boot_rom,
         seabios: cli.seabios,
         roms,
         nvram: cli.nvram.or(own_nvram),
@@ -578,6 +580,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let mut jit = if args.machine.jit {
         let (ptr, len) = board.ram_region();
         let vm = unsafe { jit::SharedVm::new(ptr, len, args.machine.cpus) };
+        let vm = vm.and_then(|vm| if board.flat_ram() { vm.with_flat_ram() } else { Ok(vm) });
         let vm = vm.map(|vm| match args.machine.jit_cache {
             Some(mib) => Arc::new(vm.with_code_cache((mib as usize) << 20)),
             None => Arc::new(vm),
@@ -747,6 +750,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             let window = board.vga_window();
             let r = unsafe { j.shared().set_framebuffer(fb).and_then(|_| j.shared().set_vga_window(window)) }
                 .and_then(|_| j.shared().set_shadowed_rom(board.shadowed_rom()))
+                .and_then(|_| unsafe { j.shared().set_rom(board.readable_rom()) })
                 .and_then(|_| j.shared().set_hidden_ram(board.hidden_ram()))
                 .and_then(|_| j.run(&mut cpu, &mut board));
             time.jit += t.elapsed();
@@ -1582,10 +1586,20 @@ fn read_bios(args: &Args) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The boot ROM that goes with `bios`, on a board that has one.
+fn read_boot_rom(args: &Args, bios: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let board = args.machine.board;
+    match (&args.boot_rom, board.boot_roms(bios)) {
+        (_, []) => Ok(None),
+        (Some(path), _) => read_file(path).map(Some),
+        (None, wanted) => find_rom(&format!("{} boot ROM", board.spec().name), "--boot-rom", &args.roms, wanted).map(Some),
+    }
+}
+
 fn read_vga_rom(args: &Args, model: pc::GpuModel) -> Result<Vec<u8>, String> {
     match &args.vga_rom {
         Some(path) => read_file(path),
-        None if args.machine.board.spec().has(pc::SlotKind::BuiltInX1600) => Ok(Vec::new()),
+        None if args.machine.board.spec().has(pc::SlotKind::BuiltInX1600) || model.roms().is_empty() => Ok(Vec::new()),
         None => find_rom(&format!("{} video BIOS", model.name()), "--vga-rom", &args.roms, model.roms()),
     }
 }
@@ -1604,6 +1618,13 @@ fn main() -> ExitCode {
     eprintln!("pcslop {VERSION}");
     let bios = match read_bios(&args) {
         Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let boot_rom = match read_boot_rom(&args, &bios) {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -1644,6 +1665,7 @@ fn main() -> ExitCode {
     let cfg = Config {
         memory: args.machine.memory.clone(),
         bios,
+        boot_rom,
         vgabios,
         cpus: args.machine.cpus,
         apic: true,

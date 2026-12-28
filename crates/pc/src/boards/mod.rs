@@ -5,7 +5,7 @@ use crate::battery::Power;
 use crate::board::Board;
 use crate::display::Gpu;
 use crate::nic;
-use crate::roms::Rom;
+use crate::roms::{self, Rom};
 use crate::smc;
 
 mod aopen_i945gtm_vhl;
@@ -21,6 +21,7 @@ mod gigabyte_k8n51gmf;
 mod sony_pcv_rx360ds;
 mod virtual_i440;
 mod w83627thf;
+mod xbox;
 
 pub struct Config {
     pub board: BoardModel,
@@ -30,6 +31,8 @@ pub struct Config {
     /// The size of each memory module in MiB.
     pub memory: Vec<u32>,
     pub bios: Vec<u8>,
+    /// The ROM in the south bridge that starts the BIOS, on a board that has one.
+    pub boot_rom: Option<Vec<u8>>,
     pub vgabios: Option<Vec<u8>>,
     /// Adds a local APIC and an I/O APIC.
     pub apic: bool,
@@ -92,6 +95,8 @@ pub enum BoardModel {
     GigabyteK8n51Gmf,
     /// An Apple iMac4,1: Intel 945GM and ICH7-M with a Radeon X1600, Socket M, running Apple's own EFI.
     AppleImac41,
+    /// A Microsoft Xbox: a Pentium III with NVIDIA's NV2A and MCPX, running the console's own BIOS.
+    Xbox,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,6 +106,8 @@ pub enum SlotKind {
     PciExpress,
     /// A Radeon X1600 soldered to the board, whose video BIOS is part of the board's firmware.
     BuiltInX1600,
+    /// The Xbox's GPU, which works from the board's RAM.
+    BuiltInNv2a,
     Pci,
     /// A network chip built into the board, whose cable is all there is to choose.
     Lan(nic::Model),
@@ -208,7 +215,12 @@ impl Spec {
     }
 
     pub fn has_floppy_controller(&self) -> bool {
-        !self.apple()
+        !self.apple() && !self.console()
+    }
+
+    /// A game console, with nothing to choose but its BIOS and its drives.
+    pub fn console(&self) -> bool {
+        self.has(SlotKind::BuiltInNv2a)
     }
 
     pub fn has(&self, kind: SlotKind) -> bool {
@@ -217,7 +229,7 @@ impl Spec {
 
     /// The place for the display adapter.
     pub fn display_slot(&self) -> &Slot {
-        let kinds = [SlotKind::Video, SlotKind::Agp, SlotKind::PciExpress, SlotKind::BuiltInX1600];
+        let kinds = [SlotKind::Video, SlotKind::Agp, SlotKind::PciExpress, SlotKind::BuiltInX1600, SlotKind::BuiltInNv2a];
         let slot = kinds.into_iter().find_map(|k| self.slots.iter().find(|s| s.kind == k));
         slot.expect("every board has a place for a display adapter")
     }
@@ -234,7 +246,7 @@ impl Spec {
 }
 
 impl BoardModel {
-    pub const ALL: [BoardModel; 11] = [
+    pub const ALL: [BoardModel; 12] = [
         BoardModel::VirtualI440fx,
         BoardModel::VirtualI440bx,
         BoardModel::AsusP3bF,
@@ -246,6 +258,7 @@ impl BoardModel {
         BoardModel::AopenI945GTmVhl,
         BoardModel::GigabyteK8n51Gmf,
         BoardModel::AppleImac41,
+        BoardModel::Xbox,
     ];
 
     pub fn spec(self) -> &'static Spec {
@@ -261,11 +274,17 @@ impl BoardModel {
             BoardModel::AopenI945GTmVhl => &aopen_i945gtm_vhl::SPEC,
             BoardModel::GigabyteK8n51Gmf => &gigabyte_k8n51gmf::SPEC,
             BoardModel::AppleImac41 => &apple_imac41::SPEC,
+            BoardModel::Xbox => &xbox::SPEC,
         }
     }
 
     pub fn by_id(id: &str) -> Option<BoardModel> {
         BoardModel::ALL.into_iter().find(|b| b.spec().id == id)
+    }
+
+    /// The boot ROMs that start `bios`, the better one first. Empty on a board without one.
+    pub fn boot_roms(self, bios: &[u8]) -> &'static [Rom] {
+        if self == BoardModel::Xbox { xbox::boot_roms(&roms::sha256(bios)) } else { &[] }
     }
 
     /// Whether the board runs its vendor's BIOS, which sets it up by itself.
@@ -318,5 +337,6 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         BoardModel::AopenI945GTmVhl => aopen_i945gtm_vhl::build(cfg),
         BoardModel::GigabyteK8n51Gmf => gigabyte_k8n51gmf::build(cfg),
         BoardModel::AppleImac41 => apple_imac41::build(cfg),
+        BoardModel::Xbox => xbox::build(cfg),
     }
 }

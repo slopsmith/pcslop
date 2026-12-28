@@ -66,6 +66,13 @@ pub(crate) struct Memory {
     pub watch: CodeWatch,
 }
 
+/// The ROM as the CPU sees it, for translated code to read directly.
+pub struct RomView {
+    pub bytes: Ram,
+    /// Firmware that runs before RAM works keeps its data in the CPU's cache.
+    pub writable: bool,
+}
+
 impl Memory {
     pub fn new(bytes: u32) -> Memory {
         let watch = CodeWatch { bits: vec![0; (bytes as usize >> 12).div_ceil(64)], ..CodeWatch::default() };
@@ -78,6 +85,8 @@ pub(crate) struct Clock {
     start: Instant,
     /// Board time at `start`, which a restored snapshot carries on from.
     base_ns: u64,
+    /// How fast the ACPI PM timer counts.
+    pub pm_timer_hz: u64,
     /// The host tick count just after `start` was taken.
     pub start_ticks: u64,
     /// The same clock for device threads.
@@ -87,7 +96,7 @@ pub(crate) struct Clock {
 impl Clock {
     fn new() -> Clock {
         let start = Instant::now();
-        Clock { start, base_ns: 0, start_ticks: x86::cpu::host_ticks(), shared: SharedClock::new(start) }
+        Clock { start, base_ns: 0, pm_timer_hz: PM_TIMER_HZ as u64, start_ticks: x86::cpu::host_ticks(), shared: SharedClock::new(start) }
     }
 
     pub fn now_ns(&self) -> u64 {
@@ -105,9 +114,9 @@ impl Clock {
     /// `umulh(host ticks, mul) + add`.
     pub fn pm_timer_formula(&self) -> (u64, u64) {
         let (numer, denom) = x86::cpu::host_timebase();
-        let mul = ((numer as u128 * PM_TIMER_HZ) << 64) / (denom as u128 * 1_000_000_000);
+        let mul = ((numer as u128 * self.pm_timer_hz as u128) << 64) / (denom as u128 * 1_000_000_000);
         let mul = mul.min(u64::MAX as u128) as u64;
-        let base = (self.base_ns as u128 * PM_TIMER_HZ / 1_000_000_000) as u64;
+        let base = (self.base_ns as u128 * self.pm_timer_hz as u128 / 1_000_000_000) as u64;
         (mul, base.wrapping_sub(((self.start_ticks as u128 * mul as u128) >> 64) as u64))
     }
 
@@ -199,6 +208,12 @@ pub(crate) struct Core {
     pub a20: A20,
     /// The system firmware's ROM, which ends at 4 GiB and at 1 MiB.
     pub rom: Vec<u8>,
+    /// How much of the address space below 4 GiB repeats the ROM.
+    pub rom_window: u32,
+    /// What the CPU sees of the ROM, if the chipset lays a boot ROM over it.
+    pub rom_view: Option<RomView>,
+    /// RAM has no hole below 1 MiB.
+    pub flat_ram: bool,
     /// The ROM is a flash chip that firmware can write.
     pub flash: Option<Flash>,
     /// The ROM is a flash chip behind an SPI controller instead.
@@ -264,6 +279,7 @@ impl Default for IsaPorts {
 impl Core {
     pub fn new(ram_bytes: u32, rom: Vec<u8>, irq: Interrupts, pci: PciBus) -> Core {
         assert!(rom.len().is_power_of_two() && rom.len() >= 0x2_0000, "BIOS must be a power of two >= 128 KiB");
+        let rom_window = rom.len() as u32;
         Core {
             mem: Memory::new(ram_bytes),
             clock: Clock::new(),
@@ -272,6 +288,9 @@ impl Core {
             dma: Dma::new(),
             a20: A20::new(),
             rom,
+            rom_window,
+            rom_view: None,
+            flat_ram: false,
             flash: None,
             spi_flash: None,
             smram: Smram::default(),
@@ -332,7 +351,7 @@ impl Core {
 
     /// Whether every access to 0xA0000..0xB0000 reaches the display.
     pub fn display_has_legacy_memory(&self) -> bool {
-        self.smm == 0 && (LEGACY_START..LEGACY_START + 0x1_0000).step_by(0x4000).all(|a| {
+        !self.flat_ram && self.smm == 0 && (LEGACY_START..LEGACY_START + 0x1_0000).step_by(0x4000).all(|a| {
             let ram = self.smram_at(a);
             !ram.read_ram && !ram.write_ram
         })
@@ -357,6 +376,9 @@ impl Core {
     /// For each 16 KiB chunk of 0xC0000..0x100000: `Some(writable)` when
     /// all reads go to RAM (a shadowed ROM), `None` otherwise.
     pub fn shadowed_rom(&self) -> [Option<bool>; 16] {
+        if self.flat_ram {
+            return [None; 16];
+        }
         std::array::from_fn(|chunk| {
             let pages = [0, 1, 2, 3].map(|page| self.shadow_at(ROM_START + (chunk as u32) * 0x4000 + page * 0x1000));
             pages.iter().all(|s| s.read_ram).then(|| pages.iter().all(|s| s.write_ram))
@@ -377,13 +399,21 @@ impl Core {
     }
 
     pub fn rom_byte(&self, off: usize) -> u8 {
+        let off = off % self.rom.len();
+        if let Some(v) = &self.rom_view {
+            return v.bytes[off];
+        }
         self.flash.as_ref().and_then(|f| f.id_byte(off)).unwrap_or(self.rom[off])
     }
 
     /// A write to the ROM's alias below 4 GiB, which only a flash chip takes.
     pub fn rom_write(&mut self, addr: u32, v: u8) {
-        let off = (addr - self.rom_base()) as usize;
-        if let Some(f) = &mut self.flash {
+        let off = (addr - self.rom_base()) as usize % self.rom.len();
+        if let Some(view) = &mut self.rom_view {
+            if view.writable {
+                view.bytes[off] = v;
+            }
+        } else if let Some(f) = &mut self.flash {
             f.write(&mut self.rom, off, v);
         }
     }
@@ -400,7 +430,7 @@ impl Core {
 
     /// Where the ROM's alias below 4 GiB starts.
     pub fn rom_base(&self) -> u32 {
-        0u32.wrapping_sub(self.rom.len() as u32)
+        0u32.wrapping_sub(self.rom_window)
     }
 
     /// The RAM address the aperture maps `addr` to.
@@ -415,7 +445,7 @@ impl Core {
         (self.a20.enabled() || self.in_smm())
             && self.ranks.is_none()
             && end <= self.mem.ram.len() as u64
-            && (end <= LEGACY_START as u64 || addr >= LEGACY_END)
+            && (self.flat_ram || end <= LEGACY_START as u64 || addr >= LEGACY_END)
             && (addr >= self.tseg.end || end <= self.tseg.start as u64 || self.reaches_tseg())
     }
 
@@ -437,6 +467,11 @@ impl Core {
     /// Whether `addr` is in TSEG and out of reach for the CPU the board is serving.
     pub fn hides(&self, addr: u32) -> bool {
         self.tseg.contains(&addr) && !self.reaches_tseg()
+    }
+
+    /// Whether `addr` is in the hole that PCs have in their RAM below 1 MiB.
+    pub fn in_legacy_hole(&self, addr: u32) -> bool {
+        !self.flat_ram && (LEGACY_START..LEGACY_END).contains(&addr)
     }
 
     /// The offset in `Memory::ram` that the host bridge decodes `addr` to.

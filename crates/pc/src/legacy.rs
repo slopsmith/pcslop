@@ -56,6 +56,10 @@ impl SystemTimer {
         SystemTimer { delay_port: Some(port), ..SystemTimer::default() }
     }
 
+    pub fn with_clock(hz: u64) -> SystemTimer {
+        SystemTimer { pit: Pit::with_clock(hz), ..SystemTimer::default() }
+    }
+
     /// How long an access to `port` lasts for a CPU that shares the board with busy ones, which
     /// must get to run meanwhile. A BIOS that starts one gives it time through these.
     pub fn delay_until(&self, port: u16, now: u64) -> Option<u64> {
@@ -150,7 +154,7 @@ impl Device for SystemTimer {
     }
 
     fn reset(&mut self, _core: &mut Core) {
-        *self = SystemTimer { speaker: self.speaker.take(), delay_port: self.delay_port, ..SystemTimer::default() };
+        *self = SystemTimer { pit: self.pit.restarted(), speaker: self.speaker.take(), delay_port: self.delay_port, ..SystemTimer::default() };
     }
 
     fn schema(&self) -> u64 {

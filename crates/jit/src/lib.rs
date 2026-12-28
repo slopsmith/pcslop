@@ -672,12 +672,12 @@ impl Jit {
     }
 
     fn with_space(shared: Arc<SharedVm>, cpu: usize, space: Space) -> hvf::Result<Jit> {
-        let (vm, smp, ram_len) = (shared.vm(), shared.smp(), shared.ram().1);
+        let (vm, board, ram_len) = (shared.vm(), shared.board(), shared.ram().1);
         let ipa = layout::ipa(cpu);
         let cache = CodeCache::new(shared.code_cache());
         let size = cache.end().next_multiple_of(2 << 20);
         let mut rt = GuestMemory::new(size).expect("runtime memory");
-        let (_, entries) = runtime::build(smp, space);
+        let (_, entries) = runtime::build(board, space);
         rt.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         rt.as_mut_slice()[layout::RSTACK..layout::RSTACK + layout::RSTACK_BYTES].fill(0xff);
         rt.as_mut_slice()[layout::FAULT_SITES..layout::FAULT_SITES_END].fill(0xff);
@@ -734,7 +734,7 @@ impl Jit {
             pc_samples: HashMap::default(),
             block_samples: HashMap::default(),
             host_samples: HashMap::default(),
-            verify: !smp && std::env::var_os("PCSLOP_JIT_VERIFY").is_some(),
+            verify: !board.smp && std::env::var_os("PCSLOP_JIT_VERIFY").is_some(),
             seg: None,
             key_ctx: 0,
             flat_epochs: (0, 0),
@@ -770,7 +770,7 @@ impl Jit {
         let pending = &mut jit.state().pending as *mut u32;
         jit.shared.plug_in(cpu, jit.vcpu.kicker(), pending);
         let v = &jit.vcpu;
-        if smp {
+        if board.smp {
             v.set_tso(true)?;
         }
         v.set_sys_reg(sysreg::MAIR_EL1, 0xff)?;
@@ -793,18 +793,18 @@ impl Jit {
     /// Puts the runtime where `space` has it and points the vCPU there.
     fn set_up_space(&mut self) -> hvf::Result<()> {
         const BOTH: u64 = 1 << 8 | 1 << 10 | 3 << 12 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 1 << 32 | 1 << 36;
-        let (space, smp, ipa) = (self.space, self.shared.smp(), layout::ipa(self.cpu));
-        let (code, entries) = runtime::build(smp, space);
+        let (space, board, ipa) = (self.space, self.shared.board(), layout::ipa(self.cpu));
+        let (code, entries) = runtime::build(board, space);
         assert!(layout::VECTORS + code.len() * 4 <= layout::LONG_VECTORS);
         self.entries = entries;
         self.mem.write_words(layout::VECTORS, &code);
         let long = self.long;
         if long {
-            let (code, entries) = runtime::long::build(smp);
+            let (code, entries) = runtime::long::build(board);
             self.entries = entries;
             self.mem.write_words(layout::LONG_VECTORS, &code);
         }
-        shadow::build_ttbr1(self.mem.as_mut_slice(), ipa, smp, space);
+        shadow::build_ttbr1(self.mem.as_mut_slice(), ipa, board.smp, space);
         let (sizes, top, state_at) = match space {
             Space::Low32 => (32 | 25 << 16, layout::TTBR1_L1, 0),
             Space::Full48 => {
@@ -1974,7 +1974,7 @@ impl Jit {
         self.stats.smc_invalidations += 1;
         let n = self.smc_counts.entry(page).or_default();
         *n += 1;
-        if *n >= SELF_CHECK_AFTER && !LEGACY_HOLE.contains(&page) {
+        if *n >= SELF_CHECK_AFTER && !(self.shared.board().hole && LEGACY_HOLE.contains(&page)) {
             self.self_check.insert(page);
         }
     }

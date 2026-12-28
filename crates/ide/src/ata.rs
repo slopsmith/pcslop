@@ -3,6 +3,7 @@
 use crate::DmaMemory;
 use crate::busmaster::DmaOutcome;
 use crate::channel::*;
+use crate::security;
 use crate::worker::{Job, Op};
 
 /// Where a read or write command starts and how many sectors it covers.
@@ -20,6 +21,9 @@ impl Channel {
     }
 
     pub fn ata_command(&mut self, cmd: u8, mem: &mut dyn DmaMemory) {
+        if self.disk().security.refuses(cmd) {
+            return self.abort();
+        }
         match cmd {
             0x10..=0x1f => self.complete(ST_DSC),
             0x20 | 0x21 => self.ata_pio_read(false, 1),
@@ -45,6 +49,8 @@ impl Channel {
             0xe7 | 0xea => self.ata_flush(),
             0xec => self.ata_identify(),
             0xef => self.set_features(),
+            security::SET_PASSWORD | security::UNLOCK | security::DISABLE_PASSWORD => self.ata_take_password(cmd),
+            security::FREEZE => self.ata_freeze(),
             0xf8 => self.ata_native_max(false),
             0x27 => self.ata_native_max(true),
             _ => self.abort(),
@@ -381,10 +387,11 @@ impl Channel {
         w[67] = 120;
         w[68] = 120;
         w[80] = 0x007e;
-        w[82] = (1 << 14) | (1 << 6) | (1 << 5);
+        w[82] = (1 << 14) | (1 << 6) | (1 << 5) | (1 << 1);
         w[83] = (1 << 14) | (1 << 13) | (1 << 12) | (1 << 10);
         w[84] = 1 << 14;
-        w[85] = (1 << 14) | (1 << 6) | if d.wcache { 1 << 5 } else { 0 };
+        w[85] = (1 << 14) | (1 << 6) | if d.wcache { 1 << 5 } else { 0 } | (disk.security.enabled() as u16) << 1;
+        w[128] = disk.security.identify_word();
         w[86] = (1 << 13) | (1 << 12) | (1 << 10);
         w[87] = 1 << 14;
         w[93] = reset_result;

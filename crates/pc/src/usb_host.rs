@@ -60,6 +60,11 @@ impl UsbHost {
         UsbHost::with(Controller::Uhci(usb::Uhci::new()), function)
     }
 
+    /// An OHCI controller with nothing plugged in.
+    pub fn empty_ohci(function: usize) -> UsbHost {
+        UsbHost::with(Controller::Ohci(usb::Ohci::new()), function)
+    }
+
     /// Like `new`, with an OHCI controller.
     pub fn ohci(function: usize, keyboard: bool) -> UsbHost {
         UsbHost::with(Controller::Ohci(usb::Ohci::new()), function).plug_in(keyboard)

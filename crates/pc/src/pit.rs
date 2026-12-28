@@ -14,11 +14,15 @@ const PORT_READ_NS: u64 = 1_000;
 const REFRESH_STEP_NS: u64 = 4_000;
 
 pub(crate) fn ticks_at(ns: u64) -> u64 {
-    (ns as u128 * FREQ_HZ as u128 / 1_000_000_000) as u64
+    ticks(ns, FREQ_HZ)
 }
 
-fn ns_at(ticks: u64) -> u64 {
-    (ticks as u128 * 1_000_000_000).div_ceil(FREQ_HZ as u128) as u64
+fn ticks(ns: u64, hz: u64) -> u64 {
+    (ns as u128 * hz as u128 / 1_000_000_000) as u64
+}
+
+fn ns_at(ticks: u64, hz: u64) -> u64 {
+    (ticks as u128 * 1_000_000_000).div_ceil(hz as u128) as u64
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, snapshot::Snap)]
@@ -107,6 +111,8 @@ impl Channel {
 #[derive(snapshot::Snap)]
 pub struct Pit {
     ch: [Channel; 3],
+    #[snap(skip)]
+    hz: u64,
     /// Tick up to which channel 0 edges have been reported.
     irq_seen: u64,
     port61: u8,
@@ -122,15 +128,25 @@ impl Default for Pit {
         let mut ch: [Channel; 3] = Default::default();
         ch[0].gate = true;
         ch[1].gate = true;
-        Pit { ch, irq_seen: 0, port61: 0, refresh_ns: 0, refresh_read_ns: 0 }
+        Pit { ch, hz: FREQ_HZ, irq_seen: 0, port61: 0, refresh_ns: 0, refresh_read_ns: 0 }
     }
 }
 
 impl Pit {
+    /// A timer that counts at `hz`.
+    pub fn with_clock(hz: u64) -> Pit {
+        Pit { hz, ..Pit::default() }
+    }
+
+    /// The same timer after a reset.
+    pub fn restarted(&self) -> Pit {
+        Pit::with_clock(self.hz)
+    }
+
     /// Number of channel-0 rising edges between the last poll and `now_ns`.
     /// Channel-0 edges since the last call, capped at one second's worth.
     pub fn poll_irq0(&mut self, now_ns: u64) -> u32 {
-        let now = ticks_at(now_ns);
+        let now = ticks(now_ns, self.hz);
         let mut edges = 0;
         while let Some(edge) = self.ch[0].next_edge(self.irq_seen) {
             if edge > now {
@@ -151,14 +167,14 @@ impl Pit {
 
     /// The time between two channel-0 edges, or 0 if it does not repeat.
     pub fn irq0_period_ns(&self) -> u64 {
-        if matches!(self.ch[0].mode, 2 | 3) { ns_at(self.ch[0].period()) } else { 0 }
+        if matches!(self.ch[0].mode, 2 | 3) { ns_at(self.ch[0].period(), self.hz) } else { 0 }
     }
 
     /// Nanoseconds until the next channel-0 edge, if one is scheduled.
     pub fn next_irq0_ns(&self, now_ns: u64) -> Option<u64> {
-        let now = ticks_at(now_ns);
+        let now = ticks(now_ns, self.hz);
         let edge = self.ch[0].next_edge(now.max(self.irq_seen))?;
-        Some(ns_at(edge).saturating_sub(now_ns))
+        Some(ns_at(edge, self.hz).saturating_sub(now_ns))
     }
 
     /// What drives the PC speaker: channel 2, where port 0x61 lets it through.
@@ -177,7 +193,7 @@ impl Pit {
     }
 
     pub fn read(&mut self, port: u16, now_ns: u64) -> u8 {
-        let now = ticks_at(now_ns);
+        let now = ticks(now_ns, self.hz);
         if port == 0x61 {
             self.refresh_ns += now_ns.saturating_sub(self.refresh_read_ns).min(REFRESH_STEP_NS);
             self.refresh_read_ns = now_ns;
@@ -217,7 +233,7 @@ impl Pit {
     }
 
     pub fn write(&mut self, port: u16, v: u8, now_ns: u64) {
-        let now = ticks_at(now_ns);
+        let now = ticks(now_ns, self.hz);
         match port {
             0x61 => {
                 let gate = v & 1 != 0;
@@ -317,7 +333,7 @@ mod tests {
         p.write(0x43, 0x34, 0);
         p.write(0x40, 0x9c, 0);
         p.write(0x40, 0x2e, 0);
-        let one_period_ns = ns_at(0x2e9c);
+        let one_period_ns = ns_at(0x2e9c, FREQ_HZ);
         assert_eq!(p.poll_irq0(one_period_ns / 2), 0);
         assert_eq!(p.poll_irq0(one_period_ns + 1000), 1);
         assert_eq!(p.poll_irq0(3 * one_period_ns + 1000), 2);
@@ -329,11 +345,11 @@ mod tests {
         p.write(0x43, 0x38, 0);
         p.write(0x40, 0x00, 0);
         p.write(0x40, 0x10, 0);
-        assert_eq!(p.poll_irq0(ns_at(0xfff)), 0);
-        assert!(p.next_irq0_ns(ns_at(0xfff)).is_some());
-        assert_eq!(p.poll_irq0(ns_at(0x1002)), 1);
-        assert_eq!(p.poll_irq0(ns_at(0x3000)), 0);
-        assert_eq!(p.next_irq0_ns(ns_at(0x3000)), None);
+        assert_eq!(p.poll_irq0(ns_at(0xfff, FREQ_HZ)), 0);
+        assert!(p.next_irq0_ns(ns_at(0xfff, FREQ_HZ)).is_some());
+        assert_eq!(p.poll_irq0(ns_at(0x1002, FREQ_HZ)), 1);
+        assert_eq!(p.poll_irq0(ns_at(0x3000, FREQ_HZ)), 0);
+        assert_eq!(p.next_irq0_ns(ns_at(0x3000, FREQ_HZ)), None);
     }
 
     #[test]
@@ -342,9 +358,9 @@ mod tests {
         p.write(0x43, 0x34, 0);
         p.write(0x40, 0x00, 0);
         p.write(0x40, 0x10, 0);
-        p.write(0x43, 0x00, ns_at(0x100));
-        let lo = p.read(0x40, ns_at(0x800));
-        let hi = p.read(0x40, ns_at(0x800));
+        p.write(0x43, 0x00, ns_at(0x100, FREQ_HZ));
+        let lo = p.read(0x40, ns_at(0x800, FREQ_HZ));
+        let hi = p.read(0x40, ns_at(0x800, FREQ_HZ));
         assert_eq!(u16::from_le_bytes([lo, hi]), 0x1000 - 0x100);
     }
 
@@ -353,13 +369,13 @@ mod tests {
         let mut p = Pit::default();
         p.write(0x43, 0xb6, 0);
         p.write(0x42, 0xa9, 0);
-        p.write(0x42, 0x04, ns_at(5));
+        p.write(0x42, 0x04, ns_at(5, FREQ_HZ));
         assert_eq!(p.speaker(), Line::Held(false));
-        p.write(0x61, 0x03, ns_at(100));
+        p.write(0x61, 0x03, ns_at(100, FREQ_HZ));
         assert_eq!(p.speaker(), Line::Counter { mode: 3, period: 0x4a9, start: 100 });
-        p.write(0x61, 0x02, ns_at(200));
+        p.write(0x61, 0x02, ns_at(200, FREQ_HZ));
         assert_eq!(p.speaker(), Line::Held(true), "a stopped square wave stays high");
-        p.write(0x61, 0x00, ns_at(300));
+        p.write(0x61, 0x00, ns_at(300, FREQ_HZ));
         assert_eq!(p.speaker(), Line::Held(false));
     }
 
@@ -383,7 +399,7 @@ mod tests {
         p.write(0x43, 0xb0, 0);
         p.write(0x42, 0x10, 0);
         p.write(0x42, 0x00, 0);
-        assert_eq!(p.read(0x61, ns_at(8)) & 0x20, 0);
-        assert_ne!(p.read(0x61, ns_at(0x11)) & 0x20, 0);
+        assert_eq!(p.read(0x61, ns_at(8, FREQ_HZ)) & 0x20, 0);
+        assert_ne!(p.read(0x61, ns_at(0x11, FREQ_HZ)) & 0x20, 0);
     }
 }

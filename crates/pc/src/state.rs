@@ -224,6 +224,7 @@ mod tests {
         let mut b = Board::new(Config {
             memory: vec![4],
             bios: vec![0; 0x2_0000],
+            boot_rom: None,
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
@@ -313,6 +314,7 @@ mod tests {
         let mut b = Board::new(Config {
             memory: vec![4],
             bios: vec![0; 0x2_0000],
+            boot_rom: None,
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
@@ -337,6 +339,7 @@ mod tests {
         let mut b = Board::new(Config {
             memory: vec![8],
             bios: vec![1; 0x2_0000],
+            boot_rom: None,
             vgabios: None,
             apic: true,
             board: BoardModel::VirtualI440fx,
@@ -362,6 +365,7 @@ mod tests {
             Board::new(Config {
                 memory: vec![64],
                 bios: vec![0; 0x2_0000],
+                boot_rom: None,
                 vgabios: None,
                 apic: true,
                 power: battery::Power::default(),

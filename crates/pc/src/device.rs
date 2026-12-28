@@ -170,6 +170,9 @@ pub(crate) trait Device: Any {
     /// The power button was pressed.
     fn power_button(&mut self, _core: &mut Core) {}
 
+    /// A disc was put into the CD-ROM or DVD drive, or taken out.
+    fn disc_changed(&mut self, _present: bool, _core: &mut Core) {}
+
     /// The ACPI PM timer's port, on the device that has it, while it decodes.
     fn pm_timer_port(&self, _pci: &PciBus) -> Option<u16> {
         None

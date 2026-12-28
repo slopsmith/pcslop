@@ -77,24 +77,9 @@ impl Chips {
         &mut *self.0[index].1
     }
 
-    /// Runs any transaction but a block transfer on the two data bytes.
-    /// False if nothing answers.
+    /// Like `transact` below, on the chip that the address is for.
     pub fn transact(&mut self, t: Transaction, data: &mut [u8; 2]) -> bool {
-        let Some(at) = self.find(t.addr) else { return false };
-        let chip = self.chip(at);
-        match (t.protocol, t.read) {
-            (protocol::QUICK, _) | (protocol::BYTE, false) => {}
-            (protocol::BYTE, true) => data[0] = chip.read(0),
-            (protocol::BYTE_DATA, true) => data[0] = chip.read(t.cmd),
-            (protocol::BYTE_DATA, false) => chip.write(t.cmd, data[0]),
-            (protocol::WORD_DATA, true) => *data = [chip.read(t.cmd), chip.read(t.cmd.wrapping_add(1))],
-            (protocol::WORD_DATA, false) => {
-                chip.write(t.cmd, data[0]);
-                chip.write(t.cmd.wrapping_add(1), data[1]);
-            }
-            _ => return false,
-        }
-        true
+        self.find(t.addr).is_some_and(|at| transact(self.chip(at), t, data))
     }
 
     pub fn reset(&mut self) {
@@ -137,6 +122,23 @@ impl Chips {
         }
         Ok(())
     }
+}
+
+/// Runs any transaction but a block transfer on the two data bytes. False if the chip does not answer.
+pub(crate) fn transact(chip: &mut dyn Chip, t: Transaction, data: &mut [u8; 2]) -> bool {
+    match (t.protocol, t.read) {
+        (protocol::QUICK, _) | (protocol::BYTE, false) => {}
+        (protocol::BYTE, true) => data[0] = chip.read(0),
+        (protocol::BYTE_DATA, true) => data[0] = chip.read(t.cmd),
+        (protocol::BYTE_DATA, false) => chip.write(t.cmd, data[0]),
+        (protocol::WORD_DATA, true) => *data = [chip.read(t.cmd), chip.read(t.cmd.wrapping_add(1))],
+        (protocol::WORD_DATA, false) => {
+            chip.write(t.cmd, data[0]);
+            chip.write(t.cmd.wrapping_add(1), data[1]);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// A chip that keeps whatever is written to it.

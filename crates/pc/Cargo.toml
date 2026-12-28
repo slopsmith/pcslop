@@ -22,4 +22,5 @@ usb = { path = "../usb" }
 vga = { path = "../vga" }
 voodoo = { path = "../voodoo" }
 x86 = { path = "../x86" }
+sha1 = "0.10"
 sha2 = "0.10"

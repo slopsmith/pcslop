@@ -8,6 +8,7 @@ fn board() -> Board {
     Board::new(Config {
         memory: vec![1],
         bios: vec![0; 0x2_0000],
+        boot_rom: None,
         vgabios: None,
         cpus: 1,
         apic: true,
@@ -560,6 +561,7 @@ fn bx_board() -> Board {
     Board::new(Config {
         memory: vec![64],
         bios: vec![0; 0x2_0000],
+        boot_rom: None,
         vgabios: None,
         cpus: 1,
         apic: true,
@@ -580,6 +582,7 @@ fn ich7_ide_model_reports_its_id_with_both_channels_decoding() {
     let mut b = Board::new(Config {
         memory: vec![1],
         bios: vec![0; 0x2_0000],
+        boot_rom: None,
         vgabios: None,
         cpus: 1,
         apic: true,
@@ -765,6 +768,7 @@ fn p4b_config() -> Config {
         memory: vec![64],
         bios: vec![0xff; 0x4_0000],
         vgabios: None,
+        boot_rom: None,
         cpus: 1,
         apic: true,
         board: BoardModel::AsusP4b,

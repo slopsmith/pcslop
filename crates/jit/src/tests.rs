@@ -136,6 +136,11 @@ thread_local! {
     static FULL48: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Set by tests of boards whose RAM has no hole below 1 MiB.
+    static FLAT_RAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn in_full48(test: fn()) {
     FULL48.with(|f| f.set(true));
     test();
@@ -382,6 +387,7 @@ fn run_jit(cpu: &mut Cpu, bus: &mut FlatBus) -> Stats {
 fn run_jit_with(cpu: &mut Cpu, bus: &mut FlatBus, before: impl FnOnce(&mut Jit), after: impl FnOnce(&mut Jit)) -> Stats {
     let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vm = unsafe { SharedVm::new(bus.ram.as_ptr(), RAM, if SMP.with(|s| s.get()) { 2 } else { 1 }).unwrap() };
+    let vm = if FLAT_RAM.with(|f| f.get()) { vm.with_flat_ram().unwrap() } else { vm };
     let vm = sized(vm);
     let space = if FULL48.with(|f| f.get()) { Space::Full48 } else { default_space() };
     let mut jit = Jit::with_space(vm.into(), 0, space).unwrap();
@@ -1259,7 +1265,7 @@ fn a_run_of_sse_instructions_checks_once_and_keeps_xmm_in_registers() {
         }
     }
     code.push(0xf4);
-    let (_, entries) = runtime::build(false, Space::Low32);
+    let (_, entries) = runtime::build(runtime::Board { smp: false, hole: true }, Space::Low32);
     let c = translate::compile(
         0x1000,
         x86::cpuid::Model::Core2.isa(),
@@ -1299,7 +1305,7 @@ fn sse_code_between_x87_instructions_keeps_the_x87_state_in_registers() {
         0xd9, 0x1d, 0x08, 0x30, 0, 0,    // fstp dword [0x3008]
         0xf4, // hlt
     ];
-    let (_, entries) = runtime::build(false, Space::Low32);
+    let (_, entries) = runtime::build(runtime::Board { smp: false, hole: true }, Space::Low32);
     let c = translate::compile(
         0x1000,
         x86::cpuid::Model::Core2.isa(),
@@ -4176,6 +4182,45 @@ fn shadowed_rom_chunks_are_read_without_exits() {
 }
 
 #[test]
+fn ram_without_a_hole_is_used_directly_below_1_mib() {
+    let code = [
+        0x89, 0x0d, 0x10, 0x00, 0x0a, 0x00, // mov [0xa0010], ecx
+        0xa1, 0x10, 0x00, 0x0a, 0x00, // mov eax, [0xa0010]
+        0x89, 0x0d, 0xfc, 0xff, 0x0f, 0x00, // mov [0xffffc], ecx
+        0xf4,
+    ];
+    let run = || {
+        let mut cpu = flat_cpu(0x1000, 0x8000);
+        cpu.regs[1] = 0x5555_aaaa;
+        let mut bus = bus_with(0x1000, &code);
+        let stats = run_jit(&mut cpu, &mut bus);
+        assert_eq!(cpu.regs[0], 0x5555_aaaa);
+        assert_eq!(&bus.ram.as_slice()[0xffffc..0x10_0000], &0x5555_aaaau32.to_le_bytes());
+        stats.mmio_exits
+    };
+    assert_eq!(run(), 3);
+    FLAT_RAM.with(|f| f.set(true));
+    assert_eq!(run(), 0);
+    FULL48.with(|f| f.set(true));
+    assert_eq!(run(), 0);
+}
+
+#[test]
+fn a_rom_is_read_directly_everywhere_it_repeats() {
+    let code = [
+        0xa1, 0x04, 0x00, 0xff, 0xff, // mov eax, [0xffff0004]
+        0x8b, 0x1d, 0x04, 0x40, 0xff, 0xff, // mov ebx, [0xffff4004]
+        0xf4,
+    ];
+    let mut cpu = flat_cpu(0x1000, 0x8000);
+    let mut bus = bus_with(0x1000, &code);
+    let mut rom = GuestMemory::new(0x4000).unwrap();
+    rom.as_mut_slice()[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    let stats = run_jit_with(&mut cpu, &mut bus, |j| unsafe { j.shared.set_rom(Some((0xffff_0000, rom.as_mut_slice()))).unwrap() }, |_| {});
+    assert_eq!((cpu.regs[0], cpu.regs[3], stats.mmio_exits), (0x1122_3344, 0x1122_3344, 0));
+}
+
+#[test]
 fn a_write_that_turns_a20_off_wraps_the_accesses_after_it() {
     let mut code = vec![0xb0, 0x00, 0xe6, 0x92]; // mov al, 0; out 0x92, al
     code.extend([0x43; 4 * INTERP_RUN_TAIL]); // inc ebx
@@ -4751,7 +4796,7 @@ fn code_rewritten_through_the_aperture_is_translated_again() {
 #[test]
 #[ignore]
 fn dump_runtime_code() {
-    let (code, e) = crate::runtime::build(false, default_space());
+    let (code, e) = crate::runtime::build(crate::runtime::Board { smp: false, hole: true }, default_space());
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(std::env::var("RT_OUT").unwrap(), bytes).unwrap();
     eprintln!("resume {:#x} dispatch {:#x} exit {:#x}", e.resume, e.dispatch, e.exit);

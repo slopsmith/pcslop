@@ -9,7 +9,7 @@ use crate::address_map::AddressMap;
 use crate::audio::{self, Audio};
 use crate::battery::{self, PowerDevice};
 use crate::chipset::{mcp51, vt82c686};
-use crate::core::{Core, LEGACY_END, LEGACY_START};
+use crate::core::Core;
 use crate::device::{Claim, Devices, Handle, Io, Mmio, bytes_le, floating};
 use crate::display::Display;
 use crate::fdc::Geometry;
@@ -450,6 +450,11 @@ impl Board {
         (self.core.mem.ram.as_mut_ptr(), self.core.mem.ram.len())
     }
 
+    /// Whether RAM goes on through 0xA0000 to 0xFFFFF.
+    pub fn flat_ram(&self) -> bool {
+        self.core.flat_ram
+    }
+
     pub fn ram(&self) -> &[u8] {
         &self.core.mem.ram
     }
@@ -783,6 +788,12 @@ impl Board {
         self.core.shadowed_rom()
     }
 
+    /// The address space that repeats the ROM up to 4 GiB, and the ROM's bytes, if translated code may read them directly.
+    pub fn readable_rom(&mut self) -> Option<(u32, &mut [u8])> {
+        let base = self.core.rom_base();
+        self.core.rom_view.as_mut().map(|v| (base, &mut v.bytes[..]))
+    }
+
     /// The RAM that only system management mode reaches, which translated code must not see.
     pub fn hidden_ram(&self) -> std::ops::Range<u32> {
         self.core.hidden_ram()
@@ -819,6 +830,7 @@ impl Board {
         self.finish_ide();
         self.devices.get_mut(at.ide).ide.attach_cdrom(at.channel, at.slot, medium);
         self.cdrom = path.map(str::to_string);
+        self.devices.at_mut(self.parts.pm).disc_changed(path.is_some(), &mut self.core);
         Ok(())
     }
 
@@ -899,7 +911,11 @@ impl Board {
         }
         self.finish_ide();
         let at = self.parts.drives.disks[n];
-        self.devices.get_mut(at.ide).ide.attach_disk(at.channel, at.slot, b);
+        let ide = &mut self.devices.get_mut(at.ide).ide;
+        ide.attach_disk(at.channel, at.slot, b);
+        if self.model.spec().console() {
+            ide.lock_disk(at.channel, at.slot);
+        }
         Ok(())
     }
 
@@ -978,7 +994,7 @@ impl Board {
     fn read_slow(&mut self, addr: u32) -> u8 {
         let core = &mut self.core;
         let addr = core.mask_a20(addr);
-        if (LEGACY_START..LEGACY_END).contains(&addr) {
+        if core.in_legacy_hole(addr) {
             if addr < 0xc_0000 {
                 if core.smram_at(addr).read_ram {
                     return core.mem.ram[addr as usize];
@@ -1003,7 +1019,7 @@ impl Board {
         let core = &mut self.core;
         let addr = core.mask_a20(addr);
         core.mem.watch.note_write(addr);
-        if (LEGACY_START..LEGACY_END).contains(&addr) {
+        if core.in_legacy_hole(addr) {
             if addr < 0xc_0000 {
                 if core.smram_at(addr).write_ram {
                     core.mem.ram[addr as usize] = v;

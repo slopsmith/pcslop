@@ -13,7 +13,7 @@
 use a64::{Asm, Cond, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
 use x86::cpu::{SS, cr4, flags};
 
-use super::{Entries, HASH_MUL, STATE, STATE_AT, STATE_FAR, ctl_maintenance, fault, map_leaf, replace, restore_scratch, save_scratch, apic_access};
+use super::{Board, Entries, HASH_MUL, STATE, STATE_AT, STATE_FAR, ctl_maintenance, fault, map_leaf, replace, restore_scratch, save_scratch, apic_access};
 use crate::layout::{self, Space};
 use crate::shadow;
 use crate::state::{self, fill, long, reason, switched, walk};
@@ -146,7 +146,7 @@ pub fn check_canonical(a: &mut Asm, lin: Reg, t: Reg, bad: Label) {
 
 /// `try_fill` for the four levels of long mode. Directories the CPU has not
 /// marked accessed yet are left to the host, as are large pages of 1 GiB.
-fn try_fill(a: &mut Asm, fail: Label, guest: fault::Entry, smp: bool) {
+fn try_fill(a: &mut Asm, fail: Label, guest: fault::Entry, board: Board) {
     let (esr, far, eff, flags, count, leaf, t6, t7, phys_va, ram) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7), r(8), r(9));
     let (entry_va, pde, user, write, phys, pte, nx) = (r(10), r(11), r(12), r(13), r(14), r(16), r(17));
     a.mrs(esr, sysreg::ESR_EL1);
@@ -261,7 +261,7 @@ fn try_fill(a: &mut Asm, fail: Label, guest: fault::Entry, smp: bool) {
     a.logic_shift(Logic::Orr, false, Size::W, t6, t6, write, Shift::Lsl, 6);
     a.eor(Size::W, t7, t6, last);
     a.cbz(Size::W, t7, marked);
-    if smp {
+    if board.smp {
         replace(a, entry_va, last, t6, t7, fail);
     } else {
         a.str(Width::W, t6, entry_va, 0);
@@ -289,7 +289,7 @@ fn try_fill(a: &mut Asm, fail: Label, guest: fault::Entry, smp: bool) {
     a.ubfx(Size::W, eff, flags, walk::PGE.trailing_zeros(), 1);
     a.and(Size::W, t7, t7, eff);
     a.logic_shift(Logic::Orr, false, Size::W, t6, t6, t7, Shift::Lsl, 1);
-    map_leaf(a, SPACE, fail, smp, true);
+    map_leaf(a, SPACE, fail, board, true);
 }
 
 /// `rd` = SF, ZF, AF, PF and CF where EFLAGS has them, with the reserved bit 1.
@@ -504,7 +504,7 @@ fn write_cr3(a: &mut Asm, slow: Label) {
 }
 
 /// Builds the vectors and code, to be placed at `layout::LONG_VECTORS`.
-pub fn build(smp: bool) -> (Vec<u32>, Entries) {
+pub fn build(board: Board) -> (Vec<u32>, Entries) {
     let mut a = asm();
     let (fault, unexpected) = (a.label(), a.label());
     for slot in 0..16 {
@@ -627,10 +627,10 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
             apic_access(&mut a, fill);
             a.bind(fill);
             let guest = fault::Entry::new(&mut a);
-            try_fill(&mut a, slow, guest, smp);
+            try_fill(&mut a, slow, guest, board);
             restore_scratch(&mut a);
             a.eret();
-            fault::deliver_long(&mut a, SPACE, smp, guest, probe, dispatch, slow);
+            fault::deliver_long(&mut a, SPACE, board, guest, probe, dispatch, slow);
             a.bind(slow);
             a.mrs(r(2), sysreg::ELR_EL1);
             a.adr(r(3), probe);
@@ -729,7 +729,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
         desc_read: 0,
         load_seg: 0,
         flush: at(flush_pos),
-        smp,
+        smp: board.smp,
         space: SPACE,
         syscall: at(syscall_pos),
         sysret: at(sysret_pos),

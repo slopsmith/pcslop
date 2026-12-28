@@ -8,6 +8,7 @@ use crate::DmaMemory;
 use crate::atapi::{Cdrom, sense};
 use crate::backend::BlockBackend;
 use crate::busmaster::{BusMaster, Plan};
+use crate::security::Security;
 use crate::worker::{Done, Link};
 
 pub const ST_BSY: u8 = 0x80;
@@ -103,6 +104,10 @@ pub enum Pio {
         left: u32,
         block: u32,
     },
+    /// The 512 bytes of a security command.
+    Password {
+        command: u8,
+    },
     Packet,
     AtapiIn {
         stream: Stream,
@@ -129,7 +134,7 @@ impl Default for DmaReq {
 
 impl Pio {
     fn host_writes(&self) -> bool {
-        matches!(self, Pio::AtaWrite { .. } | Pio::Packet | Pio::AtapiOut { .. })
+        matches!(self, Pio::AtaWrite { .. } | Pio::Password { .. } | Pio::Packet | Pio::AtapiOut { .. })
     }
 }
 
@@ -162,6 +167,7 @@ pub struct Disk {
     pub cyls: u16,
     pub heads: u8,
     pub spt: u8,
+    pub security: Security,
 }
 
 pub enum Kind {
@@ -317,8 +323,10 @@ impl Device {
     fn hard_reset(&mut self) {
         self.power_on_defaults();
         self.soft_reset();
-        if let Kind::Cdrom(c) = &mut self.kind {
-            c.power_on();
+        match &mut self.kind {
+            Kind::Cdrom(c) => c.power_on(),
+            Kind::Disk(d) => d.security.power_on(),
+            Kind::None => {}
         }
     }
 }
@@ -421,7 +429,7 @@ impl Channel {
         let sectors = backend.len() / 512;
         let (cyls, heads, spt) = default_geometry(sectors);
         let d = &mut self.dev[slot];
-        d.kind = Kind::Disk(Disk { backend, sectors, cyls, heads, spt });
+        d.kind = Kind::Disk(Disk { backend, sectors, cyls, heads, spt, security: Security::default() });
         d.serial = format!("SLOPHD{:014}", slot + 1);
         d.hard_reset();
     }
@@ -657,6 +665,7 @@ impl Channel {
             }
             Pio::AtaRead { lba, left, block } => self.ata_read_block(lba, left, block),
             Pio::AtaWrite { lba, left, block } => self.ata_write_block_done(lba, left, block),
+            Pio::Password { command } => self.ata_password(command),
             Pio::Packet => {
                 let mut cdb = [0u8; 12];
                 cdb.copy_from_slice(&self.dev[self.sel].buf[..12]);

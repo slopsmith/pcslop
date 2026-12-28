@@ -200,6 +200,9 @@ pub struct Cli {
     /// The board's BIOS, instead of the one that is found for it
     #[arg(long, help_heading = "Firmware", value_name = "FILE")]
     pub bios: Option<String>,
+    /// The Xbox's 512-byte boot ROM, instead of the one in the ROM folders that goes with its BIOS
+    #[arg(long, help_heading = "Firmware", value_name = "FILE")]
+    pub boot_rom: Option<String>,
     /// SeaBIOS image for the virtual boards
     ///
     /// By default it is references/seabios in a checkout that holds the program or the current folder.

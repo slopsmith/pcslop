@@ -6,6 +6,7 @@ mod atapi;
 mod backend;
 mod busmaster;
 mod channel;
+mod security;
 mod vhd;
 mod worker;
 
@@ -95,6 +96,13 @@ impl Ide {
 
     pub fn attach_disk(&mut self, channel: usize, slot: usize, b: Box<dyn BlockBackend>) {
         self.ch[channel].attach_disk(slot, b);
+    }
+
+    /// Gives the disk in the slot a password, which it wants after every power-on. Any password is right.
+    pub fn lock_disk(&mut self, channel: usize, slot: usize) {
+        if let channel::Kind::Disk(d) = &mut self.ch[channel].dev[slot].kind {
+            d.security = security::Security::with_password();
+        }
     }
 
     /// Whether the slot has a drive.

@@ -48,6 +48,7 @@ mod tests;
 pub mod uart;
 mod usb_host;
 mod voodoo;
+mod xbox_eeprom;
 
 pub use board::{Ac97Model, Board};
 pub use boards::{BoardModel, Config, IdeModel, MemorySlots, Slot, SlotKind, Spec};

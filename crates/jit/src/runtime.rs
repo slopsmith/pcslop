@@ -266,10 +266,19 @@ fn shadow_leaf(a: &mut Asm, space: Space, lin: Reg, absent: Label) {
     a.tbz(r(1), 0, absent);
 }
 
+/// What the runtime has to know about the machine.
+#[derive(Clone, Copy)]
+pub struct Board {
+    /// More than one CPU uses the RAM.
+    pub smp: bool,
+    /// RAM from 0xA0000 to 0xFFFFF is left to the bus.
+    pub hole: bool,
+}
+
 /// Fills a shadow leaf for the current fault from the x86 page tables; cases
 /// for the host branch to `fail` and ones for the guest to `guest`, with
 /// x0..x17 saved in `State::scratch`.
-fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, smp: bool) {
+fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, board: Board) {
     let (esr, far, flags, count, leaf, t6, t7, phys_va, ram) = (r(0), r(1), r(3), r(4), r(5), r(6), r(7), r(8), r(9));
     let (pde_va, pde, user, write, eff, pte_va, pte) = (r(10), r(11), r(12), r(13), r(2), r(15), r(16));
     let phys = r(14);
@@ -446,7 +455,7 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, smp: bo
     a.add_shift(Size::W, phys, phys, t6, Shift::Lsl, 12);
     logic(a, Logic::Orr, Size::W, t6, pde, 0x20);
     a.logic_shift(Logic::Orr, false, Size::W, t6, t6, write, Shift::Lsl, 6);
-    if smp {
+    if board.smp {
         replace(a, pde_va, pde, t6, t7, fail);
     } else {
         a.str(Width::W, t6, pde_va, 0);
@@ -456,7 +465,7 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, smp: bo
     a.movz(Size::W, t6, fill::BIG, 0);
     a.b(bits_done);
     a.bind(is_small);
-    if smp {
+    if board.smp {
         let dir_done = a.label();
         a.tbnz(pde, 5, dir_done);
         logic(a, Logic::Orr, Size::W, t6, pde, 0x20);
@@ -487,14 +496,14 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, smp: bo
     a.and(Size::W, t7, t7, eff);
     a.logic_shift(Logic::Orr, false, Size::W, t6, t6, t7, Shift::Lsl, 1);
 
-    map_leaf(a, space, fail, smp, false);
+    map_leaf(a, space, fail, board, false);
 }
 
 /// The rest of a fill, once the walk found that `far` maps to `phys`. `pde`
 /// and `pte` are the entries, `pte` 0 for a large page, and `t6` has the
 /// `fill` flags so far. In long mode `pde` holds the whole walk's R/W in its
 /// bit 1, and x17 whether the page may not be executed.
-fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
+fn map_leaf(a: &mut Asm, space: Space, fail: Label, board: Board, long: bool) {
     let (far, flags, count, leaf, t6, t7, ram) = (r(1), r(3), r(4), r(5), r(6), r(7), r(9));
     let (pde_va, pde, user, write, eff, phys, pte_va, pte) = (r(10), r(11), r(12), r(13), r(2), r(14), r(15), r(16));
     let was_valid = r(30);
@@ -512,14 +521,16 @@ fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
     };
     a.subs(Size::W, ZR, phys, ram);
     a.b_cond(Cond::Hs, fail);
-    let not_hole = a.label();
-    a.mov_imm(Size::W, t7, 0xa_0000);
-    a.subs(Size::W, ZR, phys, t7);
-    a.b_cond(Cond::Lo, not_hole);
-    a.mov_imm(Size::W, t7, 0x10_0000);
-    a.subs(Size::W, ZR, phys, t7);
-    a.b_cond(Cond::Lo, fail);
-    a.bind(not_hole);
+    if board.hole {
+        let not_hole = a.label();
+        a.mov_imm(Size::W, t7, 0xa_0000);
+        a.subs(Size::W, ZR, phys, t7);
+        a.b_cond(Cond::Lo, not_hole);
+        a.mov_imm(Size::W, t7, 0x10_0000);
+        a.subs(Size::W, ZR, phys, t7);
+        a.b_cond(Cond::Lo, fail);
+        a.bind(not_hole);
+    }
 
     let (read_only, mapped, writable, write_path) = (a.label(), a.label(), a.label(), a.label());
     let code_page = |a: &mut Asm, code: Label| {
@@ -611,7 +622,7 @@ fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
     a.ldr(Width::W, t6, STATE, state::USER as i32);
     a.logic_shift(Logic::Orr, false, Size::W, eff, eff, t6, Shift::Lsl, 3);
     a.str(Width::W, eff, t7, 8);
-    if smp {
+    if board.smp {
         a.mov(Size::W, t6, eff);
     }
     if long {
@@ -624,7 +635,7 @@ fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
     a.add_imm(Size::W, count, count, 1);
     a.str(Width::W, count, STATE, state::FILL_COUNT as i32);
 
-    if smp {
+    if board.smp {
         // Another CPU may have made code of the page since the check above,
         // while the host had this one stopped.
         let (keep, undo) = (a.label(), a.label());
@@ -812,7 +823,7 @@ fn apic_access(a: &mut Asm, other: Label) {
 
 /// Builds the vectors and runtime code. The returned words are placed at
 /// `layout::VECTORS`; `Entries` offsets are relative to the runtime region.
-pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
+pub fn build(board: Board, space: Space) -> (Vec<u32>, Entries) {
     let mut a = asm(space);
     let fault = a.label();
     let unexpected = a.label();
@@ -965,17 +976,17 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
             apic_access(&mut a, fill);
             a.bind(fill);
             let guest = fault::Entry::new(&mut a);
-            try_fill(&mut a, space, slow, guest, smp);
+            try_fill(&mut a, space, slow, guest, board);
             restore_scratch(&mut a);
             a.eret();
-            fault::deliver(&mut a, space, smp, guest, probe, dispatch, slow);
+            fault::deliver(&mut a, space, board, guest, probe, dispatch, slow);
             a.bind(slow);
             a.mrs(r(2), sysreg::ELR_EL1);
             let other = a.label();
             a.adr(r(3), desc_load);
             a.cmp(Size::X, r(2), r(3));
             a.b_cond(Cond::Ne, other);
-            desc_walk(&mut a, space, desc_done, desc_fail, smp);
+            desc_walk(&mut a, space, desc_done, desc_fail, board.smp);
             a.bind(other);
             let other = a.label();
             a.adr(r(3), probe);
@@ -1039,7 +1050,7 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
     cr3::load(&mut a, space);
 
     let int_pos = a.pos();
-    fault::int(&mut a, space, smp, dispatch);
+    fault::int(&mut a, space, board, dispatch);
 
     let flush_pos = a.pos();
     a.pan(false);
@@ -1059,7 +1070,7 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
         desc_read: desc_read_pos * 4,
         load_seg: load_seg_pos * 4,
         flush: flush_pos * 4,
-        smp,
+        smp: board.smp,
         space,
         syscall: 0,
         invlpg: 0,

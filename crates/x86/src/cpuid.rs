@@ -32,6 +32,8 @@ pub enum Model {
     Sempron,
     /// Pentium III "Coppermine" 1 GHz on a 133 MHz bus (family 6, model 8, stepping 6), for Socket 370.
     PentiumIIIFsb133,
+    /// The Xbox's 733 MHz "Coppermine" on a 133 MHz bus, with 128 KiB of level 2 cache (family 6, model 8, stepping 10).
+    XboxPentiumIII,
     /// Celeron "Mendocino" 533 MHz on a 66 MHz bus (family 6, model 6, stepping 5), for Socket 370.
     Celeron,
 }
@@ -46,6 +48,7 @@ impl Model {
             Model::PentiumII => 0x0000_0652,
             Model::Celeron => 0x0000_0665,
             Model::PentiumIII | Model::PentiumIIIFsb133 => 0x0000_0686,
+            Model::XboxPentiumIII => 0x0000_068a,
             Model::Athlon => 0x0000_0644,
             Model::AthlonXp => 0x0000_0662,
             Model::Sempron => 0x0002_0fc0,
@@ -63,6 +66,7 @@ impl Model {
             Model::PentiumII => 450e6,
             Model::Celeron => 1.6e9 / 3.0,
             Model::PentiumIII | Model::PentiumIIIFsb133 => 1e9,
+            Model::XboxPentiumIII => 2.2e9 / 3.0,
             Model::Athlon => 4.0e9 / 3.0,
             Model::AthlonXp => 4.6e9 / 3.0,
             Model::Sempron => 1.6e9,
@@ -97,7 +101,7 @@ impl Model {
 
     /// Whether it is an Intel family 6 part from before the Pentium 4.
     pub fn p6(self) -> bool {
-        matches!(self, Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133)
+        matches!(self, Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::XboxPentiumIII)
     }
 
     /// The instruction set extensions it has.
@@ -107,7 +111,7 @@ impl Model {
         const K7: Isa = Isa::Mmx.or(Isa::MmxExt).or(Isa::ThreeDNow).or(Isa::ThreeDNowExt).or(Isa::Syscall);
         match self {
             Model::Celeron | Model::PentiumII => Isa::Mmx,
-            Model::PentiumIII | Model::PentiumIIIFsb133 => P3,
+            Model::PentiumIII | Model::PentiumIIIFsb133 | Model::XboxPentiumIII => P3,
             Model::Pentium4 | Model::Pentium4Fsb400 | Model::Pentium4Ht => P4,
             Model::Core2 => P4.or(Isa::Sse3).or(Isa::Ssse3).or(Isa::Cx16).or(Isa::Lahf64),
             Model::CoreDuo => P4.or(Isa::Sse3),
@@ -130,6 +134,7 @@ impl Model {
             Model::PentiumII => 0x06 << 22 | BUS_100,
             Model::PentiumIII => 0x2b << 22 | BUS_100,
             Model::PentiumIIIFsb133 => 0x0d << 22 | BUS_133,
+            Model::XboxPentiumIII => 0x04 << 22 | BUS_133,
             _ => 0,
         }
     }
@@ -138,7 +143,7 @@ impl Model {
     /// without MCG_CTL, and twelve registers with its state at the check.
     pub fn mcg_cap(self) -> u64 {
         match self {
-            Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::Sempron | Model::Athlon64 => 0x105,
+            Model::Celeron | Model::PentiumII | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::XboxPentiumIII | Model::Sempron | Model::Athlon64 => 0x105,
             Model::Athlon | Model::AthlonXp => 0x104,
             Model::Pentium4Ht => 0x0c_0204,
             Model::CoreDuo => 0x806,
@@ -161,7 +166,7 @@ impl Model {
         let base = cr4::VME | cr4::PVI | cr4::TSD | cr4::DE | cr4::PSE | cr4::PGE | cr4::PCE | cr4::OSFXSR | cr4::OSXMMEXCPT;
         match self {
             Model::Pentium4 | Model::Pentium4Fsb400 => base,
-            Model::Pentium4Ht | Model::Core2 | Model::CoreDuo | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::AthlonXp | Model::Sempron | Model::Athlon64 => base | cr4::MCE | cr4::PAE,
+            Model::Pentium4Ht | Model::Core2 | Model::CoreDuo | Model::PentiumIII | Model::PentiumIIIFsb133 | Model::XboxPentiumIII | Model::AthlonXp | Model::Sempron | Model::Athlon64 => base | cr4::MCE | cr4::PAE,
             Model::Celeron | Model::PentiumII | Model::Athlon => (base | cr4::MCE | cr4::PAE) & !cr4::OSXMMEXCPT,
         }
     }
@@ -173,7 +178,7 @@ impl Model {
             Model::Core2 => FEATURES_EDX | edx::MCE | edx::PAE,
             Model::CoreDuo => PENTIUM4_FEATURES_EDX & !edx::PSE36,
             Model::Celeron | Model::PentiumII | Model::Athlon => P6_FEATURES_EDX,
-            Model::AthlonXp => P6_FEATURES_EDX | edx::SSE,
+            Model::AthlonXp | Model::XboxPentiumIII => P6_FEATURES_EDX | edx::SSE,
             Model::Sempron | Model::Athlon64 => P6_FEATURES_EDX | edx::CLFSH | edx::SSE | edx::SSE2,
             Model::PentiumIII | Model::PentiumIIIFsb133 => P6_FEATURES_EDX | edx::PSN | edx::SSE,
         }
@@ -436,6 +441,11 @@ pub fn cpuid(model: Model, leaf: u32, subleaf: u32) -> [u32; 4] {
             0 => [2, vendor[0], vendor[1], vendor[2]],
             1 => [model.signature(), 0, 0, model.features_edx()],
             _ => [0x0302_0101, 0, 0, if model == Model::Celeron { 0x0c04_0841 } else { 0x0c04_0843 }],
+        },
+        Model::XboxPentiumIII => match leaf {
+            0 => [2, vendor[0], vendor[1], vendor[2]],
+            1 => [model.signature(), 0, 0, model.features_edx()],
+            _ => [0x0302_0101, 0, 0, 0x0c04_0841],
         },
         Model::PentiumIII | Model::PentiumIIIFsb133 => match leaf {
             0 => [3, vendor[0], vendor[1], vendor[2]],

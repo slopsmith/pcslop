@@ -208,11 +208,12 @@ enum Card {
     Live,
 }
 
-const CARDS: [(&str, &str, Card); 12] = [
+const CARDS: [(&str, &str, Card); 13] = [
     ("stdvga", "Standard VGA", Card::StdVga),
     ("radeon-9700-pro", "ATI Radeon 9700 Pro", Card::Gpu(GpuModel::Radeon9700)),
     ("radeon-x1600", "ATI Radeon X1600", Card::Gpu(GpuModel::RadeonX1600)),
     ("geforce3", "NVIDIA GeForce 3", Card::Gpu(GpuModel::GeForce3)),
+    ("nv2a", "NVIDIA NV2A", Card::Gpu(GpuModel::Nv2a)),
     ("ac97-ich", "Intel ICH AC'97", Card::Sound(SoundCard::Ac97(Ac97Model::Ich))),
     ("ac97-ich2", "Intel ICH2 AC'97", Card::Sound(SoundCard::Ac97(Ac97Model::Ich2))),
     ("hda-ich7", "Intel ICH7 HD Audio", Card::Sound(SoundCard::Hda)),
@@ -226,7 +227,7 @@ const CARDS: [(&str, &str, Card); 12] = [
 impl Card {
     fn fits(self, slot: SlotKind, board: &Spec) -> bool {
         match self {
-            Card::StdVga => slot == board.display_slot().kind && slot != SlotKind::BuiltInX1600,
+            Card::StdVga => slot == board.display_slot().kind && !matches!(slot, SlotKind::BuiltInX1600 | SlotKind::BuiltInNv2a),
             Card::Gpu(model) => model.fits(slot),
             Card::Sound(_) => slot == SlotKind::Sound,
             Card::Nic(model) => slot == SlotKind::Pci && model.is_pci_card() || slot == SlotKind::Lan(model),
@@ -253,11 +254,12 @@ fn card_by_id(id: &str) -> Option<Card> {
 }
 
 /// Each CPU with its names in machine files and on the command line.
-pub const CPUS: [(&str, &str, &str, Cpu); 13] = [
+pub const CPUS: [(&str, &str, &str, Cpu); 14] = [
     ("celeron", "celeron", "Intel Celeron 533 MHz", Cpu::Celeron),
     ("pentium2", "p2", "Intel Pentium II 450 MHz", Cpu::PentiumII),
     ("pentium3", "p3", "Intel Pentium III 1 GHz", Cpu::PentiumIII),
     ("pentium3-133", "p3-133", "Intel Pentium III 1 GHz, 133 MHz bus", Cpu::PentiumIIIFsb133),
+    ("xbox-pentium3", "xbox", "Intel Pentium III 733 MHz of the Xbox", Cpu::XboxPentiumIII),
     ("pentium4", "p4", "Intel Pentium 4, 533 MT/s bus", Cpu::Pentium4),
     ("pentium4-400", "p4-400", "Intel Pentium 4, 400 MT/s bus", Cpu::Pentium4Fsb400),
     ("pentium4-ht", "p4-ht", "Intel Pentium 4 HT 3.0 GHz, 800 MT/s bus", Cpu::Pentium4Ht),
@@ -311,7 +313,7 @@ pub fn parse_board(v: &str) -> Result<BoardModel, String> {
 pub fn describe_board(board: BoardModel) -> String {
     let spec = board.spec();
     let cpus = match spec.cpus {
-        all if all.len() == CPUS.len() => "any CPU".into(),
+        all if all.len() > CPUS.len() / 2 => "any CPU".into(),
         some => list(some.iter().filter_map(|m| CPUS.iter().find(|c| c.3 == *m)).map(|c| c.1)),
     };
     let name = if board.vendor_bios() { spec.name } else { "Virtual board" };
@@ -471,10 +473,15 @@ fn set(root: &mut Value, key: &str, value: Value) -> Result<(), String> {
 /// The machine that no options at all describe, on `board`.
 fn defaults(board: &Spec, memory_mib: u32) -> Value {
     let display = board.display_slot().id;
-    let built_in = if board.has(SlotKind::BuiltInX1600) { Card::Gpu(GpuModel::RadeonX1600) } else { Card::StdVga };
+    let built_in = match board.display_slot().kind {
+        SlotKind::BuiltInX1600 => Card::Gpu(GpuModel::RadeonX1600),
+        SlotKind::BuiltInNv2a => Card::Gpu(GpuModel::Nv2a),
+        _ => Card::StdVga,
+    };
+    let memory = if board.console() { board.memory.modules()[..1].to_vec() } else { board.memory.split(memory_mib) };
     let mut hardware = json!({
         "board": { "model": board.id },
-        "memory": board.memory.split(memory_mib),
+        "memory": memory,
         "slots": {
             display: { "card": card_id(built_in) },
         },
@@ -955,7 +962,7 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
             MemorySlots::Dimms { count, .. } => json!({ "slots": count, "modules": spec.memory.modules() }),
         };
         let options: &[&str] = match b.vendor_bios() {
-            true if spec.apple() => &[],
+            true if spec.apple() || spec.console() => &[],
             true => &["usbKeyboard"],
             false => &["ide", "hpet", "smc", "battery", "boot", "usbKeyboard"],
         };
@@ -1249,7 +1256,7 @@ mod tests {
         assert_eq!(p4b["slots"][0]["cards"], json!(["stdvga", "radeon-9700-pro", "geforce3"]));
         assert_eq!(listed["boards"][1]["slots"][0]["cards"], json!(["radeon-9700-pro", "geforce3"]));
         let cards: Vec<_> = listed["cards"].as_array().unwrap().iter().filter_map(|c| Some((c["id"].as_str()?, c["hasBIOS"].as_bool()?))).collect();
-        assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x1600", false), ("geforce3", false)]);
+        assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x1600", false), ("geforce3", false), ("nv2a", false)]);
         assert_eq!((&p4b["drives"][0], &p4b["options"]), (&json!("floppy-a"), &json!(["usbKeyboard"])));
         let imac = &listed["boards"][10];
         assert_eq!((&imac["drives"], &imac["options"]), (&json!(["primary-master", "primary-slave", "secondary-master"]), &json!([])));

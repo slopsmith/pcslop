@@ -407,3 +407,28 @@ fn channel_decode_can_be_disabled() {
     pc.ide.set_channel_enabled(0, false);
     assert_eq!(pc.ide.io_read(PRI + 7, 1), None);
 }
+
+#[test]
+fn a_locked_disk_gives_out_its_contents_after_it_got_its_password_until_the_next_reset() {
+    let mut pc = pc_with_disk(64);
+    pc.ide.lock_disk(0, 0);
+    let security = |pc: &mut Pc| {
+        pc.lba28(PRI, 0, 0, 0, 0xec);
+        let words = pc.read_pio(PRI, 512, 2);
+        u16::from_le_bytes([words[256], words[257]])
+    };
+    let read = |pc: &mut Pc| {
+        pc.lba28(PRI, 0, 1, 1, 0x20);
+        (pc.status(PRI) & 1 == 0).then(|| pc.read_pio(PRI, 512, 2))
+    };
+    assert_eq!(security(&mut pc), 0b0111, "supported, enabled and locked");
+    assert_eq!(read(&mut pc), None);
+
+    pc.lba28(PRI, 0, 0, 0, 0xf2);
+    (0..256).for_each(|_| pc.outw(PRI, 0x1234));
+    assert_eq!(security(&mut pc), 0b0011);
+    assert_eq!(read(&mut pc), Some(expected(1, 1)));
+
+    pc.ide.reset();
+    assert_eq!(read(&mut pc), None);
+}

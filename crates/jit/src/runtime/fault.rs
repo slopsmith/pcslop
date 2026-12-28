@@ -7,7 +7,7 @@ use a64::{Asm, Cond, Extend, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysre
 use x86::cpu::flags;
 use x86::interp::vector;
 
-use super::{AF_AUX, CODE_PAGE, ICOUNT, PF_RESULT, STATE, guest_reg, long as rt64};
+use super::{AF_AUX, Board, CODE_PAGE, ICOUNT, PF_RESULT, STATE, guest_reg, long as rt64};
 use crate::layout::{self, Space};
 use crate::state::{self, long, site, switched, walk};
 
@@ -214,7 +214,7 @@ fn check_descriptor(a: &mut Asm, desc: Reg, want: u64, host: Label) {
 }
 
 /// Delivers the fault to a 32-bit kernel.
-pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, dispatch: Label, host: Label) {
+pub fn deliver(a: &mut Asm, space: Space, board: Board, at: Entry, probe: Label, dispatch: Label, host: Label) {
     let (t, walk) = (r(16), a.label());
     identify(a, space, at, probe, host);
     a.ldr(Width::X, t, STATE, state::KEY_CTX as i32);
@@ -222,14 +222,14 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
     a.ldr(Width::W, LIN, STATE, state::IDT_BASE as i32);
     a.add_imm(Size::W, LIN, LIN, vector::PF as u32 * 8);
     read_gate(a, 8, walk, host);
-    enter_kernel(a, space, smp, true, walk, dispatch, host);
+    enter_kernel(a, space, board.smp, true, walk, dispatch, host);
     a.assume_pan(false);
-    walk_tables(a, walk, host);
+    walk_tables(a, walk, host, board.hole);
 }
 
 /// `Entries::int`: INT of the vector in w1, with the EIP after it in w2, in
 /// 32-bit code. Returns when it is up to the interpreter.
-pub fn int(a: &mut Asm, space: Space, smp: bool, dispatch: Label) {
+pub fn int(a: &mut Asm, space: Space, board: Board, dispatch: Label) {
     let (vector, t, t2) = (r(1), r(16), r(17));
     let (host, walk, from_kernel) = (a.label(), a.label(), a.label());
     let saved = |r: Reg| (state::SCRATCH + 8 * r.0 as usize) as i32;
@@ -263,7 +263,7 @@ pub fn int(a: &mut Asm, space: Space, smp: bool, dispatch: Label) {
     a.cmp_imm(Size::W, t, 3);
     a.b_cond(Cond::Ne, host);
     a.bind(from_kernel);
-    enter_kernel(a, space, smp, false, walk, dispatch, host);
+    enter_kernel(a, space, board.smp, false, walk, dispatch, host);
 
     a.assume_pan(false);
     a.bind(host);
@@ -274,7 +274,7 @@ pub fn int(a: &mut Asm, space: Space, smp: bool, dispatch: Label) {
     a.pan(true);
     a.ret();
     a.assume_pan(false);
-    walk_tables(a, walk, host);
+    walk_tables(a, walk, host, board.hole);
 }
 
 /// Goes through GATE from EIP, with the page fault of ERROR and FAR if `fault`.
@@ -378,7 +378,7 @@ fn enter_kernel(a: &mut Asm, space: Space, smp: bool, fault: bool, walk: Label, 
 
 /// `deliver` for 64-bit code. The gate has to lead to the kernel's code segment
 /// for SYSCALL, which a kernel that faults must already be in.
-pub fn deliver_long(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, dispatch: Label, host: Label) {
+pub fn deliver_long(a: &mut Asm, space: Space, board: Board, at: Entry, probe: Label, dispatch: Label, host: Label) {
     const FRAME: u32 = 48;
     let (t, t2, target) = (r(16), r(17), r(0));
     let rsp = rt64::guest_reg(4);
@@ -444,7 +444,7 @@ pub fn deliver_long(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Labe
     a.stp(Size::X, t2, t, AT, 16);
     a.ldr(Width::W, t2, STATE, state::SS_SEL as i32);
     a.stp(Size::X, rsp, t2, AT, 32);
-    if smp {
+    if board.smp {
         // As in `deliver`.
         a.dmb(0xb);
         check_code(a, space, host);
@@ -470,11 +470,11 @@ pub fn deliver_long(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Labe
     a.b(dispatch);
 
     a.assume_pan(false);
-    walk_long(a, walk, host);
+    walk_long(a, walk, host, board.hole);
 }
 
 /// `walk_tables` for the four levels of long mode, without pages of 1 GiB.
-fn walk_long(a: &mut Asm, walk: Label, host: Label) {
+fn walk_long(a: &mut Asm, walk: Label, host: Label, hole: bool) {
     let (table, t) = (r(16), r(17));
     let (big, found) = (a.label(), a.label());
     a.bind(walk);
@@ -512,14 +512,14 @@ fn walk_long(a: &mut Asm, walk: Label, host: Label) {
     logic(a, Logic::And, Size::W, PHYS, LEAF, 0xffe0_0000);
     a.bfxil(Size::W, PHYS, LIN, 0, 21);
     a.bind(found);
-    in_ram(a, host);
+    in_ram(a, host, hole);
     a.ret();
 }
 
 /// The subroutine at `walk`: finds linear address `LIN` in the x86 page
 /// tables for a supervisor's read. Goes to `host` if it is not in RAM that the
 /// tables map and the CPU has marked as accessed.
-fn walk_tables(a: &mut Asm, walk: Label, host: Label) {
+fn walk_tables(a: &mut Asm, walk: Label, host: Label, hole: bool) {
     let (table, t) = (r(16), r(17));
     let read = |a: &mut Asm, w: Width| {
         a.cmp(Size::W, table, RAM);
@@ -591,20 +591,22 @@ fn walk_tables(a: &mut Asm, walk: Label, host: Label) {
     logic(a, Logic::And, Size::W, PHYS, LEAF, 0xffff_f000);
     a.bfxil(Size::W, PHYS, LIN, 0, 12);
     a.bind(found);
-    in_ram(a, host);
+    in_ram(a, host, hole);
     a.ret();
 }
 
 /// Ends a walk: checks the last entry's Accessed bit and that PHYS is RAM, and sets AT.
-fn in_ram(a: &mut Asm, host: Label) {
+fn in_ram(a: &mut Asm, host: Label, hole: bool) {
     let (t, t2) = (r(16), r(17));
     a.tbz(LEAF, 5, host);
     a.cmp(Size::W, PHYS, RAM);
     a.b_cond(Cond::Hs, host);
-    a.mov_imm(Size::W, t, 0xa_0000);
-    a.sub(Size::W, t, PHYS, t);
-    a.mov_imm(Size::W, t2, 0x6_0000);
-    a.cmp(Size::W, t, t2);
-    a.b_cond(Cond::Lo, host);
+    if hole {
+        a.mov_imm(Size::W, t, 0xa_0000);
+        a.sub(Size::W, t, PHYS, t);
+        a.mov_imm(Size::W, t2, 0x6_0000);
+        a.cmp(Size::W, t, t2);
+        a.b_cond(Cond::Lo, host);
+    }
     a.addsub_ext(Size::X, false, false, AT, PHYS_VA, PHYS, Extend::Uxtw, 0);
 }
