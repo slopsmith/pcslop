@@ -2630,9 +2630,10 @@ impl Jit {
             if self.apic.is_some_and(|(page, _)| bus.apic_page() != Some(page)) {
                 self.disarm_apic();
             }
-            let (tpr, threshold) = (bus.apic_tpr(), bus.tpr_threshold());
+            let (tpr, threshold, quiet) = (bus.apic_tpr(), bus.tpr_threshold(), bus.apic_quiet());
             {
                 let s = self.state();
+                s.apic_quiet = quiet.into();
                 s.tpr = tpr.into();
                 s.tpr_threshold = threshold.into();
             }

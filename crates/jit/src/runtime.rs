@@ -626,8 +626,9 @@ fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
     a.bind(done);
 }
 
-/// CPL 0 TPR accesses on `State::apic_va` use `State::tpr`; the rest go to
-/// `other` with x0..x17 still saved.
+/// CPL 0 TPR accesses on `State::apic_va` use `State::tpr`, and reads of IRR
+/// and ISR give 0 while `State::apic_quiet` is set; the rest go to `other` with
+/// x0..x17 still saved.
 fn tpr_access(a: &mut Asm, other: Label) {
     let (esr, far, t2, t3, srt, val, t6, t7) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7));
     let logic = |a: &mut Asm, op: Logic, sz: Size, rd: Reg, rn: Reg, imm: u64| {
@@ -641,9 +642,21 @@ fn tpr_access(a: &mut Asm, other: Label) {
     logic(a, Logic::Orr, Size::X, t3, t3, 1);
     a.cmp(Size::X, t3, t2);
     a.b_cond(Cond::Ne, other);
+    let is_tpr = t2;
+    let known = a.label();
     a.ubfx(Size::X, t3, far, 0, 12);
     a.cmp_imm(Size::W, t3, 0x80);
-    a.b_cond(Cond::Ne, other);
+    a.cset(Size::W, is_tpr, Cond::Eq);
+    a.b_cond(Cond::Eq, known);
+    // Offsets 0x100 to 0x170 and 0x200 to 0x270.
+    a.movz(Size::W, t6, 0xc8f, 0);
+    a.and(Size::W, t6, t6, t3);
+    a.cbnz(Size::W, t6, other);
+    a.logic_shift(Logic::Eor, false, Size::W, t3, t3, t3, Shift::Lsr, 1);
+    a.tbz(t3, 8, other);
+    a.ldr(Width::W, t3, STATE, state::APIC_QUIET as i32);
+    a.cbz(Size::W, t3, other);
+    a.bind(known);
     a.ldr(Width::W, t3, STATE, state::USER as i32);
     a.cbnz(Size::W, t3, other);
     a.mrs(esr, sysreg::ESR_EL1);
@@ -651,18 +664,29 @@ fn tpr_access(a: &mut Asm, other: Label) {
     a.cmp_imm(Size::W, t3, 0x25);
     a.b_cond(Cond::Ne, other);
     // ESR_EL1.ISV is 0 for these stage 1 faults, so read the instruction:
-    // only the 32-bit LDR/STR (unsigned offset) that translated code emits.
+    // only the 32-bit LDR, STR, LDUR and STUR that translated code emits.
+    let plain = a.label();
     a.mrs(t6, sysreg::ELR_EL1);
     a.ldr(Width::W, esr, t6, 0);
     logic(a, Logic::And, Size::W, t3, esr, 0xff80_0000);
     a.mov_imm(Size::W, t7, 0xb900_0000);
     a.cmp(Size::W, t3, t7);
+    a.b_cond(Cond::Eq, plain);
+    a.mov_imm(Size::W, t3, 0xffa0_0c00);
+    a.and(Size::W, t3, esr, t3);
+    a.mov_imm(Size::W, t7, 0xb800_0000);
+    a.cmp(Size::W, t3, t7);
     a.b_cond(Cond::Ne, other);
+    a.bind(plain);
     a.ubfx(Size::X, srt, esr, 0, 5);
 
     let (write, done, got, high) = (a.label(), a.label(), a.label(), a.label());
     a.tbz(esr, 22, write);
+    let have = a.label();
+    a.mov(Size::W, val, ZR);
+    a.cbz(Size::W, is_tpr, have);
     a.ldr(Width::W, val, STATE, state::TPR as i32);
+    a.bind(have);
     a.cmp_imm(Size::W, srt, 31);
     a.b_cond(Cond::Eq, done);
     a.cmp_imm(Size::W, srt, 18);
@@ -684,6 +708,7 @@ fn tpr_access(a: &mut Asm, other: Label) {
 
     let (write_high, write_table) = (a.label(), a.label());
     a.bind(write);
+    a.cbz(Size::W, is_tpr, other);
     a.mov(Size::W, val, ZR);
     a.cmp_imm(Size::W, srt, 31);
     a.b_cond(Cond::Eq, got);

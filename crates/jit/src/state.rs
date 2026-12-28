@@ -256,6 +256,9 @@ pub struct State {
     pub apic_va: u64,
     /// Whether the x86 mapping of `apic_va` is global.
     pub apic_global: u32,
+    /// Whether every IRR and ISR register of the local APIC reads as zero, which
+    /// the fault handler then answers itself.
+    pub apic_quiet: u32,
     pub tpr: u32,
     /// A TPR write below this priority class lets a held-back interrupt
     /// through, so it sets `pending`.
@@ -422,6 +425,7 @@ pub const NG_COUNT: usize = offset_of!(State, ng_count);
 pub const CR3_SWITCHED: usize = offset_of!(State, cr3_switched);
 pub const INVLPGS: usize = offset_of!(State, invlpgs);
 pub const APIC_GLOBAL: usize = offset_of!(State, apic_global);
+pub const APIC_QUIET: usize = offset_of!(State, apic_quiet);
 pub const ICOUNT: usize = offset_of!(State, icount);
 pub const BUDGET: usize = offset_of!(State, budget);
 pub const INFO: usize = offset_of!(State, info);

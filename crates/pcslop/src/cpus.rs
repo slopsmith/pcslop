@@ -290,6 +290,10 @@ impl Bus for CpuBus {
         Bus::tpr_threshold(&**self)
     }
 
+    fn apic_quiet(&self) -> bool {
+        Bus::apic_quiet(&**self)
+    }
+
     fn watch_code_page(&mut self, addr: u32) {
         Bus::watch_code_page(&mut **self, addr)
     }

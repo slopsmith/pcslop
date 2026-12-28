@@ -1282,6 +1282,10 @@ impl Bus for Board {
         self.lapic().map_or(0, |l| l.tpr_threshold())
     }
 
+    fn apic_quiet(&self) -> bool {
+        self.lapic().is_some_and(|l| l.quiet())
+    }
+
     fn watch_code_page(&mut self, addr: u32) {
         self.core.mem.watch.watch(addr);
     }

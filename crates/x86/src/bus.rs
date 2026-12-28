@@ -105,6 +105,12 @@ pub trait Bus {
         0
     }
 
+    /// Whether the local APIC has no interrupt requested or in service, so
+    /// that all of IRR and ISR reads as zero.
+    fn apic_quiet(&self) -> bool {
+        false
+    }
+
     /// Asks the bus to report writes to the physical page containing `addr`,
     /// because translated code was made from it.
     fn watch_code_page(&mut self, _addr: u32) {}

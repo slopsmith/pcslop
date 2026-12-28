@@ -4185,6 +4185,7 @@ const APIC: u32 = 0xfee0_0000;
 
 struct ApicBus {
     flat: FlatBus,
+    quiet: bool,
     tpr: u8,
     threshold: u8,
     host_tpr_accesses: u32,
@@ -4247,6 +4248,10 @@ impl Bus for ApicBus {
         self.threshold
     }
 
+    fn apic_quiet(&self) -> bool {
+        self.quiet
+    }
+
     fn smi_due(&self) -> bool {
         self.other.iter().any(|&(at, written)| at == APIC + 0x300 && written.is_some())
     }
@@ -4255,7 +4260,7 @@ impl Bus for ApicBus {
 /// A paged CPU at 0x1000 with the APIC mapped at its physical address, as XP's HAL maps it.
 fn apic_setup(code: &[u8]) -> (Cpu, ApicBus) {
     let mut cpu = flat_cpu(0x1000, 0x8000);
-    let mut bus = ApicBus { flat: bus_with(0x1000, code), tpr: 0, threshold: 0, host_tpr_accesses: 0, other: Vec::new() };
+    let mut bus = ApicBus { flat: bus_with(0x1000, code), quiet: false, tpr: 0, threshold: 0, host_tpr_accesses: 0, other: Vec::new() };
     paged(&mut cpu, &mut bus.flat, false);
     let mem = bus.flat.ram.as_mut_slice();
     mem[0x10000 + 4 * (APIC >> 22) as usize..][..4].copy_from_slice(&0x12003u32.to_le_bytes());
@@ -4301,6 +4306,32 @@ fn apic_tpr_accesses_stay_in_the_vm() {
     assert_eq!(bus.other, [(APIC, None)]);
     assert!(bus.host_tpr_accesses <= 1, "every IRQL change would cost a VM exit: {} host accesses, {stats:?}", bus.host_tpr_accesses);
     assert!(stats.tpr_fast >= 2000);
+}
+
+#[test]
+fn irr_and_isr_of_a_quiet_apic_read_as_zero_in_the_vm() {
+    for (at, in_vm) in [(0x100, true), (0x170, true), (0x200, true), (0x270, true), (0x0f0, false), (0x180, false), (0x280, false), (0x300, false)] {
+        for quiet in [true, false] {
+            let mut code = vec![0xa1]; // mov eax, [APIC], which arms the page
+            code.extend(APIC.to_le_bytes());
+            code.push(0xbe); // mov esi, APIC + at + 0x100
+            code.extend((APIC + at + 0x100).to_le_bytes());
+            code.extend([0xbf]); // mov edi, APIC + at
+            code.extend((APIC + at).to_le_bytes());
+            code.extend([0xb9, 50, 0, 0, 0]); // mov ecx, 50
+            code.extend([0x83, 0xca, 0x01]); // loop: or edx, 1
+            code.extend([0x8b, 0x9e, 0x00, 0xff, 0xff, 0xff]); // mov ebx, [esi-0x100]
+            code.extend([0x01, 0xda]); // add edx, ebx
+            code.extend([0x03, 0x17]); // add edx, [edi]
+            code.extend([0x49, 0x75, 0xf0, 0xf4]); // dec ecx; jnz loop; hlt
+            let (mut cpu, mut bus) = apic_setup(&code);
+            bus.quiet = quiet;
+            let (stats, _) = run_apic(&mut cpu, &mut bus);
+            let zero = quiet && in_vm;
+            assert_eq!(cpu.regs[2] == 1, zero, "{at:#x}, quiet {quiet}: {:#x}", cpu.regs[2]);
+            assert_eq!(bus.other.len(), if zero { 1 } else { 101 }, "{at:#x}, quiet {quiet}: {stats:?}");
+        }
+    }
 }
 
 #[test]

@@ -278,6 +278,11 @@ impl LocalApic {
         (v >> 4 > self.ppr() >> 4).then_some(v)
     }
 
+    /// Whether IRR and ISR are empty.
+    pub fn quiet(&self) -> bool {
+        self.irr == Bits::default() && self.isr == Bits::default()
+    }
+
     /// Whether `vector` waits in IRR.
     pub fn requested(&self, vector: u8) -> bool {
         self.irr.get(vector)
@@ -553,6 +558,18 @@ mod tests {
         a.set_tpr(0x3f);
         assert_eq!(a.pending(), Some(0x45));
         assert_eq!(a.tpr_threshold(), 0);
+    }
+
+    #[test]
+    fn quiet_means_nothing_requested_or_in_service() {
+        let mut a = enabled();
+        assert!(a.quiet());
+        a.accept(fixed(0x45, false));
+        assert!(!a.quiet());
+        assert_eq!(a.ack(), 0x45);
+        assert!(!a.quiet());
+        a.write(reg::EOI, 0, 0);
+        assert!(a.quiet());
     }
 
     #[test]
