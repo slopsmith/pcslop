@@ -13,8 +13,10 @@ const TABLET_PORT: usize = 0;
 const KEYBOARD_PORT: usize = 1;
 const IR_RECEIVER_PORT: usize = 0;
 pub const GAMEPADS: usize = 4;
-/// The root ports behind the Xbox's controller ports 1 to 4.
+/// The ports behind the Xbox's controller ports 1 to 4, on the root hub or on the console's own hub.
 const XBOX_PORTS: [usize; GAMEPADS] = [2, 3, 0, 1];
+/// The root port with the hub that the first consoles have inside.
+const CONSOLE_HUB_PORT: usize = 0;
 
 /// The ICH's USB legacy support register, through which firmware takes the
 /// controller's interrupts as SMIs.
@@ -54,6 +56,8 @@ pub(crate) struct UsbHost {
     gamepad_ports: [Option<usize>; GAMEPADS],
     /// Where they have to go, on a board with sockets for them.
     gamepad_sockets: Option<[usize; GAMEPADS]>,
+    /// Those sockets are on a hub inside the console.
+    console_hub: bool,
 }
 
 impl UsbHost {
@@ -83,6 +87,21 @@ impl UsbHost {
         UsbHost { gamepad_sockets: Some(XBOX_PORTS), ..host }
     }
 
+    /// Like `xbox`, with the hub that hardware revision 1.0 has before the controller ports.
+    pub fn xbox_with_hub(function: usize) -> UsbHost {
+        let mut host = UsbHost { console_hub: true, ..UsbHost::xbox(function) };
+        either!(&mut host.controller, c => c.attach(CONSOLE_HUB_PORT, Box::new(usb::Hub::in_console())));
+        host
+    }
+
+    fn hub(&self) -> Option<&usb::Hub> {
+        self.console_hub.then(|| self.device(CONSOLE_HUB_PORT))?
+    }
+
+    fn hub_mut(&mut self) -> Option<&mut usb::Hub> {
+        self.console_hub.then(|| self.device_mut(CONSOLE_HUB_PORT))?
+    }
+
     fn with(controller: Controller, function: usize) -> UsbHost {
         UsbHost {
             controller,
@@ -92,6 +111,7 @@ impl UsbHost {
             cable_port: None,
             gamepad_ports: [None; GAMEPADS],
             gamepad_sockets: None,
+            console_hub: false,
         }
     }
 
@@ -144,6 +164,11 @@ impl UsbHost {
 
     fn put_gamepad(&mut self, n: usize, port: Option<usize>) {
         let old = std::mem::replace(&mut self.gamepad_ports[n], port);
+        if let Some(hub) = self.hub_mut() {
+            old.into_iter().for_each(|p| hub.detach(p));
+            port.into_iter().for_each(|p| hub.attach(p, Box::new(usb::XboxController::default())));
+            return;
+        }
         either!(&mut self.controller, c => {
             if let Some(p) = old {
                 c.unplug(p);
@@ -155,11 +180,13 @@ impl UsbHost {
     }
 
     pub fn gamepad(&self, n: usize) -> Option<&usb::XboxController> {
-        self.device((*self.gamepad_ports.get(n)?)?)
+        let port = (*self.gamepad_ports.get(n)?)?;
+        if self.console_hub { self.hub()?.device(port) } else { self.device(port) }
     }
 
     pub fn gamepad_mut(&mut self, n: usize) -> Option<&mut usb::XboxController> {
-        self.device_mut((*self.gamepad_ports.get(n)?)?)
+        let port = (*self.gamepad_ports.get(n)?)?;
+        if self.console_hub { self.hub_mut()?.device_mut(port) } else { self.device_mut(port) }
     }
 
     pub fn has_keyboard(&self) -> bool {
@@ -344,7 +371,7 @@ impl Device for UsbHost {
             Controller::Uhci(_) => usb::Uhci::SCHEMA,
             Controller::Ohci(_) => usb::Ohci::SCHEMA,
         };
-        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA, usb::IrReceiver::SCHEMA, usb::ParallelCable::SCHEMA, usb::XboxController::SCHEMA])
+        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA, usb::IrReceiver::SCHEMA, usb::ParallelCable::SCHEMA, usb::Hub::SCHEMA, usb::XboxController::SCHEMA])
     }
 
     fn save(&mut self, w: &mut Writer) {
@@ -354,6 +381,7 @@ impl Device for UsbHost {
         save_plugged(w, self.device::<usb::Keyboard>(KEYBOARD_PORT));
         save_plugged(w, self.device::<usb::IrReceiver>(IR_RECEIVER_PORT));
         save_plugged(w, self.cable().as_deref());
+        save_plugged(w, self.hub());
         for n in 0..GAMEPADS {
             save_plugged(w, self.gamepad(n));
         }
@@ -373,6 +401,7 @@ impl Device for UsbHost {
         load_plugged(r, self.device_mut::<usb::Keyboard>(KEYBOARD_PORT), "USB keyboard")?;
         load_plugged(r, self.device_mut::<usb::IrReceiver>(IR_RECEIVER_PORT), "infrared receiver")?;
         load_plugged(r, self.cable(), "USB printer")?;
+        load_plugged(r, self.hub_mut(), "hub in the console")?;
         for n in 0..GAMEPADS {
             load_plugged(r, self.gamepad_mut(n), "gamepad")?;
         }

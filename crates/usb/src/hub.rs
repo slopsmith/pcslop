@@ -1,8 +1,9 @@
-//! A full-speed USB hub with three ports (USB 1.1, chapter 11), as it is
-//! inside an Xbox controller: the ports always have power.
+//! A full-speed USB hub (USB 1.1, chapter 11) with three ports, as it is inside
+//! an Xbox controller, or with four, as inside the first Xbox consoles. The
+//! ports always have power.
 //!
 //! The port state changes follow QEMU's hw/usb/dev-hub.c (Copyright (c) 2005
-//! Fabrice Bellard, MIT license). The descriptors are those of USB\VID_045E&PID_0288.
+//! Fabrice Bellard, MIT license). The controller's descriptors are those of USB\VID_045E&PID_0288.
 
 use snapshot::{Reader, Result, Snap, Writer};
 
@@ -10,6 +11,8 @@ use crate::control::{ControlHandler, ControlPipe, Setup, put};
 use crate::{Pid, Reply, UsbDevice};
 
 pub const PORTS: usize = 3;
+/// Ports of the hub inside a console.
+pub const CONSOLE_PORTS: usize = 4;
 const STATUS_ENDPOINT: u8 = 1;
 
 #[rustfmt::skip]
@@ -42,6 +45,10 @@ const HUB_DESCRIPTOR: [u8; 9] = [
     0x02,               // the device on port 1 is not removable
     0xff,
 ];
+
+const COMPOUND: u8 = 0x04;
+/// Atmel's AT43301, a plain four-port hub.
+const CONSOLE_IDS: [u8; 4] = [0xeb, 0x03, 0x01, 0x33];
 
 mod port {
     pub const CONNECTED: u16 = 1 << 0;
@@ -86,14 +93,41 @@ impl Port {
     }
 }
 
-#[derive(Default)]
 struct State {
     address: u8,
     config: u8,
     remote_wakeup: bool,
     /// A port changed since the host last looked for a wakeup.
     woken: bool,
-    ports: [Port; PORTS],
+    ports: Vec<Port>,
+}
+
+impl State {
+    fn new(ports: Vec<Port>) -> State {
+        State { address: 0, config: 0, remote_wakeup: false, woken: false, ports }
+    }
+
+    fn in_console(&self) -> bool {
+        self.ports.len() == CONSOLE_PORTS
+    }
+
+    fn device_descriptor(&self) -> [u8; 18] {
+        let mut d = DEVICE_DESCRIPTOR;
+        if self.in_console() {
+            d[8..12].copy_from_slice(&CONSOLE_IDS);
+        }
+        d
+    }
+
+    fn hub_descriptor(&self) -> [u8; 9] {
+        let mut d = HUB_DESCRIPTOR;
+        if self.in_console() {
+            d[2] = CONSOLE_PORTS as u8;
+            d[3] &= !COMPOUND;
+            d[7] = 0;
+        }
+        d
+    }
 }
 
 impl State {
@@ -141,7 +175,7 @@ impl ControlHandler for State {
         let [index, kind] = s.value.to_le_bytes();
         match (s.request_type, s.request) {
             (0x80, 0x06) => match kind {
-                0x01 => put(data, &DEVICE_DESCRIPTOR),
+                0x01 => put(data, &self.device_descriptor()),
                 0x02 if index == 0 => put(data, &CONFIG_DESCRIPTOR),
                 _ => None,
             },
@@ -165,7 +199,7 @@ impl ControlHandler for State {
             (0x81, 0x0a) => put(data, &[0]),
             (0x01, 0x0b) if s.value == 0 => Some(0),
             // Hub class requests (USB 1.1, 11.16.2).
-            (0xa0, 0x06) => put(data, &HUB_DESCRIPTOR),
+            (0xa0, 0x06) => put(data, &self.hub_descriptor()),
             (0xa0, 0x00) => put(data, &[0; 4]),
             (0xa3, 0x00) => {
                 let p = self.port(s)?;
@@ -186,13 +220,23 @@ pub struct Hub {
 
 impl Default for Hub {
     fn default() -> Hub {
-        let mut hub = Hub { pipe: ControlPipe::default(), st: State::default() };
-        hub.reset();
-        hub
+        Hub::with_ports(PORTS)
     }
 }
 
 impl Hub {
+    /// The hub between the first consoles and their controllers.
+    pub fn in_console() -> Hub {
+        Hub::with_ports(CONSOLE_PORTS)
+    }
+
+    fn with_ports(count: usize) -> Hub {
+        let ports = std::iter::repeat_with(Port::default).take(count).collect();
+        let mut hub = Hub { pipe: ControlPipe::default(), st: State::new(ports) };
+        hub.reset();
+        hub
+    }
+
     /// Plugs `dev` into port `port` (0-based).
     pub fn attach(&mut self, port: usize, dev: Box<dyn UsbDevice>) {
         self.detach(port);
@@ -235,7 +279,7 @@ impl UsbDevice for Hub {
             p.change = 0;
             p.connect();
         }
-        self.st = State { ports, ..State::default() };
+        self.st = State::new(ports);
     }
 
     fn address(&self) -> u8 {
@@ -277,7 +321,7 @@ impl UsbDevice for Hub {
 
 /// The devices on the ports belong to whoever plugged them in, who saves them too.
 impl Snap for Hub {
-    const SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"usb hub"), &[ControlPipe::SCHEMA, PORTS as u64]);
+    const SCHEMA: u64 = snapshot::mix(snapshot::fnv(b"usb hub"), &[ControlPipe::SCHEMA, CONSOLE_PORTS as u64]);
 
     fn save(&self, w: &mut Writer) {
         w.put(&self.pipe);
@@ -401,5 +445,15 @@ mod tests {
         request(&mut h, 0x00, 3, 1, 0, &mut []).unwrap();
         h.detach(1);
         assert_eq!((h.take_wakeup(), h.take_wakeup()), (true, false));
+    }
+
+    #[test]
+    fn the_hub_in_a_console_has_four_ports_and_lets_go_of_what_is_on_them() {
+        let mut h = Hub::in_console();
+        let mut d = [0; 9];
+        assert_eq!(h.st.control(&Setup { request_type: 0xa0, request: 0x06, value: 0x2900, index: 0, length: 9 }, &mut d), Some(9));
+        assert_eq!((d[2], d[3] & COMPOUND, d[7]), (4, 0, 0));
+        h.attach(3, Box::new(Tablet::new()));
+        assert!(h.device::<Tablet>(3).is_some());
     }
 }

@@ -89,9 +89,16 @@ pub(crate) fn memory() -> ConfigSpace {
     c
 }
 
+/// Revisions of the MCPX. Kernels expect a hub before the controller ports up to B3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Revision {
+    B2 = 0xb2,
+    D4 = 0xd4,
+}
+
 /// The LPC bridge, 10DE:01B2.
-pub(crate) fn lpc() -> ConfigSpace {
-    let mut c = function(0x01b2, 0x06_01_00, 0xb2, 0x80, STATUS);
+pub(crate) fn lpc(revision: Revision) -> ConfigSpace {
+    let mut c = function(0x01b2, 0x06_01_00, revision as u8, 0x80, STATUS);
     c.add_bar(0, BarKind::Io, PM_LEN as u32);
     c.writable[0x40..0x100].fill(0xff);
     c.set16(reg::ACPI_IRQS, 0x0b0c);
@@ -612,7 +619,7 @@ mod tests {
         let mut core = Core::new(64 << 20, vec![0x11; 0x4_0000], Interrupts::new(0), PciBus::new(wiring(LPC_AT)));
         core.rom_window = 16 << 20;
         core.flat_ram = true;
-        let lpc = core.pci.add(LPC, lpc(), Some(0));
+        let lpc = core.pci.add(LPC, lpc(Revision::D4), Some(0));
         let smbus = core.pci.add(SMBUS, smbus(), Some(0));
         let mut m = Mcpx::new(lpc, smbus, vec![0x22; 512]);
         m.reset(&mut core);

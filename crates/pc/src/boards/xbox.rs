@@ -8,7 +8,7 @@ use x86::cpuid::Model;
 use crate::apu;
 use crate::board::{Board, Parts, Slots, Sound};
 use crate::boards::{self, BoardModel, Config, MemorySlots, SlotKind, Spec};
-use crate::chipset::mcpx::{self, Mcpx};
+use crate::chipset::mcpx::{self, Mcpx, Revision};
 use crate::core::Core;
 use crate::device::Devices;
 use crate::display::Gpu;
@@ -18,7 +18,7 @@ use crate::nic;
 use crate::nv2a;
 use crate::pci::Bdf;
 use crate::pci_bus::PciBus;
-use crate::roms::Rom;
+use crate::roms::{self, Rom};
 use crate::rtc::Rtc;
 use crate::storage::{Drives, Ide, Place};
 use crate::usb_host::UsbHost;
@@ -70,6 +70,7 @@ const ROM_WINDOW: u32 = 16 << 20;
 pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let interrupts = Interrupts::without_ioapic(cfg.local_apics());
     let boot_rom = cfg.boot_rom.filter(|r| r.len() == 512).ok_or("the Xbox needs its 512-byte boot ROM")?;
+    let first = roms::sha256(&boot_rom) == BOOT_ROM_1_0.sha256;
     let ram = cfg.memory.iter().sum::<u32>() << 20;
     let mut core = Core::new(ram, cfg.bios, interrupts, PciBus::new(mcpx::wiring(0)));
     core.rom_window = ROM_WINDOW;
@@ -79,14 +80,14 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let mut d = Devices::default();
 
     let south = d.len();
-    let lpc = core.pci.add(mcpx::LPC, mcpx::lpc(), Some(south));
+    let lpc = core.pci.add(mcpx::LPC, mcpx::lpc(if first { Revision::B2 } else { Revision::D4 }), Some(south));
     let smbus = core.pci.add(mcpx::SMBUS, mcpx::smbus(), Some(south));
     let pm = d.add(Mcpx::new(lpc, smbus, boot_rom));
     core.pci.add(mcpx::HOST, mcpx::host(), None);
     core.pci.add(mcpx::MEMORY, mcpx::memory(), None);
     core.pci.add_bridge(mcpx::AGP_BRIDGE, mcpx::agp_bridge(), mcpx::GRAPHICS_BUS);
 
-    let usb = d.add_pci(&mut core, mcpx::USB[0], mcpx::usb(), UsbHost::xbox);
+    let usb = d.add_pci(&mut core, mcpx::USB[0], mcpx::usb(), if first { UsbHost::xbox_with_hub } else { UsbHost::xbox });
     d.add_pci(&mut core, mcpx::USB[1], mcpx::usb(), UsbHost::xbox_unused);
     let ide = d.add_pci(&mut core, mcpx::IDE, mcpx::ide(), Ide::new);
     let sound = apu::card(Box::new(sound::NullOut));
