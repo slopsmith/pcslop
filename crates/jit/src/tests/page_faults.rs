@@ -331,6 +331,18 @@ fn a_trap_gate_leaves_interrupts_on() {
     assert!(stats.vm_page_faults >= COUNT as u64 - 4, "{stats:?}");
 }
 
+#[test]
+fn the_gate_need_not_lead_to_the_segments_of_sysenter() {
+    let stats = Guest::new(true, READ).compare(|c, bus| {
+        let ram = bus.ram.as_mut_slice();
+        ram.copy_within(GDT + 8..GDT + 0x18, GDT + 0x38);
+        ram[TSS + 8] = 0x40;
+        gate(ram, 14, 0x38, HANDLER as u32, 0x8e);
+        c.gdtr.limit = 0x47;
+    });
+    assert!(stats.vm_page_faults >= COUNT as u64 - 4, "{stats:?}");
+}
+
 type Change = fn(&mut Cpu, &mut FlatBus);
 
 #[test]
@@ -341,7 +353,6 @@ fn unusual_deliveries_go_to_the_host() {
         ("another kernel code segment", true, |_, bus| gate(bus.ram.as_mut_slice(), 14, 0x30, HANDLER as u32, 0x8e)),
         ("another kernel code segment in the kernel", false, |_, bus| gate(bus.ram.as_mut_slice(), 14, 0x30, HANDLER as u32, 0x8e)),
         ("a null selector", true, |_, bus| gate(bus.ram.as_mut_slice(), 14, 0, HANDLER as u32, 0x8e)),
-        ("no SYSENTER segments", true, |c, _| c.sysenter_cs = 0),
         ("a short IDT", true, |c, _| c.idtr.limit = 0x6f),
         ("a 16-bit TSS", true, |c, bus| {
             c.tr.attr = attr::P | 3;

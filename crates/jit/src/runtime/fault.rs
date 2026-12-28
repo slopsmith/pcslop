@@ -211,8 +211,8 @@ fn check_descriptor(a: &mut Asm, desc: Reg, want: u64, host: Label) {
     a.b_cond(Cond::Ne, host);
 }
 
-/// Delivers the fault to a 32-bit kernel, whose segments must be the ones
-/// that SYSENTER gives, as the host assumes after a change of CPL here (see
+/// Delivers the fault to a 32-bit kernel. Its code segment and stack segment
+/// must be flat, as the host assumes after a change of CPL here (see
 /// `Jit::sync_mode`), or stay the same.
 pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, dispatch: Label, host: Label) {
     let (t, t2, size) = (r(16), r(17), r(0));
@@ -224,16 +224,12 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
 
     a.ldr(Width::W, LIN, STATE, state::IDT_BASE as i32);
     read_gate(a, 8, walk, host);
-    let (inner, have_cs) = (a.label(), a.label());
-    a.cbz(Size::W, USER, inner);
-    a.ldr(Width::W, t, STATE, state::SYSENTER_CS as i32);
-    a.b(have_cs);
-    a.bind(inner);
+    let from_user = a.label();
+    a.cbnz(Size::W, USER, from_user);
     a.ldr(Width::W, t, STATE, state::CS_SEL as i32);
-    a.bind(have_cs);
-    logic(a, Logic::And, Size::W, t, t, 0xfffc);
     a.cmp(Size::W, t, SEL);
     a.b_cond(Cond::Ne, host);
+    a.bind(from_user);
 
     a.add_imm(Size::W, t, SEL, 15);
     a.ldr(Width::W, t2, STATE, state::GDT_LIMIT as i32);
