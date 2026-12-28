@@ -362,6 +362,7 @@ What drivers depend on without any documentation saying so:
 - After a cache error, `CACHE1_PULL1` must name the failed method's engine. NVIDIA's driver steps over the method only if that is software, and otherwise tries it again forever.
 - Object word 1 holds the notifier, for the 3D class, too.
 - An image from the CPU reaches VRAM word by word. ForceWare uploads vertex buffers as images whose last row it never finishes.
+- A scaled image from the corner starts half a step in, less half a texel. ForceWare uploads textures this way with a start of 0.5, and nouveau stretches with 0.
 - Method 0x1828 of the 3D class adds an earlier inline vertex again, counted back from the last one that was sent.
 
 Tested:
@@ -369,7 +370,7 @@ Tested:
 | Guest | Board | Checked |
 | --- | --- | --- |
 | Windows XP, built-in driver 6.14.10.5673 | `bx`, `p4b` | Desktop up to 1440x900 in 32 bits, DxDiag's DirectDraw and Direct3D 7, 8 and 9 tests |
-| Windows XP, ForceWare 81.98 | `bx` | The same, the OpenGL screen savers, a YUV video in the overlay |
+| Windows XP, ForceWare 81.98 | `bx` | The same, the OpenGL screen savers, a YUV video in the overlay, 3DMark 2001 SE with all its tests (about 29,000 points on an M4 Pro) |
 | Ubuntu 8.04.4, `nv` | `bx` | Accelerated desktop at 1440x900 in 32 bits |
 | Linux 5.10, `nouveau` | `bx` | Mode setting, accelerated console, accelerated X desktop |
 

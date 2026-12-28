@@ -693,6 +693,27 @@ fn a_scaled_image_doubles_its_source() {
 }
 
 #[test]
+fn a_scaled_image_of_the_same_size_is_a_plain_copy() {
+    const CENTER: u32 = 1 << 16;
+    const CORNER: u32 = 2 << 16;
+    const BILINEAR: u32 = 1 << 24;
+    // The ways nouveau and ForceWare ask for it.
+    for (sampling, point) in [(CENTER, 0), (CORNER | BILINEAR, 0), (CORNER, 0x8_0008)] {
+        let mut r = Rig::new();
+        r.surface(ARGB, 256, 0, 0);
+        let source = [[1, 2, 0], [3, 4, 0], [0, 0, 0]];
+        for (i, value) in source.as_flattened().iter().enumerate() {
+            r.put_pixel(0x1_0000 + 16 * (i as u32 / 3) + 4 * (i as u32 % 3), value * 16);
+        }
+        r.object(1, SIFM, SRCCOPY);
+        r.send(1, 0x184, &[VRAM_DMA]);
+        r.send(1, 0x300, &[4, 3, 0, 2 << 16 | 2, 0, 2 << 16 | 2, 1 << 20, 1 << 20]);
+        r.send(1, 0x400, &[3 << 16 | 3, sampling | 16, 0x1_0000, point]);
+        assert_eq!([0, 4, 0x100, 0x104].map(|a| r.pixel(a) & 0xff), [16, 32, 48, 64], "{sampling:#x}");
+    }
+}
+
+#[test]
 fn a_two_color_bitmap_skips_colors_without_alpha_only_in_the_and_operations() {
     const SRCCOPY_AND: u32 = 0;
     for (operation, shown) in [(SRCCOPY, [0x12, 0x34]), (SRCCOPY_AND, [0x55, 0x55])] {

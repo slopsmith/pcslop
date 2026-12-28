@@ -1234,10 +1234,10 @@ impl GeForce {
             return;
         }
         let dma = self.dma_object((self.object_word(subc, 2) & 0xffff) << 4);
-        // Source coordinates as 12.20 fixed point, of the first pixel's center or corner.
-        let half = if center { 0 } else { 1 };
+        // Source coordinates as 12.20 fixed point, whole at the middle of a texel.
+        // The point is where the first pixel's middle is, or its corner.
         let (u0, v0) = (((point & 0xffff) as i64) << 16, ((point >> 16) as i64) << 16);
-        let at = |start: i64, step: i64, i: i32| start + step * i as i64 + half * step / 2;
+        let at = |start: i64, step: i64, i: i32| start + step * i as i64 + if center { 0 } else { step / 2 - (1 << 19) };
         let read = if dma.vram {
             let base = dma.base() as usize + offset as usize;
             (base, (base + pitch as usize * h as usize).min(VRAM_SIZE))
@@ -1252,7 +1252,6 @@ impl GeForce {
         let packed = !bilinear && !matches!(format, color::YUY2 | color::UYVY);
         for y in r.t..r.b {
             let v = at(v0, dv, y - out.t);
-            let v = if bilinear { v - (1 << 19) } else { v };
             let wanted = [v >> 20, (v >> 20) + 1].map(|l| l.clamp(0, h as i64 - 1));
             for (slot, line) in wanted.into_iter().enumerate().take(if bilinear { 2 } else { 1 }) {
                 if lines[slot].0 == line {
@@ -1270,7 +1269,6 @@ impl GeForce {
             for x in r.l..r.r {
                 let u = at(u0, du, x - out.l);
                 let color = if bilinear {
-                    let u = u - (1 << 19);
                     let column = |i: i64| i.clamp(0, w as i64 - 1) as usize;
                     let (a, b) = (column(u >> 20), column((u >> 20) + 1));
                     let (fx, fy) = ((u >> 12 & 0xff) as u32, (v >> 12 & 0xff) as u32);
