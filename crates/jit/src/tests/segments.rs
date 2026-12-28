@@ -311,3 +311,24 @@ fn a_program_in_an_ldt_enters_and_leaves_the_kernel_in_the_vm() {
     assert_eq!((a.regs[0], a.regs[6]), (100, 99 * 0x1001));
     assert!(stats.interp_exits <= 3, "system calls left the VM: {stats:?}");
 }
+
+#[test]
+fn a_cr3_switch_with_an_apic_mapping_that_is_not_global_stays_in_the_vm() {
+    let code = [
+        0xb9, 100, 0, 0, 0, // mov ecx, 100
+        0xba, 0x00, 0x00, 0x01, 0x00, // mov edx, 0x10000
+        0xa1, 0x20, 0x00, 0xe0, 0xfe, // loop: mov eax, [0xfee00020]
+        0x01, 0xc3, // add ebx, eax
+        0x0f, 0x22, 0xda, // mov cr3, edx
+        0x0f, 0x22, 0xda, // mov cr3, edx
+        0x49, // dec ecx
+        0x75, 0xf0, // jnz loop
+        0xf4,
+    ];
+    let (mut cpu, mut bus) = apic_setup(&code);
+    cpu.cr4 |= x86::cpu::cr4::PGE;
+    let (stats, _) = run_apic(&mut cpu, &mut bus);
+    assert_eq!(bus.other.len(), 100);
+    assert_eq!(cpu.regs[3], 0x5005_0014u32.wrapping_mul(100) as u64);
+    assert!(stats.vm_cr3_switches >= 195, "{stats:?}");
+}

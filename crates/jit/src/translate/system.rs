@@ -181,7 +181,7 @@ impl Emit {
         if self.user {
             return false;
         }
-        let (slow, done, apic_ok) = (self.a.label(), self.a.label(), self.a.label());
+        let (slow, done, keep_apic) = (self.a.label(), self.a.label(), self.a.label());
         self.a.ldr(Width::W, T_A, STATE, (state::CR0 + 12) as i32);
         self.a.tbz(T_A, cr4::PGE.trailing_zeros(), slow);
         self.a.mov_imm(Size::W, T_D, layout::NONGLOBAL_ENTRIES as u64);
@@ -190,11 +190,10 @@ impl Emit {
             self.a.sub(Size::W, T_E, T_D, T_B);
             self.a.tbnz(T_E, 31, slow);
         }
-        self.a.ldr(Width::X, T_A, STATE, state::APIC_VA as i32);
-        self.a.cbz(Size::X, T_A, apic_ok);
         self.a.ldr(Width::W, T_A, STATE, state::APIC_GLOBAL as i32);
-        self.a.cbz(Size::W, T_A, slow);
-        self.a.bind(apic_ok);
+        self.a.cbnz(Size::W, T_A, keep_apic);
+        self.a.str(Width::X, ZR, STATE, state::APIC_VA as i32);
+        self.a.bind(keep_apic);
         self.a.str(Width::W, src, STATE, (state::CR0 + 8) as i32);
         self.and_imm32(T_A, src, 0xffff_ffe0);
         self.a.str(Width::W, T_A, STATE, state::WALK_CR3 as i32);

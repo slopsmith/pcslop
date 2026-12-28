@@ -470,13 +470,12 @@ fn write_cr3(a: &mut Asm, slow: Label) {
         a.sub(Size::W, t, t, count);
         a.tbnz(t, 31, slow);
     }
-    let apic_ok = a.label();
-    a.ldr(Width::X, t, STATE, state::APIC_VA as i32);
-    a.cbz(Size::X, t, apic_ok);
-    a.ldr(Width::W, t, STATE, state::APIC_GLOBAL as i32);
-    a.cbz(Size::W, t, slow);
-    a.bind(apic_ok);
     new_epochs(a, false, slow);
+    let keep_apic = a.label();
+    a.ldr(Width::W, t, STATE, state::APIC_GLOBAL as i32);
+    a.cbnz(Size::W, t, keep_apic);
+    a.str(Width::X, ZR, STATE, state::APIC_VA as i32);
+    a.bind(keep_apic);
     a.str(Width::X, new, STATE, (long::CR + 24) as i32);
     logic(a, Logic::And, Size::W, t, new, 0xffff_f000);
     a.str(Width::W, t, STATE, state::WALK_CR3 as i32);
