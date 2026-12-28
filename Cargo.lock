@@ -1108,6 +1108,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "parallel"
+version = "0.1.0"
+dependencies = [
+ "snapshot",
+]
+
+[[package]]
 name = "pc"
 version = "0.1.0"
 dependencies = [
@@ -1627,6 +1634,7 @@ checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 name = "usb"
 version = "0.1.0"
 dependencies = [
+ "parallel",
  "snapshot",
 ]
 

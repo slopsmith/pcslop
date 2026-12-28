@@ -5,6 +5,7 @@ mod control;
 mod ir_receiver;
 mod keyboard;
 pub mod ohci;
+mod parallel_cable;
 mod tablet;
 mod uhci;
 
@@ -13,6 +14,7 @@ use std::any::Any;
 pub use ir_receiver::IrReceiver;
 pub use keyboard::Keyboard;
 pub use ohci::Ohci;
+pub use parallel_cable::ParallelCable;
 pub use tablet::{MAX_COORD, Tablet};
 pub use uhci::Uhci;
 
