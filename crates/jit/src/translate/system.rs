@@ -185,12 +185,6 @@ impl Emit {
         let (slow, done, keep_apic) = (self.a.label(), self.a.label(), self.a.label());
         self.a.ldr(Width::W, T_A, STATE, (state::CR0 + 12) as i32);
         self.a.tbz(T_A, cr4::PGE.trailing_zeros(), slow);
-        self.a.mov_imm(Size::W, T_D, layout::NONGLOBAL_ENTRIES as u64);
-        for r in 0..2 {
-            self.a.ldr(Width::W, T_B, STATE, (state::NG_COUNT + 4 * r) as i32);
-            self.a.sub(Size::W, T_E, T_D, T_B);
-            self.a.tbnz(T_E, 31, slow);
-        }
         self.and_imm32(T_A, src, 0xffff_ffe0);
         self.a.ldr(Width::W, T_B, STATE, state::RAM_SIZE as i32);
         self.a.sub(Size::X, T_B, T_A, T_B);

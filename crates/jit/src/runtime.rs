@@ -291,14 +291,15 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, smp: bo
     a.cmp_imm(Size::W, count, layout::FILL_LOG_ENTRIES as u32);
     a.b_cond(Cond::Hs, fail);
 
-    let (leaf_free, no_table) = (a.label(), a.label());
-    let was_valid = r(30);
+    let (leaf_free, no_table, no_slot) = (a.label(), a.label(), a.label());
+    let (was_valid, slot) = (r(30), r(17));
+    a.mov(Size::X, was_valid, ZR);
     a.ldr(Width::X, leaf, STATE, state::SHADOW_ROOT as i32);
-    for (shift, bits) in [(30, 2), (21, 9)] {
+    for (shift, bits, absent) in [(30, 2, no_slot), (21, 9, no_table)] {
         a.ubfx(Size::X, t6, far, shift, bits);
-        a.add_shift(Size::X, leaf, leaf, t6, Shift::Lsl, 3);
-        a.ldr(Width::X, t7, leaf, 0);
-        a.tbz(t7, 0, no_table);
+        a.add_shift(Size::X, slot, leaf, t6, Shift::Lsl, 3);
+        a.ldr(Width::X, t7, slot, 0);
+        a.tbz(t7, 0, absent);
         logic(a, Logic::And, Size::X, t7, t7, layout::TABLE_OFFSET);
         a.mov_imm(Size::X, t6, space.runtime_va());
         a.add(Size::X, leaf, t7, t6);
@@ -313,7 +314,10 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, smp: bo
     a.b_cond(Cond::Eq, fail);
     a.tbz(t7, crate::shadow::LEAF_RO.trailing_zeros(), fail);
     a.b(leaf_free);
-    // Only the host makes tables, but the guest may have to handle the fault first.
+    // Without a table to take from `layout::regions` this is the host's, but
+    // the guest may have to handle the fault first.
+    a.bind(no_slot);
+    a.mov(Size::X, slot, ZR);
     a.bind(no_table);
     a.mov(Size::X, leaf, ZR);
     a.bind(leaf_free);
@@ -411,7 +415,13 @@ fn try_fill(a: &mut Asm, space: Space, fail: Label, guest: fault::Entry, smp: bo
     a.tbz(flags, walk::WP.trailing_zeros(), perm_ok);
     a.tbz(eff, 1, guest.denied);
     a.bind(perm_ok);
-    a.cbz(Size::X, leaf, fail);
+    let has_table = a.label();
+    a.cbnz(Size::X, leaf, has_table);
+    a.cbz(Size::X, slot, fail);
+    a.ldr(Width::X, t6, slot, 0);
+    a.cmp_imm(Size::X, t6, state::region::AWAY as u32);
+    a.b_cond(Cond::Ne, fail);
+    a.bind(has_table);
 
     // Accessed (and Dirty on writes) go into the entry that maps the page, as on x86.
     let is_small = a.label();
@@ -551,44 +561,38 @@ fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
     if long {
         a.logic_shift(Logic::Orr, false, Size::X, t7, t7, r(17), Shift::Lsl, crate::shadow::LEAF_NX.trailing_zeros());
     }
+    if !long {
+        let desc = write;
+        a.mov(Size::X, desc, t7);
+        let slot = r(17);
+        let fill = cr3::Fill { far, leaf, flags: t6, pde_at: pde_va, pde, pte_at: pte_va, pte, desc, was_valid, slot, user };
+        cr3::record(a, space, &fill, fail);
+        a.mov(Size::X, t7, desc);
+    }
     a.str(Width::X, t7, leaf, 0);
 
-    let (global_leaf, overflow, tracked) = (a.label(), a.label(), a.label());
-    let (list, n, at) = (r(8), r(9), write);
-    a.tbnz(t6, fill::GLOBAL.trailing_zeros(), global_leaf);
-    a.add_shift(Size::X, at, STATE, user, Shift::Lsl, 2);
-    a.ldr_at(Width::W, n, at, state::NG_COUNT as i32);
-    a.cmp_imm(Size::W, n, layout::NONGLOBAL_ENTRIES as u32);
-    a.b_cond(Cond::Hs, overflow);
-    a.mov_imm(Size::X, eff, space.runtime_va());
-    a.sub(Size::X, eff, leaf, eff);
     if long {
+        let (global_leaf, overflow, tracked) = (a.label(), a.label(), a.label());
+        let (list, n, at) = (r(8), r(9), write);
+        a.tbnz(t6, fill::GLOBAL.trailing_zeros(), global_leaf);
+        a.add_shift(Size::X, at, STATE, user, Shift::Lsl, 2);
+        a.ldr_at(Width::W, n, at, state::NG_COUNT as i32);
+        a.cmp_imm(Size::W, n, layout::NONGLOBAL_ENTRIES as u32);
+        a.b_cond(Cond::Hs, overflow);
+        a.mov_imm(Size::X, eff, space.runtime_va());
+        a.sub(Size::X, eff, leaf, eff);
         a.mov_imm(Size::X, list, space.va(layout::NONGLOBAL));
         a.add_shift(Size::X, list, list, user, Shift::Lsl, (layout::NONGLOBAL_ENTRIES * 4).trailing_zeros());
         a.add_shift(Size::X, list, list, n, Shift::Lsl, 2);
         a.str(Width::W, eff, list, 0);
-    } else {
-        use state::leaf as entry;
-        a.add_shift(Size::X, list, STATE, user, Shift::Lsl, 3);
-        a.ldr_at(Width::X, list, list, state::NG_LIST as i32);
-        a.add_shift(Size::X, list, list, n, Shift::Lsl, entry::BYTES.trailing_zeros());
-        logic(a, Logic::And, Size::W, t7, far, 0xffff_f000);
-        logic(a, Logic::Orr, Size::W, t7, t7, entry::RECORDED as u64);
-        a.stp(Size::W, eff, t7, list, entry::AT);
-        // Physical memory is mapped at a multiple of 4 GiB.
-        a.cmp_imm(Size::W, pte, 0);
-        a.csel(Size::W, eff, pde_va, pte_va, Cond::Eq);
-        a.csel(Size::W, t7, pde, pte, Cond::Eq);
-        a.stp(Size::W, eff, pde_va, list, entry::PTE_AT);
-        a.stp(Size::W, t7, pde, list, entry::PTE);
+        a.add_imm(Size::W, n, n, 1);
+        a.b(tracked);
+        a.bind(overflow);
+        a.mov_imm(Size::W, n, layout::NONGLOBAL_ENTRIES as u64 + 1);
+        a.bind(tracked);
+        a.str_at(Width::W, n, at, state::NG_COUNT as i32);
+        a.bind(global_leaf);
     }
-    a.add_imm(Size::W, n, n, 1);
-    a.b(tracked);
-    a.bind(overflow);
-    a.mov_imm(Size::W, n, layout::NONGLOBAL_ENTRIES as u64 + 1);
-    a.bind(tracked);
-    a.str_at(Width::W, n, at, state::NG_COUNT as i32);
-    a.bind(global_leaf);
 
     a.mov_imm(Size::X, t7, space.va(layout::FILL_LOG));
     a.add_shift(Size::X, t7, t7, count, Shift::Lsl, 5);

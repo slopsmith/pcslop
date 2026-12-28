@@ -8,6 +8,7 @@ mod heat;
 pub mod layout;
 mod long;
 mod opkey;
+mod regions;
 mod runtime;
 pub mod shadow;
 mod shared;
@@ -764,6 +765,7 @@ impl Jit {
         for t in &mut jit.shadow {
             t.flush(jit.mem.as_mut_slice());
         }
+        jit.reset_regions();
         jit.state().ram_size = ram_len as u32;
         let pending = &mut jit.state().pending as *mut u32;
         jit.shared.plug_in(cpu, jit.vcpu.kicker(), pending);
@@ -867,7 +869,7 @@ impl Jit {
         let pge = cpu.cr4 & x86::cpu::cr4::PGE != 0;
         let mut reported = 0;
         for r in 0..2 {
-            let tracked: HashSet<usize> = self.nonglobal_leaves(r).into_iter().collect();
+            
             for (lin64, phys, writable, off) in self.shadow[r].leaves(self.mem.as_slice()) {
                 let lin = lin64 as u32;
                 let pde = bus.read32((cpu.cr3 as u32 & !0xfff) + (lin >> 22) * 4);
@@ -880,7 +882,7 @@ impl Jit {
                     (pte & 1 != 0).then_some((pte & !0xfff, pde & pte, pte))
                 };
                 if writable && self.code_pages.contains_key(&phys) {
-                    let listed = tracked.contains(&off) || self.writable[r].get(&phys).is_some_and(|l| l.contains(&lin64));
+                    let listed = Self::in_region(off) || self.writable[r].get(&phys).is_some_and(|l| l.contains(&lin64));
                     eprintln!("AUDIT writable code page: root {r} lin {lin:#010x} phys {phys:#x} listed {listed} x86 {want:x?}");
                 }
                 let want = want.map(|(p, perms, leaf)| (if p != phys { bus.aperture_page(p).unwrap_or(p) } else { p }, perms, leaf));
@@ -889,7 +891,7 @@ impl Jit {
                     Some((p, _, _)) if p != phys => "other page",
                     Some((_, perms, _)) if writable && perms & 2 == 0 => "writable",
                     Some((_, perms, _)) if r == 1 && perms & 4 == 0 => "supervisor page in user tree",
-                    Some((_, _, leaf)) if !(pge && leaf & 0x100 != 0) && !tracked.contains(&off) => "untracked non-global",
+                    Some((_, _, leaf)) if !(pge && leaf & 0x100 != 0) && !Self::in_region(off) => "untracked non-global",
                     _ => continue,
                 };
                 if reported < 10 && self.audit_seen.insert((r, lin64, phys)) {
@@ -1244,7 +1246,6 @@ impl Jit {
         let afp = self.afp;
         let ttbr0 = [0, 1].map(|r| self.ttbr0(r));
         let roots = [0, 1].map(|r| self.shadow[r].root_va(self.space));
-        let va_base = self.space.va(layout::LEAF_LISTS);
         let s = self.state();
         let x87_fpcr = std::mem::take(&mut s.fpcr_x87) != 0;
         (s.x87_taint, s.fpsr_saved) = (0, 0);
@@ -1309,7 +1310,6 @@ impl Jit {
             s.walk_cr3 = cpu.cr3 as u32 & !0x1f;
         }
         s.enter_space();
-        s.ng_list = [0, 1].map(|r| va_base + ((2 * s.space as usize + r) * layout::LEAF_LIST) as u64);
         load_fpu(s, cpu, afp);
         (s.fip, s.fdp) = (s.fip as u32 as u64, s.fdp as u32 as u64);
         let ts_em = x86::cpu::cr0::TS | x86::cpu::cr0::EM;
@@ -1686,35 +1686,23 @@ impl Jit {
         self.forget_seg_epochs();
     }
 
-    /// Where the list of non-global leaves of tree `r` is, and the size of an entry.
-    fn leaf_list(&mut self, r: usize) -> (usize, usize) {
-        if self.long {
-            return (layout::NONGLOBAL + r * layout::NONGLOBAL_ENTRIES * 4, 4);
-        }
-        (layout::LEAF_LISTS + (2 * self.state().space as usize + r) * layout::LEAF_LIST, state::leaf::BYTES)
-    }
-
-    /// Records a shadow leaf of a non-global x86 page.
-    fn track_nonglobal(&mut self, r: usize, lin: u64, leaf: usize) {
+    /// In long mode, records a shadow leaf of a non-global x86 page.
+    fn track_nonglobal(&mut self, r: usize, leaf: usize) {
         let n = self.state().ng_count[r] as usize;
         if n >= layout::NONGLOBAL_ENTRIES {
             self.state().ng_count[r] = layout::NONGLOBAL_ENTRIES as u32 + 1;
             return;
         }
-        let (list, size) = self.leaf_list(r);
-        let entry = &mut self.mem.as_mut_slice()[list + n * size..][..size];
-        entry[..4].copy_from_slice(&(leaf as u32).to_le_bytes());
-        if let Some(page) = entry.get_mut(state::leaf::PAGE as usize..state::leaf::PTE_AT as usize) {
-            page.copy_from_slice(&(lin as u32 & !0xfff).to_le_bytes());
-        }
+        let entry = layout::NONGLOBAL + (r * layout::NONGLOBAL_ENTRIES + n) * 4;
+        self.mem.as_mut_slice()[entry..entry + 4].copy_from_slice(&(leaf as u32).to_le_bytes());
         self.state().ng_count[r] = n as u32 + 1;
     }
 
     fn nonglobal_leaves(&mut self, r: usize) -> Vec<usize> {
         let n = (self.state().ng_count[r] as usize).min(layout::NONGLOBAL_ENTRIES);
-        let (list, size) = self.leaf_list(r);
-        let entries = self.mem.as_slice()[list..list + n * size].chunks_exact(size);
-        entries.map(|e| u32::from_le_bytes(e[..4].try_into().unwrap()) as usize).collect()
+        let list = layout::NONGLOBAL + r * layout::NONGLOBAL_ENTRIES * 4;
+        let entries = self.mem.as_slice()[list..list + n * 4].as_chunks::<4>().0;
+        entries.iter().map(|e| u32::from_le_bytes(*e) as usize).collect()
     }
 
     fn disarm_apic(&mut self) {
@@ -1725,6 +1713,7 @@ impl Jit {
     fn flush_shadow(&mut self) {
         self.disarm_apic();
         self.bump_vcache();
+        self.reset_regions();
         for t in &mut self.shadow {
             t.flush(self.mem.as_mut_slice());
         }
@@ -1816,6 +1805,7 @@ impl Jit {
     fn flush_leaves(&mut self) {
         self.disarm_apic();
         self.bump_vcache();
+        self.reset_regions();
         for r in 0..2 {
             self.aperture_leaves[r].clear();
             self.writable[r].clear();
@@ -1842,6 +1832,8 @@ impl Jit {
             return false;
         }
         self.bump_vcache_nonglobal();
+        let space = self.state().space as usize;
+        self.free_space(space);
         for r in 0..2 {
             for off in self.nonglobal_leaves(r) {
                 self.shadow[r].clear_leaf(self.mem.as_mut_slice(), off);
@@ -1884,6 +1876,16 @@ impl Jit {
         s.ctl |= ctl::TLBI_PAGE;
     }
 
+    /// Maps `lin` in tree `r`. None if a full flush has to make room first.
+    fn new_leaf(&mut self, r: usize, lin: u64, phys: u32, writable: bool, global: bool) -> Option<usize> {
+        if self.long || global && !self.shadow[r].in_regions(self.mem.as_slice(), lin) {
+            return self.shadow[r].map(self.mem.as_mut_slice(), lin, phys, writable, global);
+        }
+        let leaf = self.region_leaf(r, lin)?;
+        Shadow::map_at(self.mem.as_mut_slice(), leaf, phys, writable, false);
+        Some(leaf)
+    }
+
     fn map_shadow(&mut self, lin: u64, phys: u32, writable: bool, global: bool) -> usize {
         let r = self.root;
         // The TLB may hold the entry this replaces, possibly writable to a page
@@ -1894,18 +1896,15 @@ impl Jit {
                 self.bump_vcache();
             }
         }
-        let leaf = match self.shadow[r].map(self.mem.as_mut_slice(), lin, phys, writable, global) {
-            Some(off) => off,
-            None => {
-                self.stats.flush_pool += 1;
-                self.flush_shadow();
-                self.shadow[r].map(self.mem.as_mut_slice(), lin, phys, writable, global).expect("shadow pool smaller than one mapping")
-            }
-        };
-        if !global {
-            self.track_nonglobal(r, lin, leaf);
+        let leaf = self.new_leaf(r, lin, phys, writable, global).unwrap_or_else(|| {
+            self.stats.flush_pool += 1;
+            self.flush_shadow();
+            self.new_leaf(r, lin, phys, writable, global).expect("shadow pool smaller than one mapping")
+        });
+        if self.long && !global {
+            self.track_nonglobal(r, leaf);
         }
-        if writable && !(self.listed(r) && !global) {
+        if writable && !Self::in_region(leaf) {
             self.note_writable(r, phys & !0xfff, lin & !0xfff);
         }
         self.stats.shadow_fills += 1;
@@ -2370,23 +2369,7 @@ impl Jit {
                 }
             }
             if !self.long {
-                self.protect_listed(r, page);
-            }
-        }
-    }
-
-    /// `protect_code_page` for the listed leaves of tree `r`.
-    fn protect_listed(&mut self, r: usize, page: u32) {
-        use state::leaf;
-        // While the runtime puts leaves back, only `space_count` knows how many there are.
-        let s = self.state();
-        let n = s.ng_count[r].max(s.space_count[s.space as usize][r]) as usize;
-        let (list, _) = self.leaf_list(r);
-        for i in 0..n.min(layout::NONGLOBAL_ENTRIES) {
-            let entry = self.mem.as_slice()[list + i * leaf::BYTES..].first_chunk::<8>().unwrap();
-            let (at, lin) = (u32::from_le_bytes(entry[..4].try_into().unwrap()), u32::from_le_bytes(entry[4..].try_into().unwrap()));
-            if self.shadow[r].protect_leaf(self.mem.as_mut_slice(), at as usize, page) {
-                self.tlbi_page(lin as u64);
+                self.protect_regions(r, page);
             }
         }
     }
@@ -2975,12 +2958,6 @@ impl Jit {
         Some((key, site))
     }
 
-    /// Whether tree `r`'s list of non-global leaves has all of them, with what
-    /// `protect_listed` needs.
-    fn listed(&mut self, r: usize) -> bool {
-        !self.long && self.state().ng_count[r] as usize <= layout::NONGLOBAL_ENTRIES
-    }
-
     /// Remembers that shadow table `r` maps `lin` writable to `phys`. A list
     /// about to grow first loses what it has twice and the pages that have
     /// moved elsewhere.
@@ -3004,7 +2981,6 @@ impl Jit {
     /// Takes in the shadow fills the runtime did inside the VM since the last exit.
     fn take_fill_log(&mut self) {
         let n = std::mem::take(&mut self.state().fill_count) as usize;
-        let listed = [0, 1].map(|r| self.listed(r));
         for i in 0..n {
             let off = layout::FILL_LOG + i * 32;
             let word = |j: usize| u32::from_le_bytes(self.mem.as_slice()[off + 4 * j..off + 4 * j + 4].try_into().unwrap());
@@ -3014,7 +2990,7 @@ impl Jit {
             }
             let phys = phys_flags & !0xfff;
             let r = (phys_flags & state::fill::USER != 0) as usize;
-            if phys_flags & state::fill::WRITABLE != 0 && (phys_flags & state::fill::GLOBAL != 0 || !listed[r]) {
+            if phys_flags & state::fill::WRITABLE != 0 && !Self::in_region(word(0) as usize) {
                 self.note_writable(r, phys, lin & !0xfff);
             }
             self.stats.vm_fills += 1;
@@ -3027,6 +3003,8 @@ impl Jit {
         let b = &mut self.mem.as_mut_slice()[i];
         if on {
             *b |= bit;
+            let s = self.state();
+            s.code_gen = s.code_gen.wrapping_add(1);
         } else {
             *b &= !bit;
         }

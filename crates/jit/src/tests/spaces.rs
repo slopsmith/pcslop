@@ -217,6 +217,23 @@ fn a_page_that_became_code_elsewhere_is_no_longer_writable() {
 }
 
 #[test]
+fn one_write_to_a_page_that_became_code_elsewhere_counts() {
+    // The program writes to the page before the kernel has run its function,
+    // and changes the function's operand much later.
+    let shared = KERNEL_RAM as usize + 0x2000;
+    let write = |at: u32, ebx: u8| [&[0x83, 0xfb, ebx, 0x75, 6, 0x88, 0x1d][..], &(OWN + 0x7000 + at).to_le_bytes()].concat(); // cmp ebx; jne; mov [at], bl
+    let user = [touch(3), write(0x800, 100), write(2, 50)].concat();
+    let kernel = [&[0x51, 0xb8][..], &(OWN + 0x2000).to_le_bytes(), &[0xff, 0xd0, 0x59]].concat(); // push ecx; mov eax; call eax; pop ecx
+    let (stats, cpu) = compare_calls(&user, &kernel, 100, |_, bus| {
+        let mem = bus.ram.as_mut_slice();
+        mem[shared..shared + 4].copy_from_slice(&[0x83, 0xc5, 1, 0xc3]); // add ebp, 1; ret
+        let pte = table(USER_TABLES) + 7 * 8;
+        mem[pte..pte + 8].copy_from_slice(&(shared as u64 | 7).to_le_bytes());
+    });
+    assert_eq!(cpu.regs[5], 50 + 50 * 50, "{stats:?}");
+}
+
+#[test]
 fn more_address_spaces_than_there_is_room_for() {
     // 12 directories, each with another page at `OWN`.
     let mut code = vec![0xb9, 40, 0, 0, 0]; // mov ecx, 40
@@ -298,4 +315,232 @@ fn kicks_during_system_calls_change_nothing() {
         assert_eq!((a.0.regs, a.0.eip, a.0.cr3), (b.0.regs, b.0.eip, b.0.cr3));
         same_ram(&a.1, &b.1);
     }
+}
+
+/// Random kernel code that edits the page tables of ten address spaces and
+/// switches between them, with INVLPG wherever x86 asks for it.
+struct Edits {
+    code: Vec<u8>,
+    random: u64,
+    pae: bool,
+    current: u32,
+}
+
+/// Tables of an address space: the directories and two sets of page tables.
+const EDIT_TABLES: u32 = 0x10_0000;
+const EDIT_SPACE: u32 = 0xc000;
+/// 8 MiB of linear addresses whose pages get edited, and their data.
+const EDITED: u32 = 0x40_0000;
+const EDIT_DATA: u32 = 0x20_0000;
+/// Which pages of 2 MiB get used.
+const EDIT_PAGES: [u32; 6] = [0, 1, 63, 64, 300, 511];
+
+impl Edits {
+    fn below(&mut self, n: u32) -> u32 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        ((self.random >> 32) % n as u64) as u32
+    }
+
+    fn page(&mut self) -> u32 {
+        EDITED + (self.below(4) << 21) + (EDIT_PAGES[self.below(6) as usize] << 12)
+    }
+
+    fn data(&mut self) -> u32 {
+        EDIT_DATA + (self.below(64) << 12)
+    }
+
+    fn root(space: u32) -> u32 {
+        EDIT_TABLES + space * EDIT_SPACE
+    }
+
+    fn pde_at(&self, space: u32, lin: u32) -> u32 {
+        if self.pae { Self::root(space) + 0x1000 + (lin >> 21) * 8 } else { Self::root(space) + (lin >> 22) * 4 }
+    }
+
+    /// The page table of set 0 or 1 for `lin`.
+    fn table(&self, space: u32, set: u32, lin: u32) -> u32 {
+        let i = if self.pae { (lin - EDITED) >> 21 } else { (lin - EDITED) >> 22 };
+        Self::root(space) + 0x2000 + ((set * 4 + i) << 12)
+    }
+
+    fn pte_at(&self, space: u32, set: u32, lin: u32) -> u32 {
+        let (bits, size) = if self.pae { (0x1ff, 8) } else { (0x3ff, 4) };
+        self.table(space, set, lin) + (lin >> 12 & bits) * size
+    }
+
+    fn set(&mut self, at: u32, value: u32) {
+        self.code.extend([0xc7, 0x05]); // mov dword [at], value
+        self.code.extend(at.to_le_bytes());
+        self.code.extend(value.to_le_bytes());
+    }
+
+    fn invlpg(&mut self, lin: u32) {
+        self.code.extend([0x0f, 0x01, 0x3d]);
+        self.code.extend(lin.to_le_bytes());
+    }
+
+    fn enter(&mut self, space: u32) {
+        self.current = space;
+        self.code.push(0xb8); // mov eax, the root
+        self.code.extend(Self::root(space).to_le_bytes());
+        self.code.extend([0x0f, 0x22, 0xd8]); // mov cr3, eax
+    }
+
+    fn touch(&mut self) {
+        let at = self.page() + self.below(1023) * 4;
+        if self.below(3) == 0 {
+            self.code.extend([0x81, 0x35]); // xor dword [at], imm
+            self.code.extend(at.to_le_bytes());
+            let v = self.below(u32::MAX);
+            self.code.extend(v.to_le_bytes());
+        } else {
+            self.code.extend([0x69, 0xdb, 3, 1, 0, 0, 0x03, 0x1d]); // imul ebx, ebx, 0x103; add ebx, [at]
+            self.code.extend(at.to_le_bytes());
+        }
+    }
+
+    /// A present entry, accessed and dirty or not. Without CR0.WP the kernel
+    /// may write in either case.
+    fn entry(&mut self, phys: u32) -> u32 {
+        phys | 1 | self.below(2) << 1 | self.below(4) << 5
+    }
+
+    /// Changes a page or a directory entry of `space`; returns the pages that need INVLPG.
+    fn edit(&mut self, space: u32) -> Vec<u32> {
+        let lin = self.page();
+        if self.below(3) != 0 {
+            for set in 0..2 {
+                let phys = self.data();
+                let entry = self.entry(phys);
+                self.set(self.pte_at(space, set, lin), entry);
+            }
+            return vec![lin];
+        }
+        let set = self.below(2);
+        let large = self.pae && self.below(3) == 0;
+        let entry = if large { self.entry(EDIT_DATA) | 0x80 } else { self.table(space, set, lin) | 7 | self.below(2) << 5 };
+        self.set(self.pde_at(space, lin), entry);
+        let (first, regions) = if self.pae { (lin >> 21, 1) } else { (lin >> 22 << 1, 2) };
+        (0..regions).flat_map(|r| EDIT_PAGES.map(|p| ((first + r) << 21) + (p << 12))).collect()
+    }
+
+    fn step(&mut self) {
+        match self.below(10) {
+            0 | 1 => {
+                let to = self.below(10);
+                self.enter(to);
+            }
+            2 => {
+                let other = (self.current + 1 + self.below(9)) % 10;
+                self.edit(other);
+            }
+            3 => {
+                self.edit(self.current);
+                self.enter(self.current);
+            }
+            4 => {
+                for page in self.edit(self.current) {
+                    self.invlpg(page);
+                }
+            }
+            _ => self.touch(),
+        }
+    }
+
+    /// The machine: RAM identity-mapped with global pages or without, and the
+    /// edited 8 MiB with a page of data for each.
+    fn machine(&self, global: bool) -> (Cpu, FlatBus) {
+        let mut cpu = flat_cpu(0x1000, 0x8000);
+        let mut bus = bus_with(0x1000, &self.code);
+        let mem = bus.ram.as_mut_slice();
+        let mut put = |at: u32, v: u32| mem[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes());
+        let g = if global { 0x100 } else { 0 };
+        let size = if self.pae { 8 } else { 4 };
+        for i in 0..1024 {
+            put(0xe_0000 + i * size, i << 12 | 0x67 | g);
+        }
+        for space in 0..10 {
+            if self.pae {
+                put(Self::root(space), Self::root(space) + 0x1001);
+                put(self.pde_at(space, 0x20_0000), 0xe_1067);
+            }
+            put(self.pde_at(space, 0), 0xe_0067);
+            for lin in (EDITED..EDITED + 0x80_0000).step_by(0x1000) {
+                put(self.pde_at(space, lin), self.table(space, 0, lin) | 7);
+                for set in 0..2 {
+                    put(self.pte_at(space, set, lin), (EDIT_DATA + ((lin >> 12) + space * 5 + set * 3) % 512 * 0x1000) | 7);
+                }
+            }
+        }
+        for i in 0..0x8_0000 {
+            put(EDIT_DATA + i * 4, i.wrapping_mul(0x9e37_79b9));
+        }
+        cpu.model = x86::cpuid::Model::Core2;
+        cpu.cr3 = Self::root(0).into();
+        cpu.cr4 |= cr4::PGE | if self.pae { cr4::PAE } else { cr4::PSE };
+        cpu.cr0 |= x86::cpu::cr0::PG;
+        (cpu, bus)
+    }
+}
+
+#[test]
+fn random_page_table_edits_across_address_spaces_match_the_interpreter() {
+    for seed in 1..=60u64 {
+        let mut e = Edits { code: vec![0xb9, 12, 0, 0, 0], random: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), pae: seed % 3 != 0, current: 0 }; // mov ecx, 12
+        let top = e.code.len();
+        e.enter(0);
+        while e.code.len() < 0x5000 {
+            e.step();
+        }
+        e.code.extend([0x49, 0x0f, 0x85]); // dec ecx; jnz top
+        e.code.extend((top as i32 - (e.code.len() as i32 + 4)).to_le_bytes());
+        e.code.push(0xf4);
+        let ((mut a, mut bus_a), (mut b, mut bus_b)) = (e.machine(seed % 2 == 0), e.machine(seed % 2 == 0));
+        run_interp(&mut a, &mut bus_a);
+        let stats = run_jit(&mut b, &mut bus_b);
+        assert_eq!((a.regs, a.eip), (b.regs, b.eip), "seed {seed}: {stats:?}");
+        same_ram(&bus_a, &bus_b);
+        assert!(stats.vm_cr3_switches > 1000, "seed {seed}: {stats:?}");
+    }
+}
+
+#[test]
+fn more_large_areas_than_there_are_tables_for() {
+    // Reads a page in each 2 MiB of 4 GiB, in two address spaces by turns.
+    let code = [
+        0xbd, 6, 0, 0, 0, // mov ebp, 6
+        0x31, 0xf6, // xor esi, esi
+        0x03, 0x1e, // add ebx, [esi]
+        0x81, 0xc6, 0, 0, 0x20, 0, // add esi, 0x20_0000
+        0x75, 0xf6, // jnz to the add
+        0x0f, 0x22, 0xd8, // mov cr3, eax
+        0x91, // xchg eax, ecx
+        0x4d, 0x75, 0xed, // dec ebp; jnz to the xor
+        0xf4,
+    ];
+    let make = || {
+        let mut cpu = flat_cpu(0x1000, 0x8000);
+        let mut bus = bus_with(0x1000, &code);
+        paged_pae(&mut cpu, &mut bus, false);
+        let mut put = |at: usize, v: u64| bus.ram.as_mut_slice()[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        for root in [0x2_0000, 0x3_0000] {
+            for d in 0..4 {
+                put(root + 8 * d, (root + 0x1000 * (d + 1)) as u64 | 1);
+                for i in 0..512 {
+                    put(root + 0x1000 * (d + 1) + 8 * i, 0x12067);
+                }
+            }
+        }
+        cpu.cr3 = 0x2_0000;
+        (cpu.regs[0], cpu.regs[1]) = (0x3_0000, 0x2_0000);
+        cpu.cr4 |= cr4::PGE;
+        (cpu, bus)
+    };
+    let ((mut a, mut bus_a), (mut b, mut bus_b)) = (make(), make());
+    run_interp(&mut a, &mut bus_a);
+    run_jit(&mut b, &mut bus_b);
+    assert_eq!((a.regs, a.eip), (b.regs, b.eip));
+    same_ram(&bus_a, &bus_b);
 }

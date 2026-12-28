@@ -90,16 +90,35 @@ pub const VLOOKUP_ENTRIES: usize = 1 << 16;
 /// the exits it leaves through.
 pub const COUNTERS: usize = 0x240_0000;
 pub const COUNTERS_END: usize = 0x2c0_0000;
-/// The address spaces (CR3 values) whose shadow leaves 32-bit code keeps, and
-/// how many leaves one may have when the CPU leaves it to be among them.
+/// The address spaces (CR3 values) whose shadow leaves 32-bit code keeps.
 pub const SPACES: usize = 8;
-pub const KEPT_LEAVES: u32 = 512;
-/// For each of them and each tree a list of its non-global leaves:
-/// `NONGLOBAL_ENTRIES` of `state::leaf`.
-pub const LEAF_LISTS: usize = COUNTERS_END;
-pub const LEAF_LIST: usize = NONGLOBAL_ENTRIES * crate::state::leaf::BYTES;
+/// How many leaves CR3 loads may check for an address space until it starts
+/// again without any. That sheds the ones it no longer uses, for about a third
+/// of the time that the checks took.
+pub const MAX_CHECKED: u32 = 1 << 20;
+/// The leaf tables of these address spaces, see `crate::regions`.
+pub mod regions {
+    pub const BASE: usize = super::COUNTERS_END;
+    /// A power of two. The areas below are offsets from `BASE`.
+    pub const COUNT: usize = 1024;
+    /// The tables: 512 descriptors each.
+    pub const TABLES: usize = 0;
+    /// For each leaf the x86 entry it was made of (u64), without its high half.
+    pub const VALUES: usize = 0x40_0000;
+    /// The leaves in use, as u16 indices.
+    pub const INDEX: usize = 0x80_0000;
+    pub const INDEX_BYTES: usize = 512 * 2;
+    /// `state::region` for each.
+    pub const HEADS: usize = 0x90_0000;
+    /// The regions of each address space in each tree, as u16.
+    pub const LISTS: usize = 0x92_0000;
+    pub const LIST_BYTES: usize = COUNT * 2;
+    /// Those nobody has, `State::regions_free` of them.
+    pub const FREE: usize = 0x93_0000;
+    pub const BYTES: usize = 0xa0_0000;
+}
 /// Translated code, to the end of the region (see `cache`).
-pub const CODE_CACHE: usize = LEAF_LISTS + 2 * SPACES * LEAF_LIST;
+pub const CODE_CACHE: usize = regions::BASE + regions::BYTES;
 
 /// The guest physical address of CPU `cpu`'s runtime region.
 pub const fn ipa(cpu: usize) -> u64 {

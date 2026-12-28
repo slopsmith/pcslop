@@ -87,22 +87,30 @@ pub const WINDOW_EPOCH: u32 = 1 << 28;
 pub const NO_CR3: u32 = u32::MAX;
 pub const NO_EPOCH: u32 = u32::MAX;
 
-/// An entry of `layout::LEAF_LISTS`.
-pub mod leaf {
-    pub const BYTES: usize = 32;
-    /// The leaf's offset in the runtime region (u32).
-    pub const AT: i32 = 0;
-    /// The linear page (u32), with `RECORDED` if the fields up to `PDE` are there.
-    pub const PAGE: i32 = 4;
-    pub const RECORDED: u32 = 1;
-    /// The physical addresses of the x86 PTE and PDE, and the low halves of
-    /// both after the fill (u32 each). For a large page all four are the PDE's.
-    pub const PTE_AT: i32 = 8;
-    pub const PDE_AT: i32 = 12;
-    pub const PTE: i32 = 16;
-    pub const PDE: i32 = 20;
-    /// The descriptor (u64), while the CPU is in another address space.
-    pub const DESC: i32 = 24;
+/// The head of a region: one address space's shadow leaves in 2 MiB, with the
+/// x86 entries they came from. All u32 up to the bitmap.
+pub mod region {
+    pub const BYTES: usize = 128;
+    /// Where the table goes into the shadow tree, as a runtime-region offset.
+    pub const SLOT: i32 = 0;
+    pub const COUNT: i32 = 4;
+    /// The physical address of the PDE and its low half, or 0 as long as only
+    /// the host has made leaves here.
+    pub const PDE_AT: i32 = 8;
+    pub const PDE: i32 = 12;
+    /// The physical address of the first PTE, or 0 for a large page.
+    pub const PTES: i32 = 16;
+    /// Whether the host has made a leaf, whose value is `HOST_VALUE`.
+    pub const HOST: i32 = 20;
+    /// The first linear page.
+    pub const PAGE: i32 = 24;
+    /// The leaves in use, a bit for each.
+    pub const BITMAP: i32 = 64;
+
+    /// What the shadow tree has while the table is away. Not a valid descriptor.
+    pub const AWAY: u64 = 2;
+    /// A recorded entry has bit 0 set.
+    pub const HOST_VALUE: u64 = 0;
 }
 
 /// How the runtime continues after a FAULT exit (`State::resume`).
@@ -154,9 +162,9 @@ pub struct State {
     pub rs_top: u32,
     /// Like `vepoch`, for entries naming code on x86-global pages.
     pub gepoch: u32,
-    /// Entries used in each tree's list of non-global leaves (`ng_list`, or
-    /// `layout::NONGLOBAL` in long mode); past `NONGLOBAL_ENTRIES` some went
-    /// untracked and only a full flush clears them.
+    /// In long mode, entries used in each tree's list in `layout::NONGLOBAL`;
+    /// past `NONGLOBAL_ENTRIES` some went untracked and only a full flush
+    /// clears them.
     pub ng_count: [u32; 2],
     /// MOV CR3s translated code did since the host last looked.
     pub cr3_switched: u32,
@@ -334,18 +342,31 @@ pub struct State {
     /// The last epoch flat code got; `vepoch` may be an older one, of an
     /// address space that came back.
     pub epoch_next: u32,
-    /// Where 32-bit code's lists of non-global leaves are, for each tree.
-    pub ng_list: [u64; 2],
     /// The address space the CPU is in, of `layout::SPACES`, and the next to give up.
     pub space: u32,
     pub space_next: u32,
     /// `walk_cr3` of each address space, or `NO_CR3`.
     pub space_cr3: [u32; SPACES],
-    /// For those the CPU is not in, `vepoch` when it left, or `NO_EPOCH`, and `ng_count`.
+    /// For those the CPU is not in, `vepoch` when it left, or `NO_EPOCH`, and `code_gen`.
     pub space_epoch: [u32; SPACES],
+    pub space_code_gen: [u32; SPACES],
+    /// Leaves that CR3 loads have checked, see `layout::MAX_CHECKED`.
+    pub space_checked: [u32; SPACES],
+    /// How many regions each has in each tree.
     pub space_count: [[u32; 2]; SPACES],
     /// Leaves that were still good when the CPU came back to their address space.
     pub leaves_kept: u64,
+    /// Goes up whenever a page becomes code.
+    pub code_gen: u32,
+    pub regions_free: u32,
+    /// A fill found that the directory entry of its region has changed.
+    pub region_stale: u32,
+    /// Whether a CR3 load has dropped a leaf.
+    pub regions_gone: u32,
+    /// The table descriptor of region 0.
+    pub region_desc: u64,
+    /// Registers saved in a CR3 load or a fill.
+    pub cr3_saved: [u64; 3],
 }
 
 /// The state of a CPU in long mode, beside the fields of `State` that both
@@ -462,13 +483,20 @@ pub const RS_TOP: usize = offset_of!(State, rs_top);
 pub const GEPOCH: usize = offset_of!(State, gepoch);
 pub const EPOCH_NEXT: usize = offset_of!(State, epoch_next);
 pub const NG_COUNT: usize = offset_of!(State, ng_count);
-pub const NG_LIST: usize = offset_of!(State, ng_list);
 pub const SPACE: usize = offset_of!(State, space);
 pub const SPACE_NEXT: usize = offset_of!(State, space_next);
 pub const SPACE_CR3: usize = offset_of!(State, space_cr3);
 pub const SPACE_EPOCH: usize = offset_of!(State, space_epoch);
 pub const SPACE_COUNT: usize = offset_of!(State, space_count);
+pub const SPACE_CHECKED: usize = offset_of!(State, space_checked);
+pub const SPACE_CODE_GEN: usize = offset_of!(State, space_code_gen);
 pub const LEAVES_KEPT: usize = offset_of!(State, leaves_kept);
+pub const CODE_GEN: usize = offset_of!(State, code_gen);
+pub const REGIONS_FREE: usize = offset_of!(State, regions_free);
+pub const REGION_STALE: usize = offset_of!(State, region_stale);
+pub const REGIONS_GONE: usize = offset_of!(State, regions_gone);
+pub const REGION_DESC: usize = offset_of!(State, region_desc);
+pub const CR3_SAVED: usize = offset_of!(State, cr3_saved);
 pub const CR3_SWITCHED: usize = offset_of!(State, cr3_switched);
 pub const INVLPGS: usize = offset_of!(State, invlpgs);
 pub const APIC_GLOBAL: usize = offset_of!(State, apic_global);
@@ -617,7 +645,7 @@ impl State {
         }
     }
 
-    /// Forgets the shadow leaves of every address space.
+    /// Forgets every address space.
     pub fn forget_spaces(&mut self) {
         self.ng_count = [0; 2];
         self.space_cr3 = [NO_CR3; SPACES];

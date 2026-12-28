@@ -199,13 +199,13 @@ segment that is not flat. Nanoseconds for a system call by the number of pages
 that the program and the kernel each touch (`time_of_system_calls` in
 `crates/jit/src/tests/spaces.rs`):
 
-| Pages | Before | Segment loads in the VM | Address spaces kept |
-|---:|---:|---:|---:|
-| 1 | 4,838 | 1,653 | 142 |
-| 8 | 6,944 | 3,445 | 177 |
-| 32 | 14,109 | 11,205 | 294 |
-| 128 | 40,633 | 38,737 | 734 |
-| 256 | 77,381 | 76,205 | 1,318 |
+| Pages | Before | Segment loads in the VM | Address spaces kept | Kept by the table |
+|---:|---:|---:|---:|---:|
+| 1 | 4,838 | 1,653 | 142 | 153 |
+| 8 | 6,944 | 3,445 | 177 | 178 |
+| 32 | 14,109 | 11,205 | 294 | 255 |
+| 128 | 40,633 | 38,737 | 734 | 482 |
+| 256 | 77,381 | 76,205 | 1,318 | 808 |
 
 The Leopard disc on the iMac board, both builds side by side. The counts are for 72 s
 from power on, the times for the last 60 s of them:
@@ -217,6 +217,24 @@ from power on, the times for the last 60 s of them:
 | Shadow fills in the VM | 21.6 M | 2.9 M |
 | MMIO exits | 5.97 M | 1.52 M |
 | Page faults the host delivered | 75,500 | 20,000 |
+
+- **How many pages to keep.** The first version kept an address space only while it
+  had at most 512 leaves. The kernel of 10.6 uses about 480 pages all the time and
+  another 100 now and then, so it was dropped every 36 loads: 97% of the fills put
+  back an entry that had just been thrown away. A limit of 2,048 leaves gave no gain,
+  as each load then checked 1,000 of them one by one at 2.6 ns. Checking by the table
+  and dropping an address space for the work its checks have cost gave this in an
+  installed 10.6 (best of 2 or 3, on a shared Mac):
+
+| | 512 leaves | By the table |
+|---|---:|---:|
+| Fills in the VM | 45.8 M | 6.8 M |
+| `getppid` in Perl | 1.31 us | 0.62 us |
+| `stat` | 3.12 us | 2.43 us |
+| `fork` and `wait` | 1,004 us | 496 us |
+| Creating a file | 65.9 us | 55.8 us |
+| Running `/usr/bin/true` 200 times | 1.00 s | 0.41 s |
+| Unpacking 17,000 small files with `tar` | 13.7 s | 6.8 s |
 
 - On other guests (3 pairs): `bench-cpu` 5.56 s to 5.03 s, of which md5sum takes 0.39 s
   instead of 0.76 s. In `bench-xp`, creating files is 29% faster and starting processes 7%.

@@ -2,6 +2,7 @@
 //! lazily filled TTBR0 shadow of the x86 page tables.
 
 use crate::layout::{self, Space};
+use crate::state::region::AWAY;
 
 const VALID: u64 = 1;
 const TABLE: u64 = 1 << 1;
@@ -168,6 +169,19 @@ impl Shadow {
         top + (lin >> 47 & 1) as usize * PAGE_SIZE + (lin >> 39 & 511) as usize * 8
     }
 
+    /// The offset of the entry for the 2 MiB around `lin` in a three-level tree.
+    pub fn slot(&mut self, mem: &mut [u8], lin: u64) -> Option<usize> {
+        let l2 = self.table(mem, self.root + ((lin >> 30) & 511) as usize * 8)?;
+        Some(l2 + ((lin >> 21) & 511) as usize * 8)
+    }
+
+    /// Whether the 2 MiB around `lin` in a three-level tree are for `layout::regions`.
+    pub fn in_regions(&self, mem: &[u8], lin: u64) -> bool {
+        let l2 = read_desc(mem, self.root + ((lin >> 30) & 511) as usize * 8);
+        let d = if l2 & VALID == 0 { 0 } else { read_desc(mem, (l2 & layout::TABLE_OFFSET) as usize + ((lin >> 21) & 511) as usize * 8) };
+        d == AWAY || d & VALID != 0 && (d & layout::TABLE_OFFSET) as usize >= layout::regions::BASE
+    }
+
     fn leaf(&self, mem: &[u8], lin: u64) -> Option<usize> {
         let below = |entry: usize| {
             let d = read_desc(mem, entry);
@@ -271,6 +285,13 @@ impl Shadow {
         };
         let l2 = self.table(mem, l1 + ((lin >> 30) & 511) as usize * 8)?;
         let l3 = self.table(mem, l2 + ((lin >> 21) & 511) as usize * 8)?;
+        let off = l3 + ((lin >> 12) & 511) as usize * 8;
+        Self::map_at(mem, off, phys, writable, global);
+        Some(off)
+    }
+
+    /// Maps the page of the leaf at `off`.
+    pub fn map_at(mem: &mut [u8], off: usize, phys: u32, writable: bool, global: bool) {
         let mut d = (phys as u64 & !0xfff) | LEAF_ATTRS;
         if !writable {
             d |= AP_RO;
@@ -278,9 +299,7 @@ impl Shadow {
         if global {
             d |= LEAF_GLOBAL;
         }
-        let off = l3 + ((lin >> 12) & 511) as usize * 8;
         write_desc(mem, off, d);
-        Some(off)
     }
 
     /// Notes that the page of the leaf at `off` may not be executable.
