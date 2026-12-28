@@ -5,3 +5,4 @@
 /.claude/worktrees
 /bench/states
 .direnv/
+.DS_Store
