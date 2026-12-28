@@ -87,6 +87,8 @@ pub(crate) struct Assembly {
     pub source: Source,
     pub runs: Vec<(u32, u32)>,
     pub words: Vec<u32>,
+    /// Which of the inline vertices are copies made by IDX_UNK1828.
+    pub copies: Vec<u32>,
     pub touched: u32,
 }
 
@@ -100,6 +102,7 @@ impl Assembly {
         self.source = Source::None;
         self.runs.clear();
         self.words.clear();
+        self.copies.clear();
         self.touched = 0;
     }
 
@@ -543,7 +546,7 @@ impl Context {
                 return self.vertices(method, &[data]);
             }
             Op::Repeat => {
-                if data != 0 || !self.repeat_inline() {
+                if !self.repeat_inline(data) {
                     return Then::Act;
                 }
             }
@@ -579,20 +582,27 @@ impl Context {
         Then::Nothing
     }
 
-    /// Appends the last inline vertex again. False if there is none.
+    /// Appends an earlier inline vertex again: the last one sent for `back` 0,
+    /// the one before it for 1. False if there is none.
     ///
-    /// The drivers of Windows XP do this with IDX_UNK1828 = 0 where a triangle
-    /// starts with the last corner of the one before. Nothing is known of
-    /// other values and of vertices from arrays.
-    fn repeat_inline(&mut self) -> bool {
+    /// NVIDIA's drivers for Windows XP do this with IDX_UNK1828 where triangles
+    /// share corners. Their OpenGL sends a strip as `v0 v1 v2, 0 1 v3, 1 0 v4`,
+    /// so copies don't count. Nothing is known of vertices from arrays.
+    fn repeat_inline(&mut self, back: u32) -> bool {
         let words = inline_words(&arrays(self));
         let a = &mut self.assembly;
         let n = a.words.len();
-        let repeats = a.source == Source::Inline && words != 0 && n != 0 && n.is_multiple_of(words);
-        if repeats && n < ASSEMBLY_LIMIT {
-            a.words.extend_from_within(n - words..);
+        if a.source != Source::Inline || words == 0 || !n.is_multiple_of(words) {
+            return false;
         }
-        repeats
+        let mut copies = a.copies.iter().rev().peekable();
+        let mut sent = (0..(n / words) as u32).rev().filter(|&v| copies.next_if(|&&c| c == v).is_none());
+        let Some(vertex) = sent.nth(back as usize) else { return false };
+        if n < ASSEMBLY_LIMIT {
+            a.words.extend_from_within(vertex as usize * words..(vertex as usize + 1) * words);
+            a.copies.push((n / words) as u32);
+        }
+        true
     }
 
     fn set_constant(&mut self, row: usize, col: usize, data: u32) {

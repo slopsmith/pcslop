@@ -91,6 +91,26 @@ fn an_inline_vertex_can_be_repeated_by_method_1828() {
 }
 
 #[test]
+fn method_1828_counts_back_over_the_vertices_that_were_sent() {
+    on_both(1, |rig| {
+        let zigzag = |i: u32| [(i / 2 * 32) as f32, (i % 2 * 32) as f32].map(f32::to_bits);
+        rig.m(SET_VERTEX_DATA_ARRAY_FORMAT, 0x22);
+        rig.begin(prim::TRIANGLES);
+        rig.fixed(INLINE_ARRAY, &[zigzag(0), zigzag(1), zigzag(2)].concat());
+        for (i, shared) in [(3, [0, 1]), (4, [1, 0]), (5, [0, 1])] {
+            for back in shared {
+                rig.m(IDX_UNK1828, back);
+            }
+            rig.fixed(INLINE_ARRAY, &zigzag(i));
+        }
+        rig.end();
+        assert_eq!(rig.covered(), 64 * 32);
+        assert_eq!(rig.engine.stats().vertices, 12);
+        assert_eq!(rig.engine.stats().ignored, 0);
+    });
+}
+
+#[test]
 fn method_1828_is_counted_where_its_meaning_is_unknown() {
     let mut rig = Rig::new();
     let ignored = |rig: &Rig| (rig.engine.stats().ignored, rig.engine.stats().last_ignored);
@@ -99,8 +119,8 @@ fn method_1828_is_counted_where_its_meaning_is_unknown() {
     rig.m(IDX_UNK1828, 0);
     assert_eq!(ignored(&rig), (1, Some((IDX_UNK1828, 0))));
     rig.fixed(INLINE_ARRAY, &[0; 6]);
-    rig.m(IDX_UNK1828, 1);
-    assert_eq!(ignored(&rig), (2, Some((IDX_UNK1828, 1))));
+    rig.m(IDX_UNK1828, 3);
+    assert_eq!(ignored(&rig), (2, Some((IDX_UNK1828, 3))));
     rig.end();
     rig.begin(prim::TRIANGLES);
     rig.fixed(ARRAY_ELEMENT32, &[0, 1, 2]);
