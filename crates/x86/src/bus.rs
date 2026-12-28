@@ -180,6 +180,10 @@ pub trait Bus {
 
     fn acquire(&mut self) {}
 
+    /// Waits until the device at `addr` takes an access. Other CPUs may use
+    /// the bus in the meantime.
+    fn wait_for_device(&mut self, _addr: u32, _write: bool) {}
+
     /// Keeps the other CPUs from memory until this one releases the bus, for a
     /// LOCKed instruction.
     fn lock(&mut self) {}

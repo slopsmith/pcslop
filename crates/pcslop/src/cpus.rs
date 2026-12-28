@@ -22,6 +22,10 @@ const IDLE: Duration = Duration::from_millis(100);
 /// waits for the board: a wait of about a microsecond, as long as a port access.
 pub const STEPS_TO_SHARE: u32 = 32;
 
+/// How often a CPU waits for a device before it goes on holding the board:
+/// another CPU can give the device more work each time.
+const DEVICE_WAITS: u32 = 4;
+
 /// How long a CPU waits for one that it started at most.
 const START_LIMIT: Duration = Duration::from_millis(20);
 
@@ -95,6 +99,8 @@ pub struct CpuBus {
     smp: bool,
     /// This CPU changed a device, which the first CPU keeps going.
     touched: bool,
+    /// Has the Radeon's thread leave the card to this CPU's access.
+    turn: Option<pc::CardTurn>,
 }
 
 impl Deref for CpuBus {
@@ -123,7 +129,7 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl CpuBus {
     fn new(shared: Arc<Shared>, n: usize) -> CpuBus {
         let smp = shared.slots.len() > 1;
-        CpuBus { shared, n, smp, touched: false }
+        CpuBus { shared, n, smp, touched: false, turn: None }
     }
 
     fn wake(&self, cpus: u32) {
@@ -340,7 +346,20 @@ impl Bus for CpuBus {
         Bus::a20(&**self)
     }
 
+    fn wait_for_device(&mut self, addr: u32, write: bool) {
+        for _ in 0..DEVICE_WAITS {
+            let Some(wait) = self.card_wait(addr, write).filter(|_| self.smp) else { return };
+            self.release();
+            self.turn = Some(wait.wait());
+            self.shared.lock.acquire();
+            let n = self.n;
+            self.select_cpu(n);
+        }
+        self.turn = None;
+    }
+
     fn release(&mut self) {
+        self.turn = None;
         if !self.smp {
             return;
         }

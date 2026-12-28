@@ -52,7 +52,7 @@ mod voodoo;
 pub use board::{Ac97Model, Board};
 pub use boards::{BoardModel, Config, IdeModel, MemorySlots, Slot, SlotKind, Spec};
 pub use display::{Gpu, RadeonCard};
-pub use radeon::{Chip as RadeonChip, Presenter};
+pub use radeon::{CardTurn, Chip as RadeonChip, Presenter};
 pub use interrupts::Signals;
 pub use seabios::BootDevice;
 pub use state::Machine;

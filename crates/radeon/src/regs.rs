@@ -6,6 +6,7 @@ pub const MMIO_CONFIG_R300: u32 = 0x0f00;
 pub const MMIO_CONFIG_R500: u32 = 0x5000;
 
 pub const MM_INDEX: u32 = 0x0000;
+pub const HOST_PATH_CNTL: u32 = 0x0130;
 pub const MM_DATA: u32 = 0x0004;
 pub const CLOCK_CNTL_INDEX: u32 = 0x0008;
 pub const CLOCK_CNTL_DATA: u32 = 0x000c;

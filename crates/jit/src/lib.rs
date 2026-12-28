@@ -2689,6 +2689,9 @@ impl Jit {
                     at_dispatch = false;
                 }
                 Exit::Exception { syndrome, ipa, .. } if exit.ec() == Some(0x24) => {
+                    if smp {
+                        bus.wait_for_device(ipa as u32, syndrome & 1 << 6 != 0);
+                    }
                     let no_syndrome = syndrome & 1 << 24 == 0;
                     if let Some(done) = self.finish_in_interp(cpu, bus, no_syndrome)? {
                         if let Some(e) = done {

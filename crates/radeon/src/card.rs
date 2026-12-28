@@ -30,6 +30,8 @@ const GPU_POLL: Duration = Duration::from_micros(50);
 /// wait: about a Metal round trip, so a GPU-bound guest does not keep a core busy.
 const FENCE_SPIN: Duration = Duration::from_micros(500);
 
+const HOST_PATH_WRITTEN: u64 = 1 << 32;
+
 /// What both threads share without the lock.
 #[derive(Default)]
 pub(crate) struct Status {
@@ -40,6 +42,10 @@ pub(crate) struct Status {
     rptr: AtomicU32,
     scratch: [AtomicU32; 8],
     mm_index: AtomicU32,
+    /// Mac OS X writes it all the time to flush what the CPU wrote to VRAM.
+    host_path: AtomicU32,
+    /// `HOST_PATH_WRITTEN` and a value for it that the register file does not have yet.
+    host_path_written: AtomicU64,
     /// Metal draws in flight or fences waiting.
     gpu_busy: AtomicBool,
     fences: AtomicBool,
@@ -85,6 +91,7 @@ impl Status {
             s.store(r.regs[SCRATCH_REG0 as usize / 4 + i], Release);
         }
         self.mm_index.store(r.regs[MM_INDEX as usize / 4], Relaxed);
+        self.host_path.store(r.regs[HOST_PATH_CNTL as usize / 4], Relaxed);
         let fences = r.fences_pending();
         let gpu = r.metal.as_ref().is_some_and(|m| m.busy());
         self.fences.store(fences, Release);
@@ -101,6 +108,34 @@ impl Status {
         crate::irq_level(status, cntl, self.vblank_acked.load(Relaxed), frame)
     }
 
+    fn host_path(&self) -> u32 {
+        match self.host_path_written.load(Acquire) {
+            0 => self.host_path.load(Relaxed),
+            v => v as u32,
+        }
+    }
+
+    fn take_host_path(&self, r: &mut Radeon) {
+        let v = self.host_path_written.load(Acquire);
+        if v != 0 {
+            r.regs[HOST_PATH_CNTL as usize / 4] = v as u32;
+            self.host_path.store(v as u32, Relaxed);
+            let _ = self.host_path_written.compare_exchange(v, 0, AcqRel, Relaxed);
+        }
+    }
+
+    /// Waits until the worker has run every ring kick posted so far.
+    fn drain(&self) {
+        if !self.ring_pending() {
+            return;
+        }
+        self.wake_worker();
+        let mut g = self.idle_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while self.ring_pending() {
+            g = self.idle.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     fn wake_worker(&self) {
         std::sync::atomic::fence(SeqCst);
         if self.sleeping.load(SeqCst)
@@ -108,6 +143,34 @@ impl Status {
         {
             t.unpark();
         }
+    }
+}
+
+/// Something a register access has to wait for.
+pub struct CardWait {
+    core: Arc<Mutex<Radeon>>,
+    st: Arc<Status>,
+    drain: bool,
+}
+
+impl CardWait {
+    pub fn wait(self) -> CardTurn {
+        // The worker must not make way for this CPU while it has to finish the ring.
+        if self.drain {
+            self.st.drain();
+        }
+        self.st.want_lock.fetch_add(1, SeqCst);
+        drop(self.core.lock().unwrap_or_else(PoisonError::into_inner));
+        CardTurn(self.st)
+    }
+}
+
+/// Keeps the worker from taking the card again until the access is done.
+pub struct CardTurn(Arc<Status>);
+
+impl Drop for CardTurn {
+    fn drop(&mut self) {
+        self.0.want_lock.fetch_sub(1, SeqCst);
     }
 }
 
@@ -141,7 +204,7 @@ impl Radeon {
 /// A Radeon, as the board sees it.
 pub struct Card {
     chip: Chip,
-    core: Arc<Mutex<Radeon>>,
+    pub(crate) core: Arc<Mutex<Radeon>>,
     st: Arc<Status>,
     pub(crate) worker: Option<JoinHandle<()>>,
     vram: *mut u8,
@@ -236,7 +299,7 @@ impl Card {
     /// the ring on the caller's thread again.
     pub fn stop_thread(&mut self) {
         let Some(handle) = self.worker.take() else { return };
-        self.drain();
+        self.st.drain();
         self.st.stop.store(true, SeqCst);
         handle.thread().unpark();
         let _ = handle.join();
@@ -244,16 +307,21 @@ impl Card {
         self.lock().defer_ring = false;
     }
 
-    /// Waits until the worker has run every ring kick posted so far.
-    fn drain(&self) {
-        if !self.st.ring_pending() {
-            return;
+    /// What an access to the register at `off` would wait for, if it would.
+    pub fn wait_for(&self, off: u32, write: bool) -> Option<CardWait> {
+        if !self.threaded() || self.tracing || self.without_lock(off, write) {
+            return None;
         }
-        self.st.wake_worker();
-        let mut g = self.st.idle_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while self.st.ring_pending() {
-            g = self.st.idle.wait(g).unwrap_or_else(PoisonError::into_inner);
-        }
+        let drain = self.st.ring_pending() && self.drains(off, write);
+        (drain || self.try_lock().is_none()).then(|| CardWait { core: self.core.clone(), st: self.st.clone(), drain })
+    }
+
+    fn drains(&self, off: u32, write: bool) -> bool {
+        self.target(off).is_some_and(|r| if write { drains_on_write(self.chip, r) } else { crate::idle_polled_blind(r) })
+    }
+
+    fn without_lock(&self, off: u32, write: bool) -> bool {
+        if write { matches!(off, CP_RB_WPTR | HOST_PATH_CNTL) } else { self.fast_read(off).is_some() }
     }
 
     fn submit(&self) {
@@ -329,14 +397,14 @@ impl Card {
     /// Runs everything posted and waits for the GPU, with every scratch
     /// register written back, as a save state needs.
     pub fn finish(&mut self, mem: &mut dyn BusMemory) {
-        self.drain();
+        self.st.drain();
         let mut g = self.lock();
         g.gpu_finish(mem);
         self.st.publish(&mut g);
     }
 
     pub fn reset(&mut self) {
-        self.drain();
+        self.st.drain();
         let mut g = self.lock();
         g.gpu_sync();
         g.reset();
@@ -483,6 +551,7 @@ impl Card {
             CP_RB_RPTR => st.rptr.load(Acquire),
             CP_RB_WPTR => st.wptr.load(Relaxed),
             SCRATCH_REG0..=SCRATCH_REG7 if off & 3 == 0 => st.scratch[(off - SCRATCH_REG0) as usize / 4].load(Acquire),
+            HOST_PATH_CNTL => st.host_path(),
             RBBM_STATUS => RBBM_FIFOCNT_IDLE | (st.busy() as u32 * RBBM_ACTIVE),
             CP_STAT => st.busy() as u32 * (CP_BUSY | CSF_RING_BUSY),
             _ => return None,
@@ -498,8 +567,8 @@ impl Card {
             {
                 return v;
             }
-            if self.target(off).is_some_and(crate::idle_polled_blind) {
-                self.drain();
+            if self.drains(off, false) {
+                self.st.drain();
             }
         }
         let mut g = self.lock();
@@ -514,8 +583,11 @@ impl Card {
                 self.st.wptr.store(v, Release);
                 return self.submit();
             }
-            if self.target(off).is_some_and(|r| drains_on_write(self.chip, r)) {
-                self.drain();
+            if src == Source::Mmio && off == HOST_PATH_CNTL && size == 4 && !self.tracing {
+                return self.st.host_path_written.store(HOST_PATH_WRITTEN | v as u64, Release);
+            }
+            if self.drains(off, true) {
+                self.st.drain();
             }
         }
         let mut g = self.lock();
@@ -546,12 +618,12 @@ impl snapshot::Snap for Card {
     const SCHEMA: u64 = Radeon::SCHEMA;
 
     fn save(&self, w: &mut snapshot::Writer) {
-        self.drain();
+        self.st.drain();
         self.lock().save(w);
     }
 
     fn load(&mut self, r: &mut snapshot::Reader<'_>) -> snapshot::Result<()> {
-        self.drain();
+        self.st.drain();
         let mut g = self.lock();
         g.gpu_sync();
         g.load(r)?;
@@ -619,6 +691,7 @@ fn present(g: &mut Radeon, st: &Status, picture: &mut Vec<u32>, wait: bool) {
 fn lock<'a>(core: &'a Mutex<Radeon>, st: &Status) -> MutexGuard<'a, Radeon> {
     let mut g = core.lock().unwrap_or_else(PoisonError::into_inner);
     g.now_ns = st.now_ns.load(Relaxed);
+    st.take_host_path(&mut g);
     g
 }
 

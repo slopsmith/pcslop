@@ -32,7 +32,7 @@ mod tests;
 
 use std::io::Write;
 
-pub use card::{Card, Presenter};
+pub use card::{Card, CardTurn, CardWait, Presenter};
 pub use crtc::Mode;
 pub use mem::{BusMemory, NoBus};
 use regs::*;

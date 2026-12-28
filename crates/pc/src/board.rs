@@ -750,6 +750,11 @@ impl Board {
         self.devices.get_mut(self.parts.display).framebuffer(&self.core.pci)
     }
 
+    /// What an access to the display's registers at `addr` would wait for, if it would.
+    pub fn card_wait(&self, addr: u32, write: bool) -> Option<radeon::CardWait> {
+        self.devices.get(self.parts.display).wait_at(addr, write, &self.core.pci)
+    }
+
     /// Notes that the guest wrote the framebuffer through a direct mapping.
     pub fn framebuffer_written(&mut self) {
         self.devices.get_mut(self.parts.display).mark_changed();

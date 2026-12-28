@@ -183,6 +183,40 @@ fn engine_register_writes_from_the_cpu_wait_for_the_ring_before_them() {
 }
 
 #[test]
+fn the_host_path_register_never_waits_for_the_ring() {
+    let mut ram = Ram::new();
+    let (mut c, _) = threaded_card(&mut ram);
+    let core = c.core.clone();
+    let held = core.lock().unwrap();
+    assert!(c.wait_for(HOST_PATH_CNTL, false).is_none() && c.wait_for(HOST_PATH_CNTL, true).is_none());
+    c.mmio_write(HOST_PATH_CNTL, 4, 0x0800_0001, &mut ram);
+    assert_eq!(c.mmio_read(HOST_PATH_CNTL, 4), 0x0800_0001);
+    drop(held);
+    submit(&mut c, &mut ram, &[pkt0(SCRATCH_REG0, 1), 1]);
+    wait_idle(&mut c);
+    assert_eq!(c.mmio_read(HOST_PATH_CNTL, 4), 0x0800_0001, "the worker brought the old value back");
+    assert_eq!(c.core.lock().unwrap().reg(HOST_PATH_CNTL), 0x0800_0001, "a save state would lose the value");
+}
+
+#[test]
+fn an_access_that_would_wait_says_so_and_goes_through_after_the_wait() {
+    let mut ram = Ram::new();
+    let (mut c, _) = threaded_card(&mut ram);
+    assert!(c.wait_for(SCRATCH_REG0 + 4, true).is_none());
+    ram.shut();
+    submit(&mut c, &mut ram, &[pkt0(SCRATCH_REG0 + 4, 1), 1]);
+    let wait = c.wait_for(SCRATCH_REG0 + 4, true).expect("the ring still has to write the register");
+    assert!(c.wait_for(RBBM_STATUS, false).is_none(), "drivers poll the status while the ring runs");
+    ram.open_later();
+    let turn = wait.wait();
+    assert!(c.wait_for(SCRATCH_REG0 + 4, true).is_none());
+    c.mmio_write(SCRATCH_REG0 + 4, 4, 2, &mut ram);
+    drop(turn);
+    wait_idle(&mut c);
+    assert_eq!(c.mmio_read(SCRATCH_REG0 + 4, 4), 2);
+}
+
+#[test]
 fn a_software_interrupt_from_the_ring_wakes_the_board_and_raises_inta() {
     let mut ram = Ram::new();
     let (mut c, wakes) = threaded_card(&mut ram);

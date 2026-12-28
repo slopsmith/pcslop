@@ -116,6 +116,12 @@ impl Display {
         }
     }
 
+    pub fn wait_at(&self, addr: u32, write: bool, pci: &PciBus) -> Option<radeon::CardWait> {
+        let Card::Radeon(r) = &self.card else { return None };
+        let off = addr.wrapping_sub(pci.cfg(self.function).mem_bar(2)?);
+        (off < radeon::MMIO_SIZE).then(|| r.wait_for(off, write))?
+    }
+
     pub fn framebuffer(&mut self, pci: &PciBus) -> Option<(u32, *mut u8, usize)> {
         let base = pci.cfg(self.function).mem_bar(0)?;
         match &mut self.card {
