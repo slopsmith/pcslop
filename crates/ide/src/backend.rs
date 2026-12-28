@@ -43,6 +43,21 @@ struct FileIo {
     read_only: bool,
 }
 
+/// Makes sure that no later write reaches the disk before the earlier ones do.
+/// After a power cut the image may miss the newest writes but is consistent.
+/// `sync_data` also empties the disk's own cache, which takes milliseconds.
+#[cfg(target_os = "macos")]
+fn write_barrier(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Not every file system has it.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 { Ok(()) } else { file.sync_data() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_barrier(file: &File) -> io::Result<()> {
+    file.sync_data()
+}
+
 impl FileBackend {
     pub fn open(path: impl AsRef<Path>, read_only: bool) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
@@ -64,7 +79,7 @@ impl SharedBlocks for FileIo {
     }
 
     fn flush(&self) -> io::Result<()> {
-        if self.read_only { Ok(()) } else { self.file.sync_data() }
+        if self.read_only { Ok(()) } else { write_barrier(&self.file) }
     }
 }
 
