@@ -24,17 +24,21 @@ impl Site {
 #[derive(Default)]
 pub struct Sites {
     first: Option<Site>,
-    rest: Vec<Site>,
+    /// Boxed, as millions of lists have none.
+    #[allow(clippy::box_collection)]
+    rest: Option<Box<Vec<Site>>>,
 }
 
 impl Sites {
     pub fn push(&mut self, site: Site) {
-        if self.first.is_none() { self.first = Some(site) } else { self.rest.push(site) }
+        if self.first.is_none() { self.first = Some(site) } else { self.rest.get_or_insert_default().push(site) }
     }
 
     pub fn retain(&mut self, keep: impl Fn(Site) -> bool) {
-        self.rest.retain(|&s| keep(s));
-        self.first = self.first.filter(|&s| keep(s)).or_else(|| self.rest.pop());
+        if let Some(rest) = &mut self.rest {
+            rest.retain(|&s| keep(s));
+        }
+        self.first = self.first.filter(|&s| keep(s)).or_else(|| self.rest.as_mut()?.pop());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -47,7 +51,7 @@ impl IntoIterator for Sites {
     type IntoIter = std::iter::Chain<std::option::IntoIter<Site>, std::vec::IntoIter<Site>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.first.into_iter().chain(self.rest)
+        self.first.into_iter().chain(self.rest.map_or_else(Vec::new, |rest| *rest))
     }
 }
 

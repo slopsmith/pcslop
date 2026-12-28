@@ -10,7 +10,7 @@ use x86::cpu::{CS, Cpu, DS, ES, FS, GS, SS, Segment, attr, cr0, cr4, flags};
 use x86::{interp, msr};
 
 use super::code::Code;
-use super::{BLOCK_BYTES, BlockInfo, BusCode, Ctx, FxHasher, Jit, VERIFY_RUNS, load_fpu, store_fpu};
+use super::{BLOCK_BYTES, BlockInfo, BusCode, Ctx, FxHasher, Jit, Lists, VERIFY_RUNS, load_fpu, store_fpu};
 use crate::layout::{self, Space};
 use crate::runtime::long::{EPOCHS, HASH_SHIFT, KEY_CODE32, KEY_USER, TAG_CODE32, TAG_EPOCH, TAG_GLOBAL, TAG_USER};
 use crate::state::{self, switched, walk};
@@ -384,20 +384,16 @@ impl Jit {
         self.stats.translated_insns += compiled.insns as u64;
         let info = BlockInfo {
             va: block_va,
-            eip: rip as u32,
             site,
-            boundaries: compiled.boundaries[..].into(),
+            eip: rip as u32,
             insns: compiled.insns as u32,
-            interp_after: compiled.interp_after.map(|n| n as u32),
-            x87: Box::default(),
-            stubs: compiled.stubs[..].into(),
-            verified: if trusted { VERIFY_RUNS } else { 0 },
-            chains: compiled.chains[..].into(),
-            returns: Box::default(),
-            counters: None,
-            tier2: false,
+            interp_after: compiled.interp_after.map(|n| n as u16),
             x87_entry: None,
+            verified: if trusted { VERIFY_RUNS } else { 0 },
+            tier2: false,
+            lists: Lists::new(rip as u32, &compiled.boundaries, &compiled.chains, &compiled.stubs, &[]),
             source: None,
+            rare: None,
         };
         self.blocks.insert(key, Box::new(info));
         compiled.recycle();
@@ -411,8 +407,8 @@ impl Jit {
     pub(super) fn window_stub(&self, pc: u64) -> Option<u64> {
         let (_, b) = self.block_at(pc)?;
         let word = ((pc - b.va) / 4) as u32;
-        let &(start, _) = b.boundaries.iter().rev().find(|(w, _)| *w <= word)?;
-        b.stubs.iter().find(|s| s.0 == start).map(|s| b.va + 4 * s.1 as u64)
+        let (start, _) = b.boundaries().rev().find(|(w, _)| *w <= word)?;
+        b.stubs().find(|s| s.0 == start).map(|s| b.va + 4 * s.1 as u64)
     }
 
     /// Makes the VM go on at the stub for a fault at `elr`, if there is one.

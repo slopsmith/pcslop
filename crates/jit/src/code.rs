@@ -88,39 +88,37 @@ impl Reads {
         if !self.whole {
             return None;
         }
-        let (mut first, mut rest) = ((0, 0), Vec::new());
-        let mut len = 0;
+        let (mut runs, mut bytes) = (Vec::with_capacity(4), 0);
         let mut start = self.next(self.first << 6, true);
         while start < self.end() {
             let end = self.next(start, false);
-            let run = (start as u16, (end - start) as u16);
-            if first.1 == 0 { first = run } else { rest.push(run) }
-            len += end - start;
+            runs.push((start, end - start));
+            bytes += end - start;
             start = self.next(end, true);
         }
-        let mut bytes = Vec::with_capacity(len);
-        for &(at, len) in std::iter::once(&first).chain(&rest) {
-            bytes.extend_from_slice(&self.bytes[at as usize..][..len as usize]);
+        let mut data = Vec::with_capacity(4 * runs.len() + bytes);
+        data.extend(runs.iter().flat_map(|&(at, len)| [at as u16, len as u16]).flat_map(u16::to_le_bytes));
+        for &(at, len) in &runs {
+            data.extend_from_slice(&self.bytes[at..][..len]);
         }
-        Some(Source { bytes: bytes.into(), first, rest: rest.into() })
+        Some(Source { data: data.into(), runs: runs.len() as u16 })
     }
 }
 
-/// Bytes of one page.
+/// Bytes of one page: `runs` pairs of (offset, length), each two bytes, and then the bytes of all runs.
 pub struct Source {
-    bytes: Box<[u8]>,
-    /// Where on the page the bytes are, as (offset, length).
-    first: (u16, u16),
-    rest: Box<[(u16, u16)]>,
+    data: Box<[u8]>,
+    runs: u16,
 }
 
 impl Source {
     pub fn matches(&self, page: &[u8; 0x1000]) -> bool {
-        let mut left = &self.bytes[..];
-        std::iter::once(&self.first).chain(&self.rest).all(|&(at, len)| {
-            let (run, after) = left.split_at(len as usize);
+        let (runs, mut left) = self.data.split_at(4 * self.runs as usize);
+        runs.as_chunks().0.iter().all(|&[a, b, c, d]| {
+            let [at, len] = [[a, b], [c, d]].map(|b| u16::from_le_bytes(b) as usize);
+            let (run, after) = left.split_at(len);
             left = after;
-            page[at as usize..][..len as usize] == *run
+            page[at..][..len] == *run
         })
     }
 }
@@ -221,7 +219,7 @@ mod tests {
             let (x, y) = (read(&mut a, &page, &at, true), read(&mut b, &page, &at, false));
             assert_eq!(x, y, "at {start:#x}");
             if x.iter().all(|i| i.is_ok()) {
-                assert_eq!((a.seen, a.source().unwrap().bytes), (b.seen, b.source().unwrap().bytes), "at {start:#x}");
+                assert_eq!((a.seen, a.source().unwrap().data), (b.seen, b.source().unwrap().data), "at {start:#x}");
             }
         }
     }
@@ -234,10 +232,10 @@ mod tests {
         let all: Vec<u64> = (0xfc0..0x1000).collect();
         read(&mut reads, &page, &all, true);
         let source = reads.source().unwrap();
-        assert_eq!((source.first, source.rest.len(), &source.bytes[..]), ((0xfc0, 64), 0, &page[0xfc0..]));
+        assert_eq!((source.runs, &source.data[..4], &source.data[4..]), (1, &[0xc0, 0x0f, 64, 0][..], &page[0xfc0..]));
         read(&mut reads, &page, &[0x7f, 0x100], true);
         let source = reads.source().unwrap();
-        assert_eq!((source.first, &source.rest[..]), ((0x7f, 1), &[(0x100, 1)][..]));
+        assert_eq!((source.runs, &source.data[..8]), (2, &[0x7f, 0, 1, 0, 0, 1, 1, 0][..]));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Runs x86 code by translating it to ARM64 and executing it inside a
 //! Hypervisor.framework VM. See docs/architecture.md, "VM runtime layout".
 
+mod block;
 mod cache;
 mod code;
 mod heat;
@@ -59,8 +60,9 @@ type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher
 type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 use shadow::Shadow;
 pub use shared::{MAX_CODE_CACHE, SharedVm};
-use cache::{CodeCache, Site, Sites};
-use code::{Code, Fetch, Reads, Source};
+use block::{BlockInfo, Lists, Rare};
+use cache::{CodeCache, Sites};
+use code::{Code, Fetch, Reads};
 use shared::Request;
 use state::{State, ctl, reason, resume};
 
@@ -70,36 +72,6 @@ const LEGACY_HOLE: std::ops::Range<u32> = 0xa_0000..0x10_0000;
 
 /// The fault status of a data abort for an unaligned atomic access.
 const ALIGNMENT_FAULT: u64 = 0x21;
-
-struct BlockInfo {
-    va: u64,
-    /// The address it was translated for, which for a block that `moves` is not
-    /// the only one. `boundaries` and `chains` have addresses on the same page.
-    eip: u32,
-    site: Site,
-    boundaries: Box<[(u32, u32)]>,
-    insns: u32,
-    interp_after: Option<u32>,
-    x87: Box<[(u32, translate::X87Snap)]>,
-    /// See `Compiled::stubs`.
-    stubs: Box<[(u32, u32)]>,
-    /// Executions checked against the interpreter in verify mode.
-    verified: u32,
-    /// Chain sites as (code word, target EIP), all on the block's page.
-    chains: Box<[(u32, u32)]>,
-    returns: Box<[(u32, u32)]>,
-    /// The block's first execution counter (entries) and its exits' targets,
-    /// whose counters follow.
-    counters: Option<Box<(usize, Vec<u32>)>>,
-    /// Whether tier 2 compiled it.
-    tier2: bool,
-    /// The x87 control word and full slots when it was first translated,
-    /// what a later tier-2 compile assumes at its entry.
-    x87_entry: Option<(u16, u8)>,
-    /// Every guest byte the translation read, by page offset; None when it
-    /// read the next page too, so the block cannot move to a copy of its page.
-    source: Option<Source>,
-}
 
 /// Blocks by their start EIP.
 type DeadBlocks = Vec<(u32, Box<BlockInfo>)>;
@@ -136,7 +108,7 @@ const MAX_BLOCK_BYTES: usize = 256 << 10;
 const BRANCH_REACH: usize = 128 << 20;
 
 /// Executions of each block that verify mode checks before running it freely.
-const VERIFY_RUNS: u32 = 3;
+const VERIFY_RUNS: u8 = 3;
 
 /// Reads through to the real bus, keeps writes to itself; used to run the
 /// interpreter alongside translated code without touching guest memory.
@@ -1007,7 +979,7 @@ impl Jit {
             let at = layout::COUNTERS + 4 * i;
             u32::from_le_bytes(self.mem.as_slice()[at..at + 4].try_into().unwrap()) as u64
         };
-        let entries = |b: &BlockInfo| b.counters.as_ref().map_or(0, |c| counter(c.0));
+        let entries = |b: &BlockInfo| b.counters().map_or(0, |c| counter(c.0));
         let mut hot: Vec<(u64, u64)> = if by_count {
             self.blocks.iter().map(|(k, b)| (*k, entries(b) * b.insns as u64)).filter(|(_, w)| *w > 0).collect()
         } else {
@@ -1019,15 +991,15 @@ impl Jit {
         let mut index = format!("# rank weight share eip phys user insns host_bytes entries tier (weight: {what}, of {total})\n");
         for (rank, (key, samples)) in hot.iter().take(n).enumerate() {
             let Some(b) = self.blocks.get(key) else { continue };
-            if let Some((i, exits)) = b.counters.as_deref() {
+            if let Some((i, exits)) = b.counters() {
                 let lines: String = exits.iter().enumerate().map(|(k, t)| format!("{t:08x} {}\n", counter(i + 1 + k))).collect();
                 std::fs::write(dir.join(format!("{rank:02}.exits")), lines)?;
             }
             let off = b.site.at();
             let host = &self.mem.as_slice()[off..self.cache.block_end(off)];
             let phys = *key as u32;
-            let first = b.boundaries.first().map_or(0, |(_, e)| *e);
-            let last = b.boundaries.last().map_or(first, |(_, e)| *e);
+            let first = b.boundaries().next().map_or(0, |(_, e)| e);
+            let last = b.boundaries().next_back().map_or(first, |(_, e)| e);
             let len = (last.wrapping_sub(first) + 16).min(4096);
             let guest: Vec<u8> = (0..len).map(|i| bus.read8(phys.wrapping_add(i))).collect();
             std::fs::write(dir.join(format!("{rank:02}.x86")), &guest)?;
@@ -1039,7 +1011,7 @@ impl Jit {
                 }
             }
             std::fs::write(dir.join(format!("{rank:02}.hits")), hits)?;
-            let map: String = b.boundaries.iter().map(|(w, eip)| format!("{w} {eip:08x}\n")).collect();
+            let map: String = b.boundaries().map(|(w, eip)| format!("{w} {eip:08x}\n")).collect();
             std::fs::write(dir.join(format!("{rank:02}.map")), map)?;
             index += &format!(
                 "{rank:02} {samples} {:.1}% {first:08x} {phys:08x} {} {} {} {} {}\n",
@@ -1064,8 +1036,8 @@ impl Jit {
         self.blocks
             .values()
             .filter_map(|b| {
-                let (i, exits) = b.counters.as_deref()?;
-                let eip = b.boundaries.first()?.1;
+                let (i, exits) = b.counters()?;
+                let eip = b.boundaries().next()?.1;
                 Some((eip, counter(*i), exits.iter().enumerate().map(|(k, &t)| (t, counter(i + 1 + k))).collect()))
             })
             .collect()
@@ -1075,8 +1047,8 @@ impl Jit {
     fn snap_at(&self, pc: u64) -> Option<translate::X87Snap> {
         let (key, b) = self.block_at(pc)?;
         let word = ((pc - b.va) / 4) as u32;
-        let &(start, _) = b.boundaries.iter().rev().find(|(w, _)| *w <= word)?;
-        let mut snap = b.x87.iter().rev().find(|(w, _)| *w == start)?.1;
+        let (start, _) = b.boundaries().rev().find(|(w, _)| *w <= word)?;
+        let mut snap = b.x87().iter().rev().find(|(w, _)| *w == start)?.1;
         if snap.note.1 != 0 {
             snap.note.0 = self.where_run(key, snap.note.0);
         }
@@ -2026,7 +1998,7 @@ impl Jit {
                 self.forget_dispatch(self.key_eip(key) as u32, b.va);
             }
             if self.cache.holds(b.site) {
-                for &(word, _) in &b.returns {
+                for (word, _) in b.returns() {
                     self.patch_chain(b.site.at() + word as usize * 4, None);
                 }
             }
@@ -2288,22 +2260,20 @@ impl Jit {
         }
         // Only flat blocks are revived or go to tier 2, which need their source.
         let source = if seg.is_none() && !compiled.retry { self.reads.source() } else { None };
+        let counters = counter_base.map(|n| (n, compiled.exits.clone()));
+        let rare = (counters.is_some() || !compiled.x87.is_empty()).then(|| Box::new(Rare { x87: compiled.x87[..].into(), counters }));
         let info = BlockInfo {
             va: block_va,
-            eip,
             site,
-            boundaries: compiled.boundaries[..].into(),
+            eip,
             insns: compiled.insns as u32,
-            interp_after: compiled.interp_after.map(|n| n as u32),
-            x87: compiled.x87[..].into(),
-            stubs: compiled.stubs[..].into(),
-            verified,
-            chains: compiled.chains[..].into(),
-            returns: compiled.returns[..].into(),
-            counters: counter_base.map(|n| Box::new((n, compiled.exits.clone()))),
-            tier2: tier2_done,
+            interp_after: compiled.interp_after.map(|n| n as u16),
             x87_entry,
+            verified,
+            tier2: tier2_done,
+            lists: Lists::new(eip, &compiled.boundaries, &compiled.chains, &compiled.stubs, &compiled.returns),
             source,
+            rare,
         };
         if counter_base.is_some() {
             self.counters_next += 1 + compiled.exits.len();
@@ -2525,7 +2495,7 @@ impl Jit {
                 continue;
             }
             let site_base = b.site.at();
-            for &(word, target) in &b.chains {
+            for (word, target) in b.chains() {
                 let site = site_base + word as usize * 4;
                 let target = self.block_key(dead.page | (target & 0xfff), target, user, 0);
                 if let Some(v) = self.chain_wanted.get_mut(&target) {
@@ -2534,14 +2504,14 @@ impl Jit {
             }
             let old = self.block_key(dead.page | (start & 0xfff), start, user, 0);
             self.chain_wanted.remove(&old);
-            for &(word, branch) in &b.returns {
+            for (word, branch) in b.returns() {
                 let site = site_base + word as usize * 4;
                 self.mem.write_words(site, &[branch]);
                 self.code_changed(site, 4);
             }
             self.cache.rename(site_base, key);
             self.insert_lookup(key, b.va);
-            revived.push((key, b.va, start, b.chains.clone()));
+            revived.push((key, b.va, start, b.chains().collect::<Vec<_>>()));
             self.blocks.insert(key, b);
         }
         for (key, va, start, chains) in &revived {
@@ -2580,7 +2550,7 @@ impl Jit {
     fn eip_at(&self, elr: u64) -> Option<u32> {
         let (key, b) = self.block_at(elr)?;
         let word = ((elr - b.va) / 4) as u32;
-        let &(_, eip) = b.boundaries.iter().rev().find(|(w, _)| *w <= word).or(b.boundaries.first())?;
+        let (_, eip) = b.boundaries().rev().find(|(w, _)| *w <= word).or(b.boundaries().next())?;
         Some(self.where_run(key, eip))
     }
 
@@ -2945,7 +2915,8 @@ impl Jit {
     /// Remembers that shadow table `r` maps `lin` writable to `phys`. A list
     /// about to grow first loses the pages that have moved elsewhere.
     fn note_writable(&mut self, r: usize, phys: u32, lin: u64) {
-        let list = self.writable[r].entry(phys).or_default();
+        // Most pages have one address.
+        let list = self.writable[r].entry(phys).or_insert_with(|| Vec::with_capacity(1));
         if let Some(i) = list.iter().position(|&l| l == lin) {
             // The next search for it is shorter.
             list.swap(i, i / 2);
