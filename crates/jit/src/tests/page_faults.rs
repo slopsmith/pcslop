@@ -30,11 +30,13 @@ struct Guest {
     pte: u32,
     xd: bool,
     op: Vec<u8>,
+    /// Each round of the loop runs in another mapping of the code.
+    moves: bool,
 }
 
 impl Guest {
     fn new(user: bool, op: &[u8]) -> Guest {
-        Guest { user, tables: Tables::Plain, pte: 0, xd: false, op: op.to_vec() }
+        Guest { user, tables: Tables::Plain, pte: 0, xd: false, op: op.to_vec(), moves: false }
     }
 
     fn setup(&self) -> (Cpu, FlatBus) {
@@ -42,9 +44,16 @@ impl Guest {
         code.extend(&self.op);
         code.extend([0x9c, 0x5d, 0x11, 0xc3, 0x01, 0xeb]); // pushfd; pop ebp; adc ebx, eax; add ebx, ebp
         code.extend([0x81, 0xc6, 0, 0x10, 0, 0]); // add esi, 0x1000
-        code.push(0x49); // dec ecx
-        code.extend([0x0f, 0x85]); // jnz to the start
-        code.extend((-(code.len() as i32 + 4)).to_le_bytes());
+        if self.moves {
+            code.extend([0xe8, 0, 0, 0, 0, 0x5a]); // call $+5; pop edx
+            let start = (code.len() as i8 - 1).wrapping_neg() as u8;
+            code.extend([0x81, 0xf2, 0, 0, 0x40, 0, 0x83, 0xc2, start]); // xor edx, 4 MiB; add edx, the start
+            code.extend([0x49, 0x74, 0x02, 0xff, 0xe2]); // dec ecx; jz +2; jmp edx
+        } else {
+            code.push(0x49); // dec ecx
+            code.extend([0x0f, 0x85]); // jnz to the start
+            code.extend((-(code.len() as i32 + 4)).to_le_bytes());
+        }
         code.extend([0xcd, 0x80]); // int 0x80
         let mut cpu = flat_cpu(0x1000, 0x7000);
         let mut bus = bus_with(0x1000, &code);
@@ -52,6 +61,10 @@ impl Guest {
         match self.tables {
             Tables::Plain => paged(&mut cpu, &mut bus, false),
             Tables::Pae => paged_pae(&mut cpu, &mut bus, false),
+        }
+        if self.moves {
+            let (at, entry) = if pae { (0x1_1010, 0x1_2007u32) } else { (0x1_0004, 0x1_1007) };
+            bus.ram.as_mut_slice()[at..at + 4].copy_from_slice(&entry.to_le_bytes());
         }
         cpu.cr4 |= cr4::OSFXSR;
         cpu.no_execute = pae;
@@ -178,8 +191,12 @@ impl Guest {
 }
 
 fn gate(ram: &mut [u8], v: usize, sel: u16, to: u32, kind: u8) {
+    set_gate(ram, IDT, v, sel, to, kind);
+}
+
+pub(super) fn set_gate(ram: &mut [u8], idt: usize, v: usize, sel: u16, to: u32, kind: u8) {
     let g = to as u64 & 0xffff | (sel as u64) << 16 | (kind as u64) << 40 | (to as u64 >> 16) << 48;
-    ram[IDT + 8 * v..IDT + 8 * v + 8].copy_from_slice(&g.to_le_bytes());
+    ram[idt + 8 * v..idt + 8 * v + 8].copy_from_slice(&g.to_le_bytes());
 }
 
 fn set_pte(bus: &mut FlatBus, page: usize, entry: u32) {
@@ -227,11 +244,15 @@ const OPS: &[(&[u8], bool, u32)] = &[
 /// Every operation from user and kernel code, on pages that are absent, read-only
 /// or the supervisor's.
 fn faults() {
+    faults_from(false);
+}
+
+fn faults_from(moves: bool) {
     for &(op, simd, dead) in OPS {
         for user in [true, false] {
             for tables in [Tables::Plain, Tables::Pae] {
                 for pte in [0, 5, 3] {
-                    let guest = Guest { tables, pte, ..Guest::new(user, op) };
+                    let guest = Guest { tables, pte, moves, ..Guest::new(user, op) };
                     let stats = guest.compare_but(dead, |_, _| {});
                     let all = stats.page_faults + stats.vm_page_faults;
                     if !simd && all >= COUNT as u64 {
@@ -247,6 +268,17 @@ fn faults() {
 #[test]
 fn page_faults_match_the_interpreter() {
     faults();
+}
+
+#[test]
+fn page_faults_have_the_address_of_the_mapping_the_code_runs_in() {
+    faults_from(true);
+}
+
+#[test]
+fn page_faults_in_tier_2_have_the_address_of_the_mapping_the_code_runs_in() {
+    TIER2.with(|t| t.set(true));
+    faults_from(true);
 }
 
 #[test]

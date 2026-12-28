@@ -7,7 +7,7 @@ use a64::{Asm, Cond, Extend, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysre
 use x86::cpu::flags;
 use x86::interp::vector;
 
-use super::{AF_AUX, ICOUNT, PF_RESULT, STATE, guest_reg, long as rt64};
+use super::{AF_AUX, CODE_PAGE, ICOUNT, PF_RESULT, STATE, guest_reg, long as rt64};
 use crate::layout::{self, Space};
 use crate::state::{self, long, site, switched, walk};
 
@@ -101,6 +101,10 @@ fn identify(a: &mut Asm, space: Space, at: Entry, probe: Label, host: Label) {
     a.ldr(Width::W, t, slot, site::ERROR);
     a.orr(Size::W, ERROR, ERROR, t);
     a.ldr(Width::X, EIP, slot, site::EIP);
+    if super::moves(space) {
+        a.tbz(EIP, site::ON_PAGE.trailing_zeros(), known);
+        a.add(Size::W, EIP, EIP, CODE_PAGE);
+    }
     a.bind(known);
 }
 

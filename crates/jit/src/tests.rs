@@ -3,6 +3,7 @@ use super::*;
 
 mod coverage;
 mod forms;
+mod moving;
 mod page_faults;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -109,7 +110,7 @@ fn bus_with(code_at: u32, code: &[u8]) -> FlatBus {
 }
 
 fn run_interp(cpu: &mut Cpu, bus: &mut FlatBus) {
-    for _ in 0..100_000 {
+    for _ in 0..1_000_000 {
         if interp::step(cpu, bus) != interp::Exit::Continue || cpu.halted {
             return;
         }
@@ -456,12 +457,19 @@ fn compare(code: &[u8], setup: impl Fn(&mut Cpu)) -> Stats {
     let mut b = a.clone();
     let mut bus_a = bus_with(0x1000, code);
     let mut bus_b = bus_with(0x1000, code);
+    if moving::on() {
+        moving::set_up(&mut a, &mut bus_a);
+        moving::set_up(&mut b, &mut bus_b);
+    }
     run_interp(&mut a, &mut bus_a);
     let stats = run_jit(&mut b, &mut bus_b);
     assert_eq!(a.regs, b.regs, "registers");
     assert_eq!(a.eip, b.eip);
     assert_eq!(a.eflags & ARITH_MASK, b.eflags & ARITH_MASK, "flags {:#x} vs {:#x}", a.eflags, b.eflags);
-    assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "memory differs");
+    let (ma, mb) = (bus_a.ram.as_slice(), bus_b.ram.as_slice());
+    if let Some(i) = (0..RAM).find(|&i| ma[i] != mb[i]) {
+        panic!("memory differs at {i:#x}: interp {:#04x} jit {:#04x}", ma[i], mb[i]);
+    }
     stats
 }
 
@@ -1836,7 +1844,7 @@ fn random_programs_match_the_interpreter() {
         }
     }
     // Besides each final HLT, only string instructions running with DF=1 use the interpreter.
-    assert!(interp_exits < 360, "{interp_exits} interpreter exits");
+    assert!(interp_exits < 360 || moving::on(), "{interp_exits} interpreter exits");
     assert!(translated > 300 * 40);
 }
 
@@ -2975,6 +2983,10 @@ fn compare_x87(code: &[u8], data: &[u8], what: &str) -> Stats {
     let mut bus_b = bus_with(0x1000, code);
     bus_a.ram.as_mut_slice()[0x3000..0x3000 + data.len()].copy_from_slice(data);
     bus_b.ram.as_mut_slice()[0x3000..0x3000 + data.len()].copy_from_slice(data);
+    if moving::on() {
+        moving::set_up(&mut a, &mut bus_a);
+        moving::set_up(&mut b, &mut bus_b);
+    }
     run_interp(&mut a, &mut bus_a);
     let stats = run_jit(&mut b, &mut bus_b);
     assert_eq!(a.regs, b.regs, "{what}: registers (FSW in AX)");

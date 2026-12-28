@@ -168,6 +168,8 @@ pub enum Op {
     },
     /// The FS segment base.
     FsBase,
+    /// An address on the region's page or right after it, where the region now runs.
+    Eip(u32),
     // x87 operations name stack slots relative to TOP at the region's entry.
     FLoad {
         slot: u8,
@@ -241,7 +243,7 @@ pub enum Op {
 impl Op {
     pub fn args(&self) -> Vec<Val> {
         match *self {
-            Op::Const(_) | Op::Param(_) | Op::FsBase => vec![],
+            Op::Const(_) | Op::Param(_) | Op::FsBase | Op::Eip(_) => vec![],
             Op::Bin(_, a, b, c) => [Some(a), Some(b), c].into_iter().flatten().collect(),
             Op::Flags { a, b, c, r, .. } => [Some(a), Some(b), c, Some(r)].into_iter().flatten().collect(),
             Op::IncDecFlags { a, r, old, .. } | Op::ShiftFlags { a, r, old, .. } => vec![a, r, old],
@@ -335,7 +337,7 @@ impl Op {
     /// Replaces every operand with `f(operand)`.
     pub fn map_args(&mut self, f: impl Fn(Val) -> Val) {
         match self {
-            Op::Const(_) | Op::Param(_) | Op::FsBase => {}
+            Op::Const(_) | Op::Param(_) | Op::FsBase | Op::Eip(_) => {}
             Op::Bin(_, a, b, c) => {
                 *a = f(*a);
                 *b = f(*b);
@@ -390,7 +392,7 @@ impl Op {
 
     /// Whether two values with this operation and operands are always equal.
     pub fn pure(&self) -> bool {
-        matches!(self, Op::Const(_) | Op::Bin(_, _, _, None) | Op::Extract { .. } | Op::Insert { .. } | Op::FsBase)
+        matches!(self, Op::Const(_) | Op::Bin(_, _, _, None) | Op::Extract { .. } | Op::Insert { .. } | Op::FsBase | Op::Eip(_))
     }
 
     pub fn has_effect(&self) -> bool {

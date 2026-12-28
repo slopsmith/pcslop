@@ -664,7 +664,7 @@ impl Builder<'_> {
                 return Some(Flow::Jump(next.wrapping_add(rel)));
             }
             0xe8 if insn.op32 => {
-                let ret = self.k(next, eip);
+                let ret = self.push(Op::Eip(next), eip);
                 self.push_val(ret, eip);
                 return Some(Flow::Call(Target::Eip(next.wrapping_add(insn.imm))));
             }
@@ -674,7 +674,7 @@ impl Builder<'_> {
                 if insn.reg() == 4 {
                     return Some(Flow::Indirect(to));
                 }
-                let ret = self.k(next, eip);
+                let ret = self.push(Op::Eip(next), eip);
                 self.push_val(ret, eip);
                 return Some(Flow::Call(Target::Reg(to)));
             }

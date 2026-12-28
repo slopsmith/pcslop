@@ -451,6 +451,10 @@ impl<'a> BlockLower<'a> {
                 self.e.a.mov_imm(Size::W, scratch, c as u64);
                 scratch
             }
+            Op::Eip(eip) => {
+                self.e.eip_to(scratch, eip);
+                scratch
+            }
             Op::FsBase => {
                 self.e.a.ldr(AW::W, scratch, STATE, state::FS_BASE as i32);
                 scratch
@@ -556,7 +560,7 @@ impl<'a> BlockLower<'a> {
             return self.x87(v);
         }
         match self.op(v) {
-            Op::Const(_) | Op::Param(_) | Op::FsBase => {}
+            Op::Const(_) | Op::Param(_) | Op::FsBase | Op::Eip(_) => {}
             Op::Sse { i, .. } => self.sse(v, i)?,
             Op::Bin(op, a, b, c) => self.bin(v, op, a, b, c)?,
             Op::Flags { .. } => self.flags(v),

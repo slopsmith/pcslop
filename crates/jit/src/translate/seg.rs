@@ -101,7 +101,7 @@ impl Emit {
         let code16 = seg.code16;
         let rel8 = insn.imm as u8 as i8 as i32 as u32;
         // Near branches keep their operand size's IP width only.
-        let target = |rel: u32| rel_target(code16, insn, next, rel);
+        let target = |rel: u32| rel_target(code16, self.moves.is_some(), insn, next, rel);
         Some(match op {
             0x50..=0x57 => {
                 self.push_n(guest_reg((op & 7) as usize), w);
@@ -194,7 +194,7 @@ impl Emit {
             }
             0xe8 => {
                 let Some(t) = target(insn.imm) else { return Some(Step::Unsupported) };
-                self.a.mov_imm(Size::W, T_B, next as u64);
+                self.eip_to(T_B, next);
                 self.push_n(T_B, w);
                 self.call_predicted(next, None, |e| e.goto(t));
                 Step::End
@@ -236,7 +236,7 @@ impl Emit {
                     self.cold_exit(slow, eip);
                 }
                 if insn.reg() == 2 {
-                    self.a.mov_imm(Size::W, T_B, next as u64);
+                    self.eip_to(T_B, next);
                     self.push_n(T_B, w);
                     self.a.mov(Size::W, r(0), T_C);
                     self.call_predicted(next, None, |e| e.goto_indirect(r(0)));

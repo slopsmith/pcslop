@@ -69,8 +69,9 @@ pub mod site {
     /// Bits to add to the error code: a read-modify-write is a write to x86,
     /// also when its load faults.
     pub const ERROR: i32 = 4;
-    /// The x86 instruction's address.
+    /// The x86 instruction's address, or with `ON_PAGE` its offset from `runtime::CODE_PAGE`.
     pub const EIP: i32 = 8;
+    pub const ON_PAGE: u64 = 1 << 32;
     pub const BYTES: usize = 16;
 }
 

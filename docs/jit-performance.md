@@ -13,10 +13,10 @@ checking a claim from here. The translators are described in
 - **Steady user code is in good shape.** It runs at 0.4 to 1 cycle per guest
   instruction. Making tier 2 cover more of it changed nothing that could be
   measured.
-- **Code that runs in a new place is slow.** Blocks belong to one linear
-  address. Linux loads its libraries at a random address in every process, so
-  each process translates them again: starting `/bin/true` takes 3.4 ms, and
-  0.7 ms with randomisation turned off in the guest.
+- **Code that runs in a new place was slow.** Linux loads its libraries at a
+  random address in every process, and blocks belonged to one linear address, so
+  each process translated them again. Since proposal 1 they do not: `/bin/true`
+  takes 0.4 ms instead of 1.5 ms, and Ubuntu boots with 31% less CPU time.
 - **Cold code is slow.** Loading a page in a browser spends 9.3 s of 22 s CPU
   time in 1.66 million misses, half of whose blocks run fewer than 8 times. One
   miss costs 5.7 us, of which the translator is 3.4 us.
@@ -124,9 +124,9 @@ most and 5 ms in total. That is no reason for a background thread.
 
 ### Randomised addresses
 
-A block's key has the linear page in it, because the code contains EIP values:
-return addresses, targets of side exits, and the EIP for each exit. With 1,000
-processes, in three interleaved rounds:
+Before proposal 1, every block's key had the linear page in it, because the code
+contained EIP values: return addresses, targets of side exits, and the EIP for
+each exit. With 1,000 processes, in three interleaved rounds:
 
 | | Randomised | Guest with `randomize_va_space` at 0 |
 | --- | --- | --- |
@@ -255,21 +255,51 @@ prototypes, all others are estimates.
 
 ### 1. Blocks that work at any linear address
 
-Take the linear page out of the key of CPL 3 blocks. Keep the linear base of the
-running code page in `State`, set where control reaches a page: at the
-dispatcher, after a predicted return and at an indirect jump. Code that needs an
-EIP adds the page offset to it. Jumps within the page stay direct. The
-dispatcher's second level then finds the block by physical address, without an
-exit. QEMU did this with
+Done for flat 32-bit code at CPL 3, see "Code at any address" in
+[architecture.md](architecture.md). The idea is QEMU's
 [`CF_PCREL`](https://git.cs.tu-dortmund.de/SYS-OSS/FRET-qemu/commit/5b6dfc6c9b56372b674ceeabde26f1260c663645).
+The page is in `x29`, which 32-bit code did not use, and not in `State`, so an EIP
+costs one or two `ADD`s and no load. Tier 2 does it, too.
 
-- **Gain:** measured upper bound: 4.9 times on starting Linux programs. Nothing for
-  Windows.
-- **Cost:** medium to large. One more load for each call and each exit from a page.
-- **Risk:** medium. Every place that writes an EIP constant has to change, and
-  tier 2 folds them. Start with tier 1 and refuse tier 2 for such blocks.
-- **Files:** `translate.rs`, `translate/long.rs`, `runtime.rs`, `runtime/long.rs`,
-  the keys and `revive` in `lib.rs`.
+The same build with `PCSLOP_JIT_MOVE` on and off, in turns, medians:
+
+| | Off | On | |
+| --- | --- | --- | --- |
+| Ubuntu 8.04, `/bin/true` 1,500 times, four rounds | 2.32 s | 0.60 s | 3.9 times as fast |
+| translations in it | 290,000 | 8,100 | |
+| Ubuntu 8.04, first 100 s, two rounds, host CPU | 41.2 s | 28.5 s | -31% |
+| translations in it | 1.98 M | 0.42 M | |
+| code cache in it | full, 66 evictions | 92 MiB | |
+| Mypal with an empty tab, five rounds | 5.7 s | 5.4 s | about the noise |
+| Vista DVD to Setup, one pair, host CPU | 14.2 s | 14.2 s | equal |
+| 64-bit Linux, `/bin/true` 1,500 times, two rounds | 0.61 s | 0.63 s | not used there |
+
+Windows picks library addresses once per boot, so it has nothing to gain. What
+steady code pays for it:
+
+| | |
+| --- | --- |
+| `bench-cpu`, five rounds, total | +1.8% |
+| of which Python's loop | +6%, and +4% over many address layouts |
+| bzip2, gzip | +2.6%, +1.9% |
+| `bench-xp`, four rounds, total | +0.3% |
+| of which process creation | +3%, within the noise |
+| games total | +0.7% |
+| CoreMark, SciMark 2, Linpack | -1.4%, +0.9%, -4.3% in speed |
+
+Hot code did not get longer. What is left is probably latency: each return and
+each jump to another page takes the page from the address before it, where constants did
+not depend on anything. Regions of tier 2 that belong to one address would avoid
+it, but need an entry for each address.
+
+Not covered:
+
+- **64-bit code.** `x29` is taken there, and operands relative to RIP are folded
+  into constants. A distribution with randomised programs should gain as Ubuntu
+  does here.
+- **Kernel code.** Its addresses do not change while it runs.
+- **Dead pages.** `revive` still looks for a copy of a changed page at the same
+  linear address only.
 
 ### 2. A faster translator
 
@@ -382,8 +412,20 @@ once. All others pay for an exit and 0.75 us in the interpreter first, for 1.7
 stretches of code each, because translated blocks go on past conditional branches
 and the interpreter's do not. It would have to be more than twice as fast to
 break even. A cache of decoded instructions cannot do that, since at a count of 2
-no code runs there twice. Proposal 1 should remove most of the blocks that run
-once in Ubuntu, so look at the count again after it.
+no code runs there twice.
+
+With proposal 1 the interpreter path no longer pays off anywhere it was measured:
+
+| | Count 1 | Count 2 | 1, then 2 (default) |
+| --- | --- | --- | --- |
+| Ubuntu, first 100 s, two rounds, host CPU | 29.9, 30.0 s | 30.3, 30.6 s | same as 1 |
+| Mypal with an empty tab, five rounds, median | 5.4 s | 6.4 s | same as 1 |
+| Ubuntu with `--jit-cache 32` | 30.1, 30.7 s | | 30.1, 30.7 s |
+| Mypal with `--jit-cache 32`, three rounds, busy | 13.6 to 13.9 s | | 13.7 to 14.0 s |
+
+`WARMUP_FULL`, `Heat` and the count could go, unless a guest turns up that fills
+256 MiB with code that runs once. 64-bit guests with randomised programs may be
+one until they have proposal 1, too.
 
 ### 6. Small ones
 
@@ -406,7 +448,7 @@ Expect 0 to 3% from all of these together.
 
 | Package | Proposals | Can start | Conflicts |
 | --- | --- | --- | --- |
-| D | 1 | now | |
+| D | 1 for 64-bit code | now | `translate/long.rs`, `runtime/long.rs` |
 | E | 6, then 7 | any time | `translate/tier2` only, apart from `CBZ` |
 
 ## The earlier proposals
@@ -427,8 +469,8 @@ Expect 0 to 3% from all of these together.
 | --- | --- |
 | Background threads that translate ahead or optimise, as [HQEMU](https://cs.nthu.edu.tw/~ychung/conference/2012-CGO-HQEMU.pdf) does for hot traces | Optimising: no, tier 2 is not a bottleneck. Translating the successors of a block ahead of time: half of the browser's blocks run fewer than 8 times, so most of it would be wasted. Look again after 2 and 5 |
 | [Copy-and-patch](https://arxiv.org/abs/2011.13127) or another template translator as the first tier | Rejected for now. An interpreter for cold code costs nothing up front, and decoding, tables and the exit remain either way |
-| Code cache on disk, as in [box64](https://box86.org/2025/10/new-box64-v0-3-8-released/) and [FEX](https://phoronix.com/news/FEX-2609-Released) | Later. It needs proposal 1 first, since code from another run is at other addresses. It would help the second start of a browser, not the first |
-| Keeping a copy of each block per address and patching its EIP constants | Second choice for proposal 1. It still leaves the VM once for each block |
+| Code cache on disk, as in [box64](https://box86.org/2025/10/new-box64-v0-3-8-released/) and [FEX](https://phoronix.com/news/FEX-2609-Released) | Later. Proposal 1 removed the addresses from 32-bit user code, which it needs. It would help the second start of a browser, not the first |
+| Keeping a copy of each block per address and patching its EIP constants | Not needed after proposal 1. It would leave the VM once for each block |
 | Interpreter, then translator, then retranslation where assumptions fail, as in [Transmeta's CMS](https://courses.cs.washington.edu/courses/cse548/08wi/papers/transmeta.pdf) | Already the plan with `jit-warmup` |
 | Recognising `memcpy`, `strlen` or CRC loops | Not tested. No such loop was among the hottest blocks of these workloads, except in the tests written for them |
 | Detecting wait loops | Not tested. XP's clock chip loop could sleep instead of spinning, which saves power but no time |

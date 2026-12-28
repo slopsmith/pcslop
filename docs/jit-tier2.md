@@ -124,7 +124,8 @@ linear-to-physical mapping while its blocks live (the dispatcher epochs and
 shadow invalidation enforce it). Regions across pages need a mapping guard at
 each page crossing and come later.
 
-A region is keyed like a block (physical address, EIP, CPL 3) and replaces
+A region is keyed like a block (physical address and CPL 3, plus the EIP page in
+code that belongs to one address) and replaces
 its entry block: the host patches the tier-1 block's first word into a branch
 to the region and points the lookup tables at it, so dispatches, chains and
 returns all reach it. A write to the page, or anything that removes the

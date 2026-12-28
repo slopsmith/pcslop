@@ -384,6 +384,7 @@ impl Jit {
         self.stats.translated_insns += compiled.insns as u64;
         let info = BlockInfo {
             va: block_va,
+            eip: rip as u32,
             site,
             boundaries: compiled.boundaries[..].into(),
             insns: compiled.insns as u32,
@@ -401,7 +402,7 @@ impl Jit {
         self.blocks.insert(key, Box::new(info));
         compiled.recycle();
         if !self_check {
-            self.add_code_page(bus, key, phys);
+            self.add_code_page(bus, key, phys, rip as u32);
         }
     }
 

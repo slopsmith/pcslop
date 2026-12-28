@@ -2034,7 +2034,7 @@ impl Emit {
         if self.window.is_some() {
             return self.note_long(note);
         }
-        self.a.mov_imm(Size::W, U, note.0 as u64);
+        self.eip_to(U, note.0);
         self.a.str(Width::W, U, STATE, state::FIP as i32);
         self.a.mov_imm(Size::W, U, note.1 as u64);
         self.a.str(Width::W, U, STATE, state::FNOTE as i32);

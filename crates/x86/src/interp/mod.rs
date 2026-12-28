@@ -316,6 +316,11 @@ pub fn tracing_exec(lin: impl Into<u64>) -> bool {
     exec_trace().is_some_and(|(lo, hi)| (lo..hi).contains(&lin))
 }
 
+/// Whether `tracing_exec` holds anywhere.
+pub fn tracing_any_exec() -> bool {
+    exec_trace().is_some()
+}
+
 /// Whether page faults must reach the interpreter so that they get logged.
 pub fn tracing_page_faults() -> bool {
     trace_modes().0 == 2

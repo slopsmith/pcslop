@@ -18,6 +18,17 @@ pub const PF_RESULT: Reg = Reg(27);
 pub const AF_AUX: Reg = Reg(18);
 pub const STATE: Reg = Reg(28);
 pub const ICOUNT: Reg = Reg(17);
+/// The linear page of the running block in flat CPL 3 code, where `moves` says so.
+pub const CODE_PAGE: Reg = Reg(29);
+
+/// Whether flat CPL 3 code runs at any linear address, so that one translation
+/// serves every mapping of its physical page. QEMU's `CF_PCREL` does the same
+/// with an offset it adds to EIP. PCSLOP_JIT_MOVE=off turns it off.
+pub fn moves(space: Space) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `Space::Full48` has another use for the register.
+    space == Space::Low32 && *ON.get_or_init(|| !std::env::var("PCSLOP_JIT_MOVE").is_ok_and(|v| v == "off") && !x86::interp::tracing_any_exec())
+}
 
 /// 2^64 / golden ratio, for the block lookup's Fibonacci hash.
 pub const HASH_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -754,6 +765,10 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
     a.str(Width::W, r(1), STATE, state::BUDGET as i32);
     a.cbz(Size::W, r(1), pending);
     a.bind(unlimited);
+    if moves(space) {
+        let ok = a.logic_imm(Logic::And, Size::W, CODE_PAGE, r(0), 0xffff_f000);
+        assert!(ok);
+    }
     // Tags are EIP | user << 32 | global << 33 | epoch << 34, with `GEPOCH`
     // for code on x86-global pages and `VEPOCH` for the rest.
     let (base, entry, tag_v) = (r(6), r(7), r(3));
@@ -801,10 +816,18 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
     a.bfxil(Size::X, r(1), lin, 0, 12);
     a.ldr(Width::W, r(2), STATE, state::USER as i32);
     a.logic_shift(Logic::Orr, false, Size::X, r(1), r(1), r(2), Shift::Lsl, 32);
+    let (keyed, with_page) = (a.label(), a.label());
+    if moves(space) {
+        a.cbz(Size::W, r(2), with_page);
+        a.ldr(Width::X, r(2), STATE, state::KEY_CTX as i32);
+        a.cbz(Size::X, r(2), keyed);
+    }
+    a.bind(with_page);
     a.ubfx(Size::X, r(2), r(0), 12, 20);
     a.logic_shift(Logic::Orr, false, Size::X, r(1), r(1), r(2), Shift::Lsl, 33);
     a.ldr(Width::X, r(2), STATE, state::KEY_CTX as i32);
     a.orr(Size::X, r(1), r(1), r(2));
+    a.bind(keyed);
     a.ldr(Width::X, r(2), STATE, state::LOOKUP as i32);
     a.mov_imm(Size::X, r(3), HASH_MUL);
     a.mul(Size::X, r(3), r(1), r(3));

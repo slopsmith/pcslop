@@ -12,7 +12,7 @@ use x86::isa::{self, Isa};
 
 use crate::code::{Code, Fetch};
 use crate::layout::{self, Space};
-use crate::runtime::{self, AF_AUX, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
+use crate::runtime::{self, AF_AUX, CODE_PAGE, Entries, ICOUNT, PF_RESULT, STATE, guest_reg};
 use crate::state::{self, reason};
 use seg::seg_shared;
 
@@ -72,13 +72,14 @@ pub struct Seg {
 }
 
 /// Where a branch to `next + rel` goes, or None when a 32-bit branch in 16-bit
-/// code leaves the 64 KiB segment, which faults.
-fn rel_target(code16: bool, insn: &Insn, next: u32, rel: u32) -> Option<u32> {
+/// code leaves the 64 KiB segment, which faults, and for a 16-bit branch in
+/// code that `moves`, whose target depends on where that code is.
+fn rel_target(code16: bool, moves: bool, insn: &Insn, next: u32, rel: u32) -> Option<u32> {
     let t = next.wrapping_add(rel);
     if insn.op32 {
         return (!code16 || t <= 0xffff).then_some(t);
     }
-    Some(t & 0xffff)
+    (!moves).then_some(t & 0xffff)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,6 +181,9 @@ struct Emit {
     desc_read_va: u64,
     /// Linear page of the block start; jumps within it may be chained.
     page: Option<u32>,
+    /// The linear page of code that runs at any address (see `runtime::moves`),
+    /// which takes its own from `CODE_PAGE`.
+    moves: Option<u32>,
     chains: Vec<(u32, u32)>,
     /// Translating CPL 3 code: privileged instructions go to the interpreter.
     user: bool,
@@ -311,6 +315,7 @@ impl Emit {
             unstale_va: 0x3000,
             desc_read_va: 0x4000,
             page: None,
+            moves: None,
             chains: Vec::new(),
             user,
             stored: false,
@@ -341,6 +346,48 @@ impl Emit {
 
     fn lin(&self, eip: u32) -> u32 {
         eip.wrapping_add(self.seg.map_or(0, |s| s.cs_base))
+    }
+
+    /// `rd` = `eip`, an address near this code. NZCV stays.
+    fn eip_to(&mut self, rd: Reg, eip: u32) {
+        let Some(page) = self.moves else { return self.a.mov_imm(Size::W, rd, eip as u64) };
+        let d = eip.wrapping_sub(page) as i32;
+        let (hi, lo) = (d & !0xfff, d as u32 & 0xfff);
+        if hi.unsigned_abs() >= 1 << 24 {
+            self.a.mov_imm(Size::W, rd, d as u32 as u64);
+            return self.a.add(Size::W, rd, rd, CODE_PAGE);
+        }
+        match hi {
+            0 => return self.a.add_imm(Size::W, rd, CODE_PAGE, lo),
+            1.. => self.a.add_imm(Size::W, rd, CODE_PAGE, hi as u32),
+            _ => self.a.sub_imm(Size::W, rd, CODE_PAGE, hi.unsigned_abs()),
+        }
+        if lo != 0 {
+            self.a.add_imm(Size::W, rd, rd, lo);
+        }
+    }
+
+    /// Sets `CODE_PAGE` before a jump to the code at `eip`, if that needs it.
+    fn enter_page(&mut self, eip: Reg) {
+        if self.moves.is_some() {
+            let ok = self.a.logic_imm(Logic::And, Size::W, CODE_PAGE, eip, 0xffff_f000);
+            assert!(ok);
+        }
+    }
+
+    /// W0 = `eip`, on another page, and sets `CODE_PAGE` for the jump there.
+    fn enter_page_of(&mut self, eip: u32) {
+        let hi = self.moves.map_or(0, |page| (eip & !0xfff).wrapping_sub(page) as i32);
+        if hi == 0 || hi.unsigned_abs() >= 1 << 24 {
+            self.eip_to(r(0), eip);
+            return self.enter_page(r(0));
+        }
+        if hi > 0 {
+            self.a.add_imm(Size::W, CODE_PAGE, CODE_PAGE, hi as u32);
+        } else {
+            self.a.sub_imm(Size::W, CODE_PAGE, CODE_PAGE, hi.unsigned_abs());
+        }
+        self.a.add_imm(Size::W, r(0), CODE_PAGE, eip & 0xfff);
     }
 
     fn stack16(&self) -> bool {
@@ -411,8 +458,8 @@ impl Emit {
         } else if self.page.is_some() {
             // Another page cannot be chained, but a probe of its own predicts better than the dispatcher.
             return self.flushed(|e| {
-                e.a.mov_imm(Size::W, r(0), eip as u64);
-                e.goto_indirect(r(0));
+                e.enter_page_of(eip);
+                e.probe();
             });
         }
         self.flushed(|e| e.goto_dispatch(eip));
@@ -428,6 +475,9 @@ impl Emit {
         self.flushed(|e| {
             let go = e.a.label();
             e.a.bl(go);
+            // The RET that comes back here set `CODE_PAGE` for `next`, which may be on the next page.
+            let page = e.moves.map(|_| next & !0xfff);
+            let page = std::mem::replace(&mut e.moves, page);
             match inside {
                 Some(l) => {
                     e.returns.push(e.a.pos() as u32);
@@ -436,6 +486,7 @@ impl Emit {
                 }
                 None => e.goto(next),
             }
+            e.moves = page;
             e.a.bind(go);
             let (top, slot, tag) = (T_B, T_D, T_E);
             e.a.ldr(Width::W, top, STATE, state::RS_TOP as i32);
@@ -446,7 +497,13 @@ impl Emit {
             e.runtime_page(slot, layout::RSTACK);
             e.a.add(Size::X, slot, slot, top);
             e.a.ldr(Width::W, top, STATE, state::VEPOCH as i32);
-            e.a.mov_imm(Size::X, tag, next as u64 | (e.user as u64) << 32);
+            if e.moves.is_some() {
+                e.eip_to(tag, next);
+                let ok = e.a.logic_imm(Logic::Orr, Size::X, tag, tag, 1 << 32);
+                assert!(ok);
+            } else {
+                e.a.mov_imm(Size::X, tag, next as u64 | (e.user as u64) << 32);
+            }
             e.a.logic_shift(Logic::Orr, false, Size::X, tag, tag, top, Shift::Lsl, 33);
             e.a.stp_h(Size::X, tag, RA, slot, 0);
             jump(e);
@@ -479,6 +536,7 @@ impl Emit {
             self.a.logic_shift(Logic::Orr, false, Size::X, tag, tag, top, Shift::Lsl, 33);
             self.a.eor(Size::X, tag, tag, want);
             self.a.cbnz(Size::X, tag, miss);
+            self.enter_page(eip);
             self.a.ret_to(host);
             self.a.bind(miss);
             return self.flushed(|e| e.goto_indirect(eip));
@@ -499,7 +557,7 @@ impl Emit {
     /// Jumps through the dispatcher even within the page, so it can check for interrupts.
     fn goto_dispatch(&mut self, eip: u32) {
         self.x87_flush();
-        self.a.mov_imm(Size::W, r(0), eip as u64);
+        self.eip_to(r(0), eip);
         let off = self.branch_offset(self.dispatch_va);
         self.a.b_offset(off);
     }
@@ -511,6 +569,14 @@ impl Emit {
             self.a.mov(Size::W, r(0), eip);
         }
         self.x87_flush();
+        if self.page.is_some() {
+            self.enter_page(r(0));
+        }
+        self.probe();
+    }
+
+    /// Goes to the address in W0, where `CODE_PAGE` already is.
+    fn probe(&mut self) {
         if self.page.is_some() {
             let slow = self.a.label();
             let (tag, slot, epoch, base) = (r(6), r(7), r(3), r(2));
@@ -553,7 +619,7 @@ impl Emit {
     /// Branches to `slow` unless memory at linear `at` holds `bytes` (1 to 15),
     /// for the part of an instruction that lies on the next page. NZCV stays.
     fn check_code_bytes(&mut self, at: u32, bytes: &[u8], slow: Label) {
-        self.a.mov_imm(Size::W, T_ADDR, at as u64);
+        self.eip_to(T_ADDR, at);
         for (i, chunk) in bytes.chunks(8).enumerate() {
             let mut want = 0u64;
             for (j, &b) in chunk.iter().enumerate() {
@@ -575,7 +641,7 @@ impl Emit {
         if self.window.is_some() {
             return self.leave_window(eip, insn.len);
         }
-        self.a.mov_imm(Size::W, T_A, eip.wrapping_add(insn.len as u32) as u64);
+        self.eip_to(T_A, eip.wrapping_add(insn.len as u32));
         self.goto_indirect(T_A);
     }
 
@@ -662,7 +728,7 @@ impl Emit {
                 want |= (b as u64) << (8 * (8 - rest.len() + j));
             }
             let drop = 64 - 8 * rest.len() as u32;
-            self.a.mov_imm(Size::W, T_ADDR, from as u64);
+            self.eip_to(T_ADDR, from);
             self.a.ldr(Width::X, T_B, T_ADDR, 0);
             self.a.lsr_imm(Size::X, T_B, T_B, drop);
             self.a.mov_imm(Size::X, T_C, want >> drop);
@@ -675,7 +741,7 @@ impl Emit {
 
     fn exit_with(&mut self, eip: u32, why: u32) {
         self.x87_flush();
-        self.a.mov_imm(Size::W, r(0), eip as u64);
+        self.eip_to(r(0), eip);
         self.a.movz(Size::W, r(1), why, 0);
         let off = self.branch_offset(self.exit_va);
         self.a.b_offset(off);
@@ -699,7 +765,7 @@ impl Emit {
             return self.leave_window(eip, 0);
         }
         self.x87_flush();
-        self.a.mov_imm(Size::W, r(0), eip as u64);
+        self.eip_to(r(0), eip);
         self.a.movz(Size::W, r(1), reason::INTERP, 0);
         let off = self.branch_offset(self.exit_va);
         self.a.b_offset(off);
@@ -2014,7 +2080,7 @@ impl Emit {
                 }
             }
             0xe8 if op32 => {
-                self.a.mov_imm(Size::W, T_B, next as u64);
+                self.eip_to(T_B, next);
                 self.push(T_B);
                 self.call_predicted(next, None, |e| e.goto(next.wrapping_add(insn.imm)));
                 return Step::End;
@@ -2085,7 +2151,7 @@ impl Emit {
                     let Some(t) = self.rm32(insn) else { return Step::Unsupported };
                     self.a.mov(Size::W, T_C, t);
                     if insn.reg() == 2 {
-                        self.a.mov_imm(Size::W, T_B, next as u64);
+                        self.eip_to(T_B, next);
                         self.push(T_B);
                         self.a.mov(Size::W, r(0), T_C);
                         self.call_predicted(next, None, |e| e.goto_indirect(r(0)));
@@ -3389,6 +3455,7 @@ fn flag_needs(
     user: bool,
     exact: bool,
     superblock: bool,
+    moves: bool,
     seg: Option<Seg>,
 ) {
     let Scratch { effects, need, .. } = s;
@@ -3410,7 +3477,7 @@ fn flag_needs(
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };
         }
         let rel = if matches!(insn.op, 0x70..=0x7f | 0xeb) { insn.imm as u8 as i8 as i32 as u32 } else { insn.imm };
-        let target = rel_target(code16, &insn, end, rel);
+        let target = rel_target(code16, moves, &insn, end, rel);
         if e.flow == flags::Flow::Branch && target.is_none() {
             e = flags::Effect { reads: flags::ALL, writes: 0, may: 0, flow: flags::Flow::End };
         }
@@ -3552,12 +3619,13 @@ pub fn compile(
     seg: Option<Seg>,
 ) -> Compiled {
     let superblock = chain;
+    let moves = user && seg.is_none() && runtime::moves(rt.space);
     with_scratch(|s| {
         if !self_check {
-            flag_needs(eip, isa, code, s, user, exact_flags, superblock, seg);
+            flag_needs(eip, isa, code, s, user, exact_flags, superblock, moves, seg);
         }
         let mut pass =
-            |head, max_insns| compile_pass(eip, isa, code, s, block_va, rt_va, rt, chain, user, self_check, exact_flags, head, max_insns, counters, seg);
+            |head, max_insns| compile_pass(eip, isa, code, s, block_va, rt_va, rt, chain, user, self_check, exact_flags, head, max_insns, counters, moves, seg);
         let mut max_insns = MAX_INSNS;
         let (mut out, mut seen) = loop {
             match pass(None, max_insns) {
@@ -3598,6 +3666,7 @@ fn compile_pass(
     head: Option<x87::X87Block>,
     max_insns: usize,
     counters: Option<u64>,
+    moves: bool,
     seg: Option<Seg>,
 ) -> Option<(Compiled, Option<x87::X87Block>)> {
     let base = seg.map_or(0, |s| s.cs_base);
@@ -3611,6 +3680,7 @@ fn compile_pass(
         unstale_va: rt_va + rt.unstale as u64,
         desc_read_va: rt_va + rt.desc_read as u64,
         page: chain.then_some(lin(eip) & !0xfff),
+        moves: moves.then_some(eip & !0xfff),
         chains: emptied(&mut s.chains),
         user,
         stored: false,
@@ -3743,9 +3813,10 @@ fn compile_pass(
             let next = pc.wrapping_add(insn.len as u32);
             let same = e.a.label();
             let cont = e.a.label();
-            e.a.lsr_imm(Size::W, T_B, if seg.is_some() && !e.linear { T_LIN } else { T_ADDR }, 12);
-            e.a.mov_imm(Size::W, T_C, (page >> 12) as u64);
-            e.a.eor(Size::W, T_B, T_B, T_C);
+            let stored_at = if seg.is_some() && !e.linear { T_LIN } else { T_ADDR };
+            e.eip_to(T_C, page);
+            e.a.eor(Size::W, T_B, stored_at, T_C);
+            e.a.lsr_imm(Size::W, T_B, T_B, 12);
             e.a.cbz(Size::W, T_B, same);
             e.a.b(cont);
             e.a.bind(same);

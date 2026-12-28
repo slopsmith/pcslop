@@ -73,6 +73,9 @@ const ALIGNMENT_FAULT: u64 = 0x21;
 
 struct BlockInfo {
     va: u64,
+    /// The address it was translated for, which for a block that `moves` is not
+    /// the only one. `boundaries` and `chains` have addresses on the same page.
+    eip: u32,
     site: Site,
     boundaries: Box<[(u32, u32)]>,
     insns: u32,
@@ -431,6 +434,7 @@ fn bucket(key: u64) -> usize {
 
 /// Blocks are looked up by physical address, EIP page (their code embeds
 /// EIPs) and whether they run at CPL 3; segmented blocks OR in `seg_key`.
+/// Blocks that run at any address leave the page out (see `Jit::block_key`).
 fn block_key(phys: u32, eip: u32, user: bool) -> u64 {
     phys as u64 | (user as u64) << 32 | ((eip >> 12) as u64) << 33
 }
@@ -1069,10 +1073,14 @@ impl Jit {
 
     /// The x87, MMX and SSE state held in registers at the boundary before `pc`.
     fn snap_at(&self, pc: u64) -> Option<translate::X87Snap> {
-        let (_, b) = self.block_at(pc)?;
+        let (key, b) = self.block_at(pc)?;
         let word = ((pc - b.va) / 4) as u32;
         let &(start, _) = b.boundaries.iter().rev().find(|(w, _)| *w <= word)?;
-        b.x87.iter().rev().find(|(w, _)| *w == start).map(|&(_, snap)| snap)
+        let mut snap = b.x87.iter().rev().find(|(w, _)| *w == start)?.1;
+        if snap.note.1 != 0 {
+            snap.note.0 = self.where_run(key, snap.note.0);
+        }
+        Some(snap)
     }
 
     /// Writes back the x87 state held in registers at the boundary before `pc`
@@ -1161,9 +1169,8 @@ impl Jit {
         for key in std::mem::take(&mut self.tier2_queue) {
             self.tier2_tried.insert(key);
             self.tier2_samples.remove(&key);
-            let Some(x87) = self.blocks.get(&key).map(|b| b.x87_entry) else { continue };
+            let Some((x87, eip)) = self.blocks.get(&key).map(|b| (b.x87_entry, b.eip)) else { continue };
             let (phys, user) = (key as u32, key >> 32 & 1 != 0);
-            let eip = key_eip(key);
             self.remove_block(key);
             self.translate_block_as(cpu, bus, eip, phys, user, Some(x87));
         }
@@ -1464,7 +1471,18 @@ impl Jit {
         if self.long {
             return self.long_key(phys, eip, user);
         }
-        block_key(phys, eip as u32, user) | self.key_ctx
+        self.block_key(phys, eip as u32, user, self.key_ctx)
+    }
+
+    /// The key of a block outside long mode, with the bits `ctx` of its context.
+    fn block_key(&self, phys: u32, eip: u32, user: bool, ctx: u64) -> u64 {
+        let key = block_key(phys, eip, user) | ctx;
+        if self.moves(key) { key & 0x1_ffff_ffff } else { key }
+    }
+
+    /// Whether the block for `key` runs at any linear address.
+    fn moves(&self, key: u64) -> bool {
+        !self.long && runtime::moves(self.space) && key >> 63 == 0 && key >> 32 & 1 != 0
     }
 
     fn key_eip(&self, key: u64) -> u64 {
@@ -1952,16 +1970,22 @@ impl Jit {
             self.set_code_bit(page, false);
         }
         let mut dead: HashMap<(u32, bool), DeadBlocks> = HashMap::default();
+        let mut moved = false;
         for key in keys {
-            let start = self.key_eip(key) as u32;
+            let info = self.unlink_block(key);
+            let start = info.as_ref().map_or_else(|| self.key_eip(key) as u32, |b| b.eip);
             let slot = (start & !0xfff, key >> 32 & 1 != 0);
             if let Some(pages) = self.code_by_lin.get_mut(&slot) {
                 pages.retain(|&p| p != page);
             }
-            let Some(b) = self.remove_block(key) else { continue };
+            let Some(b) = info else { continue };
+            moved |= self.moves(key);
             if b.source.is_some() {
                 dead.entry(slot).or_default().push((start, b));
             }
+        }
+        if moved {
+            self.bump_vcache();
         }
         for (slot, blocks) in dead {
             if self.dead_order.len() == DEAD_PAGES
@@ -1980,7 +2004,15 @@ impl Jit {
     }
 
     /// Forgets the block for `key`: unlinks chains into it and clears its lookup slot.
-    fn remove_block(&mut self, key: u64) -> Option<Box<BlockInfo>> {
+    fn remove_block(&mut self, key: u64) {
+        if self.unlink_block(key).is_some() && self.moves(key) {
+            self.bump_vcache();
+        }
+    }
+
+    /// `remove_block` that leaves a block that `moves` in the dispatcher's EIP
+    /// cache, which may have it at several addresses.
+    fn unlink_block(&mut self, key: u64) -> Option<Box<BlockInfo>> {
         self.retry.remove(&key);
         for site in self.chain_in.remove(&key).unwrap_or_default() {
             if self.cache.holds(site) {
@@ -1990,7 +2022,9 @@ impl Jit {
         }
         let info = self.blocks.remove(&key);
         if let Some(b) = &info {
-            self.forget_dispatch(self.key_eip(key) as u32, b.va);
+            if !self.moves(key) {
+                self.forget_dispatch(self.key_eip(key) as u32, b.va);
+            }
             if self.cache.holds(b.site) {
                 for &(word, _) in &b.returns {
                     self.patch_chain(b.site.at() + word as usize * 4, None);
@@ -2094,7 +2128,7 @@ impl Jit {
                 self.tier2_samples.remove(&key);
             }
             if live == Some(true) {
-                self.remove_block(key);
+                self.unlink_block(key);
                 pages.insert(key as u32 & !0xfff);
                 self.stats.evicted_blocks += 1;
             }
@@ -2163,7 +2197,7 @@ impl Jit {
     /// `tier2` sends the block through tier 2 with that x87 entry state.
     fn translate_block_as<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B, eip: u32, phys: u32, user: bool, tier2: Option<Option<(u16, u8)>>) {
         self.make_room(BLOCK_BYTES);
-        let key = block_key(phys, eip, user) | self.key_ctx;
+        let key = self.block_key(phys, eip, user, self.key_ctx);
         let seg = self.seg;
         if self.interp_profile.is_some() {
             *self.translated_at.entry(eip).or_default() += 1;
@@ -2256,6 +2290,7 @@ impl Jit {
         let source = if seg.is_none() && !compiled.retry { self.reads.source() } else { None };
         let info = BlockInfo {
             va: block_va,
+            eip,
             site,
             boundaries: compiled.boundaries[..].into(),
             insns: compiled.insns as u32,
@@ -2281,15 +2316,15 @@ impl Jit {
         if self_check {
             return;
         }
-        self.add_code_page(bus, key, phys);
+        self.add_code_page(bus, key, phys, eip);
     }
 
-    /// Records `key` as a block on its physical page, which starts being
+    /// Records `key`, translated for `eip`, as a block on its physical page, which starts being
     /// watched for writes if it is the page's first.
-    fn add_code_page(&mut self, bus: &mut impl Bus, key: u64, phys: u32) {
+    fn add_code_page(&mut self, bus: &mut impl Bus, key: u64, phys: u32, eip: u32) {
         let page = phys & !0xfff;
         if key >> 63 == 0 && !self.long {
-            let by_lin = self.code_by_lin.entry(((key >> 33 << 12) as u32, key >> 32 & 1 != 0)).or_default();
+            let by_lin = self.code_by_lin.entry((eip & !0xfff, key >> 32 & 1 != 0)).or_default();
             if !by_lin.contains(&page) {
                 by_lin.push(page);
             }
@@ -2412,7 +2447,7 @@ impl Jit {
             let target = if self.long {
                 key & !0xfff | (target & 0xfff) as u64
             } else {
-                block_key(page | (target.wrapping_add(cs_low) & 0xfff), target, user) | ctx_bits
+                self.block_key(page | (target.wrapping_add(cs_low) & 0xfff), target, user, ctx_bits)
             };
             let at = code_off + word as usize * 4;
             let site = self.cache.site(at);
@@ -2463,7 +2498,7 @@ impl Jit {
                 .into_iter()
                 .flatten()
                 .copied()
-                .find(|&q| q != page && self.blocks.get(&block_key(q | (eip & 0xfff), eip, user)).is_some_and(|b| matches(&self.cache, b)));
+                .find(|&q| q != page && self.blocks.get(&self.block_key(q | (eip & 0xfff), eip, user, 0)).is_some_and(|b| b.eip == eip && matches(&self.cache, b)));
             if let Some(q) = live {
                 let moves = self.moves.entry(slot).or_default();
                 moves.back += moves.from.contains(&page) as u8;
@@ -2485,18 +2520,20 @@ impl Jit {
         }
         let mut revived = Vec::new();
         for (start, b) in dead.blocks {
-            let key = block_key(page | (start & 0xfff), start, user);
+            let key = self.block_key(page | (start & 0xfff), start, user, 0);
             if !matches(&self.cache, &b) || self.blocks.contains_key(&key) {
                 continue;
             }
             let site_base = b.site.at();
             for &(word, target) in &b.chains {
                 let site = site_base + word as usize * 4;
-                if let Some(v) = self.chain_wanted.get_mut(&block_key(dead.page | (target & 0xfff), target, user)) {
+                let target = self.block_key(dead.page | (target & 0xfff), target, user, 0);
+                if let Some(v) = self.chain_wanted.get_mut(&target) {
                     v.retain(|s| s.at() != site);
                 }
             }
-            self.chain_wanted.remove(&block_key(dead.page | (start & 0xfff), start, user));
+            let old = self.block_key(dead.page | (start & 0xfff), start, user, 0);
+            self.chain_wanted.remove(&old);
             for &(word, branch) in &b.returns {
                 let site = site_base + word as usize * 4;
                 self.mem.write_words(site, &[branch]);
@@ -2504,12 +2541,12 @@ impl Jit {
             }
             self.cache.rename(site_base, key);
             self.insert_lookup(key, b.va);
-            revived.push((key, b.va, b.chains.clone()));
+            revived.push((key, b.va, start, b.chains.clone()));
             self.blocks.insert(key, b);
         }
-        for (key, va, chains) in &revived {
+        for (key, va, start, chains) in &revived {
             self.link_chains(*key, *va, page, user, chains);
-            self.add_code_page(bus, *key, page);
+            self.add_code_page(bus, *key, page, *start);
         }
         self.stats.revived_blocks += revived.len() as u64;
         true
@@ -2541,9 +2578,19 @@ impl Jit {
     }
 
     fn eip_at(&self, elr: u64) -> Option<u32> {
-        let (_, b) = self.block_at(elr)?;
+        let (key, b) = self.block_at(elr)?;
         let word = ((elr - b.va) / 4) as u32;
-        b.boundaries.iter().rev().find(|(w, _)| *w <= word).or(b.boundaries.first()).map(|(_, e)| *e)
+        let &(_, eip) = b.boundaries.iter().rev().find(|(w, _)| *w <= word).or(b.boundaries.first())?;
+        Some(self.where_run(key, eip))
+    }
+
+    /// Where the running block for `key` has the instruction it was translated for at `eip`.
+    fn where_run(&self, key: u64, eip: u32) -> u32 {
+        if !self.moves(key) {
+            return eip;
+        }
+        let page = self.vcpu.reg(reg::X0 + u32::from(runtime::CODE_PAGE.0)).expect("vCPU register read");
+        page as u32 | eip & 0xfff
     }
 
     /// `eip_at` with all of RIP.
@@ -3040,7 +3087,7 @@ impl Jit {
         let lin = if self.long { cpu.eip } else { eip.wrapping_add(seg.map_or(0, |g| g.cs_base)).into() };
         let phys = probe_code(cpu, bus, lin)?;
         let user = cpu.cpl() == 3;
-        let key = if self.long { self.long_key(phys, lin, user) } else { block_key(phys, eip, user) | seg.map_or(0, |g| seg_key(&g)) };
+        let key = if self.long { self.long_key(phys, lin, user) } else { self.block_key(phys, eip, user, seg.map_or(0, |g| seg_key(&g))) };
         Some((key, phys, seg))
     }
 
@@ -3347,6 +3394,7 @@ impl Jit {
         if e.vector != interp::vector::PF || write_only_by_arm || self.snap_at(elr).is_some() {
             return;
         }
+        let eip = if self.block_at(elr).is_some_and(|(key, _)| self.moves(key)) { eip & 0xfff | site::ON_PAGE } else { eip };
         let word = ((elr - self.space.runtime_va()) / 4) as u32;
         let at = layout::FAULT_SITES + (word as usize & (layout::FAULT_SITE_ENTRIES - 1)) * site::BYTES;
         let entry = &mut self.mem.as_mut_slice()[at..at + site::BYTES];
