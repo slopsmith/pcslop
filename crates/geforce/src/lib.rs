@@ -481,6 +481,7 @@ impl GeForce {
             PCRTC_INTR => (self.frame() > self.vblank_acked) as u32,
             PCRTC_RASTER => self.raster() | (self.in_vblank() as u32 * RASTER_VBLANK),
             PRAMDAC_PLL_TEST => u32::MAX,
+            PRAMDAC_SET if self.is_nv2a() => self.reg(reg) & 1 | (self.reg(reg) & 1) << 4,
             PRAMDAC_TEST_CONTROL => self.reg(reg) | TEST_SENSE,
             _ => self.reg(reg),
         }

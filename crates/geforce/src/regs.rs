@@ -200,6 +200,8 @@ pub const PRAMDAC_VPLL: u32 = 0x68_0508;
 pub const PRAMDAC_PLL_TEST: u32 = 0x68_0514;
 pub const PRAMDAC_GENERAL_CONTROL: u32 = 0x68_0600;
 pub const PRAMDAC_TEST_CONTROL: u32 = 0x68_0608;
+/// Bit 0 picks one of two sets of registers on the NV2A, bit 4 is the set in use.
+pub const PRAMDAC_SET: u32 = 0x68_06a0;
 
 /// Colors go through the palette in 15, 16 and 32 bit modes, too.
 pub const GENERAL_DIRECT_COLOR: u32 = 3 << 4;

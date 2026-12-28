@@ -1008,3 +1008,12 @@ fn a_longer_frame_moves_the_next_vertical_blank() {
     r.g.set_frame_ns(20_000_000);
     assert_eq!(r.g.irq_inputs().next(0), Some(20_000_000));
 }
+
+#[test]
+fn the_nv2a_takes_up_the_other_set_of_display_registers_at_once() {
+    let mut r = Rig::nv2a();
+    r.g.write(PRAMDAC_SET, 1);
+    assert_eq!(r.g.read(PRAMDAC_SET), 0x11, "the Xbox's kernel waits for this before it changes the video mode");
+    r.g.write(PRAMDAC_SET, 0);
+    assert_eq!(r.g.read(PRAMDAC_SET), 0);
+}
