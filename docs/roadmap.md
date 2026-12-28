@@ -43,12 +43,13 @@ Most boards take the same few cards, so new ones reach more machines than anothe
 
 1. **3dfx Voodoo 2 (done):** Glide games on the P3B-F, the BP6 and every other board with PCI slots. A 3D-only card whose picture replaces the main card's. See [gpu.md](gpu.md#3dfx-voodoo-2). Direct3D on Windows 98 is untested.
 2. **Sound Blaster Live! (PCI)** (done): real sound for the P3B-F and the BP6, which have only the PC speaker. The ports that it catches for DOS without Windows are missing. A Sound Blaster AWE64 for DOS games comes after ISA slots.
-3. **GeForce 3 or 4:** a second GPU family, about as much work as the Radeon 9700 Pro was.
+3. **GeForce 3 (in progress):** a second GPU family, about as much work as the Radeon 9700 Pro was. It comes in two crates: `kelvin`, the 3D engine that the Xbox's NV2A shares, and `geforce`, the card with its video BIOS, display, FIFO and 2D engine. A GeForce 4 Ti can follow from it.
 
 ## Later or on the side
 
 - **Tyan Tiger MP:** two Athlon MPs on an AMD-760MP. Reuses the K7 and the SMP work, so it is small and fits between any two steps.
 - **ThinkPad T60:** close to the iMac4,1, with coreboot as a reference. Needs an embedded controller.
+- **Xbox (2001):** a Pentium III, an nForce chipset close to parts we have, and the NV2A, a GeForce 3 with a second vertex unit and shared memory. Comes after the GeForce 3. Missing beyond the GPU: the audio processor, the SMC and EEPROM, the network controller and the gamepad. A GPL [replacement](https://github.com/SnowyMouse/fancy-mouse-boot-rom) exists for its secret boot ROM, and [Cromwell](https://github.com/XboxDev/cromwell) for its BIOS, but games need Microsoft's.
 - **Mac Pro 1,1:** Intel 5000X and a Radeon X1900 XT. Its Xeons are 64-bit, so it waits for AMD64 support.
 
 ## Material
