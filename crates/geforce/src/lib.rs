@@ -527,7 +527,9 @@ impl GeForce {
                 }
             }
             PCRTC_START => {
-                self.set_reg(reg, new & (self.vram_size() as u32 - 4));
+                let start = new & (self.vram_size() as u32 - 4);
+                self.graph.flips += (start != self.reg(reg)) as u64;
+                self.set_reg(reg, start);
                 self.vga.touch();
             }
             _ => {

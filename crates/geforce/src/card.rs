@@ -336,8 +336,8 @@ impl Card {
         let s = g.graph.stats();
         let name = if self.is_nv2a() { "nv2a" } else { "geforce" };
         let mut text = format!(
-            "{name}: {mode} | methods {} unknown {} 2d {} | 3d draws {} cpu {} uploads {} submits {} waits {}",
-            g.graph.methods, g.graph.unknown, g.graph.blits, s.draws, s.cpu_draws, s.uploads, s.submits, s.waits
+            "{name}: {mode} | methods {} unknown {} 2d {} flips {} | 3d draws {} cpu {} uploads {} submits {} waits {}",
+            g.graph.methods, g.graph.unknown, g.graph.blits, g.graph.flips, s.draws, s.cpu_draws, s.uploads, s.submits, s.waits
         );
         if let Some((method, data)) = s.last_ignored {
             text += &format!(" ignored {} (last {method:#06x} = {data:#x})", s.ignored);

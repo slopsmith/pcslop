@@ -984,6 +984,19 @@ fn an_interlaced_mode_of_the_nv2a_has_the_lines_of_both_fields() {
 }
 
 #[test]
+fn a_widescreen_mode_of_the_nv2a_shows_only_the_middle_of_its_lines() {
+    let mut r = Rig::nv2a();
+    small_mode(&mut r.g, 0x83, 40);
+    r.g.set_crtc(1, (704_u32 / 8 - 1) as u8);
+    for (reg, v) in [(PRAMDAC_FP_HDISPLAY_END, 719), (PRAMDAC_FP_HVALID_START, 32), (PRAMDAC_FP_HVALID_END, 685)] {
+        r.g.write(reg, v);
+    }
+    assert_eq!(r.g.mode().map(|m| m.width), Some(704));
+    r.g.write(PRAMDAC_FP_DEBUG_0, 0x2110_1100 | FP_XSCALE_ENABLE);
+    assert_eq!(r.g.mode().map(|m| m.width), Some(640));
+}
+
+#[test]
 fn vertex_constants_of_the_nv2a_can_be_read_and_written_through_registers() {
     let mut r = Rig::nv2a();
     r.object(1, 0x97, 0);

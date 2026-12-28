@@ -99,6 +99,9 @@ pub(crate) struct Graph {
     pub methods: u64,
     #[snap(skip)]
     pub blits: u64,
+    /// How often the picture on screen moved to another buffer.
+    #[snap(skip)]
+    pub flips: u64,
     #[snap(skip)]
     pub unknown: u64,
 }
@@ -114,6 +117,7 @@ impl Graph {
             notifiers: VecDeque::new(),
             methods: 0,
             blits: 0,
+            flips: 0,
             unknown: 0,
         }
     }

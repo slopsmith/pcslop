@@ -203,6 +203,13 @@ pub const PRAMDAC_TEST_CONTROL: u32 = 0x68_0608;
 /// Bit 0 picks one of two sets of registers on the NV2A, bit 4 is the set in use.
 pub const PRAMDAC_SET: u32 = 0x68_06a0;
 
+/// The last pixel of a line on the digital output, and the first and last that are shown.
+pub const PRAMDAC_FP_HDISPLAY_END: u32 = 0x68_0820;
+pub const PRAMDAC_FP_HVALID_START: u32 = 0x68_0834;
+pub const PRAMDAC_FP_HVALID_END: u32 = 0x68_0838;
+pub const PRAMDAC_FP_DEBUG_0: u32 = 0x68_0880;
+pub const FP_XSCALE_ENABLE: u32 = 1 << 0;
+
 /// Colors go through the palette in 15, 16 and 32 bit modes, too.
 pub const GENERAL_DIRECT_COLOR: u32 = 3 << 4;
 /// 16 bit modes have six bits of green.

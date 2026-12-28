@@ -57,6 +57,7 @@ impl GeForce {
         };
         let double_scan = self.vga.crtc(9) & 0x80 != 0;
         let width = (self.crtc_field(1, &[(cr::EXTRA_HORIZONTAL, 1, 8)]) + 1) * 8;
+        let width = if self.is_nv2a() { self.shown_width(width) } else { width };
         let fields = if self.is_nv2a() && self.vga.crtc(cr::INTERLACE) != cr::NOT_INTERLACED { 2 } else { 1 };
         let height = self.v_display() * fields / if double_scan { 2 } else { 1 };
         let pitch = (self.vga.crtc(0x13) as u32
@@ -65,6 +66,16 @@ impl GeForce {
             * 8;
         let offset = self.reg(PCRTC_START);
         (width <= MAX_DIM && height <= MAX_DIM && height > 0).then_some(Mode { width, height, bits, pitch, offset, double_scan })
+    }
+
+    /// How many of `width` pixels are seen when the Xbox stretches them to a
+    /// widescreen line, whose ends it cuts off.
+    fn shown_width(&self, width: u32) -> u32 {
+        let [line, start, end] = [PRAMDAC_FP_HDISPLAY_END, PRAMDAC_FP_HVALID_START, PRAMDAC_FP_HVALID_END].map(|r| self.reg(r) & 0xffff);
+        if self.reg(PRAMDAC_FP_DEBUG_0) & FP_XSCALE_ENABLE == 0 || end <= start || end > line {
+            return width;
+        }
+        (width * (end - start + 1)).div_ceil(line + 1)
     }
 
     /// The registers of the CRTC hold the start address in units of four bytes, too.
