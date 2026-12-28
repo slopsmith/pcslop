@@ -422,7 +422,7 @@ The Xbox's GPU is `geforce::Card::nv2a`: the GeForce 3's card with `Chip::Nv2a` 
 - **Code watch:** `kelvin::WrittenPages` collects the pages that the GPU writes when the drawing is queued. The board hands them to the JIT at its next look at the card.
 - **Display:** the CPU can write the picture without the card noticing, so each refresh takes a checksum of the bytes on screen. Interlaced modes (CRTC register 0x39) show both fields. `Display::set_frame_ns` is for the video encoder, which sets how long a frame takes. It is 1001/60 ms until then.
 - **PTIMER** counts from the core clock (NVPLL, from a crystal of 16.6667 MHz) times `0x9210` over `0x9200`, in steps of 32.
-- **PGRAPH:** an interrupt leaves its FIFO access open. Contexts hold the user word and the vertex constants. Vertex constants can also be reached through `0x400750` and `0x400754`, which Direct3D uses in the interrupts it raises with NO_OPERATION.
+- **PGRAPH:** an interrupt leaves its FIFO access open. Contexts hold the user word and the vertex constants. Vertex constants can also be reached through `0x400750` and `0x400754`, which Direct3D uses in the interrupts it raises with NO_OPERATION. `0x400b10` shows the 2D pattern color, which Direct3D sets as a fence and polls.
 
 Missing: the frame's flip between fields of interlaced modes, tiled memory (`PFB_TILE`) and compressed Z, which only matter where a program looks at the raw bytes, and the size and place of the picture that the video encoder scales.
 

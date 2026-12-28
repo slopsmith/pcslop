@@ -291,14 +291,20 @@ Tested: Windows XP SP3 installs from its CD and shuts down, and Mac OS X 10.5.7'
 
 - **Boot ROM** (`Core::rom_view`, `chipset/mcpx.rs`): it covers the end of the BIOS until software turns it off. Version 1.0 fits the BIOSes 3944 and 4034, version 1.1 the later ones, and pcslop picks it. The BIOS repeats through the top 16 MB, and translated code reads it directly (`SharedVm::set_rom`). Until the boot ROM is off, writes stay there too, because early code keeps its data in the CPU's cache.
 - **RAM without a hole** (`Core::flat_ram`): there is no legacy video memory or ROM below 1 MB.
-- **Clocks:** the PIT runs at 1.125 MHz and the power management timer at 3.375 MHz.
+- **Clocks:** the PIT runs at 1.125 MHz and the power management timer at 3.375 MHz with 32 bits. The clock chip (`rtc::Kind::Mcpx`) keeps UTC, has the century at 0x7F and reaches 256 bytes through the index at port 0x72. The kernel keeps a 55/AA pattern there and asks for the time when it is gone.
+- **Idle loop:** the kernel has no HLT and spins while it waits. `Cpu::halts_in_xbox_idle` recognizes the loop and sleeps until the next interrupt when no deferred call is queued and no thread is ready.
 - **SMBus** (`chipset/mcpx.rs`): the system management controller (version P01), which holds the power, the tray and the boot challenge, a thermometer, the video encoder and the EEPROM.
 - **EEPROM** (`xbox_eeprom.rs`): a new console gets a random one. The kernel only takes it encrypted with Microsoft's key, which pcslop reads from the running kernel. `--nvram` keeps it as `eeprom.bin`, and a copy of a real console's works there too.
 - **Hard disk** (`crates/ide/src/security.rs`): the kernel refuses a disk without an ATA password. The disk here asks for one and takes any.
 - **Controllers:** the first gamepad is always plugged in. The keyboard and the Mac's game controllers drive it.
+- **Two hardware revisions:** the first consoles have a USB hub before the controller ports, and the kernel tells games so. BIOSes 3944 and 4034 always expect it. Later ones do up to revision B3 of the MCPX. The board takes the revision from the boot ROM: 1.0 means B2 and a hub, 1.1 means D4 and none.
+- **Sound** (`crates/apu`): the MCPX's audio processor and its AC'97 controller.
+- **Graphics:** the [NV2A](gpu.md#xbox-nv2a).
 - **Ethernet:** the MCPX's own, `nvnet`.
 
 `PCSLOP_SMBUS_TRACE=1` and `PCSLOP_PCI_TRACE=1` show how far a BIOS gets. A kernel that gives up halts with interrupts off and its stop code in EAX.
+
+Tested: all seven BIOSes play their boot animation and start Microsoft's dashboard 5960, whose menus work with the controller and keep their settings. Games are untested, and the DVD drive cannot authenticate Xbox discs yet.
 
 `PCSLOP_PORT_TRACE=1` logs every access to a port that no device answers, which shows what the BIOS of a new board still looks for.
 
