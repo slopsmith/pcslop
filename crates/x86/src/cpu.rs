@@ -325,6 +325,9 @@ pub struct Cpu {
     /// clock to avoid it would disagree with each other.
     #[snap(skip)]
     pub tsc_repeats: bool,
+    /// Whether to sleep in the loop in which the Xbox's kernel waits for work, since it has no HLT.
+    #[snap(skip)]
+    pub halts_in_xbox_idle: bool,
     /// IA32_EFER.NXE: page table entries can forbid execution.
     pub no_execute: bool,
     /// IA32_EFER.LMA: long mode, whose code is 64-bit or compatible by CS.L.
@@ -380,6 +383,7 @@ impl Cpu {
             model: crate::cpuid::Model::default(),
             apic_id: 0,
             tsc_repeats: false,
+            halts_in_xbox_idle: false,
             no_execute: false,
             long_mode: false,
             kernel_gs_base: 0,

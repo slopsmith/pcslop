@@ -738,6 +738,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let mut cpu = Cpu::new();
     cpu.model = args.machine.cpu;
     cpu.tsc_repeats = args.machine.cpus > 1;
+    cpu.halts_in_xbox_idle = args.machine.board == BoardModel::Xbox;
     cpu.reset();
     cpu.start_host_tsc();
     let (mut others, mut board) = OtherCpus::new(board, jit.as_ref().map(|j| j.shared().clone()), args.machine.cpus);

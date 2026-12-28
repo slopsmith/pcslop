@@ -8,6 +8,7 @@
 
 use a64::{Asm, Cond, Extend, Label, Logic, Narrow, Reg, Shift, Size, V, Width, ZR, r};
 use x86::decode::{CodeSize, Insn, MemOperand, NO_REG, Rep};
+use x86::interp::XBOX_IDLE_LOOP;
 use x86::isa::{self, Isa};
 
 use crate::code::{Code, Fetch};
@@ -3809,7 +3810,8 @@ fn compile_pass(
         e.superblock = superblock && sti.is_none();
         e.sti_shadow = sti.is_some();
         e.at = pc;
-        let step = e.insn(&insn, pc);
+        let idle = insn.op == 0xfb && (end..).zip(XBOX_IDLE_LOOP).all(|(at, b)| on_page(at) && source.byte(lin(at) as u64) == Some(b));
+        let step = if idle { Step::Unsupported } else { e.insn(&insn, pc) };
         if self_check && e.stored && matches!(step, Step::Next | Step::Sti) {
             // T_ADDR still holds the address of the last store: leave through
             // the dispatcher when it hit this page, so the entry check sees it.

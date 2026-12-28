@@ -737,6 +737,10 @@ impl<B: Bus> Ctx<'_, B> {
                     self.cpu.interrupt_shadow = true;
                 }
                 self.cpu.set_flag(flags::IF, op == 0xfb);
+                if op == 0xfb && self.cpu.halts_in_xbox_idle && self.waits_in_xbox_idle_loop()? {
+                    self.cpu.halted = true;
+                    self.cpu.interrupt_shadow = false;
+                }
             }
             0xfc => self.cpu.set_flag(flags::DF, false),
             0xfd => self.cpu.set_flag(flags::DF, true),
@@ -1521,6 +1525,17 @@ impl<B: Bus> Ctx<'_, B> {
 
     /// Takes the revision of a microcode update whose data is at `lin`, if it is
     /// for this CPU (SDM vol. 3, 11.11). Nothing else of it matters here.
+    fn waits_in_xbox_idle_loop(&mut self) -> Res<bool> {
+        const LOOP: u64 = u64::from_le_bytes(super::XBOX_IDLE_LOOP);
+        const NEXT_THREAD: u64 = 0x2c;
+        let eip = self.cpu.eip;
+        if self.cpu.cpl() != 0 || self.read_seg(CS, eip, 8)? != LOOP {
+            return Ok(false);
+        }
+        let (processor, deferred_calls) = (self.cpu.regs[EBX], self.cpu.regs[EBP]);
+        Ok(self.read_seg(DS, deferred_calls, 4)? == deferred_calls && self.read_seg(DS, processor + NEXT_THREAD, 4)? == 0)
+    }
+
     fn load_microcode(&mut self, lin: u64) -> Res<()> {
         const HEADER_LEN: u64 = 48;
         let header = lin.wrapping_sub(HEADER_LEN);

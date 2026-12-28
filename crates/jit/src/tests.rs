@@ -6411,3 +6411,26 @@ fn a_cpu_runs_the_code_another_one_wrote() {
 
 mod cache;
 mod long;
+
+#[test]
+fn the_xbox_kernel_sleeps_only_once_it_has_nothing_to_do() {
+    #[rustfmt::skip]
+    let code = [
+        0xfb, // sti: the kernel's idle loop
+        0x90, 0x90, // nop; nop
+        0xfa, // cli
+        0x3b, 0x6d, 0x00, // cmp ebp, [ebp]
+        0x74, 0x0c, // je past the deferred calls
+        0x41, // inc ecx
+        0x89, 0x6d, 0x00, // mov [ebp], ebp: the queue is empty now
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // nops
+        0x83, 0x7b, 0x2c, 0x00, // cmp dword [ebx+0x2c], 0
+        0x74, 0xe5, // je to the sti
+    ];
+    let mut cpu = flat_cpu(0x1000, 0x8000);
+    (cpu.regs[3], cpu.regs[5]) = (0x4000, 0x4050);
+    cpu.halts_in_xbox_idle = true;
+    let mut bus = bus_with(0x1000, &code);
+    run_jit_with(&mut cpu, &mut bus, |_| (), |_| ());
+    assert_eq!((cpu.regs[1], cpu.eip, cpu.flag(x86::cpu::flags::IF)), (1, 0x1001, true));
+}

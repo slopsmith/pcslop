@@ -167,6 +167,9 @@ fn translate_for<B: Bus>(cpu: &mut Cpu, bus: &mut B, lin: u64, acc: mem::Access)
     }
 }
 
+/// What follows the STI in the Xbox kernel's idle loop: nop; nop; cli; cmp ebp, [ebp]; je.
+pub const XBOX_IDLE_LOOP: [u8; 8] = [0x90, 0x90, 0xfa, 0x3b, 0x6d, 0x00, 0x74, 0x0c];
+
 /// Loads data segment register `seg` with `sel` as MOV would, reading the descriptor.
 pub fn load_segment<B: Bus>(cpu: &mut Cpu, bus: &mut B, seg: usize, sel: u16) -> bool {
     let mut ctx = Ctx { cpu, bus, insn: Insn::default(), start_eip: 0, port_access: 0, leave: None };
