@@ -70,7 +70,7 @@ pub(crate) fn wiring(router: usize) -> Wiring {
         };
         (1..16).contains(&irq).then_some(irq)
     }
-    Wiring { pirq: link, router, route, inputs: Inputs::Own }
+    Wiring { pirq: link, router, route, inputs: Inputs::Routed(|_, _| None) }
 }
 
 const STATUS: u16 = 0x00b0;
