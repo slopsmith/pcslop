@@ -114,7 +114,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         drives: Drives {
             controllers: vec![ide],
             disks: [Place { ide, channel: 0, slot: 0 }, Place { ide, channel: 1, slot: 0 }],
-            cdrom: cfg.cdrom_drive.then_some(Place { ide, channel: 0, slot: 1 }),
+            cdrom: Some(Place { ide, channel: 0, slot: 1 }),
         },
         usb,
         printer_usb: usb,

@@ -49,7 +49,7 @@ Most boards take the same few cards, so new ones reach more machines than anothe
 
 - **Tyan Tiger MP:** two Athlon MPs on an AMD-760MP. Reuses the K7 and the SMP work, so it is small and fits between any two steps.
 - **ThinkPad T60:** close to the iMac4,1, with coreboot as a reference. Needs an embedded controller.
-- **Xbox (2001, in progress):** Microsoft's BIOSes and dashboard run on the [board](architecture.md#microsoft-xbox). Missing: Xbox discs (the drive's authentication), games, the video encoder's modes and qcow2 hard disks. Users supply the boot ROM and the BIOS. For tests without them there are a GPL [boot ROM](https://github.com/SnowyMouse/fancy-mouse-boot-rom) and [Cromwell](https://github.com/XboxDev/cromwell).
+- **Xbox (2001, in progress):** Microsoft's BIOSes and dashboard run on the [board](architecture.md#microsoft-xbox). They start discs that come with their security sector. Missing: tests with games, the video encoder's modes and qcow2 hard disks. Users supply the boot ROM and the BIOS. For tests without them there are a GPL [boot ROM](https://github.com/SnowyMouse/fancy-mouse-boot-rom) and [Cromwell](https://github.com/XboxDev/cromwell).
 - **Mac Pro 1,1:** Intel 5000X and a Radeon X1900 XT. Its Xeons are 64-bit, so it waits for AMD64 support.
 
 ## Material

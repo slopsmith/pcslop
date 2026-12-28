@@ -9,6 +9,7 @@ mod channel;
 mod security;
 mod vhd;
 mod worker;
+pub mod xbox;
 
 pub use backend::{BlockBackend, FileBackend, MemBackend, SharedBlocks, open_disk};
 
@@ -119,6 +120,11 @@ impl Ide {
     /// holds one (`None` ejects it). A medium change raises a unit attention.
     pub fn attach_cdrom(&mut self, channel: usize, slot: usize, b: Option<Box<dyn BlockBackend>>) {
         self.ch[channel].attach_cdrom(slot, b);
+    }
+
+    /// Attaches the Xbox's DVD drive, or changes its medium. `disc` is None for one that is not an Xbox disc.
+    pub fn attach_xbox_drive(&mut self, channel: usize, slot: usize, b: Option<Box<dyn BlockBackend>>, disc: Option<xbox::Disc>) {
+        self.ch[channel].attach_xbox_drive(slot, b, disc);
     }
 
     /// Writes buffered data of every disk to its backend's storage. Call

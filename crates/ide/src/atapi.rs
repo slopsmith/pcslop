@@ -8,10 +8,14 @@ use crate::ata::{dma_mode_words, put_string};
 use crate::backend::BlockBackend;
 use crate::busmaster::DmaOutcome;
 use crate::channel::*;
+use crate::xbox::{self, View};
 
 const SECTOR: usize = 2048;
 /// Larger media are reported as DVD-ROM (80 minutes of CD audio frames).
 const CD_MAX_SECTORS: u64 = 80 * 60 * 75;
+
+/// Address and layer with which the Xbox asks for a disc's security sector.
+const XBOX_SECURITY_AT: [u8; 5] = [0xff, 0x02, 0xfd, 0xff, 0xfe];
 
 const REASON_COD: u8 = 0x01;
 const REASON_IO: u8 = 0x02;
@@ -63,11 +67,12 @@ pub struct Cdrom {
     changed: bool,
     packet_dma: bool,
     bcl: u16,
+    pub(crate) xbox: xbox::Drive,
 }
 
 impl Cdrom {
     pub fn new(medium: Option<Box<dyn BlockBackend>>) -> Self {
-        Cdrom { medium, tray_open: false, locked: false, sense: sense::NONE, unit_attention: None, media_event: 0, next_media_event: 0, changed: false, packet_dma: false, bcl: 0 }
+        Cdrom { medium, tray_open: false, locked: false, sense: sense::NONE, unit_attention: None, media_event: 0, next_media_event: 0, changed: false, packet_dma: false, bcl: 0, xbox: xbox::Drive::default() }
     }
 
     pub fn medium(&mut self) -> Option<&mut Box<dyn BlockBackend>> {
@@ -80,13 +85,16 @@ impl Cdrom {
 
     fn sectors(&self) -> u64 {
         match &self.medium {
-            Some(m) if !self.tray_open => m.len() / SECTOR as u64,
+            Some(m) if !self.tray_open => {
+                let sectors = m.len() / SECTOR as u64;
+                self.xbox.view(sectors).map_or(sectors, |v| v.sectors())
+            }
             _ => 0,
         }
     }
 
     fn is_dvd(&self) -> bool {
-        self.sectors() > CD_MAX_SECTORS
+        self.sectors() > CD_MAX_SECTORS || self.present() && self.xbox.disc.is_some()
     }
 
     pub fn power_on(&mut self) {
@@ -104,8 +112,10 @@ impl Cdrom {
     pub fn change_medium(&mut self, medium: Option<Box<dyn BlockBackend>>) {
         let swapped = self.present();
         self.tray_open = false;
-        self.unit_attention = None;
-        self.changed = medium.is_some();
+        self.xbox.lock();
+        // The Xbox's kernel hears of its tray from elsewhere, and gives a disc up at an empty drive.
+        self.unit_attention = (self.xbox.installed && medium.is_some()).then_some(sense::MEDIUM_CHANGED);
+        self.changed = medium.is_some() && !self.xbox.installed;
         (self.media_event, self.next_media_event) = match (swapped, medium.is_some()) {
             (true, true) => (3, 2),
             (false, true) => (2, 0),
@@ -359,6 +369,8 @@ impl Channel {
 
     pub fn atapi_pio_out(&mut self, done: usize, total: usize) {
         if done >= total {
+            let parameters = std::mem::take(&mut self.dev[self.sel].buf);
+            self.cd().xbox.select(&parameters);
             self.atapi_ok();
             return;
         }
@@ -505,6 +517,7 @@ impl Channel {
         }
         if c.tray_open == start {
             c.tray_open = !start;
+            c.xbox.lock();
             c.media_event = if start { 2 } else { 3 };
             c.next_media_event = 0;
         }
@@ -522,7 +535,14 @@ impl Channel {
         }
         let size = cd_sector_size(flags);
         let total = count as usize * size;
-        let stream = if flags == 0x10 { Stream::Linear(lba as u64 * SECTOR as u64) } else { Stream::CdRaw { lba, flags, size } };
+        let c = self.cd();
+        let image_sectors = c.medium.as_ref().map_or(0, |m| m.len() / SECTOR as u64);
+        let stream = match c.xbox.view(image_sectors) {
+            Some(View::Blank { .. }) => Stream::Zeros,
+            Some(View::Image { first, .. }) => Stream::Linear((first + lba as u64) * SECTOR as u64),
+            None if flags == 0x10 => Stream::Linear(lba as u64 * SECTOR as u64),
+            None => Stream::CdRaw { lba, flags, size },
+        };
         self.data_in(stream, total, mem);
     }
 
@@ -639,8 +659,10 @@ impl Channel {
     }
 
     fn mode_page(&mut self, code: u8) -> Option<Vec<u8>> {
-        let locked = self.cd().locked;
+        let c = self.cd();
+        let locked = c.locked;
         Some(match code {
+            xbox::PAGE if c.xbox.installed => c.xbox.page().to_vec(),
             0x01 => vec![0x01, 0x06, 0x00, 0x05, 0, 0, 0, 0],
             0x0d => vec![0x0d, 0x06, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x4b],
             0x0e => vec![0x0e, 0x0e, 0x04, 0, 0, 0, 0, 0, 0x01, 0xff, 0x02, 0xff, 0, 0, 0, 0],
@@ -822,6 +844,13 @@ impl Channel {
             return;
         }
         let sectors = c.sectors() as u32;
+        if cdb[2..7] == XBOX_SECURITY_AT {
+            match c.xbox.structure().map(<[u8]>::to_vec) {
+                Some(s) => self.reply(s, alloc, mem),
+                None => self.atapi_error(sense::INVALID_FIELD),
+            }
+            return;
+        }
         let out = match cdb[7] {
             0x00 => {
                 let mut v = vec![0u8; 2052];

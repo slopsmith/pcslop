@@ -572,6 +572,7 @@ name = "ide"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "sha1",
  "snapshot",
 ]
 

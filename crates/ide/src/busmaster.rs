@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::DmaMemory;
 use crate::backend::SharedBlocks;
-use crate::channel::{Channel, DmaReq, Pending, Stream};
+use crate::channel::{Channel, DmaReq, Kind, Pending, Stream};
 use crate::worker::{Done, Job, Op};
 
 const CMD_START: u8 = 0x01;
@@ -207,7 +207,12 @@ impl Channel {
                 let b = self.dev[slot].backend().ok_or(std::io::ErrorKind::NotFound)?;
                 b.write_at(lba * 512, data)
             }
-            DmaReq::AtapiOut { .. } => Ok(()),
+            DmaReq::AtapiOut { .. } => {
+                if let Kind::Cdrom(c) = &mut self.dev[slot].kind {
+                    c.xbox.select(data);
+                }
+                Ok(())
+            }
             _ => unreachable!(),
         }
     }

@@ -299,12 +299,13 @@ Tested: Windows XP SP3 installs from its CD and shuts down, and Mac OS X 10.5.7'
 - **Controllers:** the first gamepad is always plugged in. The keyboard and the Mac's game controllers drive it.
 - **Two hardware revisions:** the first consoles have a USB hub before the controller ports, and the kernel tells games so. BIOSes 3944 and 4034 always expect it. Later ones do up to revision B3 of the MCPX. The board takes the revision from the boot ROM: 1.0 means B2 and a hub, 1.1 means D4 and none.
 - **Sound** (`crates/apu`): the MCPX's audio processor and its AC'97 controller.
+- **Discs** (`ide::xbox`): `--cdrom` takes an image of the whole disc or of the game partition alone. The kernel only starts a disc after a dialogue with the drive: challenges from a table in the disc's security sector, which Microsoft has signed for each title. An image does not contain that sector, so the dump's `SS.bin` must lie next to it, or `NAME.ss` or `NAME.ss.bin` for `NAME.iso`. `dvd_layout.bin` works too. Without it the dashboard says that it cannot recognize the disc, and pcslop prints the reason. Putting a disc in or taking it out restarts the console, as on a real one.
 - **Graphics:** the [NV2A](gpu.md#xbox-nv2a).
 - **Ethernet:** the MCPX's own, `nvnet`.
 
 `PCSLOP_SMBUS_TRACE=1` and `PCSLOP_PCI_TRACE=1` show how far a BIOS gets. A kernel that gives up halts with interrupts off and its stop code in EAX.
 
-Tested: all seven BIOSes play their boot animation and start Microsoft's dashboard 5960, whose menus work with the controller and keep their settings. Games are untested, and the DVD drive cannot authenticate Xbox discs yet.
+Tested: all seven BIOSes play their boot animation and start Microsoft's dashboard 5960, whose menus work with the controller and keep their settings. All seven also start homebrew from a test disc, signed with a test key that replaced Microsoft's in the guest's RAM. Retail games are untested.
 
 `PCSLOP_PORT_TRACE=1` logs every access to a port that no device answers, which shows what the BIOS of a new board still looks for.
 

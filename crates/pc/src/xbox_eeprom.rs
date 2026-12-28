@@ -3,6 +3,7 @@
 //! Its layout and the sealing follow xemu's `eeprom_generation.c` (Mike
 //! Davis, Ryan Wendland), and the kernel's exports nxdk's `xboxkrnl.h`.
 
+use ide::xbox::rc4;
 use sha1::{Digest, Sha1};
 use snapshot::Snap;
 
@@ -122,22 +123,6 @@ fn hmac(key: &[u8; KEY_LEN], message: &[u8]) -> [u8; 20] {
     };
     let inner = Sha1::new().chain_update(pad(0x36)).chain_update(message).finalize();
     Sha1::new().chain_update(pad(0x5c)).chain_update(inner).finalize().into()
-}
-
-fn rc4(key: &[u8], data: &mut [u8]) {
-    let mut s: [u8; 256] = std::array::from_fn(|i| i as u8);
-    let mut j = 0u8;
-    for i in 0..256 {
-        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
-        s.swap(i, j as usize);
-    }
-    let (mut i, mut j) = (0u8, 0u8);
-    for b in data {
-        i = i.wrapping_add(1);
-        j = j.wrapping_add(s[i as usize]);
-        s.swap(i as usize, j as usize);
-        *b ^= s[s[i as usize].wrapping_add(s[j as usize]) as usize];
-    }
 }
 
 /// Where the kernel is in RAM.

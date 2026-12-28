@@ -110,6 +110,7 @@ pub struct Board {
     serial_used: usize,
     /// The ISO in the CD-ROM drive.
     cdrom: Option<String>,
+    disc_problem: Option<String>,
     /// The network chip soldered to the board, in the first place for cards.
     lan: Option<Handle<nic::Card>>,
     voodoo: Option<Handle<voodoo::Card>>,
@@ -167,9 +168,13 @@ impl Board {
 
     pub(crate) fn assemble(model: BoardModel, devices: Devices, core: Core, parts: Parts, slots: Slots, seabios: Option<SeaBios>) -> Board {
         let rom_sha256 = roms::sha256(&core.rom);
-        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None, lan: None, live: None, voodoo: None, monitor: Default::default() };
+        let mut b = Board { model, devices, core, map: AddressMap::new(), parts, slots, seabios, rom_sha256, nonvolatile: None, serial_used: 1, cdrom: None, disc_problem: None, lan: None, live: None, voodoo: None, monitor: Default::default() };
         if let Some(at) = b.parts.drives.cdrom {
-            b.devices.get_mut(at.ide).ide.attach_cdrom(at.channel, at.slot, None);
+            let ide = &mut b.devices.get_mut(at.ide).ide;
+            match model {
+                BoardModel::Xbox => ide.attach_xbox_drive(at.channel, at.slot, None, None),
+                _ => ide.attach_cdrom(at.channel, at.slot, None),
+            }
         }
         b.remap();
         b
@@ -863,15 +868,36 @@ impl Board {
         let Some(at) = self.parts.drives.cdrom else {
             return if path.is_none() { Ok(()) } else { Err(std::io::Error::other("the machine has no CD-ROM drive")) };
         };
-        let medium = match path {
+        let mut medium = match path {
             Some(p) => Some(Box::new(ide::FileBackend::open(p, true)?) as Box<dyn ide::BlockBackend>),
             None => None,
         };
         self.finish_ide();
-        self.devices.get_mut(at.ide).ide.attach_cdrom(at.channel, at.slot, medium);
+        if self.model == BoardModel::Xbox {
+            let (security, problem) = match path.map(|p| ide::xbox::Security::beside(p.as_ref())) {
+                Some(Ok(security)) => (security, None),
+                Some(Err(e)) => (None, Some(e)),
+                None => (None, None),
+            };
+            let disc = match &mut medium {
+                Some(m) => ide::xbox::Disc::new(m.as_mut(), security)?,
+                None => None,
+            };
+            self.disc_problem = disc.as_ref().filter(|d| !d.has_security()).map(|_| {
+                problem.unwrap_or_else(|| "the kernel will refuse this disc without its security sector: put SS.bin from the disc's dump next to the image".into())
+            });
+            self.devices.get_mut(at.ide).ide.attach_xbox_drive(at.channel, at.slot, medium, disc);
+        } else {
+            self.devices.get_mut(at.ide).ide.attach_cdrom(at.channel, at.slot, medium);
+        }
         self.cdrom = path.map(str::to_string);
         self.devices.at_mut(self.parts.pm).disc_changed(path.is_some(), &mut self.core);
         Ok(())
+    }
+
+    /// Why the guest will not take the disc in the drive, as far as that can be told.
+    pub fn disc_problem(&self) -> Option<&str> {
+        self.disc_problem.as_deref()
     }
 
     /// The ISO in the CD-ROM drive, if any.

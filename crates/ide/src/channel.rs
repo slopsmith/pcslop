@@ -10,6 +10,7 @@ use crate::backend::BlockBackend;
 use crate::busmaster::{BusMaster, Plan};
 use crate::security::Security;
 use crate::worker::{Done, Link};
+use crate::xbox::{Disc, Drive};
 
 pub const ST_BSY: u8 = 0x80;
 pub const ST_DRDY: u8 = 0x40;
@@ -80,6 +81,7 @@ pub enum Stream {
     Buf(Vec<u8>),
     /// Contiguous bytes of the device's backend starting at this offset.
     Linear(u64),
+    Zeros,
     /// Synthesised raw CD sectors, see [`crate::atapi::cd_sector`].
     CdRaw {
         lba: u32,
@@ -276,6 +278,10 @@ impl Device {
                 let b = self.backend().ok_or(io::ErrorKind::NotFound)?;
                 b.read_at(base + pos as u64, out)
             }
+            Stream::Zeros => {
+                out.fill(0);
+                Ok(())
+            }
             Stream::CdRaw { lba, flags, size } => {
                 let mut done = 0;
                 while done < out.len() {
@@ -449,6 +455,13 @@ impl Channel {
         d.kind = Kind::Cdrom(Cdrom::new(medium));
         d.serial = format!("SLOPCD{:014}", slot + 1);
         d.hard_reset();
+    }
+
+    pub fn attach_xbox_drive(&mut self, slot: usize, medium: Option<Box<dyn BlockBackend>>, disc: Option<Disc>) {
+        self.attach_cdrom(slot, medium);
+        if let Kind::Cdrom(c) = &mut self.dev[slot].kind {
+            c.xbox = Drive::with(disc);
+        }
     }
 
     pub fn hard_reset(&mut self) {

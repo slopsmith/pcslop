@@ -563,6 +563,9 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
         eprintln!("cannot open {path}: {e}");
         return ExitCode::FAILURE;
     }
+    if let Some(problem) = board.disc_problem() {
+        eprintln!("{problem}");
+    }
     let mut audio_out = match audio::HostAudio::new(!args.machine.audio_silent, args.audio_wav.as_deref(), args.audio_latency) {
         Ok(a) => a,
         Err(e) => {
@@ -960,7 +963,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                         "pad" => pads::parse(rest).and_then(|c| pads::run(&mut board, c)).unwrap_or_else(|e| e),
                         "cdrom" if rest.trim().is_empty() => board.cdrom().unwrap_or("empty").to_string(),
                         "cdrom" => match board.change_cdrom(Some(rest.trim())) {
-                            Ok(()) => "ok".into(),
+                            Ok(()) => board.disc_problem().unwrap_or("ok").to_string(),
                             Err(e) => format!("cannot open {}: {e}", rest.trim()),
                         },
                         "fda" | "fdb" => {

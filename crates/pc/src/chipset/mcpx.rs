@@ -351,9 +351,10 @@ impl Device for Mcpx {
     }
 
     fn disc_changed(&mut self, present: bool, core: &mut Core) {
-        self.smc.disc = present;
+        let ejected = std::mem::replace(&mut self.smc.disc, present);
         self.smc.move_tray(false);
         self.raise_smc(core);
+        core.reset_requested |= ejected && self.smc.registers[smc::STAY_ON_EJECT as usize] == 0;
     }
 
     fn pm_timer_port(&self, pci: &PciBus) -> Option<u16> {
@@ -505,6 +506,8 @@ mod smc {
     pub const ERROR_WRITE: u8 = 0x0e;
     pub const ERROR_READ: u8 = 0x0f;
     pub const STATUS: u8 = 0x11;
+    /// Zero for a reset when the tray opens.
+    pub const STAY_ON_EJECT: u8 = 0x19;
     pub const CHALLENGE: u8 = 0x1c;
     pub const CHALLENGE_END: u8 = 0x1f;
 
@@ -696,6 +699,20 @@ mod tests {
         assert_eq!(tray(&mut m, &mut core), 0x10);
         m.smc.write(smc::TRAY_CONTROL, 1);
         assert_eq!(tray(&mut m, &mut core), 0x60);
+    }
+
+    #[test]
+    fn taking_the_disc_out_resets_unless_software_said_no() {
+        let (mut m, mut core) = board();
+        m.disc_changed(true, &mut core);
+        assert!(!core.reset_requested);
+        m.smc.write(smc::STAY_ON_EJECT, 1);
+        m.disc_changed(false, &mut core);
+        assert!(!core.reset_requested);
+        m.disc_changed(true, &mut core);
+        m.smc.write(smc::STAY_ON_EJECT, 0);
+        m.disc_changed(false, &mut core);
+        assert!(core.reset_requested);
     }
 
     #[test]

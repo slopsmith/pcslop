@@ -32,7 +32,7 @@ The two Nix builds above are the firmware of the virtual boards and of the stdvg
 
 SeaBIOS's debug output (port 0x402) goes to stdout. `pcslop -h` lists every option, and `--help` explains them, with the boards and CPUs to choose from.
 
-The board always has a CD-ROM drive, empty unless `--cdrom ISO` is given. Swap discs while the guest runs through the control socket (`--control SOCKET`, driven by `scripts/ctl SOCKET COMMAND`): `cdrom ISO` inserts one, `cdrom` alone shows the current one and `eject` empties the drive. The guest sees a medium change, as on a real drive.
+The board always has a CD-ROM drive, empty unless `--cdrom ISO` is given. Swap discs while the guest runs through the control socket (`--control SOCKET`, driven by `scripts/ctl SOCKET COMMAND`): `cdrom ISO` inserts one, `cdrom` alone shows the current one and `eject` empties the drive. The guest sees a medium change, as on a real drive. The Xbox also needs the disc's [security sector](docs/architecture.md#microsoft-xbox).
 
 `--fda IMG` and `--fdb IMG` add floppy drives A: and B: with a raw 160 KB to 2.88 MB image in each; `--fda` alone adds an empty drive. The control socket's `fda IMG` / `fdb IMG` swap disks and `eject fda` takes one out. An image you cannot write to is write-protected.
 
