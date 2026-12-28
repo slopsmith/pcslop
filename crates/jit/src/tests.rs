@@ -1944,6 +1944,31 @@ fn long_mode_runs_with_64_bit_code_and_flat_compatibility_mode() {
 }
 
 #[test]
+fn popf_at_cpl_3_changes_if_only_with_iopl_3() {
+    let code = [0x9c, 0x58, 0x25, 0xff, 0xfd, 0xff, 0xff, 0x50, 0x9d, 0x9c, 0x5b, 0xcd, 0x80]; // pushfd; pop eax; and eax, ~IF; push eax; popfd; pushfd; pop ebx; int 0x80
+    for iopl in [0, x86::cpu::flags::IOPL] {
+        let mut a = flat_cpu(0x1000, 0x8000);
+        for seg in &mut a.segs {
+            seg.selector |= 3;
+            seg.attr |= 3 << 5;
+        }
+        a.eflags |= x86::cpu::flags::IF | iopl;
+        let mut b = a.clone();
+        let (mut bus_a, mut bus_b) = (bus_with(0x1000, &code), bus_with(0x1000, &code));
+        while a.eip != 0x100b {
+            interp::step(&mut a, &mut bus_a);
+        }
+        let _vm = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jit = unsafe { Jit::new(bus_b.ram.as_ptr(), RAM).unwrap() };
+        while b.eip != 0x100b {
+            jit.run(&mut b, &mut bus_b).unwrap();
+        }
+        assert_eq!((a.regs, a.eflags), (b.regs, b.eflags), "IOPL {iopl:x}");
+        assert_eq!(b.regs[3] as u32 & x86::cpu::flags::IF == 0, iopl != 0);
+    }
+}
+
+#[test]
 fn user_mode_rdtsc_stays_translated_unless_cr4_tsd_is_set() {
     let code = [
         0xb8, 0x05, 0, 0, 0, // mov eax, 5

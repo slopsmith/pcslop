@@ -2829,6 +2829,12 @@ impl Emit {
         let slow = self.a.label();
         self.a.mov(Size::W, T_ADDR, esp);
         self.load(Width::W, T_A);
+        if self.user {
+            // The interpreter knows whether IOPL lets IF change.
+            self.a.ldr(Width::W, T_B, STATE, state::IF_FLAG as i32);
+            self.a.logic_shift(Logic::Eor, false, Size::W, T_B, T_B, T_A, Shift::Lsr, 9);
+            self.a.tbnz(T_B, 0, slow);
+        }
         self.load_eflags(slow, !self.user);
         self.a.add_imm(Size::W, esp, esp, 4);
         if self.user {
