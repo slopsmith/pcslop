@@ -17,6 +17,7 @@ pub mod dma;
 mod ehci;
 mod embedded_controller;
 pub mod fdc;
+mod firewire;
 mod flash;
 pub mod fw_cfg;
 pub mod hpet;

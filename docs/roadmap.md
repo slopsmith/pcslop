@@ -23,9 +23,9 @@ See [architecture.md](architecture.md#apple-imac41). It brought:
 - An SMC with the keys that this model reads, beyond the few we have
 - USB keyboard and mouse as the only input
 - Hardware acceleration in Leopard, whose 10.5 disc has an Intel OpenGL driver for the X1600
-- Its built-in Gigabit Ethernet
+- Its built-in Gigabit Ethernet, a FireWire controller with an empty bus, and the infrared receiver
 
-FireWire, AirPort and the camera are still missing: neither the firmware nor Mac OS X insists on them. The SMC key stays out of every repository.
+AirPort, Bluetooth and the camera are still missing: neither the firmware nor Mac OS X insists on them. The SMC key stays out of every repository.
 
 ## 3. Gigabyte GA-K8N51GMF (done)
 

@@ -2,7 +2,8 @@
 //! with a Radeon X1600 on the board. It runs Apple's 32-bit EFI, and an SMC
 //! looks after its fans and sensors. The hard disk is on Serial ATA, the
 //! optical drive on parallel ATA, and keyboard and mouse are on USB. Ethernet
-//! is a Marvell Yukon 2. AirPort, FireWire and the camera are left out.
+//! is a Marvell Yukon 2, and nothing is plugged into FireWire. AirPort and the
+//! camera are left out.
 
 use std::hash::{BuildHasher, RandomState};
 
@@ -20,6 +21,7 @@ use crate::device::{Claims, Device, Devices, Mmio, bytes_le};
 use crate::display::{self, Gpu};
 use crate::ehci::Ehci;
 use crate::embedded_controller::EmbeddedController;
+use crate::firewire::{self, FireWire};
 use crate::interrupts::Interrupts;
 use crate::legacy::{SerialPorts, SystemTimer};
 use crate::nic;
@@ -60,6 +62,7 @@ const FIRST_LINK: u8 = 2;
 const ROOT_PORTS: usize = 4;
 const PCI_BUS: u8 = 6;
 const INFRARED_UHCI: u8 = 3;
+const FIREWIRE: Bdf = Bdf::new(PCI_BUS, 3, 0);
 const ETHERNET: Bdf = Bdf::new(FIRST_LINK, 0, 0);
 /// Apple's prefix, for a machine that no cable is set up for.
 const ETHERNET_MAC: [u8; 6] = [0x00, 0x16, 0xcb, 0x36, 0x00, 0x01];
@@ -163,6 +166,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     d.add_pci(&mut core, ich7::usb(7), ich7::ehci(), Ehci::new);
     let codec = audio::Card::Hda(hda::Hda::new(Box::new(sound::NullOut)));
     let sound = d.add_pci(&mut core, ich7::AUDIO, ich7::audio(), |f| Audio::new(codec, f));
+    d.add_pci(&mut core, FIREWIRE, firewire::config(), FireWire::new);
     d.add(ChipsetConfiguration::new(LPC));
     d.add(CacheMemory(vec![0; CACHE_MEMORY_LEN]));
 

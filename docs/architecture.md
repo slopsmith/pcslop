@@ -251,7 +251,7 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 
 ### Apple iMac4,1
 
-`--board imac41` is the first Intel iMac (early 2006, 17-inch), here with the 2.16 GHz Core Duo that Apple offered in the larger one, a Mobile Intel 945 and a built-in [Radeon X1600](gpu.md#radeon-x1600-rv530). It runs Apple's own firmware, version IM41.0055.B08: 32-bit EFI with a PC BIOS module (CSM) for Windows. Hard disks are on Serial ATA and the CD-ROM drive is on parallel ATA. The keyboard and the pointer are USB devices, since there is no keyboard controller, no floppy controller and no serial port. FireWire, AirPort and the camera are left out.
+`--board imac41` is the first Intel iMac (early 2006, 17-inch), here with the 2.16 GHz Core Duo that Apple offered in the larger one, a Mobile Intel 945 and a built-in [Radeon X1600](gpu.md#radeon-x1600-rv530). It runs Apple's own firmware, version IM41.0055.B08: 32-bit EFI with a PC BIOS module (CSM) for Windows. Hard disks are on Serial ATA and the CD-ROM drive is on parallel ATA. The keyboard and the pointer are USB devices, since there is no keyboard controller, no floppy controller and no serial port. AirPort, Bluetooth and the camera are left out.
 
 - **SPI flash** (`spi_flash.rs`, `chipset/ich7.rs`): the firmware is in an SPI chip behind the ICH7's SPI controller, and keeps its EFI variables there. `--nvram` keeps the chip's contents.
 - **UUID:** a new flash chip gets a random `platform-uuid` variable, which Mac OS X uses as the machine's hardware UUID. Machines with their own `--nvram` keep it.
@@ -263,6 +263,7 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
   - What comes in through a root port reaches the I/O APIC's pins 16 to 19 by a fixed rule. The ICH7's route registers only cover the ports' own interrupts.
   - `PCSLOP_NIC_TRACE=1` logs every register access.
   - Tested with Linux 2.6.24's `sky2` over MSI, with Marvell's driver 10 for Windows XP over the shared interrupt line, and with Mac OS X 10.5.7's `AppleYukon2`, which gets its address by DHCP.
+- **FireWire** (`firewire.rs`): an Agere FW323 (11C1:5811), an OHCI 1394 controller with nothing plugged in. The machine is the only node on its bus: a bus reset ends with its own self-ID packet, and requests to other nodes get no acknowledgement. Isochronous transfers never move, since they would need a device.
 - **Infrared receiver** (`crates/usb/src/ir_receiver.rs`): Apple's 05AC:8240 on the last UHCI controller. It has the real one's descriptors and never reports a button.
 - **Fast timer:** the EFI runs the PIT at 4 kHz, so the emulator interrupts the CPU as often as the board's timer needs (`Board::timer_period_ns`).
 - **MONITOR and MWAIT:** the firmware parks the second core with interrupts masked, where it sleeps until its memory is written.
