@@ -64,10 +64,10 @@ pub struct Cli {
     #[arg(long, help_heading = "Machine", value_name = "DATE", value_parser = check_date)]
     pub rtc_base: Option<String>,
 
-    /// Hard disk on the primary master, a raw image
+    /// Hard disk on the primary master, a raw or VHD image
     #[arg(long, help_heading = "Drives", value_name = "IMG")]
     pub hda: Option<String>,
-    /// Hard disk on the primary slave, a raw image
+    /// Hard disk on the primary slave, a raw or VHD image
     #[arg(long, help_heading = "Drives", value_name = "IMG", conflicts_with = "load")]
     pub hdb: Option<String>,
     /// CD-ROM on the secondary master

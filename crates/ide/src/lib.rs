@@ -6,9 +6,10 @@ mod atapi;
 mod backend;
 mod busmaster;
 mod channel;
+mod vhd;
 mod worker;
 
-pub use backend::{BlockBackend, FileBackend, MemBackend, SharedBlocks};
+pub use backend::{BlockBackend, FileBackend, MemBackend, SharedBlocks, open_disk};
 
 use channel::Channel;
 

@@ -6,6 +6,8 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::vhd::VhdBackend;
+
 /// Byte-addressed storage for a disk or CD image.
 pub trait BlockBackend: Send {
     fn len(&self) -> u64;
@@ -47,20 +49,23 @@ struct FileIo {
 /// After a power cut the image may miss the newest writes but is consistent.
 /// `sync_data` also empties the disk's own cache, which takes milliseconds.
 #[cfg(target_os = "macos")]
-fn write_barrier(file: &File) -> io::Result<()> {
+pub(crate) fn write_barrier(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     // Not every file system has it.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 { Ok(()) } else { file.sync_data() }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn write_barrier(file: &File) -> io::Result<()> {
+pub(crate) fn write_barrier(file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
 impl FileBackend {
     pub fn open(path: impl AsRef<Path>, read_only: bool) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
+        Self::from_file(OpenOptions::new().read(true).write(!read_only).open(path)?, read_only)
+    }
+
+    fn from_file(file: File, read_only: bool) -> io::Result<Self> {
         let len = file.metadata()?.len();
         Ok(FileBackend { io: Arc::new(FileIo { file, read_only }), len })
     }
@@ -108,6 +113,33 @@ impl BlockBackend for FileBackend {
 
     fn shared(&self) -> Option<Arc<dyn SharedBlocks>> {
         Some(self.io.clone())
+    }
+}
+
+/// Opens a hard disk image: raw, or a VHD, which it knows by its contents.
+pub fn open_disk(path: impl AsRef<Path>, read_only: bool) -> io::Result<Box<dyn BlockBackend>> {
+    let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
+    let file = match VhdBackend::probe(file, read_only)? {
+        Ok(vhd) => return Ok(Box::new(vhd)),
+        Err(file) => file,
+    };
+    if let Some(format) = foreign_format(&file) {
+        let hint = format!("{format} images are not supported; convert it with qemu-img convert -O raw");
+        return Err(io::Error::new(io::ErrorKind::Unsupported, hint));
+    }
+    Ok(Box::new(FileBackend::from_file(file, read_only)?))
+}
+
+/// The name of a format that must not be used as a raw disk, which would ruin it.
+fn foreign_format(file: &File) -> Option<&'static str> {
+    let mut start = [0; 0x44];
+    file.read_exact_at(&mut start, 0).ok()?;
+    match &start {
+        s if s.starts_with(b"QFI\xfb") => Some("qcow2"),
+        s if s.starts_with(b"KDMV") || s.starts_with(b"# Disk DescriptorFile") => Some("VMDK"),
+        s if s.starts_with(b"vhdxfile") => Some("VHDX"),
+        s if s[0x40..] == 0xbeda_107fu32.to_le_bytes() => Some("VDI"),
+        _ => None,
     }
 }
 

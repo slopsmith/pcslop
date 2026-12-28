@@ -868,26 +868,26 @@ impl Board {
         self.seabios.as_ref().map(|s| s.enable_boot_menu(&mut self.devices, wait_ms)).is_some()
     }
 
-    /// Attaches a raw disk image as the first hard disk.
+    /// Attaches a raw or VHD disk image as the first hard disk.
     pub fn attach_disk(&mut self, path: &str) -> std::io::Result<()> {
         self.attach_disk_at(path, 0)
     }
 
-    /// Attaches a raw disk image as hard disk `n`, counted from 0: the primary
+    /// Attaches a raw or VHD disk image as hard disk `n`, counted from 0: the primary
     /// master or slave, or the first or second Serial ATA disk.
     pub fn attach_disk_at(&mut self, path: &str, n: usize) -> std::io::Result<()> {
-        let mut b = ide::FileBackend::open(path, false)?;
+        let mut b = ide::open_disk(path, false)?;
         let mut mbr = [0u8; 512];
-        let len = ide::BlockBackend::len(&b);
+        let len = b.len();
         if len >= 512 {
-            ide::BlockBackend::read_at(&mut b, 0, &mut mbr)?;
+            b.read_at(0, &mut mbr)?;
         }
         if self.seabios.is_some() {
             seabios::describe_disk(self.devices.get_mut(self.parts.rtc), n, &mbr, len);
         }
         self.finish_ide();
         let at = self.parts.drives.disks[n];
-        self.devices.get_mut(at.ide).ide.attach_disk(at.channel, at.slot, Box::new(b));
+        self.devices.get_mut(at.ide).ide.attach_disk(at.channel, at.slot, b);
         Ok(())
     }
 
