@@ -43,7 +43,7 @@ Most boards take the same few cards, so new ones reach more machines than anothe
 
 1. **3dfx Voodoo 2 (done):** Glide games on the P3B-F, the BP6 and every other board with PCI slots. A 3D-only card whose picture replaces the main card's. See [gpu.md](gpu.md#3dfx-voodoo-2). Direct3D on Windows 98 is untested.
 2. **Sound Blaster Live! (PCI)** (done): real sound for the P3B-F and the BP6, which have only the PC speaker. The ports that it catches for DOS without Windows are missing. A Sound Blaster AWE64 for DOS games comes after ISA slots.
-3. **GeForce 3 (in progress):** a second GPU family, about as much work as the Radeon 9700 Pro was. It comes in two crates: `kelvin`, the 3D engine that the Xbox's NV2A shares, and `geforce`, the card with its video BIOS, display, FIFO and 2D engine. A GeForce 4 Ti can follow from it.
+3. **GeForce 3 (done):** a second GPU family for the AGP boards. It comes in two crates: `kelvin`, the 3D engine that the Xbox's NV2A shares, and `geforce`, the card with its video BIOS, display, FIFO and 2D engine. See [gpu.md](gpu.md#geforce-3-nv20-the-card). Games and Windows 98 are untested. A GeForce 4 Ti can follow from it.
 
 ## Later or on the side
 

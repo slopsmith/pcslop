@@ -86,6 +86,10 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | GPU | Radeon X1600 video BIOSes: Sapphire X1600 Pro (`references/bios/sapphire-x1600-pro/`) and the iMac4,1's (`references/bios/apple-imac41/video/`) | ATI's copyrighted firmware, ATOM BIOS, PCI IDs `1002:71C2` and `1002:71C5`. Never committed here or shipped |
 | GPU | Linux 2.6.24 `include/video/radeon.h`, by Ani Joshi, Benjamin Herrenschmidt and others | GPL-2.0. The name of `DP_SRC_ENDIAN`, which AMD's guides leave out |
 | GPU | OpenGL `ARB_vertex_program`, `ARB_fragment_program` specs ([Khronos registry](https://registry.khronos.org/OpenGL/index_gl.php)) | The semantics R300's shader units were designed around |
+| GPU | [envytools](https://github.com/envytools/envytools), by Marcelina Kościelnicka and others | MIT. The GeForce 3's registers, FIFO, instance memory and 2D classes: `rnndb/` and `docs/hw/` |
+| GPU | Linux `drivers/gpu/drm/nouveau` (MIT), by Ben Skeggs and others, and `drivers/video/fbdev/nvidia` (GPL-2.0), by Mark Vojkovich and Antonino Daplas | What drivers for the GeForce 3 expect: contexts, interrupts, modes, the pointer, the overlay |
+| GPU | [xemu](https://github.com/xemu-project/xemu) `hw/xbox/nv2a`, by espes, Jannik Vogel, Matt Borgerson and others | LGPL-2.0+ and GPL-2.0+. The Xbox's relative of the GeForce 3 |
+| GPU | VisionTek GeForce 3 video BIOS 3.20.00.10.02 (`references/bios/geforce3/`) | NVIDIA's and VisionTek's copyrighted firmware, PCI ID `10de:0200`. Never committed or shipped |
 | 3dfx | [Glide 2.x and 3.x sources](https://github.com/sezero/glide), by 3dfx Interactive | 3dfx Glide Source Code General Public License. Facts only: how Glide probes and programs the card |
 | 3dfx | Linux `drivers/video/fbdev/sstfb.c`, by Ghozlane Toumi and others | GPL-2.0. How a driver finds the DAC and sets a mode |
 | Firmware | ASUS P3B-F BIOS 1008 beta 004 (`references/bios/1008.004.bin`) | ASUS's and Award's copyrighted firmware. Never committed here or shipped |

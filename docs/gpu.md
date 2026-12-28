@@ -2,7 +2,7 @@
 
 Plan for 2D and 3D acceleration. Built so far: the 440BX board with AGP, the card's PCI function, the real video BIOS's POST, VGA and VBE modes, DDC with our EDID, the primary CRTC with its cursor, the command processor, the 2D engine, and the 3D engine drawing with Metal or on the CPU (see [3D engine](#3d-engine)). Run it with `--gpu radeon --vga-rom ROM`, and add `--gpu-trace PATH` to log every register access.
 
-A second card, the [Radeon X1600](#radeon-x1600-rv530), shares most of the code. The sections before it are about the 9700 Pro. A [3dfx Voodoo 2](#3dfx-voodoo-2) can sit next to any of the display cards.
+A second card, the [Radeon X1600](#radeon-x1600-rv530), shares most of the code. The sections before it are about the 9700 Pro. A [3dfx Voodoo 2](#3dfx-voodoo-2) can sit next to any of the display cards. The [GeForce 3](#geforce-3-nv20-the-card) is a GPU family of its own.
 
 ## Target: ATI Radeon 9700 Pro (R300)
 
@@ -342,6 +342,40 @@ Tested:
 Not tested: Windows 98, and Direct3D, for which 3dfx has only a Windows 9x driver.
 
 Missing: SLI, the planar YUV command packet, the horizontal and vertical doubling of low resolutions, and fast access to the linear frame buffer and texture memory outside the command FIFO.
+
+## GeForce 3 (NV20): the card
+
+`--gpu geforce3` puts a GeForce 3 (`10de:0200`, revision A3) with 64 MB into the AGP slot of `bx`, `p3bf`, `bp6`, `a7v133`, `p4b`, `p4p800` or `rx360ds`. It runs the card's own video BIOS, found in the ROM folders like the Radeon's: VisionTek's 3.20.00.10.02. `crates/geforce` is everything but the 3D engine. What the registers do comes from envytools, nouveau, nvidiafb and xemu, since NVIDIA never published it.
+
+- **Registers** (`lib.rs`, `regs.rs`, `mem.rs`): all of them end in `GeForce::access`, whether they come through BAR0 or, in the BIOS's real mode code, through ports 0x3d0 to 0x3d3. Instance memory is the end of VRAM, addressed backwards.
+- **Display** (`display.rs`, `overlay.rs`): modes of 8, 15, 16 and 32 bits, the palette, the pointer with two colors, 16 bits or alpha, and PVIDEO, which scales a YUV picture onto the key color. Frames are 60 a second by the guest's clock.
+- **FIFO** (`fifo.rs`): 32 channels, by DMA with NV04's and NV10's packets or by hand through their registers, with RAMHT, RAMFC and semaphores. A channel that waits for a semaphore gives way to the others.
+- **PGRAPH** (`graph.rs`): contexts, objects and notifiers from instance memory. The driver or the hardware switches contexts. A context's image only gets the words that drivers look at and a tag, by which the card finds the real state again.
+- **2D** (`twod.rs`): surfaces, rectangles, lines, text, blits, images from the CPU, scaled images and memory copies, with clip, pattern, ROP, blending and color key. They run on the CPU, except for solid fills and plain copies that queued 3D work is in the way of: those go to Metal in order with it.
+- **Celsius** (`celsius.rs`): the GeForce 3 still takes the GeForce 256's 3D class 0x96, and nouveau's X driver draws text with it. Its methods become Kelvin's. Vertex arrays, lights and materials are left out.
+- **Thread** (`card.rs`): the FIFO, the 2D engine and Metal encoding run on a worker, as the [Radeon's command processor](#command-processor-thread) does. `--gpu-thread off` and `--gpu-trace` work the same way.
+- **Bank at 0xa0000:** in extended modes this is 64 KiB of plain VRAM, so the JIT maps it for the guest instead of leaving the VM on each access.
+
+What drivers depend on without any documentation saying so:
+
+- An interrupt of PGRAPH closes its FIFO access (`0x400720`), which stays closed until the driver opens it.
+- After a cache error, `CACHE1_PULL1` must name the failed method's engine. NVIDIA's driver steps over the method only if that is software, and otherwise tries it again forever.
+- Object word 1 holds the notifier, for the 3D class, too.
+- An image from the CPU reaches VRAM word by word. ForceWare uploads vertex buffers as images whose last row it never finishes.
+- Method 0x1828 of the 3D class adds an earlier inline vertex again, counted back from the last one that was sent.
+
+Tested:
+
+| Guest | Board | Checked |
+| --- | --- | --- |
+| Windows XP, built-in driver 6.14.10.5673 | `bx`, `p4b` | Desktop up to 1440x900 in 32 bits, DxDiag's DirectDraw and Direct3D 7, 8 and 9 tests |
+| Windows XP, ForceWare 81.98 | `bx` | The same, the OpenGL screen savers, a YUV video in the overlay |
+| Ubuntu 8.04.4, `nv` | `bx` | Accelerated desktop at 1440x900 in 32 bits |
+| Linux 5.10, `nouveau` | `bx` | Mode setting, accelerated console, accelerated X desktop |
+
+The other AGP boards have only been started up to their BIOS's screens.
+
+Missing: MPEG-2 decoding, the DVD subpicture class 0x88, and the TV and flat panel outputs. How the overlay filters, and exactly when it raises its interrupts, is a guess.
 
 ## GeForce 3 (NV20): the 3D engine
 
