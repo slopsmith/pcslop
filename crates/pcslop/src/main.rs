@@ -1139,8 +1139,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             let mut it = rest.split_whitespace();
                             let addr = hex_arg(it.next());
                             let len = it.next().and_then(|l| l.parse::<u32>().ok()).unwrap_or(64).min(4096);
-                            let mut other = address_space(&cpu, it.next());
-                            let space = other.as_mut().unwrap_or(&mut cpu);
+                            let space = &mut address_space(&cpu, it.next());
                             match addr {
                                 Some(a) => (0..len)
                                     .map(|i| match x86::interp::translate(space, &mut board, a.wrapping_add(i as u64), false) {
@@ -1159,8 +1158,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                         "dump" => {
                             let mut it = rest.split_whitespace();
                             let (addr, len, path) = (hex_arg(it.next()), hex_arg(it.next()), it.next());
-                            let mut other = address_space(&cpu, it.next());
-                            let space = other.as_mut().unwrap_or(&mut cpu);
+                            let space = &mut address_space(&cpu, it.next());
                             match (addr, len, path) {
                                 (Some(a), Some(l), Some(path)) => {
                                     let data = (0..l)
@@ -1183,8 +1181,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                             let bytes = it.next().and_then(|h| {
                                 (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Option<Vec<_>>>()
                             });
-                            let mut other = address_space(&cpu, it.next());
-                            let space = other.as_mut().unwrap_or(&mut cpu);
+                            let space = &mut address_space(&cpu, it.next());
                             match (addr, bytes) {
                                 (Some(a), Some(b)) => {
                                     // Translated as a read, so write-protected and copy-on-write pages can be patched.
@@ -1418,15 +1415,19 @@ fn hex_arg(arg: Option<&str>) -> Option<u64> {
     u64::from_str_radix(arg?.trim_start_matches("0x"), 16).ok()
 }
 
-/// A copy of `cpu` that walks the page tables at `cr3`, if one is given.
-fn address_space(cpu: &Cpu, arg: Option<&str>) -> Option<Cpu> {
+/// A copy of `cpu` in the kernel, which may read every page. It walks the page
+/// tables at `space` if that is given, or takes addresses as physical (`phys`).
+fn address_space(cpu: &Cpu, space: Option<&str>) -> Cpu {
     let mut c = cpu.clone();
-    match arg? {
-        "phys" => c.cr0 &= !x86::cpu::cr0::PG,
-        cr3 => c.cr3 = hex_arg(Some(cr3))?,
+    c.eflags &= !x86::cpu::flags::VM;
+    c.segs[x86::cpu::SS].attr &= !(3 << 5);
+    match space {
+        Some("phys") => c.cr0 &= !x86::cpu::cr0::PG,
+        Some(cr3) => c.cr3 = hex_arg(Some(cr3)).unwrap_or(c.cr3),
+        None => (),
     }
     c.tlb.flush();
-    Some(c)
+    c
 }
 
 /// Runs one stdin or control-socket command and returns its answer, or None
