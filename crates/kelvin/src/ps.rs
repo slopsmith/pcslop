@@ -118,6 +118,8 @@ pub(crate) struct PsState {
     pub fog: Fog,
     pub two_side: bool,
     pub point_sprite: bool,
+    /// The color is Y, Cb and Cr: 1 as in video, 2 with the full range.
+    pub yuv: u8,
 }
 
 pub(crate) fn func(gl: u32) -> u8 {
@@ -190,6 +192,7 @@ impl PsState {
             },
             two_side: ctx.flag(SET_TWO_SIDED_LIGHT_EN),
             point_sprite: points && ctx.flag(SET_POINT_SMOOTH_ENABLE),
+            yuv: (ctx.reg(SET_CONTROL0) >> 28 & 3) as u8 % 3,
         }
     }
 }
@@ -306,6 +309,20 @@ fn sign3(x: f32) -> f32 {
     if x >= 127.5 { (x - 256.0) / 127.0 } else { x / 127.0 }
 }
 
+/// Red is Y, green Cb and blue Cr, with the numbers of BT.601. The hardware's
+/// green is up to 3 of 255 off from this.
+fn from_yuv(c: V4, studio: bool) -> V4 {
+    let [y, cb, cr] = std::array::from_fn(|i| (c[i].clamp(0.0, 1.0) * 255.0 + 0.5).floor() - if i > 0 { 128.0 } else { 0.0 });
+    let rgb = if studio {
+        let y = 1.164 * (y - 16.0);
+        [y + 1.596 * cr, y - 0.391 * cb - 0.813 * cr, y + 2.018 * cb]
+    } else {
+        [y + 1.402 * cr, y - 0.344 * cb - 0.714 * cr, y + 1.772 * cb]
+    };
+    let [r, g, b] = rgb.map(|x: f32| x.floor().clamp(0.0, 255.0) / 255.0);
+    [r, g, b, c[3]]
+}
+
 /// The depth of a quotient, in depth units.
 fn divided_depth(q: f32) -> f32 {
     if q < 0.0 { 16777215.0 } else { q.min(16777215.0) }
@@ -382,7 +399,10 @@ impl Shader<'_> {
             if dead[p] {
                 return None;
             }
-            let c = self.combine(&f[p], &std::array::from_fn(|i| t[i][p]));
+            let mut c = self.combine(&f[p], &std::array::from_fn(|i| t[i][p]));
+            if self.state.yuv != 0 {
+                c = from_yuv(c, self.state.yuv == 1);
+            }
             let alpha = (c[3].clamp(0.0, 1.0) * 255.0).round_ties_even();
             compare(self.state.alpha_func, alpha, self.values.alpha_ref).then_some(c)
         })

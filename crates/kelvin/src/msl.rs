@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use crate::context::ATTRIBUTES;
 use crate::ps::{shares_target, PsState, Sampled, Stage, mode, reg};
-use crate::target::{RopState, WindowClip, Zeta};
+use crate::target::{DITHER, RopState, WindowClip, Zeta};
 use crate::texture::{Shape, Texel};
 use crate::vertex::kind;
 use crate::vp::{Bank, Dest, Ilu, Instr, Mac, Src};
@@ -286,6 +286,10 @@ pub(crate) fn fragment(key: &FragmentKey) -> String {
     let look = if key.perspective { "center_perspective" } else { "center_no_perspective" };
     writeln!(out, "#define LOOK {look}\n#define COLOR_LOOK {}", if key.flat { "flat" } else { look }).unwrap();
     out.push_str(PIXEL);
+    if rop.dither {
+        let rows = format!("{DITHER:?}").replace('[', "{").replace(']', "}");
+        writeln!(out, "constant ushort DITHER[2][7][16] = {rows};").unwrap();
+    }
     let color_bytes = rop.color_format.bytes();
     let zeta_bytes = rop.zeta_format.bytes();
     let writes_color = rop.color_mask != 0;
@@ -389,6 +393,9 @@ pub(crate) fn fragment(key: &FragmentKey) -> String {
         )
         .unwrap();
     }
+    if ps.yuv != 0 {
+        writeln!(out, "    c.xyz = from_yuv(c.xyz, {});", ps.yuv == 1).unwrap();
+    }
     if rop.alpha_opaque {
         out.push_str("    c.w = 1.0;\n");
     }
@@ -489,7 +496,8 @@ fn color_output(out: &mut String, rop: &RopState, reads: bool) {
     if let Some((s, d, equation)) = rop.blend {
         let unpacked = format.fields().map(|(at, n)| match n {
             0 => "1.0".to_string(),
-            n => format!("float(old_color >> {at} & {}) / {}.0", (1 << n) - 1, (1 << n) - 1),
+            8 => format!("float(old_color >> {at} & 255) / 255.0"),
+            n => format!("unpack_small<{n}>(old_color >> {at})"),
         });
         writeln!(out, "    c = clamp(c, 0.0, 1.0);\n    float4 dst = float4({});", unpacked.join(", ")).unwrap();
         let (a, b) = (format!("c * {}", factor(s)), format!("dst * {}", factor(d)));
@@ -502,14 +510,21 @@ fn color_output(out: &mut String, rop: &RopState, reads: bool) {
             6 => "dst + signed_bytes(c)".into(),
             _ => format!("{a} + {b}"),
         };
+        if rop.dither {
+            let f = if equation < 3 { factor(s) } else { "1.0" };
+            writeln!(out, "    float4 dithered = float4({f});").unwrap();
+        }
         writeln!(out, "    c = {blended};").unwrap();
     }
     let mut parts = vec![format!("{}u", format.padding().1)];
     for (axis, (at, n)) in AXES.iter().zip(format.fields()) {
         match n {
             0 => {}
-            7 => parts.push(format!("uint(clamp(c.{axis}, 0.0, 1.0) * 255.0 + 0.5) >> 1 << {at}")),
-            _ => parts.push(format!("uint(clamp(c.{axis}, 0.0, 1.0) * {}.0 + 0.5) << {at}", (1 << n) - 1)),
+            _ if rop.dither => {
+                let factor = if rop.blend.is_some() { format!("dithered.{axis}") } else { "1.0".into() };
+                parts.push(format!("dither<{n}, {}>(c.{axis}, {factor}, xy, DITHER[{}]) << {at}", rop.blend.is_some(), (*axis == 'y') as u8));
+            }
+            _ => parts.push(format!("uint(clamp(c.{axis}, 0.0, 1.0) * 255.0 + 0.5) >> {} << {at}", 8 - n)),
         }
     }
     writeln!(out, "    uint value = {};", parts.join(" | ")).unwrap();

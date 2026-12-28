@@ -302,7 +302,7 @@ impl Unit {
             if shape == Shape::Volume {
                 image.depth = d;
             }
-            if f & 8 == 0 && shape != Shape::Cube {
+            if f & 8 == 0 {
                 bordered = Some(logs.map(|l| l as u8));
                 image.width = (w * 2).max(16);
                 image.height = (h * 2).max(16);
@@ -408,12 +408,6 @@ pub(crate) fn float_depth16(v: u32) -> f32 {
 
 pub(crate) fn float_depth24(v: u32) -> f32 {
     f32::from_bits(v << 7)
-}
-
-fn yuv(y: u8, d: u8, e: u8) -> V4 {
-    let (c, d, e) = (298 * (y as i32 - 16), d as i32 - 128, e as i32 - 128);
-    let to = |v: i32| ((v + 128) >> 8).clamp(0, 255) as f32 / 255.0;
-    [to(c + 409 * e), to(c - 100 * d - 208 * e), to(c + 516 * d), 1.0]
 }
 
 fn argb(v: u32) -> V4 {
@@ -650,8 +644,8 @@ fn level(image: &Image, level: u32, bytes: &[u8], palette: &[V4; 256]) -> Level 
                         let x = x as usize;
                         let pair = (x & !1) * 2;
                         match image.texel {
-                            Texel::Yuy2 => yuv(at(2 * x), at(pair + 1), at(pair + 3)),
-                            Texel::Uyvy => yuv(at(2 * x + 1), at(pair), at(pair + 2)),
+                            Texel::Yuy2 => [at(2 * x), at(pair + 1), at(pair + 3), 255].map(|b| b as f32 / 255.0),
+                            Texel::Uyvy => [at(2 * x + 1), at(pair), at(pair + 2), 255].map(|b| b as f32 / 255.0),
                             _ => {
                                 let b: [u8; 4] = std::array::from_fn(|i| at(x * size + i));
                                 color(image.texel, &b[..size])

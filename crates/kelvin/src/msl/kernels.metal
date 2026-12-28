@@ -23,14 +23,6 @@ struct Decode {
 
 static float4 argb(uint v) { return float4((v >> 16) & 255, (v >> 8) & 255, v & 255, v >> 24) / 255.0; }
 
-static float4 yuv(int y, int d, int e) {
-    int c = 298 * (y - 16);
-    d -= 128;
-    e -= 128;
-    int3 v = int3(c + 409 * e, c - 100 * d - 208 * e, c + 516 * d);
-    return float4(float3(clamp((v + 128) >> 8, 0, 255)) / 255.0, 1.0);
-}
-
 static float field(uint w, uint at, uint n) {
     uint most = (1u << n) - 1;
     return float((w >> at) & most) / float(most);
@@ -99,7 +91,7 @@ static float4 texel_at(const device uchar *memory, const device uchar *arena, co
     } else if (d.texel == 14 || d.texel == 15) {
         const device uchar *row = data + id.y * d.pitch;
         uint pair = (id.x & ~1u) * 2, y = 2 * id.x;
-        c = d.texel == 14 ? yuv(row[y], row[pair + 1], row[pair + 3]) : yuv(row[y + 1], row[pair], row[pair + 2]);
+        c = float4(d.texel == 14 ? uint4(row[y], row[pair + 1], row[pair + 3], 255) : uint4(row[y + 1], row[pair], row[pair + 2], 255)) / 255.0;
     } else {
         bool one = d.texel <= 1 || d.texel == 8 || d.texel == 10;
         bool four = d.texel == 6 || d.texel == 7 || d.texel == 18 || d.texel == 19 || d.texel >= 21;

@@ -230,3 +230,47 @@ fn a_quincunx_weighs_the_center_most() {
         assert!(near(rig.pixel(2, 2), 0x9f), "{:#x}", rig.pixel(2, 2));
     });
 }
+
+#[test]
+fn sixteen_bit_colors_drop_their_low_bits() {
+    on_both(0, |rig| {
+        rig.m(SET_SURFACE_FORMAT, 0x123);
+        rig.color([71.0 / 255.0; 4]);
+        rig.all(0.0);
+        assert_eq!(rig.pixel(3, 3), 0x4228_4228);
+        rig.m(SET_BLEND_ENABLE, 1);
+        rig.many(SET_BLEND_FUNC_SFACTOR, &[1, 1]);
+        rig.color([4.0 / 255.0; 4]);
+        rig.all(0.0);
+        assert_eq!(rig.pixel(3, 3), 0x4248_4248);
+    });
+}
+
+#[test]
+fn dithering_raises_as_many_pixels_as_the_low_bits_say() {
+    for (grey, blended, red, green) in [(0x43, false, 3 * 8, 6 * 8), (0x87, true, 3 * 8, 0), (0x85, true, 8, 6 * 8)] {
+        on_both(0, |rig| {
+            rig.m(SET_SURFACE_FORMAT, 0x123);
+            rig.m(SET_DITHER_ENABLE, 1);
+            rig.m(SET_BLEND_ENABLE, blended as u32);
+            rig.many(SET_BLEND_FUNC_SFACTOR, &[0x302, 0x303]);
+            let c = grey as f32 / 255.0;
+            rig.color([c, c, c, 128.0 / 255.0]);
+            rig.rect([0.0, 0.0, 8.0, 8.0], 0.0, 1.0);
+            let pixels: Vec<u32> = (0..8).flat_map(|y| (0..4).map(move |x| (x, y))).flat_map(|(x, y)| [rig.pixel(x, y) & 0xffff, rig.pixel(x, y) >> 16]).collect();
+            let least = pixels.iter().map(|p| p >> 5 & 63).min().unwrap();
+            let raised = [pixels.iter().filter(|p| *p >> 11 != 8).count(), pixels.iter().filter(|p| *p >> 5 & 63 != least).count()];
+            assert_eq!(raised, [red, green]);
+        });
+    }
+}
+
+#[test]
+fn the_last_step_turns_video_colors_into_rgb() {
+    on_both(0, |rig| {
+        rig.m(SET_CONTROL0, 1 << 28 | 1 << 20);
+        rig.color([81.0 / 255.0, 90.0 / 255.0, 240.0 / 255.0, 1.0]);
+        rig.all(0.0);
+        assert_eq!(rig.pixel(3, 3), 0xfffe_0000);
+    });
+}

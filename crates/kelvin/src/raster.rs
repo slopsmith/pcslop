@@ -401,10 +401,14 @@ impl Draw<'_> {
             let Some(at) = s.at(plane, format.bytes(), x, y) else { return };
             let old = load(vram, at, format.bytes());
             let (padding, filling) = format.padding();
+            let pack = |c, factor| if r.dither { format.pack_dithered(c, factor, [x, y]) } else { format.pack(c) };
             let new = match (r.blend, r.logic) {
-                (Some(b), _) => format.pack(blend(b, color, format.unpack(old), v.blend_color)),
-                (_, Some(op)) => logic(op, format.pack(color), old) & !padding | filling,
-                _ => format.pack(color),
+                (Some(b), _) => {
+                    let (c, factor) = blend(b, color, format.unpack(old), v.blend_color);
+                    pack(c, Some(factor))
+                }
+                (_, Some(op)) => logic(op, pack(color, None), old) & !padding | filling,
+                _ => pack(color, None),
             };
             let mask = format.write_mask(r.color_mask) | padding;
             store(vram, at, format.bytes(), old & !mask | new & mask);

@@ -110,6 +110,33 @@ static float3 inside_border(float3 d, float2 inside, float2 texel) {
     return axis == 0 ? float3(side, -on.y, -on.x * side) : axis == 1 ? float3(on.x, side, on.y * side) : float3(on.x * side, -on.y, side);
 }
 
+// See `from_yuv` in ps.rs.
+static float3 from_yuv(float3 c, bool studio) {
+    c = floor(clamp(c, 0.0, 1.0) * 255.0 + 0.5) - float3(studio ? 16.0 : 0.0, 128.0, 128.0);
+    float3 rgb = studio ? float3(1.164 * c.x + 1.596 * c.z, 1.164 * c.x - 0.391 * c.y - 0.813 * c.z, 1.164 * c.x + 2.018 * c.y)
+        : float3(c.x + 1.402 * c.z, c.x - 0.344 * c.y - 0.714 * c.z, c.x + 1.772 * c.y);
+    return clamp(floor(rgb), 0.0, 255.0) / 255.0;
+}
+
+template <uint N> static float unpack_small(uint v) {
+    constexpr uint most = (1 << N) - 1;
+    v &= most;
+    return v == most ? 1.0 : float(v << (8 - N)) / 255.0;
+}
+
+// See `Color::pack_dithered`.
+template <uint N, bool blended> static uint dither(float c, float factor, uint2 at, constant ushort (&patterns)[7][16]) {
+    constexpr float step = 1 << (8 - N), middle = step / 2.0;
+    c = clamp(c, 0.0, 1.0) * 255.0;
+    c = blended ? c + 1.0 / 512.0 : floor(c + 0.5);
+    float field = floor(c / step), rest = c - field * step;
+    uint level = uint(clamp((rest - middle) / max(factor, 1.0 / 512.0) + middle, 0.0, step) * (8.0 / step)) & (N == 6 ? ~1u : ~0u);
+    bool partly = blended && factor < 1.0;
+    uint row = level % 8 == 0 ? 0 : uint(patterns[(partly ? 8 - level : level) - 1][at.y & 15]) >> (at.x & 15) & 1;
+    uint up = level == 0 ? 0 : level == 8 ? 1 : row ^ uint(partly);
+    return min(uint(field) + up, (1u << N) - 1);
+}
+
 static float divided_depth(float q) { return q < 0.0 ? 16777215.0 : min(q, 16777215.0); }
 
 static float3 map_dot(uint mapping, float4 t) {

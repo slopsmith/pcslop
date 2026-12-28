@@ -29,6 +29,31 @@ pub(crate) enum Color {
     G8b8 = 10,
 }
 
+/// Which pixels of a 16x16 block on the surface get the next higher value when
+/// the bits that do not fit are 1 to 7: rows of pixels, the leftmost in bit 0,
+/// for red and blue, then for green. Read from the surface format pictures of
+/// nxdk_pgraph_tests_golden_results by abaire.
+pub(crate) const DITHER: [[[u16; 16]; 7]; 2] = [
+    [
+        [0x0000, 0x1441, 0x0000, 0x4114, 0x0000, 0x1411, 0x0000, 0x4144, 0x0000, 0x4411, 0x0000, 0x1144, 0x0000, 0x4444, 0x0000, 0x1111],
+        [0xa00a, 0x0550, 0xa00a, 0x0550, 0xa0aa, 0x0500, 0xa0aa, 0x0500, 0x00aa, 0x5500, 0x00aa, 0x5500, 0x0000, 0x5555, 0x0000, 0x5555],
+        [0x2882, 0x5555, 0x8228, 0x5555, 0x2822, 0x5555, 0x8288, 0x5555, 0x8822, 0x5555, 0x2288, 0x5555, 0x8888, 0x5555, 0x2222, 0x5555],
+        [0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555],
+        [0xaaaa, 0x7dd7, 0xaaaa, 0xd77d, 0xaaaa, 0x7d77, 0xaaaa, 0xd7dd, 0xaaaa, 0xdd77, 0xaaaa, 0x77dd, 0xaaaa, 0xdddd, 0xaaaa, 0x7777],
+        [0xfaaf, 0x5ff5, 0xfaaf, 0x5ff5, 0xfaff, 0x5f55, 0xfaff, 0x5f55, 0xaaff, 0xff55, 0xaaff, 0xff55, 0xaaaa, 0xffff, 0xaaaa, 0xffff],
+        [0xbeeb, 0xffff, 0xebbe, 0xffff, 0xbebb, 0xffff, 0xebee, 0xffff, 0xeebb, 0xffff, 0xbbee, 0xffff, 0xeeee, 0xffff, 0xbbbb, 0xffff],
+    ],
+    [
+        [0x0000, 0x4114, 0x0000, 0x1441, 0x0000, 0x4144, 0x0000, 0x1411, 0x0000, 0x1144, 0x0000, 0x4411, 0x0000, 0x1111, 0x0000, 0x4444],
+        [0x0aa0, 0x5005, 0x0aa0, 0x5005, 0x0a00, 0x5055, 0x0a00, 0x5055, 0xaa00, 0x0055, 0xaa00, 0x0055, 0xaaaa, 0x0000, 0xaaaa, 0x0000],
+        [0x8228, 0x5555, 0x2882, 0x5555, 0x8288, 0x5555, 0x2822, 0x5555, 0x2288, 0x5555, 0x8822, 0x5555, 0x2222, 0x5555, 0x8888, 0x5555],
+        [0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555],
+        [0xaaaa, 0xd77d, 0xaaaa, 0x7dd7, 0xaaaa, 0xd7dd, 0xaaaa, 0x7d77, 0xaaaa, 0x77dd, 0xaaaa, 0xdd77, 0xaaaa, 0x7777, 0xaaaa, 0xdddd],
+        [0xaffa, 0xf55f, 0xaffa, 0xf55f, 0xafaa, 0xf5ff, 0xafaa, 0xf5ff, 0xffaa, 0x55ff, 0xffaa, 0x55ff, 0xffff, 0x5555, 0xffff, 0x5555],
+        [0xebbe, 0xffff, 0xbeeb, 0xffff, 0xebee, 0xffff, 0xbebb, 0xffff, 0xbbee, 0xffff, 0xeebb, 0xffff, 0xbbbb, 0xffff, 0xeeee, 0xffff],
+    ],
+];
+
 impl Color {
     fn new(code: u32) -> Option<Color> {
         use Color::*;
@@ -72,19 +97,52 @@ impl Color {
         }
     }
 
-    pub fn unpack(self, w: u32) -> V4 {
-        self.fields().map(|(at, n)| if n == 0 { 1.0 } else { (w >> at & ((1 << n) - 1)) as f32 / ((1 << n) - 1) as f32 })
+    /// Whether components have fewer bits than the engine calculates with.
+    pub fn small(self) -> bool {
+        matches!(self, Color::X1r5g5b5Zero | Color::X1r5g5b5One | Color::R5g6b5)
     }
 
+    /// Missing low bits are zeros, except in the largest value.
+    pub fn unpack(self, w: u32) -> V4 {
+        self.fields().map(|(at, n)| match (w >> at & ((1 << n) - 1), n) {
+            (_, 0) => 1.0,
+            (v, _) if v == (1 << n) - 1 => 1.0,
+            (v, _) => (v << (8 - n)) as f32 / 255.0,
+        })
+    }
+
+    /// Low bits that do not fit are dropped.
     pub fn pack(self, c: V4) -> u32 {
         let mut w = self.padding().1;
         for (c, (at, n)) in c.iter().zip(self.fields()) {
-            let c = c.clamp(0.0, 1.0);
-            w |= match n {
+            w |= ((c.clamp(0.0, 1.0) * 255.0 + 0.5) as u32 >> (8 - n)) << at;
+        }
+        w
+    }
+
+    /// Like [`Color::pack`], but the pixel at `at` on the surface decides
+    /// what happens to the low bits. The hardware dithers the source before
+    /// it is multiplied by `factor`, and rounds the result.
+    pub fn pack_dithered(self, c: V4, factor: Option<V4>, at: [u32; 2]) -> u32 {
+        let mut w = self.padding().1;
+        for (i, (shift, n)) in self.fields().into_iter().enumerate().take(3) {
+            let step = (1 << (8 - n)) as f32;
+            let c = c[i].clamp(0.0, 1.0) * 255.0;
+            let c = if factor.is_some() { c + 1.0 / 512.0 } else { (c + 0.5).floor() };
+            let (field, rest) = ((c / step).floor(), c % step);
+            let middle = step / 2.0;
+            let level = ((rest - middle) / factor.map_or(1.0, |f| f[i]).max(1.0 / 512.0) + middle).clamp(0.0, step);
+            let level = (level * 8.0 / step) as usize & if n == 6 { !1 } else { !0 };
+            let up = match level {
                 0 => 0,
-                7 => (c * 255.0 + 0.5) as u32 >> 1,
-                _ => (c * ((1 << n) - 1) as f32 + 0.5) as u32,
-            } << at;
+                8 => 1,
+                _ => {
+                    let partly = factor.is_some_and(|f| f[i] < 1.0);
+                    let level = if partly { 8 - level } else { level };
+                    (DITHER[(i == 1) as usize][level - 1][(at[1] & 15) as usize] as u32 >> (at[0] & 15) & 1) ^ partly as u32
+                }
+            };
+            w |= (field as u32 + up).min((1 << n) - 1) << shift;
         }
         w
     }
@@ -292,6 +350,7 @@ pub(crate) struct RopState {
     /// Red in bit 0; 0 without a color surface.
     pub color_mask: u8,
     pub color_format: Color,
+    pub dither: bool,
     pub zeta_format: Zeta,
     /// 0 to 7 as in GL. None without a test.
     pub depth_func: Option<u8>,
@@ -355,6 +414,7 @@ impl RopState {
             logic: logic.filter(|_| color_mask != 0),
             color_mask,
             color_format: if color_mask != 0 { surface.color_format } else { Color::default() },
+            dither: color_mask != 0 && surface.color_format.small() && ctx.flag(SET_DITHER_ENABLE),
             zeta_format: if zeta { surface.zeta_format } else { Zeta::default() },
             depth_func,
             depth_write: depth_func.is_some() && ctx.flag(SET_DEPTH_MASK),
@@ -491,7 +551,8 @@ fn decode_depth(z: u32, zeta: Zeta, float: bool) -> f32 {
     }
 }
 
-pub(crate) fn blend(state: (u8, u8, u8), s: V4, d: V4, constant: V4) -> V4 {
+/// The result, and what the source was multiplied by.
+pub(crate) fn blend(state: (u8, u8, u8), s: V4, d: V4, constant: V4) -> (V4, V4) {
     let s = s.map(|c| c.clamp(0.0, 1.0));
     let factor = |f: u8| -> V4 {
         let one = |v: V4| v.map(|x| 1.0 - x);
@@ -517,7 +578,7 @@ pub(crate) fn blend(state: (u8, u8, u8), s: V4, d: V4, constant: V4) -> V4 {
         }
     };
     let (sf, df) = (factor(state.0), factor(state.1));
-    std::array::from_fn(|i| {
+    let result = std::array::from_fn(|i| {
         let (a, b) = (s[i] * sf[i], d[i] * df[i]);
         match state.2 {
             1 => a - b,
@@ -529,7 +590,8 @@ pub(crate) fn blend(state: (u8, u8, u8), s: V4, d: V4, constant: V4) -> V4 {
             6 => d[i] + signed(s[i]),
             _ => a + b,
         }
-    })
+    });
+    (result, if state.2 < 3 { sf } else { [1.0; 4] })
 }
 
 fn signed(x: f32) -> f32 {
