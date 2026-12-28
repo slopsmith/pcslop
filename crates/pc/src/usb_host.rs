@@ -67,9 +67,9 @@ impl UsbHost {
         UsbHost::with(Controller::Uhci(usb::Uhci::new()), function)
     }
 
-    /// An OHCI controller with nothing plugged in.
-    pub fn empty_ohci(function: usize) -> UsbHost {
-        UsbHost::with(Controller::Ohci(usb::Ohci::new()), function)
+    /// The Xbox's second OHCI controller, whose two ports lead nowhere.
+    pub fn xbox_unused(function: usize) -> UsbHost {
+        UsbHost::with(Controller::Ohci(usb::Ohci::with_ports(2)), function)
     }
 
     /// Like `new`, with an OHCI controller.
@@ -78,7 +78,6 @@ impl UsbHost {
     }
 
     /// The OHCI controller behind the Xbox's four controller ports, with nothing plugged in.
-    #[allow(dead_code)]
     pub fn xbox(function: usize) -> UsbHost {
         let host = UsbHost::with(Controller::Ohci(usb::Ohci::with_ports(GAMEPADS)), function);
         UsbHost { gamepad_sockets: Some(XBOX_PORTS), ..host }

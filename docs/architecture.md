@@ -285,6 +285,21 @@ Leopard starts with a pause of 5 seconds that is its own: before it mounts the s
 
 Tested: Windows XP SP3 installs from its CD and shuts down, and Mac OS X 10.5.7's installer runs with hardware acceleration.
 
+### Microsoft Xbox
+
+`--board xbox` is the console of 2001: a Pentium III at 733 MHz with half the usual L2 cache, NVIDIA's MCPX as the south bridge, and the NV2A, which draws from the CPU's 64 MB of RAM (128 MB as in development kits). It runs Microsoft's own boot chain: the 512-byte boot ROM in the MCPX decrypts the second boot loader from the BIOS, and that one decrypts the kernel. All of it is the user's: `pcslop-roms/README.md` says where the files go.
+
+- **Boot ROM** (`Core::rom_view`, `chipset/mcpx.rs`): it covers the end of the BIOS until software turns it off. Version 1.0 fits the BIOSes 3944 and 4034, version 1.1 the later ones, and pcslop picks it. The BIOS repeats through the top 16 MB, and translated code reads it directly (`SharedVm::set_rom`). Until the boot ROM is off, writes stay there too, because early code keeps its data in the CPU's cache.
+- **RAM without a hole** (`Core::flat_ram`): there is no legacy video memory or ROM below 1 MB.
+- **Clocks:** the PIT runs at 1.125 MHz and the power management timer at 3.375 MHz.
+- **SMBus** (`chipset/mcpx.rs`): the system management controller (version P01), which holds the power, the tray and the boot challenge, a thermometer, the video encoder and the EEPROM.
+- **EEPROM** (`xbox_eeprom.rs`): a new console gets a random one. The kernel only takes it encrypted with Microsoft's key, which pcslop reads from the running kernel. `--nvram` keeps it as `eeprom.bin`, and a copy of a real console's works there too.
+- **Hard disk** (`crates/ide/src/security.rs`): the kernel refuses a disk without an ATA password. The disk here asks for one and takes any.
+- **Controllers:** the first gamepad is always plugged in. The keyboard and the Mac's game controllers drive it.
+- **Ethernet:** the MCPX's own, `nvnet`.
+
+`PCSLOP_SMBUS_TRACE=1` and `PCSLOP_PCI_TRACE=1` show how far a BIOS gets. A kernel that gives up halts with interrupts off and its stop code in EAX.
+
 `PCSLOP_PORT_TRACE=1` logs every access to a port that no device answers, which shows what the BIOS of a new board still looks for.
 
 ## Save states

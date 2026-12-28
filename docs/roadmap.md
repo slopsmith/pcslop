@@ -49,7 +49,7 @@ Most boards take the same few cards, so new ones reach more machines than anothe
 
 - **Tyan Tiger MP:** two Athlon MPs on an AMD-760MP. Reuses the K7 and the SMP work, so it is small and fits between any two steps.
 - **ThinkPad T60:** close to the iMac4,1, with coreboot as a reference. Needs an embedded controller.
-- **Xbox (2001):** a Pentium III, an nForce chipset close to parts we have, and the NV2A, a GeForce 3 with a second vertex unit and shared memory. Comes after the GeForce 3. Missing beyond the GPU: the audio processor, the SMC and EEPROM, the network controller and the gamepad. It should run Microsoft's own BIOS versions, starting from the 512-byte boot ROM in the MCPX: ROM 1.0 goes with kernels before 4817, ROM 1.1 with later ones. Users supply those files. For tests without them there are a GPL [boot ROM](https://github.com/SnowyMouse/fancy-mouse-boot-rom) and [Cromwell](https://github.com/XboxDev/cromwell).
+- **Xbox (2001, in progress):** a Pentium III, an nForce chipset close to parts we have, and the NV2A, a GeForce 3 with a second vertex unit and shared memory. Comes after the GeForce 3. Microsoft's BIOSes start on the [board](architecture.md#microsoft-xbox) and get as far as setting up the graphics. Missing: the GPU and the audio processor. Users supply the boot ROM and the BIOS. For tests without them there are a GPL [boot ROM](https://github.com/SnowyMouse/fancy-mouse-boot-rom) and [Cromwell](https://github.com/XboxDev/cromwell).
 - **Mac Pro 1,1:** Intel 5000X and a Radeon X1900 XT. Its Xeons are 64-bit, so it waits for AMD64 support.
 
 ## Material

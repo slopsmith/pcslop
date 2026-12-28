@@ -61,10 +61,6 @@ impl Eeprom {
         Eeprom { data, key: None }
     }
 
-    pub fn mac(&self) -> [u8; 6] {
-        self.data[at::MAC..][..6].try_into().unwrap()
-    }
-
     fn update_checksums(&mut self) {
         for (sum, part) in [(at::CHECKSUM, at::FACTORY), (at::USER_CHECKSUM, at::USER)] {
             let sum_of = checksum(&self.data[part]);

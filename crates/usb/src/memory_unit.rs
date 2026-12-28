@@ -321,7 +321,7 @@ mod tests {
     }
 
     /// Runs `command` and returns the status and the residue.
-    fn run(m: &mut MemoryUnit, command: &[u8], to_host: bool, data: &mut Vec<u8>) -> (u8, u32) {
+    fn run(m: &mut MemoryUnit, command: &[u8], to_host: bool, data: &mut [u8]) -> (u8, u32) {
         let mut w = [&b"USBCtag!"[..], &(data.len() as u32).to_le_bytes(), &[(to_host as u8) << 7, 0, command.len() as u8], command].concat();
         w.resize(31, 0);
         assert_eq!(m.transact(Pid::Out, OUT_ENDPOINT, &mut w), Reply::Ack(31));

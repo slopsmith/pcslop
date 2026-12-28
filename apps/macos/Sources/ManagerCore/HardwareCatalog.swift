@@ -45,6 +45,8 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         public var ownSound: Bool
         // Whether the board has an Apple SMC of its own.
         public var ownSMC: Bool
+        // A game console, whose BIOS has no setup.
+        public var console: Bool
         public var hasBIOS: Bool
 
         // The first display card that fits: the chip on the board where it has one.
@@ -78,7 +80,7 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
     public var printers: [Named]
 
     public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [], printers: [])
-    public static let displayCards = [CardID.stdvga, CardID.radeon, CardID.geforce3, CardID.x1600]
+    public static let displayCards = [CardID.stdvga, CardID.radeon, CardID.geforce3, CardID.x1600, CardID.nv2a]
 
     // Cards that share the PCI slots with the network cards.
     public static let otherCards = [CardID.voodoo2, CardID.sblive]

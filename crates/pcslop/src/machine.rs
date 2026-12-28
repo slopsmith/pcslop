@@ -208,7 +208,7 @@ enum Card {
     Live,
 }
 
-const CARDS: [(&str, &str, Card); 13] = [
+const CARDS: [(&str, &str, Card); 14] = [
     ("stdvga", "Standard VGA", Card::StdVga),
     ("radeon-9700-pro", "ATI Radeon 9700 Pro", Card::Gpu(GpuModel::Radeon9700)),
     ("radeon-x1600", "ATI Radeon X1600", Card::Gpu(GpuModel::RadeonX1600)),
@@ -822,6 +822,9 @@ pub fn build(value: &Value) -> Result<Machine, String> {
         if BAYS[at].kind == DriveKind::Floppy && !spec.has_floppy_controller() {
             return Err(format!("{key}: the {} has no floppy drives", spec.name));
         }
+        if BAYS[at].boot == BootDevice::Disk(1) && spec.console() {
+            return Err(format!("{key}: the {} has one hard disk", spec.name));
+        }
         if BAYS[at].kind != d.kind {
             return Err(format!("{key}.type: only a {} works there", kind_id(BAYS[at].kind)));
         }
@@ -946,6 +949,13 @@ fn nic(model: pc::nic::Model, index: usize, c: &CardConfig) -> Result<NicSpec, S
     Ok(NicSpec { model, mac, network })
 }
 
+/// Whether there is a BIOS for the board, and the boot ROM for it on a board that has one.
+fn has_firmware(roms: &[PathBuf], board: BoardModel) -> bool {
+    let Some(bios) = pc::roms::find(roms, board.spec().roms) else { return false };
+    let wanted = std::fs::read(bios.path).map(|b| board.boot_roms(&b)).unwrap_or_default();
+    wanted.is_empty() || pc::roms::find(roms, wanted).is_some()
+}
+
 /// What `--list-hardware` prints: every board with what fits on it.
 pub fn hardware(roms: &[PathBuf]) -> Value {
     let boards = BoardModel::ALL.map(|b| {
@@ -967,7 +977,12 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
             true => &["usbKeyboard"],
             false => &["ide", "hpet", "smc", "battery", "boot", "usbKeyboard"],
         };
-        let drives: Vec<_> = BAYS.iter().filter(|b| b.kind != DriveKind::Floppy || spec.has_floppy_controller()).map(|b| b.id).collect();
+        let fits = |bay: &&DriveBay| match bay.boot {
+            BootDevice::Floppy(_) => spec.has_floppy_controller(),
+            BootDevice::Disk(n) => n == 0 || !spec.console(),
+            BootDevice::Cdrom => true,
+        };
+        let drives: Vec<_> = BAYS.iter().filter(fits).map(|b| b.id).collect();
         json!({
             "id": spec.id,
             "name": spec.name,
@@ -982,7 +997,8 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
             "ownBIOS": b.vendor_bios(),
             "ownSound": spec.onboard_sound,
             "ownSMC": spec.apple(),
-            "hasBIOS": !b.vendor_bios() || pc::roms::find(roms, spec.roms).is_some(),
+            "console": spec.console(),
+            "hasBIOS": !b.vendor_bios() || has_firmware(roms, b),
         })
     });
     let named = |(id, name): (&str, &str)| json!({ "id": id, "name": name });
@@ -990,7 +1006,7 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
         "boards": boards,
         "cpus": CPUS.map(|c| named((c.0, c.2))),
         "cards": CARDS.map(|(id, name, card)| match card {
-            Card::Gpu(model) => json!({ "id": id, "name": name, "hasBIOS": pc::roms::find(roms, model.roms()).is_some() }),
+            Card::Gpu(model) if !model.roms().is_empty() => json!({ "id": id, "name": name, "hasBIOS": pc::roms::find(roms, model.roms()).is_some() }),
             _ => named((id, name)),
         }),
         "printers": printer::MODELS.map(|m| named((m.id, m.name))),
@@ -1257,8 +1273,10 @@ mod tests {
         assert_eq!(p4b["slots"][0]["cards"], json!(["stdvga", "radeon-9700-pro", "geforce3"]));
         assert_eq!(listed["boards"][1]["slots"][0]["cards"], json!(["radeon-9700-pro", "geforce3"]));
         let cards: Vec<_> = listed["cards"].as_array().unwrap().iter().filter_map(|c| Some((c["id"].as_str()?, c["hasBIOS"].as_bool()?))).collect();
-        assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x1600", false), ("geforce3", false), ("nv2a", false)]);
+        assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x1600", false), ("geforce3", false)]);
         assert_eq!((&p4b["drives"][0], &p4b["options"]), (&json!("floppy-a"), &json!(["usbKeyboard"])));
+        let xbox = listed["boards"].as_array().unwrap().iter().find(|b| b["console"] == true).unwrap();
+        assert_eq!((&xbox["drives"], &xbox["options"]), (&json!(["primary-master", "secondary-master"]), &json!([])));
         let imac = &listed["boards"][10];
         assert_eq!((&imac["drives"], &imac["options"]), (&json!(["primary-master", "primary-slave", "secondary-master"]), &json!([])));
         assert_eq!(imac["slots"][1]["cards"], json!(["yukon2"]));

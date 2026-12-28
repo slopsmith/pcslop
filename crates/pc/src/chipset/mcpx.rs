@@ -125,15 +125,6 @@ pub(crate) fn ide() -> ConfigSpace {
     c
 }
 
-/// The network controller, 10DE:01C3.
-pub(crate) fn network() -> ConfigSpace {
-    let mut c = function(0x01c3, 0x02_00_00, 0xb1, 0x00, STATUS);
-    c.add_bar(0, BarKind::Mem, 0x400);
-    c.add_bar(1, BarKind::Io, 16);
-    c.data[INTERRUPT_PIN] = 1;
-    c
-}
-
 /// The audio processor, 10DE:01B0.
 pub(crate) fn apu() -> ConfigSpace {
     let mut c = function(0x01b0, 0x04_01_00, 0xb1, 0x00, STATUS);

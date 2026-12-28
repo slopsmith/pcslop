@@ -13,6 +13,7 @@ use crate::device::Devices;
 use crate::display;
 use crate::interrupts::Interrupts;
 use crate::legacy::{SerialPorts, SystemTimer};
+use crate::nic;
 use crate::pci::Bdf;
 use crate::pci_bus::PciBus;
 use crate::roms::Rom;
@@ -43,7 +44,7 @@ pub(crate) const SPEC: Spec = Spec {
     cpus: &[Model::XboxPentiumIII],
     sockets: 1,
     memory: MemorySlots::Dimms { count: 1, smallest: 64, largest: 128 },
-    slots: &[boards::slot("gpu", "Graphics", SlotKind::BuiltInNv2a)],
+    slots: &[boards::slot("graphics", "Graphics", SlotKind::BuiltInNv2a), boards::slot("lan", "Ethernet", SlotKind::Lan(nic::Model::Nvnet))],
     serial_ports: 0,
     onboard_sound: false,
     free_usb_ports: 0,
@@ -57,6 +58,9 @@ pub(crate) fn boot_roms(bios_sha256: &str) -> &'static [Rom] {
     let early = SPEC.roms.iter().any(|r| r.sha256 == bios_sha256 && EARLY.contains(&r.name));
     if early { &[BOOT_ROM_1_0] } else { &[BOOT_ROM_1_1] }
 }
+
+/// The kernel gives the Ethernet controller the address from the EEPROM.
+const NO_MAC: [u8; 6] = [0; 6];
 
 /// The ROM repeats up to 4 GiB from here on.
 const ROM_WINDOW: u32 = 16 << 20;
@@ -79,9 +83,10 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     core.pci.add(mcpx::MEMORY, mcpx::memory(), None);
     core.pci.add_bridge(mcpx::AGP_BRIDGE, mcpx::agp_bridge(), mcpx::GRAPHICS_BUS);
 
-    let [usb, _] = mcpx::USB.map(|at| d.add_pci(&mut core, at, mcpx::usb(), UsbHost::empty_ohci));
+    let usb = d.add_pci(&mut core, mcpx::USB[0], mcpx::usb(), UsbHost::xbox);
+    d.add_pci(&mut core, mcpx::USB[1], mcpx::usb(), UsbHost::xbox_unused);
     let ide = d.add_pci(&mut core, mcpx::IDE, mcpx::ide(), Ide::new);
-    for (at, config) in [(mcpx::NETWORK, mcpx::network()), (mcpx::APU, mcpx::apu()), (mcpx::AC97, mcpx::ac97())] {
+    for (at, config) in [(mcpx::APU, mcpx::apu()), (mcpx::AC97, mcpx::ac97())] {
         d.add_pci(&mut core, at, config, |f| stub::Registers::new(f, stub::Kind::Plain));
     }
     d.add_pci(&mut core, Bdf::new(mcpx::GRAPHICS_BUS, 0, 0), stub::nv2a(), |f| stub::Registers::new(f, stub::Kind::Nv2a));
@@ -114,7 +119,9 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         nics: Vec::new(),
         watchdog: false,
     };
-    let mut board = Board::assemble(BoardModel::Xbox, d, core, parts, Slots { sound: Sound::None, pci: &[] }, None);
+    let mut board = Board::assemble(BoardModel::Xbox, d, core, parts, Slots { sound: Sound::None, pci: &[mcpx::NETWORK] }, None);
+    board.add_onboard_lan(mcpx::NETWORK, nic::Model::Nvnet, NO_MAC);
+    board.plug_gamepad(0)?;
     board.reset();
     Ok(board)
 }

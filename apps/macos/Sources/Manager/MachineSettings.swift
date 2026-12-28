@@ -288,7 +288,9 @@ struct MachineSettings: View {
                     }
                 }
             } footer: {
-                if board?.ownBIOS == true {
+                if board?.console == true {
+                    Text("A console runs its own BIOS, which needs files from a real one in the ROM folder, and a hard disk with its dashboard.")
+                } else if board?.ownBIOS == true {
                     Text("A real board runs its maker's BIOS and takes only parts that fit on it. Its first start stops in the BIOS setup; pcslop keeps the settings you save there until you clear the NVRAM or change the board. Windows installed on another board may not start on this one.")
                 } else {
                     Text("Virtual boards run SeaBIOS and take almost any processor. Mac OS X needs the Core 2 Duo: it uses PAE, SSE3 and SSSE3.")

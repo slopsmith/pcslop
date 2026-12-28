@@ -50,12 +50,12 @@ Later sources win: the file, then its `host.args`, then the command line's optio
 
 | Key | Value |
 | --- | --- |
-| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `abit-bp6`, `asus-a7v133`, `asus-p4b`, `asus-p4p800`, `sony-pcv-rx360ds`, `aopen-i945gtm-vhl`, `gigabyte-ga-k8n51gmf` or `apple-imac41` |
+| `board.model` | `virtual-i440fx`, `virtual-i440bx`, `asus-p3b-f`, `abit-bp6`, `asus-a7v133`, `asus-p4b`, `asus-p4p800`, `sony-pcv-rx360ds`, `aopen-i945gtm-vhl`, `gigabyte-ga-k8n51gmf`, `apple-imac41` or `microsoft-xbox` |
 | `board.ide` | `piix3` (default) or `ich7` |
 | `board.hpet`, `board.smc` | `true` adds an HPET or an Apple SMC. The SMC's key is not in the file: it comes from `PCSLOP_SMC_OSK` or `--smc-osk`. The `apple-imac41` has its own SMC, which takes the key from there if there is one |
 | `board.battery` | `"host"` mirrors the Mac's battery, `"none"` (default), or `{ "percent": 40, "ac": true }` |
 | `board.boot` | `order`, a list of drives such as `["secondary-master", "primary-master"]`, and `menu`, which offers SeaBIOS's boot menu |
-| `cpu` | `model`: `pentium2`, `pentium3`, `pentium3-133`, `pentium4`, `pentium4-400`, `pentium4-ht`, `core-duo`, `core2`, `athlon`, `athlon-xp`, `sempron` or `athlon64`, and `count`, how many of them: 1 to 8 on the virtual boards, 1 or 2 on the BP6 and 1 on the others. A `pentium4-ht` or `core-duo` is one of them but two CPUs to the guest. The `athlon64` is the only one with 64-bit code ([amd64.md](amd64.md)) and runs on the virtual boards and the GA-K8N51GMF. Without `cpu`, the board's usual CPU |
+| `cpu` | `model`: `pentium2`, `pentium3`, `pentium3-133`, `pentium4`, `pentium4-400`, `pentium4-ht`, `core-duo`, `core2`, `athlon`, `athlon-xp`, `sempron`, `athlon64` or `xbox-pentium3`, and `count`, how many of them: 1 to 8 on the virtual boards, 1 or 2 on the BP6 and 1 on the others. A `pentium4-ht` or `core-duo` is one of them but two CPUs to the guest. The `athlon64` is the only one with 64-bit code ([amd64.md](amd64.md)) and runs on the virtual boards and the GA-K8N51GMF. Without `cpu`, the board's usual CPU |
 | `memory` | The size of each memory module in MiB. Virtual boards take one of any size |
 | `slots` | A card for each slot, below |
 | `drives` | `floppy-a`, `floppy-b` (`"type": "floppy"`), `primary-master`, `primary-slave` (`"disk"`), `secondary-master` (`"cdrom"`), each with an `image`. Floppy and CD-ROM drives may be empty. On the `aopen-i945gtm-vhl`, `gigabyte-ga-k8n51gmf` and `apple-imac41` the disks are on Serial ATA ports 0 and 2 and the CD-ROM drive is the parallel ATA master |
@@ -71,7 +71,7 @@ A slot holds `{ "card": ... }`:
 | --- | --- |
 | `agp` (440BX and the real boards without PCI Express) | `radeon-9700-pro`, `geforce3`, and on the real boards `stdvga` |
 | `pcie1` (`aopen-i945gtm-vhl`, `gigabyte-ga-k8n51gmf`) | `radeon-x1600`, `stdvga` |
-| `graphics` (`apple-imac41`) | `radeon-x1600`, which is built in |
+| `graphics` (`apple-imac41`, `microsoft-xbox`) | `radeon-x1600` and `nv2a`, which are built in |
 | `video` (virtual boards) | `stdvga` |
 | `sound` (virtual boards) | `ac97-ich`, `ac97-ich2`, `hda-ich7` |
 | `lan` (the built-in network chip) | `rtl8139` on the `sony-pcv-rx360ds`, `yukon2` on the `apple-imac41` |
