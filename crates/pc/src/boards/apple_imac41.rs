@@ -180,8 +180,8 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     d.add(Smc::imac41(cfg.smc_osk));
     d.add(EmbeddedController::new());
 
-    let Gpu::Radeon(card) = cfg.gpu else { return Err(format!("the {} has a Radeon X1600 built in", SPEC.name)) };
-    let (config, make) = display::radeon(card);
+    let Gpu::Card(card) = cfg.gpu else { return Err(format!("the {} has a Radeon X1600 built in", SPEC.name)) };
+    let (config, make) = display::card(card);
     let display = d.add_pci(&mut core, Bdf::new(GRAPHICS_BUS, 0, 0), config, make);
     let parts = Parts {
         timer,

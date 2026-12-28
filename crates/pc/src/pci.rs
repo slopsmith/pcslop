@@ -406,6 +406,41 @@ pub fn radeon_x1600(rom: &[u8]) -> ConfigSpace {
     c
 }
 
+/// The GeForce 3's function: 16 MiB of registers, the frame buffer and the
+/// expansion ROM. The subsystem IDs come from the `rom`, and 0x40 is where
+/// software writes others. AGP is at 0x44 and power management at 0x60, as
+/// on NVIDIA's cards.
+pub fn geforce3(rom: &[u8]) -> ConfigSpace {
+    let mut c = ConfigSpace::new(geforce::PCI_VENDOR, geforce::PCI_DEVICE, geforce::PCI_CLASS, geforce::PCI_REVISION, 0x00);
+    if let Some(ids) = rom.get(0x54..0x58) {
+        c.data[SUBSYSTEM..SUBSYSTEM + 4].copy_from_slice(ids);
+        c.data[0x40..0x44].copy_from_slice(ids);
+    }
+    c.subsystem_alias = Some(0x40);
+    c.data[INTERRUPT_PIN] = 1;
+    // Min_Gnt and Max_Lat, in units of 250 ns.
+    c.data[0x3e] = 5;
+    c.data[0x3f] = 1;
+    c.data[STATUS] |= 0xa0;
+    c.data[STATUS + 1] |= 0x02;
+    c.add_bar(0, BarKind::Mem, geforce::MMIO_SIZE);
+    c.add_bar(1, BarKind::MemPrefetch, geforce::VRAM_SIZE as u32);
+    c.add_rom_bar(0x1_0000);
+    c.lock(0x44, 0xbc);
+    let agp = c.add_capability(0x44, CAP_AGP);
+    c.data[agp + 2] = 0x20;
+    c.set32(agp + 4, 0x1f00_0017);
+    c.set_mask32(agp + 8, 0x1f00_0117);
+    // ROM shadowing and the VGA decoder's switch.
+    c.writable[0x50] = 0x01;
+    c.data[0x54] = 0x01;
+    c.writable[0x54] = 0x01;
+    let pm = c.add_capability(0x60, CAP_PM);
+    c.set16(pm + 2, 0x0002);
+    c.writable[pm + 4] = 0x03;
+    c
+}
+
 /// Offset of the Radeon's AGP capability.
 pub const RADEON_AGP: usize = 0x58;
 
@@ -418,13 +453,14 @@ pub mod agp {
     pub const RQ: u32 = 0xff00_0000;
 }
 
-/// Enables AGP on the 440BX and the Radeon at their fastest common rate, with
+/// Enables AGP on the 440BX and the card at their fastest common rate, with
 /// sideband addressing and fast writes where both support them, as a 440BX
 /// board's firmware does after it enumerates the AGP bus. Vista's agp440 only
 /// programs AGP when the bridge comes back to D0, so its drivers rely on this.
 pub fn enable_agp(host: &mut ConfigSpace, card: &mut ConfigSpace) {
+    let Some(at) = card.capability(CAP_AGP) else { return };
     let target = host.read(bx::AGPSTAT, 4);
-    let master = card.read(RADEON_AGP + 4, 4);
+    let master = card.read(at + 4, 4);
     let common = target & master;
     let rate = match common & agp::RATE {
         r if r & 4 != 0 => 4,
@@ -433,7 +469,7 @@ pub fn enable_agp(host: &mut ConfigSpace, card: &mut ConfigSpace) {
     };
     let cmd = (target & agp::RQ) | (common & (agp::SBA | agp::FW)) | agp::ENABLE | rate;
     host.write(bx::AGPCMD, 4, cmd);
-    card.write(RADEON_AGP + 8, 4, cmd);
+    card.write(at + 8, 4, cmd);
 }
 
 pub fn piix3_isa() -> ConfigSpace {

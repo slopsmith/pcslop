@@ -62,7 +62,7 @@ struct MachineTests {
         #expect(config.problems(on: .init(radeonROM: "/gone.rom", catalog: catalog, fileExists: { _ in false })).count == 1)
         #expect(config.problems(on: .init(radeonROM: "/r.rom", catalog: catalog, fileExists: { _ in true })).isEmpty)
         config.hardware.slots = ["pcie1": SlotCard(card: CardID.x1600)]
-        #expect(config.hasRadeon && config.problems(on: .init(catalog: catalog, fileExists: { _ in true })).isEmpty)
+        #expect(config.displayDraws3D && config.problems(on: .init(catalog: catalog, fileExists: { _ in true })).isEmpty)
         #expect(MachineConfig().problems(on: .init(radeonROM: "/gone.rom", fileExists: { _ in false })).isEmpty)
     }
 
@@ -121,7 +121,7 @@ struct HardwareCatalogTests {
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}, {"id": "pci8", "name": "PCI 8", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}],
                "serial": ["com1", "com2", "com3", "com4"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["ide", "hpet", "smc", "battery", "boot", "usbKeyboard"], "freeUSBPorts": 1, "ownBIOS": false, "ownSound": false, "ownSMC": false, "hasBIOS": true},
               {"id": "asus-p4b", "name": "ASUS P4B", "cpus": ["pentium4-400"], "sockets": 1, "memory": {"slots": 3, "modules": [64, 128, 256, 512]},
-               "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}],
+               "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro", "geforce3"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}],
                "serial": ["com1", "com2"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["usbKeyboard"], "freeUSBPorts": 3, "ownBIOS": true, "ownSound": true, "ownSMC": false, "hasBIOS": false},
               {"id": "sony-pcv-rx360ds", "name": "Sony VAIO", "cpus": ["pentium3-133"], "sockets": 1, "memory": {"slots": 2, "modules": [64, 128, 256]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga"]}, {"id": "lan", "name": "Built-in LAN", "cards": ["rtl8139"]},
@@ -131,7 +131,7 @@ struct HardwareCatalogTests {
                "slots": [{"id": "graphics", "name": "Built-in graphics", "cards": ["radeon-x1600"]}, {"id": "lan", "name": "Built-in Ethernet", "cards": ["yukon2"]}],
                "serial": [], "drives": ["primary-master", "primary-slave", "secondary-master"], "options": [], "freeUSBPorts": 5, "ownBIOS": true, "ownSound": true, "ownSMC": true, "hasBIOS": true}],
              "cpus": [], "cards": [{"id": "stdvga", "name": "Standard VGA"}, {"id": "sblive", "name": "Sound Blaster Live! Value"}, {"id": "voodoo2", "name": "3dfx Voodoo 2"}, {"id": "radeon-9700-pro", "name": "ATI Radeon 9700 Pro", "hasBIOS": false},
-                       {"id": "radeon-x1600", "name": "ATI Radeon X1600", "hasBIOS": true}], "drives": [],
+                       {"id": "radeon-x1600", "name": "ATI Radeon X1600", "hasBIOS": true}, {"id": "geforce3", "name": "NVIDIA GeForce 3", "hasBIOS": false}], "drives": [],
              "printers": [{"id": "hp-color-laserjet-4550", "name": "HP Color LaserJet 4550"}]}
             """.utf8))
 
@@ -160,7 +160,7 @@ struct HardwareCatalogTests {
         config.hardware.memory = [512, 512]
         config.move(to: bx)
         #expect(config.hardware.memory == [1024])
-        #expect(config.hasRadeon && config.hardware.slots["video"] == nil)
+        #expect(config.displayDraws3D && config.hardware.slots["video"] == nil)
         #expect(config.hardware.slots["sound"]?.card == "ac97-ich")
         #expect(config.hardware.board.battery == .host)
     }
@@ -274,7 +274,7 @@ struct HardwareCatalogTests {
     }
 
     @Test func boardsOfferOnlyTheDisplayCardsThatFit() throws {
-        #expect(try #require(Self.catalog.board("asus-p4b")).displayCards == [CardID.stdvga, CardID.radeon])
+        #expect(try #require(Self.catalog.board("asus-p4b")).displayCards == [CardID.stdvga, CardID.radeon, CardID.geforce3])
         #expect(try #require(Self.catalog.board("apple-imac41")).displayCards == [CardID.x1600])
     }
 

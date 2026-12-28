@@ -40,6 +40,13 @@ pub const RADEON_X1600: &[Rom] = &[
     },
 ];
 
+/// The GeForce 3 video BIOSes the display works with.
+pub const GEFORCE3: &[Rom] = &[Rom {
+    name: "VisionTek GeForce 3 64 MB, 3.20.00.10.02",
+    len: 47104,
+    sha256: "3d87adf924e694769696f874503256845d5ed214f74c920e994dff618b6a630c",
+}];
+
 pub fn sha256(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }

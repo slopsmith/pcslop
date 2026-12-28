@@ -490,6 +490,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "geforce"
+version = "0.1.0"
+dependencies = [
+ "kelvin",
+ "snapshot",
+ "vga",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1137,6 +1146,7 @@ version = "0.1.0"
 dependencies = [
  "ac97",
  "emu10k1",
+ "geforce",
  "hda",
  "hostmem",
  "ide",

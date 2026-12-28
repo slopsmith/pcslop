@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use pc::battery::{Battery, Power};
-use pc::{Ac97Model, BootDevice, IdeModel, MemorySlots, RadeonChip, SlotKind, Spec};
+use pc::{Ac97Model, BootDevice, GpuModel, IdeModel, MemorySlots, SlotKind, Spec};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use x86::cpuid::Model as Cpu;
@@ -201,17 +201,18 @@ pub enum SoundCard {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Card {
     StdVga,
-    Radeon(RadeonChip),
+    Gpu(GpuModel),
     Sound(SoundCard),
     Nic(pc::nic::Model),
     Voodoo2,
     Live,
 }
 
-const CARDS: [(&str, &str, Card); 11] = [
+const CARDS: [(&str, &str, Card); 12] = [
     ("stdvga", "Standard VGA", Card::StdVga),
-    ("radeon-9700-pro", "ATI Radeon 9700 Pro", Card::Radeon(RadeonChip::R300)),
-    ("radeon-x1600", "ATI Radeon X1600", Card::Radeon(RadeonChip::Rv530)),
+    ("radeon-9700-pro", "ATI Radeon 9700 Pro", Card::Gpu(GpuModel::Radeon9700)),
+    ("radeon-x1600", "ATI Radeon X1600", Card::Gpu(GpuModel::RadeonX1600)),
+    ("geforce3", "NVIDIA GeForce 3", Card::Gpu(GpuModel::GeForce3)),
     ("ac97-ich", "Intel ICH AC'97", Card::Sound(SoundCard::Ac97(Ac97Model::Ich))),
     ("ac97-ich2", "Intel ICH2 AC'97", Card::Sound(SoundCard::Ac97(Ac97Model::Ich2))),
     ("hda-ich7", "Intel ICH7 HD Audio", Card::Sound(SoundCard::Hda)),
@@ -226,8 +227,7 @@ impl Card {
     fn fits(self, slot: SlotKind, board: &Spec) -> bool {
         match self {
             Card::StdVga => slot == board.display_slot().kind && slot != SlotKind::BuiltInX1600,
-            Card::Radeon(RadeonChip::R300) => slot == SlotKind::Agp,
-            Card::Radeon(RadeonChip::Rv530) => matches!(slot, SlotKind::PciExpress | SlotKind::BuiltInX1600),
+            Card::Gpu(model) => model.fits(slot),
             Card::Sound(_) => slot == SlotKind::Sound,
             Card::Nic(model) => slot == SlotKind::Pci && model.is_pci_card() || slot == SlotKind::Lan(model),
             Card::Voodoo2 => slot == SlotKind::Pci,
@@ -346,7 +346,7 @@ pub struct Machine {
     pub battery: BatterySource,
     pub boot: Vec<BootDevice>,
     pub boot_menu: bool,
-    pub radeon: Option<RadeonChip>,
+    pub gpu: Option<GpuModel>,
     pub sound: Option<SoundCard>,
     /// The Voodoo 2's place in [`Spec::nic_slots`].
     pub voodoo2: Option<usize>,
@@ -471,7 +471,7 @@ fn set(root: &mut Value, key: &str, value: Value) -> Result<(), String> {
 /// The machine that no options at all describe, on `board`.
 fn defaults(board: &Spec, memory_mib: u32) -> Value {
     let display = board.display_slot().id;
-    let built_in = if board.has(SlotKind::BuiltInX1600) { Card::Radeon(RadeonChip::Rv530) } else { Card::StdVga };
+    let built_in = if board.has(SlotKind::BuiltInX1600) { Card::Gpu(GpuModel::RadeonX1600) } else { Card::StdVga };
     let mut hardware = json!({
         "board": { "model": board.id },
         "memory": board.memory.split(memory_mib),
@@ -521,7 +521,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         None => {
             let set = cli.set.iter().rev().find(|(k, _)| k == "hardware.board.model").and_then(|(_, v)| v.as_str()).map(board_by_id).transpose()?;
             let board = set.or(cli.board).unwrap_or(match cli.gpu.as_deref() {
-                Some("radeon") => BoardModel::VirtualI440bx,
+                Some("radeon" | "geforce3") => BoardModel::VirtualI440bx,
                 Some("x1600") => BoardModel::AopenI945GTmVhl,
                 _ => BoardModel::VirtualI440fx,
             });
@@ -555,11 +555,12 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         }
     }
     if let Some(gpu) = &cli.gpu {
-        unplug(r, |c| matches!(c, Card::StdVga | Card::Radeon(_)));
+        unplug(r, |c| matches!(c, Card::StdVga | Card::Gpu(_)));
         let (slot, card) = match gpu.as_str() {
-            "radeon" => ("agp", Card::Radeon(RadeonChip::R300)),
-            "x1600" if board.has(SlotKind::BuiltInX1600) => (board.display_slot().id, Card::Radeon(RadeonChip::Rv530)),
-            "x1600" => ("pcie1", Card::Radeon(RadeonChip::Rv530)),
+            "radeon" => ("agp", Card::Gpu(GpuModel::Radeon9700)),
+            "geforce3" => ("agp", Card::Gpu(GpuModel::GeForce3)),
+            "x1600" if board.has(SlotKind::BuiltInX1600) => (board.display_slot().id, Card::Gpu(GpuModel::RadeonX1600)),
+            "x1600" => ("pcie1", Card::Gpu(GpuModel::RadeonX1600)),
             _ => (board.display_slot().id, Card::StdVga),
         };
         set(r, &format!("hardware.slots.{slot}"), json!({ "card": card_id(card) }))?;
@@ -778,7 +779,7 @@ pub fn build(value: &Value) -> Result<Machine, String> {
             return Err(format!("{key}: {} is not a network card", c.card));
         }
         match card {
-            Card::StdVga | Card::Radeon(_) => {
+            Card::StdVga | Card::Gpu(_) => {
                 if display.replace(card).is_some() {
                     return Err(format!("{key}: only one display card works at a time"));
                 }
@@ -886,8 +887,8 @@ pub fn build(value: &Value) -> Result<Machine, String> {
         battery,
         boot: boot_order,
         boot_menu: boot.menu,
-        radeon: match display {
-            Card::Radeon(chip) => Some(chip),
+        gpu: match display {
+            Card::Gpu(model) => Some(model),
             _ => None,
         },
         sound,
@@ -981,7 +982,7 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
         "boards": boards,
         "cpus": CPUS.map(|c| named((c.0, c.2))),
         "cards": CARDS.map(|(id, name, card)| match card {
-            Card::Radeon(chip) => json!({ "id": id, "name": name, "hasBIOS": pc::roms::find(roms, crate::video_bioses(chip)).is_some() }),
+            Card::Gpu(model) => json!({ "id": id, "name": name, "hasBIOS": pc::roms::find(roms, model.roms()).is_some() }),
             _ => named((id, name)),
         }),
         "printers": printer::MODELS.map(|m| named((m.id, m.name))),
@@ -1037,7 +1038,7 @@ mod tests {
         let source = file(XP);
         assert_eq!(source.args().unwrap(), ["--vnc", "5900"]);
         let m = with(Some(&source), &[]).unwrap();
-        assert!(m.board == BoardModel::VirtualI440bx && m.radeon.is_some() && m.cpu == Cpu::Pentium4);
+        assert!(m.board == BoardModel::VirtualI440bx && m.gpu.is_some() && m.cpu == Cpu::Pentium4);
         assert_eq!(m.memory, [512]);
         assert_eq!(m.sound, Some(SoundCard::Hda));
         assert_eq!(m.disks, [Some("/vms/xp/disk.img".into()), None], "relative paths start at the file");
@@ -1077,7 +1078,7 @@ mod tests {
     fn options_and_then_set_change_the_file() {
         let m = with(Some(&file(XP)), &["--ram", "256", "--gpu", "stdvga", "--no-net", "--hda", "/other.img", "--set", "hardware.memory=[1024]"]).unwrap();
         assert_eq!(m.memory, [1024]);
-        assert!(m.radeon.is_none() && m.nics.is_empty());
+        assert!(m.gpu.is_none() && m.nics.is_empty());
         assert_eq!(m.disks[0].as_deref(), Some("/other.img"));
         let m = with(Some(&file(XP)), &["--set", "hardware.drives.primary-master=null", "--set", "hardware.slots.sound=null"]).unwrap();
         assert!(m.disks[0].is_none() && m.sound.is_none());
@@ -1128,7 +1129,7 @@ mod tests {
     fn a_real_board_takes_only_what_fits_on_it() {
         let m = with(None, &["--board", "p4b", "--ram", "768"]).unwrap();
         assert_eq!(m.memory, [512, 256]);
-        assert!(m.sound.is_none() && m.nics.len() == 1 && m.radeon.is_none());
+        assert!(m.sound.is_none() && m.nics.len() == 1 && m.gpu.is_none());
         for args in [
             &["--hpet"][..],
             &["--boot", "dc"],
@@ -1212,11 +1213,14 @@ mod tests {
         assert_eq!(m.nics, [(0, nic(pc::nic::Model::Rtl8139, 0, &CardConfig { card: String::new(), mac: None, network: Some(Network::User { forward: vec![] }) }).unwrap())]);
         assert!(with(None, &["--gpu", "radeon"]).unwrap().board == BoardModel::VirtualI440bx);
         assert!(with(None, &["--gpu", "radeon", "--board", "fx"]).is_err());
+        let geforce = with(None, &["--gpu", "geforce3"]).unwrap();
+        assert!(geforce.board == BoardModel::VirtualI440bx && geforce.gpu == Some(GpuModel::GeForce3));
+        assert!(with(None, &["--gpu", "geforce3", "--board", "i945gtm"]).is_err());
         let x1600 = with(None, &["--gpu", "x1600"]).unwrap();
-        assert!(x1600.board == BoardModel::AopenI945GTmVhl && x1600.radeon == Some(RadeonChip::Rv530));
+        assert!(x1600.board == BoardModel::AopenI945GTmVhl && x1600.gpu == Some(GpuModel::RadeonX1600));
         assert!(with(None, &["--gpu", "x1600", "--board", "p4b"]).is_err());
         let imac = with(None, &["--board", "imac41"]).unwrap();
-        assert!(imac.radeon == Some(RadeonChip::Rv530));
+        assert!(imac.gpu == Some(GpuModel::RadeonX1600));
         assert_eq!(imac.nics.iter().map(|(slot, n)| (*slot, n.model)).collect::<Vec<_>>(), [(0, pc::nic::Model::Yukon2)]);
         let shared = with(None, &["--board", "imac41", "--nic", "socket,mcast=230.0.0.1:1234"]).unwrap();
         assert_eq!(shared.nics[0].1.model, pc::nic::Model::Yukon2);
@@ -1242,10 +1246,10 @@ mod tests {
         let listed = hardware(&[]);
         let p4b = &listed["boards"][4];
         assert_eq!(p4b["memory"], json!({ "slots": 3, "modules": [64, 128, 256, 512] }));
-        assert_eq!(p4b["slots"][0]["cards"], json!(["stdvga", "radeon-9700-pro"]));
-        assert_eq!(listed["boards"][1]["slots"][0]["cards"], json!(["radeon-9700-pro"]));
+        assert_eq!(p4b["slots"][0]["cards"], json!(["stdvga", "radeon-9700-pro", "geforce3"]));
+        assert_eq!(listed["boards"][1]["slots"][0]["cards"], json!(["radeon-9700-pro", "geforce3"]));
         let cards: Vec<_> = listed["cards"].as_array().unwrap().iter().filter_map(|c| Some((c["id"].as_str()?, c["hasBIOS"].as_bool()?))).collect();
-        assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x1600", false)]);
+        assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x1600", false), ("geforce3", false)]);
         assert_eq!((&p4b["drives"][0], &p4b["options"]), (&json!("floppy-a"), &json!(["usbKeyboard"])));
         let imac = &listed["boards"][10];
         assert_eq!((&imac["drives"], &imac["options"]), (&json!(["primary-master", "primary-slave", "secondary-master"]), &json!([])));

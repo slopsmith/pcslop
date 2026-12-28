@@ -192,7 +192,7 @@ struct MachineV1Tests {
 
     @Test func aRadeonMachineMovesToTheBoardItRanOn() throws {
         let hw = try convert(#"{"board": "fx", "gpu": "radeon", "renderer": "cpu"}"#).config
-        #expect(hw.hardware.board.model == BoardID.bx && hw.hasRadeon && hw.host.renderer == .cpu)
+        #expect(hw.hardware.board.model == BoardID.bx && hw.displayDraws3D && hw.host.renderer == .cpu)
     }
 
     @Test func missingKeysTakeTheOldDefaults() throws {

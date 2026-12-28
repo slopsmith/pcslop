@@ -47,6 +47,7 @@ public enum CardID {
     public static let stdvga = "stdvga"
     public static let radeon = "radeon-9700-pro"
     public static let x1600 = "radeon-x1600"
+    public static let geforce3 = "geforce3"
     public static let rtl8139 = "rtl8139"
     public static let yukon2 = "yukon2"
     public static let ne2k = "ne2k-pci"
@@ -389,7 +390,7 @@ public struct MachineConfig: Sendable, Hashable {
 
     public init() {}
 
-    public var hasRadeon: Bool { displayCard != CardID.stdvga }
+    public var displayDraws3D: Bool { displayCard != CardID.stdvga }
     public var ramMiB: Int { hardware.memory.reduce(0, +) }
     public var networkSlots: [String] {
         hardware.slots.filter { HardwareCatalog.isNetworkSlot($0.key) && !HardwareCatalog.otherCards.contains($0.value.card) }.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }

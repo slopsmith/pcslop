@@ -160,7 +160,7 @@ struct MachineDetail: View {
                 InfoRow("memorychip", "Memory", c.memorySummary)
                 InfoRow(
                     "display", "Display",
-                    catalog.cardName(c.displayCard) + (c.hasRadeon ? ", \(c.host.renderer == .cpu ? "CPU" : "Metal") 3D" : ""))
+                    catalog.cardName(c.displayCard) + (c.displayDraws3D ? ", \(c.host.renderer == .cpu ? "CPU" : "Metal") 3D" : ""))
                 InfoRow("internaldrive", "Primary disk", diskText(c.image("primary-master")))
                 if let second = c.image("primary-slave") { InfoRow("internaldrive", "Secondary disk", diskText(second)) }
                 if h.drives["secondary-master"] != nil {

@@ -194,7 +194,7 @@ extension MachineConfig {
     }
 
     @MainActor var shortSummary: String {
-        [hasRadeon ? displayName : "VGA", Self.memory(ramMiB)].joined(separator: " · ")
+        [displayDraws3D ? displayName : "VGA", Self.memory(ramMiB)].joined(separator: " · ")
     }
 
     var memorySummary: String {

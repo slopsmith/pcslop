@@ -193,6 +193,9 @@ impl Board {
     }
 
     fn sync_changed_irqs(&mut self) {
+        if std::mem::take(&mut self.core.bars_changed) {
+            self.remap();
+        }
         if self.core.irq.pci_changed {
             self.sync_pci_irqs();
         }
@@ -345,14 +348,14 @@ impl Board {
         }
     }
 
-    /// Runs the Radeon's command processor on a thread of its own from now
+    /// Runs the display card's command processor on a thread of its own from now
     /// on. `wake` gets this board's thread to call `tick` soon, which then
     /// raises the interrupts the card's thread asked for.
     pub fn start_gpu_thread(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
         self.devices.get_mut(self.parts.display).start_thread(wake, &mut self.core);
     }
 
-    /// Sends pictures the Radeon's thread finishes to `f`; see `radeon::Card::set_presenter`.
+    /// Sends pictures the display card's thread finishes to `f`; see `radeon::Card::set_presenter`.
     pub fn set_frame_sink(&mut self, f: radeon::Presenter) {
         let f = self.monitor.main_card_only(f);
         self.devices.get_mut(self.parts.display).set_presenter(f);
@@ -751,7 +754,7 @@ impl Board {
     }
 
     /// What an access to the display's registers at `addr` would wait for, if it would.
-    pub fn card_wait(&self, addr: u32, write: bool) -> Option<radeon::CardWait> {
+    pub fn card_wait(&self, addr: u32, write: bool) -> Option<crate::display::CardWait> {
         self.devices.get(self.parts.display).wait_at(addr, write, &self.core.pci)
     }
 

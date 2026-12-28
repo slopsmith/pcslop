@@ -369,7 +369,7 @@ mod tests {
                 cpus: 1,
             cpu: x86::cpuid::Model::Pentium4,
                 ide: IdeModel::Piix3,
-                gpu: Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::R300, rom: vec![0x55, 0xaa], trace: None, metal: false }),
+                gpu: Gpu::Card(crate::VideoCard { model: crate::GpuModel::Radeon9700, rom: vec![0x55, 0xaa], trace: None, metal: false }),
                 hpet: false,
                 smc_osk: None,
                 usb_keyboard: false,

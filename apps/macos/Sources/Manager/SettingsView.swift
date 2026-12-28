@@ -29,7 +29,7 @@ struct SettingsView: View {
                 Text("Firmware")
             } footer: {
                 Text(
-                    "Real boards and the Radeons run their makers' own firmware. pcslop finds it in the ROM folder by its contents, so names and subfolders don't matter."
+                    "Real boards and graphics cards run their makers' own firmware. pcslop finds it in the ROM folder by its contents, so names and subfolders don't matter."
                 )
             }
             Section {

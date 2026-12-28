@@ -72,7 +72,7 @@ check. Settings turns the launch check off.
   also looks for `target/release/pcslop`, `target/vm/pcslop` and the
   `references/` SeaBIOS out-links above the current folder; a packaged app
   never looks outside itself.
-- **ROM images** (the P4B's BIOS, the Radeon 9700 Pro's video BIOS):
+- **ROM images** (the P4B's BIOS, the graphics cards' video BIOSes):
   `~/Library/Application Support/pcslop/roms`, where Settings shows what is
   found. [pcslop-roms](https://github.com/slopsmith/pcslop-roms) has them.
 - **Radeon 9700 Pro video BIOS**: from the ROM folder, unless Settings already named a file. It must come from a 9700 Pro; a plain Radeon 9700's video BIOS

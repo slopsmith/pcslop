@@ -567,7 +567,7 @@ fn bx_board() -> Board {
         board: BoardModel::VirtualI440bx,
         cpu: x86::cpuid::Model::Pentium4,
         ide: IdeModel::Piix3,
-        gpu: Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::R300, rom: vec![0x55, 0xaa], trace: None, metal: false }),
+        gpu: Gpu::Card(crate::VideoCard { model: crate::GpuModel::Radeon9700, rom: vec![0x55, 0xaa], trace: None, metal: false }),
         hpet: false,
         smc_osk: None,
         usb_keyboard: false,
@@ -811,7 +811,7 @@ fn i945gtm_config() -> Config {
 }
 
 fn x1600() -> Gpu {
-    Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::Rv530, rom: Vec::new(), trace: None, metal: false })
+    Gpu::Card(crate::VideoCard { model: crate::GpuModel::RadeonX1600, rom: Vec::new(), trace: None, metal: false })
 }
 
 fn imac_config() -> Config {
@@ -845,7 +845,7 @@ fn a_real_board_takes_only_parts_that_fit() {
 
 #[test]
 fn the_p3b_f_has_isa_era_parts_and_no_sound() {
-    let gpu = Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::R300, rom: vec![0x55, 0xaa], trace: None, metal: false });
+    let gpu = Gpu::Card(crate::VideoCard { model: crate::GpuModel::Radeon9700, rom: vec![0x55, 0xaa], trace: None, metal: false });
     assert!(Board::new(Config { gpu, ..p3bf_config() }).is_ok());
     assert!(Board::new(Config { memory: vec![512], ..p3bf_config() }).is_err(), "the 440BX takes 256 MiB a module");
     let mut b = Board::new(p3bf_config()).unwrap();
@@ -889,7 +889,7 @@ fn flash_commands_below_1_mib_reach_the_chip() {
 
 #[test]
 fn the_a7v133_leaves_the_local_apic_off_across_resets() {
-    let gpu = Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::R300, rom: vec![0x55, 0xaa], trace: None, metal: false });
+    let gpu = Gpu::Card(crate::VideoCard { model: crate::GpuModel::Radeon9700, rom: vec![0x55, 0xaa], trace: None, metal: false });
     assert!(Board::new(Config { gpu, ..a7v133_config() }).is_ok());
     let mut b = Board::new(a7v133_config()).unwrap();
     assert!(!b.apic_present());
@@ -1026,7 +1026,7 @@ fn a_hyper_threading_cpu_on_the_p4p800_is_two_cpus() {
 
 #[test]
 fn the_i945gtm_has_one_dual_core_cpu_and_no_agp() {
-    let gpu = Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::R300, rom: vec![0x55, 0xaa], trace: None, metal: false });
+    let gpu = Gpu::Card(crate::VideoCard { model: crate::GpuModel::Radeon9700, rom: vec![0x55, 0xaa], trace: None, metal: false });
     for misfit in [Config { cpus: 1, ..i945gtm_config() }, Config { cpus: 4, ..i945gtm_config() }, Config { gpu, ..i945gtm_config() }] {
         assert!(Board::new(misfit).is_err());
     }
@@ -1232,10 +1232,76 @@ fn an_ich2_keeps_the_cpu_clock_straps_over_a_reset() {
 }
 
 #[test]
-fn the_radeon_needs_an_agp_slot() {
-    let gpu = || Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::R300, rom: vec![0x55, 0xaa], trace: None, metal: false });
-    assert!(Board::new(Config { board: BoardModel::VirtualI440fx, gpu: gpu(), ..p4b_config() }).is_err());
-    assert!(Board::new(Config { gpu: gpu(), ..p4b_config() }).is_ok());
+fn agp_cards_need_an_agp_slot() {
+    for model in [crate::GpuModel::Radeon9700, crate::GpuModel::GeForce3] {
+        let gpu = || Gpu::Card(crate::VideoCard { model, rom: vec![0x55, 0xaa], trace: None, metal: false });
+        assert!(Board::new(Config { board: BoardModel::VirtualI440fx, gpu: gpu(), ..p4b_config() }).is_err());
+        assert!(Board::new(Config { gpu: gpu(), ..i945gtm_config() }).is_err());
+        assert!(Board::new(Config { gpu: gpu(), ..p4b_config() }).is_ok());
+    }
+}
+
+fn geforce_board() -> Board {
+    let mut rom = vec![0u8; 0x200];
+    rom[0x54..0x58].copy_from_slice(&[0x45, 0x15, 0x1b, 0x00]);
+    let gpu = Gpu::Card(crate::VideoCard { model: crate::GpuModel::GeForce3, rom, trace: None, metal: false });
+    let mut b = Board::new(Config { board: BoardModel::VirtualI440bx, gpu, ..p4b_config() }).unwrap();
+    config_write(&mut b, 0, 1, 0x18, 0x0001_0100);
+    config_write(&mut b, 1, 0, 0x10, 0xfd00_0000);
+    config_write(&mut b, 1, 0, 0x14, 0xe000_0000);
+    config_write(&mut b, 1, 0, 0x04, 0x0006);
+    b
+}
+
+#[test]
+fn the_geforce_shows_its_registers_and_frame_buffer_and_the_makers_ids() {
+    let mut b = geforce_board();
+    assert_eq!(config_read(&mut b, 1, 0, 0x00), 0x0200_10de);
+    assert_eq!(config_read(&mut b, 1, 0, 0x2c), 0x001b_1545);
+    config_write(&mut b, 1, 0, 0x40, 0x1234_5678);
+    assert_eq!(config_read(&mut b, 1, 0, 0x2c), 0x1234_5678);
+    assert_ne!(config_read(&mut b, 1, 0, 0x4c) & pci::agp::ENABLE, 0, "the firmware enables AGP");
+    b.write32(0xe3ff_fff0, 0xcafe_f00d);
+    assert_eq!(b.read32(0xfd70_0000), 0xcafe_f00d, "instance memory is the end of VRAM");
+    assert_eq!(b.framebuffer().map(|(base, _, size)| (base, size)), Some((0xe000_0000, 64 << 20)));
+}
+
+#[test]
+fn the_geforce_can_move_its_frame_buffer_through_its_own_registers() {
+    let mut b = geforce_board();
+    b.write32(0xe000_0000, 0xcafe_f00d);
+    b.write32(0xfd00_1814, 0xc000_0000);
+    assert_eq!(config_read(&mut b, 1, 0, 0x14), 0xc000_0008);
+    assert_eq!((b.read32(0xc000_0000), b.read32(0xe000_0000)), (0xcafe_f00d, u32::MAX));
+}
+
+#[test]
+fn the_geforce_runs_a_push_buffer_from_the_agp_aperture() {
+    let mut b = geforce_board();
+    config_write(&mut b, 0, 0, 0x10, 0xd000_0000);
+    config_write(&mut b, 0, 0, pci::bx::ATTBASE as u32, 0x0010_0000);
+    config_write(&mut b, 0, 0, pci::bx::NBXCFG as u32, pci::bx::APERTURE_ENABLE);
+    b.write32(0x0010_0000, 0x0030_0001);
+    b.write32(0x0030_0000, 1 << 18 | 0x50);
+    b.write32(0x0030_0004, 0x5555);
+    let regs = 0xfd00_0000;
+    for (reg, v) in [
+        (0x71_2000, 0x3d | 3 << 12 | 3 << 16),
+        (0x71_2004, 0xffff),
+        (0x71_2008, 0xd000_0003),
+        (0x2210, 0x0300_0100),
+        (0x2504, 1),
+        (0x3204, 0x100),
+        (0x322c, 0x1200),
+        (0x3220, 1),
+        (0x3200, 1),
+        (0x3250, 1),
+        (0x2500, 1),
+        (0x80_0040, 8),
+    ] {
+        b.write32(regs + reg, v);
+    }
+    assert_eq!(b.read32(regs + 0x80_0048), 0x5555);
 }
 
 #[test]
@@ -1244,7 +1310,7 @@ fn the_x1600_needs_a_pci_express_slot_and_takes_its_id_from_its_rom() {
     rom[..2].copy_from_slice(&[0x55, 0xaa]);
     rom[0x18] = 0x40;
     rom[0x40..0x48].copy_from_slice(&[b'P', b'C', b'I', b'R', 0x02, 0x10, 0xc5, 0x71]);
-    let gpu = || Gpu::Radeon(crate::RadeonCard { chip: crate::RadeonChip::Rv530, rom: rom.clone(), trace: None, metal: false });
+    let gpu = || Gpu::Card(crate::VideoCard { model: crate::GpuModel::RadeonX1600, rom: rom.clone(), trace: None, metal: false });
     assert!(Board::new(Config { gpu: gpu(), ..p4b_config() }).is_err());
     assert!(Board::new(Config { gpu: gpu(), ..i945gtm_config() }).is_ok());
     let id = |rom: &[u8]| u16::from_le_bytes(pci::radeon_x1600(rom).data[2..4].try_into().unwrap());

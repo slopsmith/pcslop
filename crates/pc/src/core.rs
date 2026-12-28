@@ -235,6 +235,8 @@ pub(crate) struct Core {
     pub gtlb_epoch: u64,
     /// Guest accesses to the aperture that the board translated itself.
     pub aperture_accesses: u64,
+    /// A device changed what it decodes by itself.
+    pub bars_changed: bool,
     pub reset_requested: bool,
     /// The host bridge resets only the CPU once that halts for good.
     pub cpu_reset_armed: bool,
@@ -286,6 +288,7 @@ impl Core {
             gtlb: false,
             gtlb_epoch: 0,
             aperture_accesses: 0,
+            bars_changed: false,
             reset_requested: false,
             cpu_reset_armed: false,
             power_off_requested: false,

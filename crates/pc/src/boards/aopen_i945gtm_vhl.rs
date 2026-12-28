@@ -138,8 +138,8 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
             pci::add_express_endpoint(&mut config, 0x80);
             d.add_pci(&mut core, slot, config, make)
         }
-        Gpu::Radeon(card) => {
-            let (config, make) = display::radeon(card);
+        Gpu::Card(card) => {
+            let (config, make) = display::card(card);
             d.add_pci(&mut core, slot, config, make)
         }
     };

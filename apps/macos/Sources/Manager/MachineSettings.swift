@@ -408,7 +408,7 @@ struct MachineSettings: View {
                 }
             }
             voodoo2
-            if machine.config.hasRadeon {
+            if machine.config.displayDraws3D {
                 Section {
                     Picker("3D rendering", selection: Binding(
                         get: { machine.config.host.renderer ?? .metal }, set: { machine.config.host.renderer = $0 })

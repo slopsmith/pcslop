@@ -78,7 +78,7 @@ pub(crate) struct CardBus<'a> {
     pub reach: Reach,
 }
 
-impl radeon::BusMemory for CardBus<'_> {
+impl CardBus<'_> {
     fn read(&mut self, addr: u32, buf: &mut [u8]) {
         self.reach.read(&self.mem.ram, addr, buf);
     }
@@ -88,6 +88,23 @@ impl radeon::BusMemory for CardBus<'_> {
         self.reach.write(ram, addr, buf, |p| watch.note_write(p));
     }
 }
+
+macro_rules! bus_memory {
+    ($bus:ty: $($card:ident),*) => {$(
+        impl $card::BusMemory for $bus {
+            fn read(&mut self, addr: u32, buf: &mut [u8]) {
+                <$bus>::read(self, addr, buf);
+            }
+
+            fn write(&mut self, addr: u32, buf: &[u8]) {
+                <$bus>::write(self, addr, buf);
+            }
+        }
+    )*};
+}
+
+bus_memory!(CardBus<'_>: radeon, geforce);
+bus_memory!(ThreadBus: radeon, geforce);
 
 /// What the board tells a card's worker thread about the bus, and the
 /// pages the worker wrote, which the board passes on to the JIT.
@@ -149,9 +166,7 @@ impl ThreadBus {
     fn ram(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ram, self.len) }
     }
-}
 
-impl radeon::BusMemory for ThreadBus {
     fn read(&mut self, addr: u32, buf: &mut [u8]) {
         let reach = self.st.get();
         reach.read(self.ram(), addr, buf);

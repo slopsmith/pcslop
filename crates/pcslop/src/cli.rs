@@ -21,7 +21,7 @@ Examples:
 #[derive(clap::Parser)]
 #[command(name = "pcslop", version = VERSION, max_term_width = 100, after_help = EXAMPLES)]
 pub struct Cli {
-    /// Board to emulate [default: fx, bx with --gpu radeon, i945gtm with --gpu x1600]
+    /// Board to emulate [default: fx, bx with --gpu radeon and geforce3, i945gtm with --gpu x1600]
     ///
     /// The virtual boards run SeaBIOS and take every option. The others are real ones: they run their
     /// maker's own BIOS and take only what fits on them.
@@ -94,6 +94,7 @@ pub struct Cli {
         PossibleValue::new("stdvga").help("Standard VGA"),
         PossibleValue::new("radeon").help("ATI Radeon 9700 Pro for AGP"),
         PossibleValue::new("x1600").help("ATI Radeon X1600 for PCI Express"),
+        PossibleValue::new("geforce3").help("NVIDIA GeForce 3 for AGP"),
     ]))]
     pub gpu: Option<String>,
     /// Add a 3dfx Voodoo 2 for 3D games, in the last free PCI slot
@@ -101,7 +102,7 @@ pub struct Cli {
     /// The display card's picture passes through it until a game takes the screen.
     #[arg(long, help_heading = "Display")]
     pub voodoo2: bool,
-    /// Where the Radeon's 3D engine draws [default: metal]
+    /// Where the graphics card's 3D engine draws [default: metal]
     ///
     /// PCSLOP_R3D sets the default.
     #[arg(long = "gpu-3d", help_heading = "Display", value_name = "RENDERER", value_parser = choices([
@@ -109,7 +110,7 @@ pub struct Cli {
         PossibleValue::new("cpu").help("In software: slow, the reference to compare with"),
     ]))]
     pub gpu_3d: Option<String>,
-    /// Run the Radeon's command processor on a thread of its own [default: on]
+    /// Run the graphics card's command processor on a thread of its own [default: on]
     ///
     /// PCSLOP_GPU_THREAD sets the default.
     #[arg(long = "gpu-thread", help_heading = "Display", value_name = "SWITCH", value_parser = ["on", "off"])]
@@ -209,7 +210,7 @@ pub struct Cli {
     /// By default it is references/seavgabios, found like --seabios.
     #[arg(long, help_heading = "Firmware", value_name = "FILE")]
     pub vgabios: Option<String>,
-    /// Video BIOS for the Radeon, instead of the one in the ROM folders
+    /// Video BIOS for the graphics card, instead of the one in the ROM folders
     #[arg(long, help_heading = "Firmware", value_name = "FILE")]
     pub vga_rom: Option<String>,
 
@@ -256,7 +257,7 @@ pub struct Cli {
     /// Keep up to this much translated code for each CPU, 32 to 512 MiB [default: 256, less with more than 2 CPUs]
     #[arg(long, help_heading = "Automation and debugging", value_name = "MiB", value_parser = clap::value_parser!(u32).range(machine::JIT_CACHE_MIB))]
     pub jit_cache: Option<u32>,
-    /// Log the Radeon's register accesses to FILE
+    /// Log the graphics card's register accesses to FILE
     #[arg(long, help_heading = "Automation and debugging", value_name = "FILE")]
     pub gpu_trace: Option<String>,
 }

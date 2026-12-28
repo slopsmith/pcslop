@@ -101,7 +101,7 @@ pub struct CpuBus {
     smp: bool,
     /// This CPU changed a device, which the first CPU keeps going.
     touched: bool,
-    /// Has the Radeon's thread leave the card to this CPU's access.
+    /// Has the display card's thread leave the card to this CPU's access.
     turn: Option<pc::CardTurn>,
 }
 

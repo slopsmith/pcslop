@@ -278,15 +278,10 @@ impl BoardModel {
 fn check(cfg: &Config) -> Result<(), String> {
     let spec = cfg.board.spec();
     let name = spec.name;
-    if let Gpu::Radeon(card) = &cfg.gpu {
-        let (what, slot) = match card.chip {
-            radeon::Chip::R300 => ("Radeon 9700 Pro is an AGP card, and the", SlotKind::Agp),
-            radeon::Chip::Rv530 => ("Radeon X1600 is a PCI Express card, and the", SlotKind::PciExpress),
-        };
-        let built_in = card.chip == radeon::Chip::Rv530 && spec.has(SlotKind::BuiltInX1600);
-        if !spec.has(slot) && !built_in {
-            return Err(format!("the {what} {name} has no slot for it"));
-        }
+    if let Gpu::Card(card) = &cfg.gpu
+        && !spec.slots.iter().any(|s| card.model.fits(s.kind))
+    {
+        return Err(format!("the {} needs a slot that the {name} does not have", card.model.name()));
     }
     spec.memory.check(&cfg.memory).map_err(|e| format!("the {name} {e}"))?;
     if !(1..=spec.sockets).contains(&(cfg.cpus / cfg.cpu.threads())) || !cfg.cpus.is_multiple_of(cfg.cpu.threads()) {

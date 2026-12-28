@@ -69,7 +69,7 @@ A slot holds `{ "card": ... }`:
 
 | Slot | Cards |
 | --- | --- |
-| `agp` (440BX and the real boards without PCI Express) | `radeon-9700-pro`, and on the real boards `stdvga` |
+| `agp` (440BX and the real boards without PCI Express) | `radeon-9700-pro`, `geforce3`, and on the real boards `stdvga` |
 | `pcie1` (`aopen-i945gtm-vhl`, `gigabyte-ga-k8n51gmf`) | `radeon-x1600`, `stdvga` |
 | `graphics` (`apple-imac41`) | `radeon-x1600`, which is built in |
 | `video` (virtual boards) | `stdvga` |
@@ -85,7 +85,7 @@ Network cards also take a `mac` and a `network`: `{ "type": "user", "forward": [
 
 | Key | Value |
 | --- | --- |
-| `renderer` | `metal` or `cpu`, which draws a Radeon's 3D |
+| `renderer` | `metal` or `cpu`, which draws the graphics card's 3D |
 | `captureMouse` | `key`, `click` or `auto`, as `--capture-mouse` |
 | `audio` | `play` (default) or `silent` |
 | `jit` | `false` interprets every instruction |
