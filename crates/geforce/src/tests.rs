@@ -282,6 +282,49 @@ fn a_page_flip_moves_the_picture_in_32_and_16_bits() {
 }
 
 #[test]
+fn the_overlay_covers_the_key_color_from_the_next_vertical_blank_on() {
+    const KEY: u32 = 0x10_0010;
+    let mut g = card();
+    small_mode(&mut g, 3, 4);
+    // The key color on line 4 only, from pixel 8 to 13.
+    for x in 8..14 {
+        g.vram_mut()[(4 * 64 + x) * 4..][..4].copy_from_slice(&KEY.to_le_bytes());
+    }
+    // Two gray pixels, then red ones, as Y U Y V.
+    g.vram_mut()[0x2_0000..][..8].copy_from_slice(&[16, 128, 235, 128, 81, 90, 81, 240]);
+    let buffer1 = |reg: u32| reg + 4;
+    for (reg, v) in [
+        (PVIDEO_COLOR_KEY, KEY),
+        (buffer1(PVIDEO_LUMINANCE), 0x1000),
+        (buffer1(PVIDEO_CHROMINANCE), 0x1000),
+        (buffer1(PVIDEO_OFFSET), 0x2_0000),
+        (buffer1(PVIDEO_SIZE_IN), 1 << 16 | 4),
+        (buffer1(PVIDEO_DS_DX), 1 << 19),
+        (buffer1(PVIDEO_DT_DY), 1 << 19),
+        (buffer1(PVIDEO_POINT_OUT), 4 << 16 | 8),
+        (buffer1(PVIDEO_SIZE_OUT), 2 << 16 | 8),
+        (buffer1(PVIDEO_FORMAT), 1 << 20 | 1 << 16 | 8),
+        (PVIDEO_INTR_EN, 0x11),
+        (PVIDEO_BUFFER, 0x10),
+    ] {
+        g.write(reg, v);
+    }
+    let line = |g: &mut GeForce| screen(g)[4 * 64 + 7..][..8].to_vec();
+    assert_eq!(line(&mut g)[1], KEY);
+    assert_eq!(g.read(PMC_INTR), 0);
+    g.now_ns += FRAME_NS;
+    assert_eq!(g.read(PMC_INTR), INTR_PVIDEO);
+    let shown = line(&mut g);
+    assert_eq!((shown[1], shown[3], shown[7]), (0, 0xff_ffff, 0));
+    assert!((0x70..0x90).contains(&(shown[2] & 0xff)), "{:#x}", shown[2]);
+    assert!(shown[5] >> 16 > 0xf0 && shown[5] & 0xffff < 0x0a0a, "{:#x}", shown[5]);
+    g.write(PVIDEO_INTR, 0x10);
+    assert_eq!((g.read(PMC_INTR), g.read(PVIDEO_BUFFER)), (0, 0));
+    g.write(PVIDEO_STOP, 1);
+    assert_eq!(line(&mut g)[1], KEY);
+}
+
+#[test]
 fn an_inverting_pointer_shows_on_every_background() {
     let mut g = card();
     small_mode(&mut g, 3, 4);
@@ -717,6 +760,18 @@ fn the_driver_skips_a_software_method_in_the_last_cache_entry() {
     r.g.write(CACHE1_PULL0, 1);
     r.send(1, 0x50, &[3]);
     assert_eq!((r.g.read(CACHE1_REF), r.g.read(PFIFO_INTR)), (3, 0));
+}
+
+#[test]
+fn a_failed_method_names_the_engine_of_its_subchannel() {
+    let mut r = Rig::new();
+    r.object(2, RECT, SRCCOPY);
+    r.send(1, 0x504, &[7]);
+    assert_eq!((r.g.read(PFIFO_INTR), r.g.read(CACHE1_PULL1)), (PFIFO_INTR_CACHE_ERROR, 0));
+    let mut r = Rig::new();
+    r.object(2, RECT, SRCCOPY);
+    r.send(2, 0x184, &[0xbad]);
+    assert_eq!((r.g.read(PFIFO_INTR), r.g.read(CACHE1_PULL1)), (PFIFO_INTR_CACHE_ERROR, 1));
 }
 
 #[test]

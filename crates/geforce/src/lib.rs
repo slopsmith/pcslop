@@ -17,6 +17,7 @@ mod display;
 mod fifo;
 mod graph;
 mod mem;
+mod overlay;
 pub mod regs;
 mod twod;
 
@@ -109,6 +110,7 @@ pub struct GeForce {
     alarm_ns: u64,
     /// The last frame whose vertical blank interrupt has been acknowledged.
     pub(crate) vblank_acked: u64,
+    pub(crate) overlay: overlay::Overlay,
     pub(crate) fifo: fifo::Fifo,
     rma: RealModeAccess,
     /// The monitor on the VGA connector's DDC lines.
@@ -124,13 +126,14 @@ pub(crate) struct IrqInputs {
     pub enabled: u32,
     pub vblank_at: u64,
     pub alarm_at: u64,
+    pub overlay_at: u64,
 }
 
 impl IrqInputs {
     /// PMC's view of the engines' interrupts.
     fn pending_at(&self, now: u64) -> u32 {
         let due = |at, bit| if now >= at { bit } else { 0 };
-        self.pending | due(self.vblank_at, INTR_PCRTC) | due(self.alarm_at, INTR_PTIMER)
+        self.pending | due(self.vblank_at, INTR_PCRTC) | due(self.alarm_at, INTR_PTIMER) | due(self.overlay_at, INTR_PVIDEO)
     }
 
     /// Level of the card's INTA line.
@@ -142,7 +145,7 @@ impl IrqInputs {
 
     /// When the clock alone raises the line next.
     pub fn next(&self, now: u64) -> Option<u64> {
-        let at = self.vblank_at.min(self.alarm_at);
+        let at = self.vblank_at.min(self.alarm_at).min(self.overlay_at);
         (self.enabled & INTR_EN_HARDWARE != 0 && at != u64::MAX && !self.level(now)).then_some(at)
     }
 }
@@ -165,6 +168,7 @@ impl GeForce {
             time_offset: 0,
             alarm_ns: 0,
             vblank_acked: 0,
+            overlay: overlay::Overlay::default(),
             fifo: fifo::Fifo::default(),
             rma: RealModeAccess::default(),
             monitor: Ddc::new(false),
@@ -178,6 +182,7 @@ impl GeForce {
     pub fn reset(&mut self) {
         self.regs.fill(0);
         self.reset_graph();
+        self.overlay = overlay::Overlay::default();
         self.fifo = fifo::Fifo::default();
         self.rma = RealModeAccess::default();
         self.monitor = Ddc::new(false);
@@ -254,7 +259,8 @@ impl GeForce {
     }
 
     /// Latches what the clock has brought about.
-    fn catch_up(&mut self) {
+    pub(crate) fn catch_up(&mut self) {
+        self.overlay_catch_up();
         if self.now_ns >= self.alarm_ns {
             self.alarm_ns += ((self.now_ns - self.alarm_ns) / ALARM_PERIOD + 1) * ALARM_PERIOD;
             self.set_reg(PTIMER_INTR, 1);
@@ -268,10 +274,12 @@ impl GeForce {
             pending: self.reg(PMC_INTR) & INTR_SOFTWARE
                 | raised(PFIFO_INTR, PFIFO_INTR_EN, INTR_PFIFO)
                 | raised(PGRAPH_INTR, PGRAPH_INTR_EN, INTR_PGRAPH)
+                | raised(PVIDEO_INTR, PVIDEO_INTR_EN, INTR_PVIDEO)
                 | raised(PTIMER_INTR, PTIMER_INTR_EN, INTR_PTIMER),
             enabled: self.reg(PMC_INTR_EN),
             vblank_at: if self.reg(PCRTC_INTR_EN) & 1 != 0 { (self.vblank_acked + 1) * FRAME_NS } else { u64::MAX },
             alarm_at: if self.reg(PTIMER_INTR_EN) & 1 != 0 { self.alarm_ns } else { u64::MAX },
+            overlay_at: self.overlay_interrupt_at(),
         }
     }
 
@@ -385,6 +393,7 @@ impl GeForce {
                 self.config_writes.push(ConfigWrite { offset, size: size as u8, value: v >> (first * 8) });
             }
             0x2000..=0x3fff => self.fifo_write(reg, v, new),
+            PVIDEO..=0x8fff => self.overlay_write(reg, v, new),
             PTIMER_INTR => self.set_reg(reg, self.reg(reg) & !v),
             PTIMER_TIME_LOW => self.set_time_part(0, new),
             PTIMER_TIME_HIGH => self.set_time_part(32, new & 0x1fff_ffff),

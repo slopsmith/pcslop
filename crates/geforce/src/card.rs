@@ -49,6 +49,7 @@ struct Status {
     enabled: AtomicU32,
     vblank_at: AtomicU64,
     alarm_at: AtomicU64,
+    overlay_at: AtomicU64,
     /// The worker changed what the interrupt line depends on.
     irq_changed: AtomicBool,
     waits_for_vblank: AtomicBool,
@@ -92,6 +93,7 @@ impl Status {
             enabled: self.enabled.load(Relaxed),
             vblank_at: self.vblank_at.load(Relaxed),
             alarm_at: self.alarm_at.load(Relaxed),
+            overlay_at: self.overlay_at.load(Relaxed),
         }
     }
 
@@ -106,6 +108,7 @@ impl Status {
         self.enabled.store(new.enabled, Relaxed);
         self.vblank_at.store(new.vblank_at, Relaxed);
         self.alarm_at.store(new.alarm_at, Relaxed);
+        self.overlay_at.store(new.overlay_at, Relaxed);
         changed
     }
 

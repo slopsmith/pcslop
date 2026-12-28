@@ -11,6 +11,7 @@ pub const PMC_ENABLE: u32 = 0x00_0200;
 
 pub const INTR_PFIFO: u32 = 1 << 8;
 pub const INTR_PGRAPH: u32 = 1 << 12;
+pub const INTR_PVIDEO: u32 = 1 << 16;
 pub const INTR_PTIMER: u32 = 1 << 20;
 pub const INTR_PCRTC: u32 = 1 << 24;
 pub const INTR_SOFTWARE: u32 = 1 << 31;
@@ -135,6 +136,25 @@ pub const NSOURCE_ILLEGAL_MTHD: u32 = 1 << 6;
 pub const CTX_CONTROL_CHID_VALID: u32 = 1 << 16;
 pub const INCREMENT_READ_2D: u32 = 1 << 0;
 pub const INCREMENT_READ_3D: u32 = 1 << 1;
+
+pub const PVIDEO: u32 = 0x00_8000;
+pub const PVIDEO_INTR: u32 = 0x00_8100;
+pub const PVIDEO_INTR_EN: u32 = 0x00_8140;
+pub const PVIDEO_BUFFER: u32 = 0x00_8700;
+pub const PVIDEO_STOP: u32 = 0x00_8704;
+/// Two each from here on, for the two buffers.
+pub const PVIDEO_BASE: u32 = 0x00_8900;
+pub const PVIDEO_LUMINANCE: u32 = 0x00_8910;
+pub const PVIDEO_CHROMINANCE: u32 = 0x00_8918;
+pub const PVIDEO_OFFSET: u32 = 0x00_8920;
+pub const PVIDEO_SIZE_IN: u32 = 0x00_8928;
+pub const PVIDEO_POINT_IN: u32 = 0x00_8930;
+pub const PVIDEO_DS_DX: u32 = 0x00_8938;
+pub const PVIDEO_DT_DY: u32 = 0x00_8940;
+pub const PVIDEO_POINT_OUT: u32 = 0x00_8948;
+pub const PVIDEO_SIZE_OUT: u32 = 0x00_8950;
+pub const PVIDEO_FORMAT: u32 = 0x00_8958;
+pub const PVIDEO_COLOR_KEY: u32 = 0x00_8b00;
 
 pub const PCRTC_INTR: u32 = 0x60_0100;
 pub const PCRTC_INTR_EN: u32 = 0x60_0140;

@@ -108,6 +108,7 @@ impl GeForce {
         if !self.extended() {
             return self.vga.render(out);
         }
+        self.catch_up();
         let m = self.mode()?;
         if self.blanked() {
             return None;
@@ -120,6 +121,7 @@ impl GeForce {
         out.resize(w * h, 0);
         let row_bytes = w * m.bits.div_ceil(8) as usize;
         let mut wrapped = Vec::new();
+        let mut overlay = self.overlay_picture();
         for (y, row) in out.chunks_exact_mut(w).enumerate() {
             let base = (m.offset as usize + y * m.pitch as usize) % VRAM_SIZE;
             let src = match self.vram().get(base..base + row_bytes) {
@@ -132,10 +134,13 @@ impl GeForce {
             };
             convert_row(m.bits, src, row, &palette);
             if let Some(lut) = lut.filter(|_| m.bits != 8) {
-                for p in row {
+                for p in row.iter_mut() {
                     let [b, g, r, _] = p.to_le_bytes();
                     *p = lut[r as usize] & 0xff_0000 | lut[g as usize] & 0xff00 | lut[b as usize] & 0xff;
                 }
+            }
+            if let Some(overlay) = &mut overlay {
+                overlay.draw(y, row, |x| raw_pixel(m.bits, src, x), self.vram());
             }
         }
         self.draw_cursor(out, &m);
@@ -148,11 +153,13 @@ impl GeForce {
         if let Some(m) = self.mode() {
             let start = m.offset as usize;
             let end = (start + m.pitch as usize * m.height as usize).min(VRAM_SIZE);
-            if self.graph.writes_pending(start, end) {
-                if !wait {
-                    return None;
+            for (start, end) in [Some((start, end)), self.overlay_range()].into_iter().flatten() {
+                if self.graph.writes_pending(start, end) {
+                    if !wait {
+                        return None;
+                    }
+                    self.graph.settle(&[(start, end)], &[]);
                 }
-                self.graph.settle(&[(start, end)], &[]);
             }
         }
         Some(self.render(out))
@@ -238,6 +245,15 @@ pub(crate) fn expand555(v: u32) -> u32 {
 
 pub(crate) fn expand565(v: u32) -> u32 {
     expand5(v >> 11) << 16 | expand6(v >> 5) << 8 | expand5(v)
+}
+
+/// Pixel `x` of a line as the frame buffer has it.
+fn raw_pixel(bits: u32, line: &[u8], x: usize) -> u32 {
+    match bits {
+        8 => line[x] as u32,
+        15 | 16 => u16::from_le_bytes([line[2 * x], line[2 * x + 1]]) as u32 & ((1 << bits) - 1),
+        _ => u32::from_le_bytes([line[4 * x], line[4 * x + 1], line[4 * x + 2], 0]),
+    }
 }
 
 fn convert_row(bits: u32, src: &[u8], out: &mut [u32], palette: &[u32; 256]) {
