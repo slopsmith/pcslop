@@ -2029,7 +2029,15 @@ impl Jit {
         self.bump_vcache();
         self.retry.clear();
         self.moves.clear();
-        // Freeing what describes a full cache takes about 50 ms.
+        // Firmware that goes in and out of long mode comes here thousands of times with a few blocks.
+        let few = self.blocks.len() < 1024;
+        if few {
+            for key in self.blocks.keys().copied().collect::<Vec<_>>() {
+                self.clear_lookup(key);
+            }
+        } else {
+            self.mem.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
+        }
         let old = (
             std::mem::take(&mut self.chain_wanted),
             std::mem::take(&mut self.chain_in),
@@ -2039,18 +2047,20 @@ impl Jit {
             std::mem::take(&mut self.dead_order),
             std::mem::take(&mut self.code_by_lin),
         );
-        std::thread::spawn(move || drop(old));
+        if !few {
+            // Freeing what describes a full cache takes about 50 ms.
+            std::thread::spawn(move || drop(old));
+        }
         self.forget_pages();
         self.shared.release_all(self.cpu);
-        self.counters_next = 0;
+        let counters = 4 * std::mem::take(&mut self.counters_next);
         self.tier2_samples.clear();
         self.tier2_queue.clear();
         self.tier2_tried.clear();
-        self.mem.as_mut_slice()[layout::COUNTERS..layout::COUNTERS_END].fill(0);
+        self.mem.as_mut_slice()[layout::COUNTERS..layout::COUNTERS + counters].fill(0);
         self.mem.as_mut_slice()[layout::CODE_BITMAP..layout::CODE_BITMAP_END].fill(0);
         self.cache.reset();
         self.open_chunk();
-        self.mem.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16].fill(0xff);
         self.mem.as_mut_slice()[layout::FAULT_SITES..layout::FAULT_SITES_END].fill(0xff);
         self.flush_shadow();
     }

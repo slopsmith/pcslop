@@ -71,6 +71,28 @@ fn a_full_code_cache_makes_room_a_chunk_at_a_time() {
 }
 
 #[test]
+fn dropping_a_code_cache_leaves_no_block_to_find() {
+    let known = |j: &mut Jit| {
+        let table = &j.mem.as_mut_slice()[layout::LOOKUP..layout::LOOKUP + layout::LOOKUP_ENTRIES * 16];
+        table.chunks(16).filter(|e| e.iter().any(|&b| b != 0xff)).count()
+    };
+    let drops = |cpu: &mut Cpu, bus: &mut FlatBus, blocks: std::ops::Range<usize>| {
+        run_jit_with(cpu, bus, |_| {}, |j| {
+            assert!(blocks.contains(&j.blocks.len()), "{} blocks", j.blocks.len());
+            assert!(known(j) > 0);
+            j.reset_code_cache();
+            assert_eq!(known(j), 0);
+        });
+    };
+    let (mut cpu, mut bus) = everything_three_times();
+    drops(&mut cpu, &mut bus, 1024..usize::MAX);
+    let (mut cpu, mut bus) = (flat_cpu(0x1000, 0x8000), bus_with(0x1000, &[0xeb, 0x00, 0xf4])); // jmp +0; hlt
+    drops(&mut cpu, &mut bus, 1..1024);
+    let (mut cpu, mut bus) = long::machine(&[0xeb, 0x00, 0xf4]);
+    drops(&mut cpu, &mut bus, 1..1024);
+}
+
+#[test]
 fn what_was_noted_about_evicted_code_goes_with_it() {
     let known = |j: &mut Jit| {
         let sites = &j.mem.as_mut_slice()[layout::FAULT_SITES..layout::FAULT_SITES_END];
