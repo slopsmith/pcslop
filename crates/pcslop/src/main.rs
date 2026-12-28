@@ -8,6 +8,7 @@ mod machine;
 mod nics;
 mod savestate;
 mod serial;
+mod terminate;
 mod vnc;
 #[cfg(feature = "window")]
 mod window;
@@ -1667,6 +1668,12 @@ fn main() -> ExitCode {
     };
     let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
+    terminate::watch({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Event::Quit);
+        }
+    });
     let headless = args.headless || !cfg!(feature = "window");
     let control_path = args.control.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("pcslop-{}.sock", std::process::id())));
     if let Some(addr) = &args.vnc {
