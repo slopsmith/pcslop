@@ -15,6 +15,7 @@ hda = { path = "../hda" }
 ide = { path = "../ide" }
 radeon = { path = "../radeon" }
 net = { path = "../net" }
+parallel = { path = "../parallel" }
 usb = { path = "../usb" }
 vga = { path = "../vga" }
 voodoo = { path = "../voodoo" }

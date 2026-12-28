@@ -46,6 +46,7 @@ pub(crate) const SPEC: Spec = Spec {
     ],
     serial_ports: 2,
     onboard_sound: true,
+    free_usb_ports: 3,
 };
 
 const HOST: usize = 0;
@@ -105,7 +106,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     d.add_pci(&mut core, south(vt82c686::ISA), vt82c686::isa_bridge(), |f| IsaBridge::new(f, SOUTH_BRIDGE_DEVICE, reset));
     let ide = d.add_pci(&mut core, south(vt82c686::IDE), vt82c686::ide(), Ide::new);
     let usb = d.add_pci(&mut core, south(vt82c686::USB), vt82c686::usb(), |f| UsbHost::new(f, cfg.usb_keyboard).with_legacy_support());
-    d.add_pci(&mut core, south(vt82c686::USB2), vt82c686::usb(), |f| UsbHost::empty(f).with_legacy_support());
+    let printer_usb = d.add_pci(&mut core, south(vt82c686::USB2), vt82c686::usb(), |f| UsbHost::empty(f).with_legacy_support());
     let pm = d.add_pci(&mut core, south(vt82c686::PM), vt82c686::power_management(), |f| PowerManagement::new(f, ISA));
     // The VID pins for 1.75 V.
     let mut chips = Vec::from(as99127f::chips(1750, 0x04));
@@ -145,6 +146,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         battery: None,
         drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
+        printer_usb,
         pm: pm.index(),
         display,
         sound: None,

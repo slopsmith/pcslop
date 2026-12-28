@@ -148,6 +148,11 @@ impl Uhci {
         p.sc |= PORT_CCS | PORT_CSC;
     }
 
+    /// The first port with nothing plugged in.
+    pub fn free_port(&self) -> Option<usize> {
+        self.ports.iter().position(|p| p.dev.is_none())
+    }
+
     pub fn device<T: UsbDevice>(&self, port: usize) -> Option<&T> {
         let dev: &dyn std::any::Any = self.ports[port].dev.as_deref()?;
         dev.downcast_ref()

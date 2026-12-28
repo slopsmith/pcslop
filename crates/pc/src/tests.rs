@@ -1,3 +1,4 @@
+use snapshot::{Reader, Writer};
 use x86::bus::Bus;
 
 use crate::interrupts::{IRQ0_PIN, PIRQ_PIN};
@@ -1405,4 +1406,48 @@ fn a_taken_pci_slot_refuses_the_voodoo_2() {
     b.attach_nic(1, nic::Model::Rtl8139, net::DEFAULT_MAC, Box::new(net::Unplugged)).unwrap();
     assert!(b.attach_voodoo(1).is_err());
     assert!(b.attach_voodoo(2).is_ok());
+}
+
+struct PrinterStub;
+
+impl parallel::Peripheral for PrinterStub {
+    fn write(&mut self, data: &[u8]) -> usize {
+        data.len()
+    }
+    fn read(&mut self, _buf: &mut [u8]) -> usize {
+        0
+    }
+    fn has_data(&self) -> bool {
+        false
+    }
+    fn status(&self) -> parallel::Status {
+        parallel::Status { paper_out: false, selected: true, error: false, busy: false }
+    }
+    fn device_id(&self) -> &str {
+        ""
+    }
+    fn reset(&mut self) {}
+    fn tick(&mut self, _now_ns: u64) {}
+    fn schema(&self) -> u64 {
+        0
+    }
+    fn save(&self, _w: &mut Writer) {}
+    fn load(&mut self, _r: &mut Reader<'_>) -> snapshot::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_usb_printer_takes_the_last_port_and_belongs_to_the_snapshot() {
+    let printer = || Box::new(PrinterStub);
+    let mut b = board();
+    assert_eq!(b.model.spec().free_usb_ports, 1);
+    b.plug_usb_printer(printer()).unwrap();
+    assert!(b.plug_usb_printer(printer()).is_err());
+    let mut w = Writer::new();
+    b.save_devices(&mut w);
+    let mut same = board();
+    same.plug_usb_printer(printer()).unwrap();
+    same.load_devices(&mut Reader::new(&w.buf)).unwrap();
+    assert!(board().load_devices(&mut Reader::new(&w.buf)).is_err(), "no printer here");
 }

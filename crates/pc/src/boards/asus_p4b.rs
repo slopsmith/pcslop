@@ -45,6 +45,7 @@ pub(crate) const SPEC: Spec = Spec {
     ],
     serial_ports: 2,
     onboard_sound: true,
+    free_usb_ports: 3,
 };
 
 const HOST: usize = 0;
@@ -90,7 +91,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let ide = d.add_pci(&mut core, hub(ich2::IDE), ich2::ide(), Ide::new);
     let usb = d.add_pci(&mut core, hub(ich2::USB1), ich2::usb1(), |f| UsbHost::new(f, cfg.usb_keyboard).with_legacy_support());
     d.add_pci(&mut core, hub(ich2::SMBUS), ich2::smbus(), |f| Smbus::new(f, chips(&cfg.memory)));
-    d.add_pci(&mut core, hub(ich2::USB2), ich2::usb2(), |f| UsbHost::empty(f).with_legacy_support());
+    let printer_usb = d.add_pci(&mut core, hub(ich2::USB2), ich2::usb2(), |f| UsbHost::empty(f).with_legacy_support());
     core.pci.add_bridge(Bdf::new(0, ich2::HUB_BRIDGE_DEVICE, 0), ich2::hub_bridge(), PCI_BUS);
     let agp_bridge = core.pci.add_bridge(Bdf::new(0, AGP_BRIDGE_DEVICE, 0), i845::agp_bridge(), AGP_BUS);
     assert_eq!((HOST, AGP_BRIDGE), (0, agp_bridge));
@@ -127,6 +128,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         battery: None,
         drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
+        printer_usb,
         pm: pm.index(),
         display,
         sound: None,

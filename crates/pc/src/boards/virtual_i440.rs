@@ -37,6 +37,7 @@ pub(crate) const FX: Spec = Spec {
     slots: PCI_SLOTS,
     serial_ports: PORTS.len(),
     onboard_sound: false,
+    free_usb_ports: 1,
 };
 pub(crate) const BX: Spec = Spec { id: "virtual-i440bx", short: "bx", name: "virtual 440BX", chipset: "Intel 440BX with AGP", slots: AGP_AND_PCI_SLOTS, ..FX };
 
@@ -129,6 +130,7 @@ pub(crate) fn build(cfg: Config) -> Board {
         battery: Some(Battery { device: power, pm }),
         drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
+        printer_usb: usb,
         pm: pm.index(),
         display,
         sound: None,

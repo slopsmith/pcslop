@@ -45,6 +45,7 @@ pub(crate) const SPEC: Spec = Spec {
     ],
     serial_ports: 2,
     onboard_sound: true,
+    free_usb_ports: 7,
 };
 
 const GRAPHICS_BUS: u8 = 1;
@@ -161,6 +162,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
             cdrom: cfg.cdrom_drive.then_some(Place { ide, channel: 0, slot: 0 }),
         },
         usb,
+        printer_usb: usb,
         pm: pm.index(),
         display,
         sound: None,

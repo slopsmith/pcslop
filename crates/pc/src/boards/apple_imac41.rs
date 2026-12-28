@@ -50,6 +50,7 @@ pub(crate) const SPEC: Spec = Spec {
     ],
     serial_ports: 0,
     onboard_sound: true,
+    free_usb_ports: 5,
 };
 
 /// GPIO 10 is high while someone holds the power button, which starts the firmware's recovery mode.
@@ -157,7 +158,8 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     }
     d.add_pci(&mut core, ich7::on_hub(ich7::SMBUS), ich7::smbus(), |f| Smbus::new(f, chips(&cfg.memory)));
     let usb = d.add_pci(&mut core, ich7::usb(0), ich7::UHCI[0](), |f| UsbHost::new(f, true).with_legacy_support());
-    for (func, config) in (1..).zip(&ich7::UHCI[1..]) {
+    let printer_usb = d.add_pci(&mut core, ich7::usb(1), ich7::UHCI[1](), |f| UsbHost::empty(f).with_legacy_support());
+    for (func, config) in (2..).zip(&ich7::UHCI[2..]) {
         d.add_pci(&mut core, ich7::usb(func), config(), |f| {
             let host = UsbHost::empty(f).with_legacy_support();
             if func == INFRARED_UHCI { host.with_ir_receiver() } else { host }
@@ -194,6 +196,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
             cdrom: cfg.cdrom_drive.then_some(Place { ide, channel: 0, slot: 0 }),
         },
         usb,
+        printer_usb,
         pm: pm.index(),
         display,
         sound: Some(sound),

@@ -192,6 +192,8 @@ pub struct Spec {
     pub slots: &'static [Slot],
     pub serial_ports: usize,
     pub onboard_sound: bool,
+    /// USB ports beside those of the tablet and of what is built in.
+    pub free_usb_ports: usize,
 }
 
 impl Spec {

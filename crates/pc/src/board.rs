@@ -54,6 +54,8 @@ pub(crate) struct Parts {
     pub battery: Option<Battery>,
     pub drives: Drives,
     pub usb: Handle<UsbHost>,
+    /// The controller for a printer: a second one if there is one, whose ports are all free.
+    pub printer_usb: Handle<UsbHost>,
     /// Index of the device with the ACPI PM timer.
     pub pm: usize,
     pub display: Handle<Display>,
@@ -315,6 +317,12 @@ impl Board {
         self.devices.add_pci(&mut self.core, Bdf { func: 1, ..at }, joystick, audio::GamePort::new);
         self.remap();
         Ok(())
+    }
+
+    /// Connects a parallel port printer to a USB port with a converter cable.
+    pub fn plug_usb_printer(&mut self, printer: Box<dyn parallel::Peripheral>) -> Result<(), String> {
+        let plugged = self.devices.get_mut(self.parts.printer_usb).plug_parallel(printer);
+        plugged.then_some(()).ok_or_else(|| format!("every USB port of the {} is taken", self.model.spec().name))
     }
 
     fn free_slot(&self, slot: usize) -> Result<Bdf, String> {

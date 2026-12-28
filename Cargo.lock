@@ -1123,6 +1123,7 @@ dependencies = [
  "hda",
  "ide",
  "net",
+ "parallel",
  "radeon",
  "sha2",
  "snapshot",

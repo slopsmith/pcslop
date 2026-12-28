@@ -47,6 +47,7 @@ pub(crate) const SPEC: Spec = Spec {
     ],
     serial_ports: 2,
     onboard_sound: false,
+    free_usb_ports: 1,
 };
 
 const HOST: usize = 0;
@@ -156,6 +157,7 @@ pub(crate) fn build(cfg: Config) -> Board {
         battery: None,
         drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
+        printer_usb: usb,
         pm: pm.index(),
         display,
         sound: None,

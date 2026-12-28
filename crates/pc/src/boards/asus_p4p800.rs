@@ -46,6 +46,7 @@ pub(crate) const SPEC: Spec = Spec {
     ],
     serial_ports: 2,
     onboard_sound: true,
+    free_usb_ports: 7,
 };
 
 /// The slots of a pair are in different channels, and a pair goes in first.
@@ -110,7 +111,8 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     assert_eq!((AGP_BRIDGE, HUB_BRIDGE, SATA), (agp_bridge, hub_bridge, sata));
     d.add_pci(&mut core, ich5::on_hub(ich5::SMBUS), ich5::smbus(), |f| Smbus::new(f, chips(fsb, &cfg.memory)));
     let usb = d.add_pci(&mut core, ich5::usb(0), ich5::UHCI[0](), |f| UsbHost::new(f, cfg.usb_keyboard).with_legacy_support());
-    for (func, config) in (1..).zip(&ich5::UHCI[1..]) {
+    let printer_usb = d.add_pci(&mut core, ich5::usb(1), ich5::UHCI[1](), |f| UsbHost::empty(f).with_legacy_support());
+    for (func, config) in (2..).zip(&ich5::UHCI[2..]) {
         d.add_pci(&mut core, ich5::usb(func), config(), |f| UsbHost::empty(f).with_legacy_support());
     }
     d.add_pci(&mut core, ich5::usb(ich5::EHCI), ehci::config_space(), Ehci::new);
@@ -148,6 +150,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         battery: None,
         drives: Drives::parallel(ide, cfg.cdrom_drive),
         usb,
+        printer_usb,
         pm: pm.index(),
         display,
         sound: None,

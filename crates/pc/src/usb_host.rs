@@ -45,6 +45,8 @@ pub(crate) struct UsbHost {
     legacy_support: bool,
     /// Its interrupts reach INTx.
     pirq: bool,
+    /// Where the parallel cable is plugged in.
+    cable_port: Option<usize>,
 }
 
 impl UsbHost {
@@ -64,7 +66,7 @@ impl UsbHost {
     }
 
     fn with(controller: Controller, function: usize) -> UsbHost {
-        UsbHost { controller, function, legacy_support: false, pirq: true }
+        UsbHost { controller, function, legacy_support: false, pirq: true, cable_port: None }
     }
 
     fn plug_in(mut self, keyboard: bool) -> UsbHost {
@@ -80,6 +82,18 @@ impl UsbHost {
     pub fn with_ir_receiver(mut self) -> UsbHost {
         either!(&mut self.controller, c => c.attach(IR_RECEIVER_PORT, Box::new(usb::IrReceiver::default())));
         self
+    }
+
+    /// Connects `peripheral` through a USB to parallel cable. Returns false if every port is taken.
+    pub fn plug_parallel(&mut self, peripheral: Box<dyn parallel::Peripheral>) -> bool {
+        let Some(port) = either!(&self.controller, c => c.free_port()) else { return false };
+        either!(&mut self.controller, c => c.attach(port, Box::new(usb::ParallelCable::new(peripheral))));
+        self.cable_port = Some(port);
+        true
+    }
+
+    fn cable(&mut self) -> Option<&mut usb::ParallelCable> {
+        self.device_mut(self.cable_port?)
     }
 
     fn irq(&self) -> bool {
@@ -233,6 +247,9 @@ impl Device for UsbHost {
     }
 
     fn tick(&mut self, now: u64, core: &mut Core) {
+        if let Some(c) = self.cable() {
+            c.tick(now);
+        }
         if core.pci.cfg(self.function).bus_master() {
             let irq = self.irq();
             either!(&mut self.controller, c => c.run(now, &mut RamDma(&mut core.mem)));
@@ -257,7 +274,7 @@ impl Device for UsbHost {
             Controller::Uhci(_) => usb::Uhci::SCHEMA,
             Controller::Ohci(_) => usb::Ohci::SCHEMA,
         };
-        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA, usb::IrReceiver::SCHEMA])
+        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA, usb::IrReceiver::SCHEMA, usb::ParallelCable::SCHEMA])
     }
 
     fn save(&mut self, w: &mut Writer) {
@@ -265,12 +282,14 @@ impl Device for UsbHost {
         save_plugged(w, self.device::<usb::Tablet>(TABLET_PORT));
         save_plugged(w, self.device::<usb::Keyboard>(KEYBOARD_PORT));
         save_plugged(w, self.device::<usb::IrReceiver>(IR_RECEIVER_PORT));
+        save_plugged(w, self.cable().as_deref());
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
         either!(&mut self.controller, c => r.get(c))?;
         load_plugged(r, self.device_mut::<usb::Tablet>(TABLET_PORT), "USB tablet")?;
         load_plugged(r, self.device_mut::<usb::Keyboard>(KEYBOARD_PORT), "USB keyboard")?;
-        load_plugged(r, self.device_mut::<usb::IrReceiver>(IR_RECEIVER_PORT), "infrared receiver")
+        load_plugged(r, self.device_mut::<usb::IrReceiver>(IR_RECEIVER_PORT), "infrared receiver")?;
+        load_plugged(r, self.cable(), "USB printer")
     }
 }
