@@ -1630,7 +1630,11 @@ fn firmware(what: &str, option: &str, asked: Option<&String>, file: &str) -> Res
 }
 
 fn find_rom(what: &str, option: &str, dirs: &[PathBuf], wanted: &'static [Rom]) -> Result<Vec<u8>, String> {
-    let Some(found) = roms::find(dirs, wanted) else {
+    found_rom(what, option, dirs, wanted, roms::find(dirs, wanted))
+}
+
+fn found_rom(what: &str, option: &str, dirs: &[PathBuf], wanted: &[Rom], found: Option<roms::Found>) -> Result<Vec<u8>, String> {
+    let Some(found) = found else {
         let known: Vec<_> = wanted.iter().map(|r| format!("  {} ({} bytes, SHA-256 {})", r.name, r.len, r.sha256)).collect();
         let dirs: Vec<_> = dirs.iter().map(|d| format!("  {}", d.display())).collect();
         return Err(format!(
@@ -1665,7 +1669,10 @@ fn read_boot_rom(args: &Args, bios: &[u8]) -> Result<Option<Vec<u8>>, String> {
     match (&args.boot_rom, board.boot_roms(bios)) {
         (_, []) => Ok(None),
         (Some(path), _) => read_file(path).map(Some),
-        (None, wanted) => find_rom(&format!("{} boot ROM", board.spec().name), "--boot-rom", &args.roms, wanted).map(Some),
+        (None, wanted) => {
+            let found = board.find_boot_rom(&args.roms, bios);
+            found_rom(&format!("{} boot ROM", board.spec().name), "--boot-rom", &args.roms, wanted, found).map(Some)
+        }
     }
 }
 

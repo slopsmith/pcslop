@@ -883,9 +883,14 @@ impl Board {
                 Some(m) => ide::xbox::Disc::new(m.as_mut(), security)?,
                 None => None,
             };
-            self.disc_problem = disc.as_ref().filter(|d| !d.has_security()).map(|d| {
-                let who = if d.is_burned() { "only a modified BIOS starts" } else { "no BIOS starts" };
-                problem.unwrap_or_else(|| format!("{who} this disc without its security sector: put SS.bin from the disc's dump next to the image"))
+            let stock = self.model.spec().roms.iter().any(|r| r.sha256 == self.rom_sha256);
+            self.disc_problem = disc.as_ref().filter(|d| !d.has_security()).and_then(|d| {
+                let who = match (d.is_burned(), stock) {
+                    (true, false) => return None,
+                    (true, true) => "only a modified BIOS starts",
+                    (false, _) => "no BIOS starts",
+                };
+                Some(problem.unwrap_or_else(|| format!("{who} this disc without its security sector: put SS.bin from the disc's dump next to the image")))
             });
             self.devices.get_mut(at.ide).ide.attach_xbox_drive(at.channel, at.slot, medium, disc);
         } else {

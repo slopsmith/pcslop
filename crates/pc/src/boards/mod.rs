@@ -1,6 +1,8 @@
 //! The boards themselves: which parts each one has, how they connect, and
 //! what fits on it.
 
+use std::path::PathBuf;
+
 use crate::battery::Power;
 use crate::board::Board;
 use crate::display::Gpu;
@@ -282,9 +284,19 @@ impl BoardModel {
         BoardModel::ALL.into_iter().find(|b| b.spec().id == id)
     }
 
-    /// The boot ROMs that start `bios`, the better one first. Empty on a board without one.
+    /// The boot ROMs that may start `bios`. Empty on a board without one.
     pub fn boot_roms(self, bios: &[u8]) -> &'static [Rom] {
         if self == BoardModel::Xbox { xbox::boot_roms(&roms::sha256(bios)) } else { &[] }
+    }
+
+    /// The one of `boot_roms` that starts `bios`, from those in `dirs`.
+    pub fn find_boot_rom(self, dirs: &[PathBuf], bios: &[u8]) -> Option<roms::Found> {
+        match self.boot_roms(bios) {
+            [first, rest @ ..] if !rest.is_empty() => {
+                roms::find(dirs, std::slice::from_ref(first)).filter(|f| xbox::decrypts(&f.data, bios)).or_else(|| roms::find(dirs, rest))
+            }
+            wanted => roms::find(dirs, wanted),
+        }
     }
 
     /// Whether the board runs its vendor's BIOS, which sets it up by itself.

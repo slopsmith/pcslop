@@ -3,6 +3,9 @@
 //! Its wiring follows xemu's `hw/xbox/xbox.c` (Espen Tveit, Jannik Vogel,
 //! Matt Borgerson and the xemu and XQEMU authors).
 
+use std::ops::Range;
+
+use ide::xbox::rc4;
 use x86::cpuid::Model;
 
 use crate::apu;
@@ -55,10 +58,30 @@ pub(crate) const SPEC: Spec = Spec {
 /// BIOSes that boot ROM 1.0 decrypts.
 const EARLY: [&str; 2] = ["3944", "4034"];
 
-/// The boot ROMs that start the BIOS with this hash, the better one first.
+/// The boot ROMs that may start the BIOS with this hash. A BIOS that is not
+/// Microsoft's can need either.
 pub(crate) fn boot_roms(bios_sha256: &str) -> &'static [Rom] {
-    let early = SPEC.roms.iter().any(|r| r.sha256 == bios_sha256 && EARLY.contains(&r.name));
-    if early { &[BOOT_ROM_1_0] } else { &[BOOT_ROM_1_1] }
+    match SPEC.roms.iter().find(|r| r.sha256 == bios_sha256) {
+        Some(r) if EARLY.contains(&r.name) => &[BOOT_ROM_1_0],
+        Some(_) => &[BOOT_ROM_1_1],
+        None => &[BOOT_ROM_1_0, BOOT_ROM_1_1],
+    }
+}
+
+/// Where boot ROM 1.0 has the key of the second boot loader.
+const LOADER_KEY: Range<usize> = 0x1a5..0x1b5;
+/// The loader lies right below the boot ROM.
+const LOADER_LEN: usize = 0x6000;
+const LOADER_MARK_AT: usize = 0x5fe4;
+const LOADER_MARK: [u8; 4] = [0x4a, 0x79, 0x54, 0x78];
+
+/// Whether boot ROM 1.0 finds its mark in the second boot loader of `bios`.
+pub(crate) fn decrypts(boot_rom: &[u8], bios: &[u8]) -> bool {
+    let Some(end) = bios.len().checked_sub(boot_rom.len()).filter(|&end| end >= LOADER_LEN) else { return false };
+    let Some(key) = boot_rom.get(LOADER_KEY) else { return false };
+    let mut loader = bios[end - LOADER_LEN..end].to_vec();
+    rc4(key, &mut loader);
+    loader[LOADER_MARK_AT..].starts_with(&LOADER_MARK)
 }
 
 /// The kernel gives the Ethernet controller the address from the EEPROM.
@@ -129,4 +152,23 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     board.plug_gamepad(0)?;
     board.reset();
     Ok(board)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_modified_bios_gets_the_boot_rom_that_decrypts_it() {
+        let boot_rom: Vec<u8> = (0..512).map(|i| i as u8).collect();
+        let mut loader = vec![0; LOADER_LEN];
+        loader[LOADER_MARK_AT..][..4].copy_from_slice(&LOADER_MARK);
+        rc4(&boot_rom[LOADER_KEY], &mut loader);
+        let mut bios = vec![0xff; BIOS_LEN as usize];
+        let end = bios.len() - 512;
+        bios[end - LOADER_LEN..end].copy_from_slice(&loader);
+        assert!(decrypts(&boot_rom, &bios));
+        assert!(!decrypts(&[0; 512], &bios) && !decrypts(&boot_rom, &[0xff; 1024]));
+        assert_eq!(boot_roms(&roms::sha256(&bios)).len(), 2);
+    }
 }
