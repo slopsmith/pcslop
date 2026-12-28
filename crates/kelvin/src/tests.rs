@@ -5,6 +5,7 @@ use crate::vp::asm::{S, W, X, XYZW, Y, Z, end, op};
 use crate::*;
 
 mod pixels;
+mod random;
 mod state;
 mod vertices;
 
@@ -193,7 +194,7 @@ impl Rig {
         self.put(TEXTURES + 0x1_0000 * unit as usize, texels);
         let at = SET_TEXTURE_OFFSET + 0x40 * unit;
         let filter = 0x0101_0000;
-        self.many(at, &[(TEXTURES as u32) + 0x1_0000 * unit, 0x0001_1229, 0x0003_0303, 1 << 30, w * 4 << 16, filter]);
+        self.many(at, &[(TEXTURES as u32) + 0x1_0000 * unit, 0x0001_1229, 0x0003_0303, 1 << 30, (w * 4) << 16, filter]);
         self.m(at + 0x1c, w << 16 | h);
     }
 
@@ -206,6 +207,7 @@ impl Rig {
     }
 
     fn put(&mut self, at: usize, words: &[u32]) {
+        self.engine.settle(&[], &[(at, at + 4 * words.len())]);
         for (i, w) in words.iter().enumerate() {
             self.mem.vram()[at + 4 * i..at + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
@@ -246,12 +248,16 @@ fn on_both(tolerance: u8, test: impl Fn(&mut Rig)) {
 
     let mut gpu = Rig::new();
     let vram = unsafe { &mut *gpu.mem.vram };
-    if !unsafe { gpu.engine.start_metal(vram) } {
+    let started = unsafe { gpu.engine.start_metal(vram) };
+    assert_eq!(started, cfg!(target_os = "macos"), "Metal did not start");
+    if !started {
         return;
     }
     test(&mut gpu);
     gpu.engine.sync(&mut gpu.mem);
-    assert_eq!(gpu.engine.stats().cpu_draws, 0);
+    let stats = gpu.engine.stats();
+    assert_eq!(stats.cpu_draws, 0);
+    assert!(stats.submits > 0, "Metal did nothing");
     let differs = |(a, b): (&u8, &u8)| a.abs_diff(*b) > tolerance;
     let first = cpu.mem.vram().iter().zip(gpu.mem.vram().iter()).position(differs);
     if let Some(at) = first {

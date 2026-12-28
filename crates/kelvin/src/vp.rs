@@ -204,7 +204,7 @@ pub(crate) fn ilu(op: Ilu, c: V4) -> V4 {
         Ilu::Lit => {
             let limit = 128.0 - 1.0 / 256.0;
             let power = c[3].clamp(-limit, limit);
-            let specular = if x > 0.0 { (power * c[1].max(0.0).log2()).exp2() } else { 0.0 };
+            let specular = if x > 0.0 { mul(power, c[1].max(0.0).log2()).exp2() } else { 0.0 };
             [1.0, x.max(0.0), specular, 1.0]
         }
     }
@@ -351,6 +351,11 @@ mod tests {
     fn dot_product_writes_only_the_masked_component() {
         let o = run_with(vec![op((7, 0), S::V(0), S::C(0), S::R(0), (3, Y), NONE)], [1.0, 2.0, 3.0, 4.0], [1.0; 4]);
         assert_eq!(o[out::D0], [0.0, 10.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn lit_raises_zero_to_the_power_of_zero_as_one() {
+        assert_eq!(ilu(Ilu::Lit, [1.0, 0.0, 0.0, 0.0]), [1.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]

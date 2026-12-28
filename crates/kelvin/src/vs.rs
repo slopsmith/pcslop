@@ -60,7 +60,7 @@ pub(crate) mod foggen {
 pub(crate) mod light {
     pub const OFF: u8 = 0;
     pub const INFINITE: u8 = 1;
-    pub const LOCAL: u8 = 2;
+    // 2 is a local light, the case without special treatment.
     pub const SPOT: u8 = 3;
 }
 
@@ -398,9 +398,9 @@ impl Processor {
         }
         if s.specular && !s.separate_specular {
             if ff.lighting {
-                for i in 0..3 {
-                    o[out::D0][i] += o[out::D1][i];
-                    o[out::B0][i] += o[out::B1][i];
+                for (to, from) in [(out::D0, out::D1), (out::B0, out::B1)] {
+                    let add = o[from];
+                    o[to].iter_mut().zip(add).take(3).for_each(|(to, add)| *to += add);
                 }
             }
             o[out::D1] = specular;
@@ -445,8 +445,8 @@ impl Processor {
         }
         let mut sum = [0.0; 4];
         let mut left = 1.0;
-        for m in 0..ff.matrices as usize {
-            let w = if ff.last_weight && m + 1 == ff.matrices as usize { left } else { weight[m] };
+        for (m, w) in weight.into_iter().enumerate().take(ff.matrices as usize) {
+            let w = if ff.last_weight && m + 1 == ff.matrices as usize { left } else { w };
             left -= w;
             let moved = times(c, at + 8 * m, v);
             sum = std::array::from_fn(|i| sum[i] + moved[i] * w);

@@ -12,6 +12,7 @@ pub(crate) mod kind {
     pub const S1: u8 = 1;
     pub const F: u8 = 2;
     /// Bytes / 255, in the order R, G, B, A.
+    #[cfg(test)]
     pub const UB_OGL: u8 = 4;
     /// Shorts as they are.
     pub const S32K: u8 = 5;
@@ -137,8 +138,8 @@ pub(crate) fn assemble(ctx: &Context, mem: &mut dyn Memory, limit: usize) -> Vec
             for words in a.words.chunks_exact(stride).take(limit) {
                 let mut v = current;
                 let touched = (0..ATTRIBUTES).filter(|i| a.touched & 1 << i != 0);
-                for (i, w) in touched.zip(words.chunks_exact(4)) {
-                    v[i] = std::array::from_fn(|c| f32::from_bits(w[c]));
+                for (i, w) in touched.zip(words.as_chunks().0) {
+                    v[i] = w.map(f32::from_bits);
                 }
                 out.push(v);
             }
@@ -151,8 +152,8 @@ pub(crate) fn assemble(ctx: &Context, mem: &mut dyn Memory, limit: usize) -> Vec
                 for (i, array) in arrays.iter().enumerate().filter(|a| a.1.size != 0) {
                     let n = array.bytes().div_ceil(4);
                     let mut b = [0; 16];
-                    for (b, w) in b.chunks_exact_mut(4).zip(&words[at..at + n]) {
-                        b.copy_from_slice(&w.to_le_bytes());
+                    for (b, w) in b.as_chunks_mut().0.iter_mut().zip(&words[at..at + n]) {
+                        *b = w.to_le_bytes();
                     }
                     v[i] = decode(array.kind, array.size, &b);
                     at += n;

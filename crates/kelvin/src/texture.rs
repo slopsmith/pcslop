@@ -9,7 +9,7 @@ use crate::context::Context;
 use crate::methods::*;
 use crate::vertex::read;
 use crate::vp::V4;
-use crate::{Memory, Target};
+use crate::Memory;
 
 pub(crate) const UNIT: u32 = 0x40;
 
@@ -383,7 +383,7 @@ pub(crate) fn deposit(v: u32, mut mask: u32) -> u32 {
     let mut v = v;
     while mask != 0 {
         if v & 1 != 0 {
-            out |= mask & mask.wrapping_neg();
+            out |= mask.isolate_lowest_one();
         }
         v >>= 1;
         mask &= mask - 1;
@@ -507,7 +507,7 @@ impl Texture {
         {
             let mut bytes = [0; 1024];
             read(mem, &dma, p.offset, &mut bytes[..p.entries as usize * 4]);
-            for (to, from) in palette.iter_mut().zip(bytes.chunks_exact(4)) {
+            for (to, from) in palette.iter_mut().zip(bytes.as_chunks::<4>().0) {
                 *to = color(Texel::A8r8g8b8, from);
             }
         }
@@ -556,8 +556,8 @@ impl Texture {
         for corner in 0..if size[2] > 1 { 8 } else { 4 } {
             let bit = |i: usize| corner >> i & 1;
             let mut weight = 1.0;
-            for i in 0..if size[2] > 1 { 3 } else { 2 } {
-                weight *= if bit(i) == 1 { part[i] } else { 1.0 - part[i] };
+            for (i, part) in part.iter().enumerate().take(if size[2] > 1 { 3 } else { 2 }) {
+                weight *= if bit(i) == 1 { *part } else { 1.0 - part };
             }
             if weight == 0.0 {
                 continue;
@@ -683,16 +683,6 @@ pub(crate) fn cube_face(d: [f32; 3]) -> (usize, [f32; 3]) {
         (5, -x, -y, az)
     };
     (face, [(s / m + 1.0) / 2.0, (t / m + 1.0) / 2.0, 0.0])
-}
-
-/// True if queued drawing or the card may write what `image` reads.
-pub(crate) fn vram_range(image: &Image, mem: &mut dyn Memory) -> Option<(usize, usize)> {
-    let dma = mem.dma(image.dma)?;
-    if dma.target != Target::Vram {
-        return None;
-    }
-    let start = dma.base as usize + image.offset as usize;
-    Some((start, start + image.bytes()))
 }
 
 #[cfg(test)]

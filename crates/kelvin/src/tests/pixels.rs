@@ -150,7 +150,7 @@ fn a_swizzled_surface_can_be_a_texture_next() {
 #[test]
 fn linear_textures_are_addressed_in_texels() {
     on_both(0, |rig| {
-        let texels: Vec<u32> = (0..64).map(|i| 0xff00_0000 | i * 0x010203).collect();
+        let texels: Vec<u32> = (0..64).map(|i| 0xff00_0000 | (i * 0x010203)).collect();
         rig.linear_texture(0, 8, 8, &texels);
         rig.show_texture(1);
         rig.rect([0.0, 0.0, 8.0, 8.0], 0.0, 8.0);
@@ -281,7 +281,7 @@ fn a_cube_map_shows_the_face_of_the_direction() {
         rig.show_texture(3);
         let mut texels = Vec::new();
         for face in 0..6u32 {
-            texels.extend([0xff00_0000 | (face + 1) * 0x11; 32]);
+            texels.extend([0xff00_0000 | ((face + 1) * 0x11); 32]);
         }
         rig.swizzled_texture(0, 6, [2, 2], &texels);
         rig.m(SET_TEXTURE_FORMAT, 0x0221_062d);
@@ -290,7 +290,7 @@ fn a_cube_map_shows_the_face_of_the_direction() {
             rig.f(SET_TEXCOORD0_4F, &[d[0], d[1], d[2], 1.0]);
             rig.vertex(i as f32 + 0.5, 0.5, 0.0);
             rig.end();
-            assert_eq!(rig.pixel(i as u32, 0), 0xff00_0000 | (i as u32 + 1) * 0x11);
+            assert_eq!(rig.pixel(i as u32, 0), 0xff00_0000 | ((i as u32 + 1) * 0x11));
         }
     });
 }

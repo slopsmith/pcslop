@@ -5,7 +5,9 @@ use crate::context::Context;
 use crate::methods::*;
 use crate::prims::Fill;
 use crate::ps::func;
-use crate::texture::{deposit, float_depth16, float_depth24, swizzle_masks};
+use crate::texture::{deposit, swizzle_masks};
+#[cfg(test)]
+use crate::texture::{float_depth16, float_depth24};
 use crate::vp::V4;
 use crate::{Memory, Target};
 
@@ -437,7 +439,8 @@ pub(crate) fn encode_depth(z: f32, zeta: Zeta, float: bool) -> u32 {
     }
 }
 
-pub(crate) fn decode_depth(z: u32, zeta: Zeta, float: bool) -> f32 {
+#[cfg(test)]
+fn decode_depth(z: u32, zeta: Zeta, float: bool) -> f32 {
     match (zeta, float) {
         (_, false) => z as f32,
         (Zeta::Z16, true) => float_depth16(z),
@@ -535,7 +538,7 @@ impl Clear {
         let zeta_mask = match (s.zeta, s.zeta_format) {
             (None, _) => 0,
             (_, Zeta::Z16) => (what & 1) * 0xffff,
-            (_, Zeta::Z24s8) => (what & 1) * 0xffff_ff00 | (what >> 1 & 1) * 0xff,
+            (_, Zeta::Z24s8) => ((what & 1) * 0xffff_ff00) | ((what >> 1 & 1) * 0xff),
         };
         let clear = Clear {
             rect,

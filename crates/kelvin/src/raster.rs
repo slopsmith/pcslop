@@ -198,7 +198,7 @@ impl Draw<'_> {
     }
 
     fn point(&mut self, c: &Corner, size: f32, sprite: bool, vram: &mut [u8]) {
-        if c.pos[3] < NEAR || !(size > 0.0) {
+        if c.pos[3] < NEAR || size.is_nan() || size <= 0.0 {
             return;
         }
         let [sx, sy] = self.surface.samples.map(|s| s as f32);

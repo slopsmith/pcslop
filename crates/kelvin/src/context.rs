@@ -393,7 +393,7 @@ fn op_of(method: u32) -> Op {
         SET_TEXTURE_OFFSET..0x1c00 => State(d::TEXTURE << ((method - SET_TEXTURE_OFFSET) / 64) | d::PIXEL),
         SET_ZMIN_MAX_CONTROL => State(d::PIXEL | d::RASTER),
         SET_ANTI_ALIASING_CONTROL => State(d::RASTER),
-        0x1e20..=0x1e7b => State(d::PIXEL | d::VERTEX | d::LIGHTS | d::TEXTURE * 15),
+        0x1e20..=0x1e7b => State(d::PIXEL | d::VERTEX | d::LIGHTS | (d::TEXTURE * 15)),
         SET_TRANSFORM_EXECUTION_MODE => State(d::VERTEX | d::PROGRAM),
         SET_TRANSFORM_PROGRAM_START => State(d::PROGRAM),
         SET_TRANSFORM_PROGRAM_LOAD => ProgramLoad,
@@ -434,10 +434,6 @@ impl Context {
 
     pub(crate) fn reg3(&self, method: u32) -> [f32; 3] {
         std::array::from_fn(|i| self.regf(method + 4 * i as u32))
-    }
-
-    pub(crate) fn constant(&self, row: usize) -> [f32; 4] {
-        self.constants[row].map(f32::from_bits)
     }
 
     /// Applies one method. The engine handles actions, and draws.

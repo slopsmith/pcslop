@@ -38,9 +38,9 @@ fn every_way_to_submit_gives_the_same_picture() {
                 rig.mem.system[12 * i + 4 * j..][..4].copy_from_slice(&w.to_le_bytes());
             }
         }
-        let (second, offset) = if way % 2 == 0 { (0, VERTICES as u32) } else { (1 << 31, 0) };
+        let (second, offset) = if way.is_multiple_of(2) { (0, VERTICES as u32) } else { (1 << 31, 0) };
         rig.many(SET_VERTEX_DATA_ARRAY_OFFSET, &[offset | second]);
-        rig.m(SET_VERTEX_DATA_ARRAY_OFFSET + 12, offset + 8 | second);
+        rig.m(SET_VERTEX_DATA_ARRAY_OFFSET + 12, (offset + 8) | second);
         rig.m(SET_VERTEX_DATA_ARRAY_FORMAT, 12 << 8 | 0x22);
         rig.m(SET_VERTEX_DATA_ARRAY_FORMAT + 12, 12 << 8 | 0x40);
         rig.begin(prim::TRIANGLE_STRIP);

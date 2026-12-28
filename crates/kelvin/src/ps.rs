@@ -21,7 +21,6 @@ pub(crate) mod mode {
     pub const BUMP: u8 = 6;
     pub const BUMP_LUMINANCE: u8 = 7;
     pub const DOT_ST: u8 = 9;
-    pub const DOT_ZW: u8 = 0xa;
     pub const DOT_REFLECT_DIFFUSE: u8 = 0xb;
     pub const DOT_REFLECT_SPECULAR: u8 = 0xc;
     pub const DOT_STR_3D: u8 = 0xd;
@@ -38,7 +37,6 @@ pub(crate) mod mode {
 
 /// Combiner registers.
 pub(crate) mod reg {
-    pub const ZERO: u8 = 0;
     pub const C0: u8 = 1;
     pub const C1: u8 = 2;
     pub const FOG: u8 = 3;
@@ -61,6 +59,8 @@ pub(crate) struct Sampled {
     /// A depth texture whose comparisons are blended.
     pub smooth_depth: bool,
     pub bordered: bool,
+    /// Texels beyond the edge have a color that is not black.
+    pub border: bool,
     pub kernel: bool,
     pub alpha_kill: bool,
     pub color_key: u8,
@@ -133,6 +133,7 @@ impl PsState {
                     depth: u.image.depth_format(),
                     smooth_depth: u.image.depth_format() && u.sampler.mag_linear,
                     bordered: u.bordered.is_some(),
+                    border: u.sampler.wrap.contains(&Wrap::Border) && u.sampler.border != 0,
                     kernel: u.sampler.kernel != 0,
                     alpha_kill: u.alpha_kill,
                     color_key: u.color_key,
@@ -202,14 +203,14 @@ impl PsValues {
         v.c1[8] = argb(ctx.reg(SET_SPECULAR_FOG_FACTOR + 4));
         let fog = ctx.reg(SET_FOG_COLOR).to_le_bytes().map(|b| b as f32 / 255.0);
         v.fog_color = fog;
-        for i in 0..4 {
+        for (i, unit) in units.iter().enumerate() {
             let at = crate::texture::UNIT * i as u32;
             let m = |n: u32| ctx.regf(SET_TEXTURE_BUMP_ENV_MAT + at + 4 * n);
             v.bump[i] = [m(0), m(1), m(3), m(2)];
             v.key[i] = ctx.reg(SET_COLOR_KEY_COLOR + 4 * i as u32);
             let (scale, offset) = (ctx.regf(SET_TEXTURE_BUMP_ENV_SCALE + at), ctx.regf(SET_TEXTURE_BUMP_ENV_OFFSET + at));
             v.luminance[i] = [scale, offset, 0.0, 0.0];
-            if let Some(u) = &units[i] {
+            if let Some(u) = unit {
                 v.luminance[i][2] = u.image.texel.depth_max().unwrap_or(0.0);
                 v.key_mask[i] = u.color_key_mask;
                 let size = [u.image.width, u.image.height, u.image.depth].map(|s| 1.0 / s as f32);
@@ -482,7 +483,7 @@ impl Shader<'_> {
             r[reg::C1 as usize] = values.c1[if state.unique[1] { n } else { 0 }];
             let before = r;
             let a = before[reg::R0 as usize][3];
-            let second = if state.mux_msb { a >= 0.5 } else { (a.max(0.0) * 255.0) as u32 & 1 != 0 };
+            let second = if state.mux_msb { a >= 0.5 } else { (a.max(0.0) * 255.0 + 0.5) as u32 & 1 != 0 };
             portion(&mut r, &before, c.rgb_in, c.rgb_out, second, false);
             portion(&mut r, &before, c.alpha_in, c.alpha_out, second, true);
         }

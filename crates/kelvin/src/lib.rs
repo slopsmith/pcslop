@@ -34,7 +34,16 @@
 //! PGRAPH as busy while [`Engine::busy`] is true.
 
 mod context;
+#[cfg(target_os = "macos")]
+mod metal;
+#[cfg(not(target_os = "macos"))]
+#[path = "metal_none.rs"]
+mod metal;
+#[cfg(target_os = "macos")]
+mod metal_tex;
 pub mod methods;
+#[cfg(target_os = "macos")]
+mod msl;
 mod prims;
 mod ps;
 mod raster;
@@ -49,6 +58,7 @@ mod vs;
 use std::collections::VecDeque;
 
 use context::{Op, Then};
+use metal::{Counted, Metal};
 use target::{Clear, Surface};
 
 pub use context::Context;
@@ -66,7 +76,7 @@ pub enum Chip {
     Nv2a,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Target {
     #[default]
     Vram,
@@ -266,6 +276,8 @@ pub struct Engine {
     stats: Stats,
     #[snap(skip)]
     deferred: VecDeque<Deferred>,
+    #[snap(skip)]
+    metal: Option<Metal>,
 }
 
 /// A semaphore, report or notifier that waits for the drawing before it.
@@ -278,15 +290,15 @@ struct Deferred {
 
 enum Finish {
     Semaphore(u32),
-    /// The count of samples that passed.
-    Report(u32),
+    /// The count of samples that passed: known, and to be read.
+    Report(u32, Counted),
     Notify { awaken: bool },
 }
 
 impl Engine {
     /// An engine that draws on the CPU.
     pub fn new(chip: Chip) -> Self {
-        Engine { chip, zpass: 0, stats: Stats::default(), deferred: VecDeque::new() }
+        Engine { chip, zpass: 0, stats: Stats::default(), deferred: VecDeque::new(), metal: None }
     }
 
     pub fn chip(&self) -> Chip {
@@ -303,12 +315,24 @@ impl Engine {
     /// [`Engine::stop_metal`] returns: the GPU writes to it at any time. An
     /// owner of both must drop the engine first.
     pub unsafe fn start_metal(&mut self, vram: &mut [u8]) -> bool {
-        let _ = vram;
-        false
+        self.stop_metal();
+        self.metal = Metal::new(vram);
+        self.metal.is_some()
     }
 
     /// Waits for the GPU and draws on the CPU from now on.
-    pub fn stop_metal(&mut self) {}
+    pub fn stop_metal(&mut self) {
+        self.wait();
+        self.metal = None;
+    }
+
+    /// Waits for the GPU and takes its counts.
+    fn wait(&mut self) {
+        if let Some(m) = &mut self.metal {
+            m.wait_all();
+            self.zpass = self.zpass.wrapping_add(m.fold_counts());
+        }
+    }
 
     /// Runs the methods of one packet, or of a part of one. `method` is the
     /// byte offset of the first (0x0100 to 0x1ffc). Passing long runs whole
@@ -363,17 +387,30 @@ impl Engine {
                 return Some(Event::FlipStall);
             }
             FLIP_STALL | WAIT_FOR_IDLE => self.flush(),
-            CLEAR_REPORT_VALUE => self.zpass = 0,
+            CLEAR_REPORT_VALUE => {
+                self.zpass = 0;
+                if let Some(m) = &mut self.metal {
+                    m.clear_counts();
+                }
+            }
             CLEAR_SURFACE => self.clear(ctx, data, mem),
             NOTIFY | BACK_END_WRITE_SEMAPHORE_RELEASE | GET_REPORT => {
                 let (object, offset, size, what) = match method {
                     NOTIFY => (SET_CONTEXT_DMA_NOTIFIES, 0, 16, Finish::Notify { awaken: data == 1 }),
-                    GET_REPORT => (SET_CONTEXT_DMA_REPORT, data & 0xff_ffff, 16, Finish::Report(self.zpass)),
+                    GET_REPORT => (SET_CONTEXT_DMA_REPORT, data & 0xff_ffff, 16, Finish::Report(0, Counted::default())),
                     _ => (SET_CONTEXT_DMA_SEMAPHORE, ctx.reg(SET_SEMAPHORE_OFFSET), 4, Finish::Semaphore(data)),
                 };
                 let to = mem.dma(ctx.reg(object)).filter(|d| offset as u64 + size - 1 <= d.limit as u64);
                 let Some(to) = to else { return trap(Cause::ProtectionError) };
                 let serial = self.fence();
+                let what = match (what, &mut self.metal) {
+                    (Finish::Report(..), Some(m)) => {
+                        self.zpass = self.zpass.wrapping_add(m.fold_counts());
+                        Finish::Report(self.zpass, m.open_counts())
+                    }
+                    (Finish::Report(..), None) => Finish::Report(self.zpass, Counted::default()),
+                    (what, _) => what,
+                };
                 self.deferred.push_back(Deferred { serial, to, offset, what });
             }
             _ => {}
@@ -384,7 +421,13 @@ impl Engine {
     fn draw(&mut self, ctx: &mut Context, mem: &mut dyn Memory) {
         if ctx.assembly.source != context::Source::None {
             self.stats.draws += 1;
-            self.zpass = self.zpass.wrapping_add(raster::draw(ctx, mem, &mut self.stats));
+            let queued = self.metal.as_mut().is_some_and(|m| m.draw(ctx, mem, &mut self.stats));
+            if !queued {
+                self.wait();
+                self.stats.cpu_draws += self.metal.is_some() as u64;
+                self.zpass = self.zpass.wrapping_add(raster::draw(ctx, mem, &mut self.stats));
+                self.surface_written(&Surface::new(ctx, mem));
+            }
         }
         ctx.assembly.clear();
     }
@@ -392,7 +435,18 @@ impl Engine {
     fn clear(&mut self, ctx: &Context, what: u32, mem: &mut dyn Memory) {
         let surface = Surface::new(ctx, mem);
         if let Some(clear) = Clear::new(ctx, &surface, what) {
+            if self.metal.as_mut().is_some_and(|m| m.clear(&surface, &clear)) {
+                return;
+            }
+            self.wait();
             raster::clear(&surface, &clear, mem.vram());
+            self.surface_written(&surface);
+        }
+    }
+
+    fn surface_written(&mut self, surface: &Surface) {
+        for (start, end) in [surface.color_range(), surface.zeta_range()].into_iter().flatten() {
+            self.vram_written(start, end);
         }
     }
 
@@ -404,20 +458,26 @@ impl Engine {
     /// The guest moved a channel's PUT pointer. It may have written textures
     /// before that, so the engine compares its copies with VRAM at their next
     /// use. Cheap; call it for each write of PUT.
-    pub fn doorbell(&mut self) {}
+    pub fn doorbell(&mut self) {
+        if let Some(m) = &mut self.metal {
+            m.doorbell();
+        }
+    }
 
     /// Submits what has been queued. Call it when the FIFO runs empty.
-    pub fn flush(&mut self) {}
+    pub fn flush(&mut self) {
+        self.fence();
+    }
 
     /// Submits what has been queued and returns the serial number that
     /// [`Engine::finished`] reaches once all of it is in VRAM.
     pub fn fence(&mut self) -> u64 {
-        0
+        self.metal.as_mut().map_or(0, Metal::flush)
     }
 
     /// The serial number up to which all work is done. Cheap.
     pub fn finished(&self) -> u64 {
-        0
+        self.metal.as_ref().map_or(0, Metal::finished)
     }
 
     /// Writes the semaphores, reports and notifiers whose drawing has
@@ -437,7 +497,8 @@ impl Engine {
                     b[..4].copy_from_slice(&v.to_le_bytes());
                     &b[..4]
                 }
-                Finish::Report(count) => {
+                Finish::Report(known, counted) => {
+                    let count = known.wrapping_add(counted.value());
                     b[8..12].copy_from_slice(&count.to_le_bytes());
                     &b[..]
                 }
@@ -462,57 +523,64 @@ impl Engine {
     /// True while work is queued or running, or a semaphore, report or
     /// notifier has not been written.
     pub fn busy(&self) -> bool {
-        !self.deferred.is_empty()
+        !self.deferred.is_empty() || self.metal.as_ref().is_some_and(Metal::busy)
     }
 
     /// Waits until everything is done and written; returns what `poll` does.
     pub fn sync(&mut self, mem: &mut dyn Memory) -> u32 {
+        self.wait();
         self.poll(mem)
     }
 
     /// True if queued or running work will write VRAM between `start` and
     /// `end`. Never waits.
     pub fn writes_pending(&mut self, start: usize, end: usize) -> bool {
-        let _ = (start, end);
-        false
+        self.metal.as_mut().is_some_and(|m| m.writes_pending(start, end))
     }
 
     /// Waits as long as queued work writes the ranges the CPU is about to
     /// read, or reads or writes those it is about to write. Ranges are VRAM
     /// offsets, start and end. Returns at once if nothing is in the way.
     pub fn settle(&mut self, reads: &[(usize, usize)], writes: &[(usize, usize)]) {
-        let _ = (reads, writes);
+        if let Some(m) = &mut self.metal {
+            m.settle(reads, writes);
+        }
     }
 
     /// The card or the CPU wrote this range of VRAM, so textures made from it
     /// are looked at again. Guest writes through the BAR come under
     /// [`Engine::doorbell`] instead.
     pub fn vram_written(&mut self, start: usize, end: usize) {
-        let _ = (start, end);
+        if let Some(m) = &mut self.metal {
+            m.vram_written(start, end);
+        }
     }
 
     /// Queues a copy in order with the drawing, so that the 2D engine need
     /// not wait. Overlapping rectangles copy as if through a buffer. False if
     /// the card must do it itself, after [`Engine::settle`].
     pub fn copy(&mut self, copy: &Copy2d) -> bool {
-        let _ = copy;
-        false
+        self.metal.as_mut().is_some_and(|m| m.copy(copy))
     }
 
     /// Queues a fill, as `copy` does.
     pub fn fill(&mut self, fill: &Fill2d) -> bool {
-        let _ = fill;
-        false
+        self.metal.as_mut().is_some_and(|m| m.fill(fill))
     }
 
     /// Forgets everything queued for a reset or before a snapshot is loaded:
     /// waits for the GPU, but drops semaphores, reports and notifiers.
     pub fn reset(&mut self) {
+        self.wait();
         self.zpass = 0;
         self.deferred.clear();
     }
 
     pub fn stats(&self) -> Stats {
-        self.stats
+        let mut stats = self.stats;
+        if let Some(m) = &self.metal {
+            m.stats(&mut stats);
+        }
+        stats
     }
 }
