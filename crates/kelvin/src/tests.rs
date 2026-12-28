@@ -5,6 +5,8 @@ use crate::vp::asm::{S, W, X, XYZW, Y, Z, end, op};
 use crate::*;
 
 mod hardware;
+#[cfg(target_os = "macos")]
+mod queue;
 mod pixels;
 mod random;
 mod state;
