@@ -204,7 +204,7 @@ impl Mcpx {
         Mcpx {
             lpc,
             smbus,
-            pm: Pm::with_soft_off(&[]),
+            pm: Pm::with_32_bit_timer(),
             ports: [0; PM_LEN],
             host: HostController::default(),
             smc: Smc::default(),

@@ -1906,7 +1906,8 @@ impl Emit {
                     self.a.umulh(T_A, T_A, T_B);
                     self.a.ldr(Width::X, T_B, STATE, state::PM_ADD as i32);
                     self.a.add(Size::X, T_A, T_A, T_B);
-                    self.a.ubfx(Size::W, guest_reg(0), T_A, 0, 24);
+                    self.a.ldr(Width::W, T_B, STATE, state::PM_MASK as i32);
+                    self.a.and(Size::W, guest_reg(0), T_A, T_B);
                     self.a.b(done);
                 }
                 self.a.bind(not_timer);

@@ -177,8 +177,8 @@ impl Jit {
         s.seg_loaded = 0;
         s.gdt_limit = cpu.gdtr.limit as u32;
         (s.tsc_origin, s.tsc_mul, s.tsc_last) = (cpu.tsc_origin, cpu.tsc_mul, cpu.tsc);
-        let (port, mul, add) = pm_timer.map_or((u32::MAX, 0, 0), |(p, m, a)| (p as u32, m, a));
-        (s.pm_port, s.pm_mul, s.pm_add) = (port, mul, add);
+        let (port, mul, add, mask) = pm_timer.map_or((u32::MAX, 0, 0, 0), |(p, m, a, mask)| (p as u32, m, a, mask));
+        (s.pm_port, s.pm_mul, s.pm_add, s.pm_mask) = (port, mul, add, mask);
         let l = &mut s.long;
         l.regs = cpu.regs;
         l.rip = cpu.eip;

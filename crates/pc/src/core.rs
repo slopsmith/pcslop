@@ -87,6 +87,8 @@ pub(crate) struct Clock {
     base_ns: u64,
     /// How fast the ACPI PM timer counts.
     pub pm_timer_hz: u64,
+    /// The bits it has: 24 or 32 of them.
+    pub pm_timer_mask: u32,
     /// The host tick count just after `start` was taken.
     pub start_ticks: u64,
     /// The same clock for device threads.
@@ -96,7 +98,7 @@ pub(crate) struct Clock {
 impl Clock {
     fn new() -> Clock {
         let start = Instant::now();
-        Clock { start, base_ns: 0, pm_timer_hz: PM_TIMER_HZ as u64, start_ticks: x86::cpu::host_ticks(), shared: SharedClock::new(start) }
+        Clock { start, base_ns: 0, pm_timer_hz: PM_TIMER_HZ as u64, pm_timer_mask: 0xff_ffff, start_ticks: x86::cpu::host_ticks(), shared: SharedClock::new(start) }
     }
 
     pub fn now_ns(&self) -> u64 {
@@ -110,7 +112,7 @@ impl Clock {
         self.shared.rebase(now_ns, self.start);
     }
 
-    /// `mul` and `add` such that the 24-bit ACPI PM timer count is
+    /// `mul` and `add` such that the ACPI PM timer's count is
     /// `umulh(host ticks, mul) + add`.
     pub fn pm_timer_formula(&self) -> (u64, u64) {
         let (numer, denom) = x86::cpu::host_timebase();
@@ -121,10 +123,10 @@ impl Clock {
     }
 
     pub fn pm_timer(&self) -> u32 {
-        (self.pm_count() & 0xff_ffff) as u32
+        self.pm_count() as u32 & self.pm_timer_mask
     }
 
-    /// The PM timer's count before it wraps at 24 bits.
+    /// The PM timer's count before it wraps.
     pub fn pm_count(&self) -> u64 {
         let (mul, add) = self.pm_timer_formula();
         let t = ((x86::cpu::host_ticks() as u128 * mul as u128) >> 64) as u64;

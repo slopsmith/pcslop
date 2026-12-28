@@ -280,6 +280,8 @@ pub struct State {
     pub pm_mul: u64,
     pub pm_add: u64,
     pub pm_port: u32,
+    /// The bits that the count has.
+    pub pm_mask: u32,
     pub dr: [u32; 8],
     /// Set by translated code after LLDT loaded the null selector in `ldtr_sel`.
     pub ldtr_nulled: u32,
@@ -555,6 +557,7 @@ pub const TSC_LAST: usize = offset_of!(State, tsc_last);
 pub const PM_MUL: usize = offset_of!(State, pm_mul);
 pub const PM_ADD: usize = offset_of!(State, pm_add);
 pub const PM_PORT: usize = offset_of!(State, pm_port);
+pub const PM_MASK: usize = offset_of!(State, pm_mask);
 pub const PORT_KEY: usize = offset_of!(State, port_key);
 pub const PORT_AT: usize = offset_of!(State, port_at);
 pub const PORT_END: usize = offset_of!(State, port_end);

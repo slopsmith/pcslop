@@ -91,15 +91,18 @@ pub fn smbus_base(c: &ConfigSpace) -> Option<u16> {
     (c.data[SMBHSTCFG] & 1 != 0 && base != 0).then_some(base)
 }
 
-#[derive(Default, snapshot::Snap)]
+#[derive(snapshot::Snap)]
 pub struct Pm {
     sts: u16,
     en: u16,
     cnt: u16,
     gpe_sts: [u8; 2],
     gpe_en: [u8; 2],
-    /// PM timer bit 23 when TMR_STS was last cleared.
+    /// The PM timer's count without its lower bits when TMR_STS was last cleared.
     tmr_epoch: u64,
+    /// The PM timer's highest bit, which sets TMR_STS when it flips.
+    #[snap(skip)]
+    timer_bit: u32,
     apm_sts: u8,
     smb: [u8; SMBUS_LEN as usize],
     pub power_off_requested: bool,
@@ -108,7 +111,17 @@ pub struct Pm {
     soft_off: &'static [u16],
 }
 
+impl Default for Pm {
+    fn default() -> Pm {
+        Pm { sts: 0, en: 0, cnt: 0, gpe_sts: [0; 2], gpe_en: [0; 2], tmr_epoch: 0, timer_bit: 23, apm_sts: 0, smb: [0; _], power_off_requested: false, soft_off: &[] }
+    }
+}
+
 impl Pm {
+    pub fn with_32_bit_timer() -> Pm {
+        Pm { timer_bit: 31, ..Pm::default() }
+    }
+
     pub fn with_soft_off(soft_off: &'static [u16]) -> Pm {
         Pm { soft_off, ..Pm::default() }
     }
@@ -129,13 +142,13 @@ impl Pm {
     }
 
     pub fn reset(&mut self) {
-        *self = Pm::with_soft_off(self.soft_off);
+        *self = Pm { timer_bit: self.timer_bit, ..Pm::with_soft_off(self.soft_off) };
     }
 
-    /// Sets TMR_STS once bit 23 of `count`, from `Clock::pm_count`, has
+    /// Sets TMR_STS once the highest bit of `count`, from `Clock::pm_count`, has
     /// flipped. XP's clock jumps 4.7 s if this runs ahead of the timer.
     fn update_timer_status(&mut self, count: u64) {
-        if count >> 23 != self.tmr_epoch {
+        if count >> self.timer_bit != self.tmr_epoch {
             self.sts |= pm1::TMR;
         }
     }
@@ -180,7 +193,7 @@ impl Pm {
             }
             2..=3 => byte(self.en, offset == 3),
             4..=5 => byte(self.cnt, offset == 5),
-            8..=11 => ((count & 0xff_ffff) >> (8 * (offset - 8))) as u8,
+            8..=11 => ((count & ((2 << self.timer_bit) - 1)) >> (8 * (offset - 8))) as u8,
             0x0c..=0x0d => self.gpe_sts[(offset - 0x0c) as usize],
             0x0e..=0x0f => self.gpe_en[(offset - 0x0e) as usize],
             _ => 0,
@@ -194,7 +207,7 @@ impl Pm {
                 self.update_timer_status(count);
                 let clear = (v as u16) << (8 * offset);
                 if clear & self.sts & pm1::TMR != 0 {
-                    self.tmr_epoch = count >> 23;
+                    self.tmr_epoch = count >> self.timer_bit;
                 }
                 self.sts &= !clear;
             }
@@ -369,6 +382,15 @@ mod tests {
         let mut pm = Pm::default();
         assert_eq!(pm.read(reg::PM_TMR, 4, 3_579_545), 3_579_545);
         assert_eq!(pm.read(reg::PM_TMR, 4, 2 * HALF + 5), 5);
+    }
+
+    #[test]
+    fn a_32_bit_timer_counts_past_24_bits_and_reports_the_flip_of_bit_31() {
+        let mut pm = Pm::with_32_bit_timer();
+        pm.reset();
+        assert_eq!(pm.read(reg::PM_TMR, 4, 1 << 24), 1 << 24);
+        assert_eq!(pm.read(reg::PM1_STS, 2, (1 << 31) - 1) as u16 & pm1::TMR, 0);
+        assert_ne!(pm.read(reg::PM1_STS, 2, 1 << 31) as u16 & pm1::TMR, 0);
     }
 
     #[test]

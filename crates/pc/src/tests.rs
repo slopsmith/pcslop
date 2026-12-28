@@ -103,9 +103,9 @@ fn the_pm_timer_reads_the_formula_translated_code_uses_at_3_58_mhz() {
     let mut b = board();
     assert_eq!(b.pm_timer(), None);
     enable_pm_io(&mut b);
-    let (port, mul, add) = b.pm_timer().unwrap();
+    let (port, mul, add, mask) = b.pm_timer().unwrap();
     assert_eq!(port, acpi::PM_BASE + pm::reg::PM_TMR);
-    let formula = || (((x86::cpu::host_ticks() as u128 * mul as u128) >> 64) as u64).wrapping_add(add) & 0xff_ffff;
+    let formula = || (((x86::cpu::host_ticks() as u128 * mul as u128) >> 64) as u64).wrapping_add(add) & u64::from(mask);
     let (before, read, after) = (formula(), b.io_read(port, 4) as u64, formula());
     assert!((read.wrapping_sub(before) & 0xff_ffff) <= (after.wrapping_sub(before) & 0xff_ffff));
     let t = std::time::Instant::now();

@@ -490,12 +490,12 @@ impl Board {
     }
 
     /// The ACPI PM timer as translated code computes it: its I/O port,
-    /// and `mul` and `add` such that the 24-bit count is
-    /// `umulh(host ticks, mul) + add`.
-    pub fn pm_timer(&self) -> Option<(u16, u64, u64)> {
+    /// and `mul`, `add` and `mask` such that the count is
+    /// `umulh(host ticks, mul) + add & mask`.
+    pub fn pm_timer(&self) -> Option<(u16, u64, u64, u32)> {
         let port = self.devices.at(self.parts.pm).pm_timer_port(&self.core.pci)?;
         let (mul, add) = self.core.clock.pm_timer_formula();
-        Some((port, mul, add))
+        Some((port, mul, add, self.core.clock.pm_timer_mask))
     }
 
     /// How often `tick` has to run for the system timer's interrupts to keep up,

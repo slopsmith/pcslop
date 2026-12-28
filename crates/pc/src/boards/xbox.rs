@@ -73,6 +73,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     core.rom_window = ROM_WINDOW;
     core.flat_ram = true;
     core.clock.pm_timer_hz = mcpx::PM_TIMER_HZ;
+    core.clock.pm_timer_mask = u32::MAX;
     let mut d = Devices::default();
 
     let south = d.len();

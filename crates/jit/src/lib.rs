@@ -389,7 +389,7 @@ pub struct Jit {
     seg_gen: u32,
     /// The segmented context whose epoch the state holds, or None for flat code.
     epoch_ctx: Option<u64>,
-    pm_timer: Option<(u16, u64, u64)>,
+    pm_timer: Option<(u16, u64, u64, u32)>,
     port_loans_short: u32,
     port_loan_pause: u32,
     /// This CPU's number in `shared`.
@@ -1183,7 +1183,7 @@ impl Jit {
 
     /// The ACPI PM timer's port and formula from `Board::pm_timer`, so
     /// translated kernel code reads it without an exit.
-    pub fn set_pm_timer(&mut self, timer: Option<(u16, u64, u64)>) {
+    pub fn set_pm_timer(&mut self, timer: Option<(u16, u64, u64, u32)>) {
         self.pm_timer = timer;
     }
 
@@ -1337,8 +1337,8 @@ impl Jit {
         s.tsc_origin = cpu.tsc_origin;
         s.tsc_mul = cpu.tsc_mul;
         s.tsc_last = cpu.tsc;
-        let (port, mul, add) = pm_timer.map_or((u32::MAX, 0, 0), |(p, m, a)| (p as u32, m, a));
-        (s.pm_port, s.pm_mul, s.pm_add) = (port, mul, add);
+        let (port, mul, add, mask) = pm_timer.map_or((u32::MAX, 0, 0, 0), |(p, m, a, mask)| (p as u32, m, a, mask));
+        (s.pm_port, s.pm_mul, s.pm_add, s.pm_mask) = (port, mul, add, mask);
         s.dr = cpu.dr.map(|v| v as u32);
         s.ldtr_nulled = 0;
         s.ldtr_sel = cpu.ldtr.selector as u32;
