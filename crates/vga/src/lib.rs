@@ -177,6 +177,12 @@ impl Vga {
         }
     }
 
+    /// Where in VRAM 0xA0000..0xB0000 is, if a bank window shows 64 KiB in one piece there to reads and writes alike.
+    pub fn plain_bank(&self) -> Option<u32> {
+        let w = self.ext_window.filter(|w| w.read == w.write && w.read[1] == w.read[0] + 0x8000)?;
+        (w.read[0] as usize + 0x1_0000 <= self.vram.len()).then_some(w.read[0])
+    }
+
     /// Replaces planar VGA decoding of 0xA0000..0xB0000 with a bank window, or restores it.
     pub fn set_bank_window(&mut self, w: Option<BankWindow>) {
         self.ext_window = w;

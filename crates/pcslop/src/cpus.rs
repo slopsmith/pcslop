@@ -348,6 +348,10 @@ impl Bus for CpuBus {
         Bus::set_legacy_memory(&mut **self, m)
     }
 
+    fn remapped(&self) -> bool {
+        Bus::remapped(&**self)
+    }
+
     fn take_remapped(&mut self) -> bool {
         Bus::take_remapped(&mut **self)
     }

@@ -753,6 +753,15 @@ impl Board {
         self.devices.get_mut(self.parts.display).framebuffer(&self.core.pci)
     }
 
+    /// The VRAM behind 0xA0000..0xB0000 while a display with a plain bank there gets every access.
+    /// Only for a single CPU: another one would go on using the bank it had.
+    pub fn vga_window(&mut self) -> Option<*mut u8> {
+        let window = self.devices.get_mut(self.parts.display).vga_window();
+        self.core.vga_bank = window.map(|(at, _)| at);
+        let usable = self.core.irq.lapics.len() <= 1 && self.core.display_has_legacy_memory();
+        window.filter(|_| usable).map(|(_, host)| host)
+    }
+
     /// What an access to the display's registers at `addr` would wait for, if it would.
     pub fn card_wait(&self, addr: u32, write: bool) -> Option<crate::display::CardWait> {
         self.devices.get(self.parts.display).wait_at(addr, write, &self.core.pci)
@@ -1329,6 +1338,10 @@ impl Bus for Board {
 
     fn set_legacy_memory(&mut self, m: LegacyMemory) {
         self.core.set_legacy_memory(m);
+    }
+
+    fn remapped(&self) -> bool {
+        self.core.remapped()
     }
 
     fn take_remapped(&mut self) -> bool {

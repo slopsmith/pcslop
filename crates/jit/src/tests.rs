@@ -4094,6 +4094,33 @@ fn framebuffer_writes_skip_the_host_and_are_reported_once() {
     assert_eq!(reports, [true, false], "the display must redraw after writes, and only then");
 }
 
+#[test]
+fn a_mapped_vga_window_takes_writes_without_the_host_and_reports_them() {
+    let code = [
+        0xbf, 0x04, 0x00, 0x0a, 0x00, // mov edi, 0xa0004
+        0xb8, 0x44, 0x33, 0x22, 0x11, // mov eax, 0x11223344
+        0xb9, 0x00, 0x10, 0x00, 0x00, // mov ecx, 0x1000
+        0xf3, 0xab, // rep stosd
+        0xf4,
+    ];
+    let len = 0x1_0000;
+    let layout = std::alloc::Layout::from_size_align(len, 16 << 10).unwrap();
+    let bank = unsafe { std::alloc::alloc_zeroed(layout) };
+    let _free = scopeguard(move || unsafe { std::alloc::dealloc(bank, layout) });
+    let mut cpu = flat_cpu(0x1000, 0x8000);
+    let mut bus = bus_with(0x1000, &code);
+    let mut written = false;
+    let stats = run_jit_with(
+        &mut cpu,
+        &mut bus,
+        |j| unsafe { j.shared.set_vga_window(Some(bank)).unwrap() },
+        |j| written = j.shared.take_framebuffer_written().unwrap(),
+    );
+    let pixels = unsafe { std::slice::from_raw_parts(bank, len) };
+    assert_eq!((&pixels[..4], &pixels[0x4000..0x4004], pixels[0x4004]), (&[0; 4][..], &[0x44, 0x33, 0x22, 0x11][..], 0));
+    assert_eq!((stats.mmio_exits, written), (0, true), "{stats:?}");
+}
+
 fn long_block_at_the_end_of_a_chunk(chunk_ends_at: Option<usize>) {
     let mut code = Vec::new();
     for _ in 0..31 {

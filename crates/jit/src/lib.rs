@@ -3565,7 +3565,7 @@ impl Jit {
     /// itself through the local APIC to come at once, so the block may not chain to the next one.
     fn note_requests<B: Bus>(&mut self, bus: &mut B) {
         self.state().irq = bus.intr() as u32;
-        if bus.smi_due() {
+        if bus.smi_due() || bus.remapped() {
             self.state().pending = 1;
         }
     }

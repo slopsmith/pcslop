@@ -220,6 +220,13 @@ impl Display {
         }
     }
 
+    /// The bank that 0xA0000..0xB0000 shows, if reads and writes go to the same one: its offset in VRAM and where that is.
+    pub fn vga_window(&mut self) -> Option<(u32, *mut u8)> {
+        let Card::GeForce(g) = &mut self.card else { return None };
+        let at = g.with_vga(|vga| vga.plain_bank())?;
+        Some((at, unsafe { g.vram_ptr().add(at as usize) }))
+    }
+
     pub fn mark_changed(&mut self) {
         match &mut self.card {
             Card::Std { vga, .. } => vga.mark_changed(),
@@ -290,6 +297,7 @@ impl Display {
         if g.irq() != before || g.take_irq_change() {
             core.irq.pci_changed = true;
         }
+        core.set_vga_bank(g.with_vga(|vga| vga.plain_bank()));
         let writes = g.take_config_writes();
         if !writes.is_empty() {
             for w in writes {

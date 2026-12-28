@@ -227,6 +227,8 @@ pub(crate) struct Core {
     legacy: LegacyMemory,
     /// What `shadowed_rom` or `hidden_ram` says changed.
     remapped: bool,
+    /// The VRAM offset that `Board::vga_window` last found at 0xA0000.
+    pub vga_bank: Option<u32>,
     /// The AGP aperture while it decodes.
     pub aperture: Option<Aperture>,
     /// Whether the chipset may cache aperture translations.
@@ -284,6 +286,7 @@ impl Core {
             shadow: Default::default(),
             legacy: LegacyMemory::default(),
             remapped: false,
+            vga_bank: None,
             aperture: None,
             gtlb: false,
             gtlb_epoch: 0,
@@ -310,12 +313,29 @@ impl Core {
     pub fn set_smram(&mut self, smram: Smram, tseg: Range<u32>) {
         let old = self.hidden_ram();
         (self.smram, self.tseg) = (smram, tseg);
-        self.remapped |= self.hidden_ram() != old;
+        self.remapped |= self.hidden_ram() != old || self.vga_bank.is_some();
     }
 
     pub fn set_legacy_memory(&mut self, m: LegacyMemory) {
-        self.remapped |= self.legacy.routing != m.routing;
+        self.remapped |= self.legacy.routing != m.routing || self.vga_bank.is_some();
         self.legacy = m;
+    }
+
+    pub fn remapped(&self) -> bool {
+        self.remapped
+    }
+
+    /// Notes what the display shows at 0xA0000 now.
+    pub fn set_vga_bank(&mut self, at: Option<u32>) {
+        self.remapped |= self.vga_bank != at;
+    }
+
+    /// Whether every access to 0xA0000..0xB0000 reaches the display.
+    pub fn display_has_legacy_memory(&self) -> bool {
+        self.smm == 0 && (LEGACY_START..LEGACY_START + 0x1_0000).step_by(0x4000).all(|a| {
+            let ram = self.smram_at(a);
+            !ram.read_ram && !ram.write_ram
+        })
     }
 
     pub fn take_remapped(&mut self) -> bool {
@@ -438,6 +458,7 @@ impl Core {
     }
 
     pub fn set_smm(&mut self, smm: bool) {
+        self.remapped |= self.vga_bank.is_some();
         self.smm = self.smm & !(1 << self.irq.cpu) | (smm as u32) << self.irq.cpu;
     }
 

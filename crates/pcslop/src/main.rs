@@ -744,7 +744,8 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             let t = Instant::now();
             let fb = board.framebuffer();
             j.set_pm_timer(board.pm_timer());
-            let r = unsafe { j.shared().set_framebuffer(fb) }
+            let window = board.vga_window();
+            let r = unsafe { j.shared().set_framebuffer(fb).and_then(|_| j.shared().set_vga_window(window)) }
                 .and_then(|_| j.shared().set_shadowed_rom(board.shadowed_rom()))
                 .and_then(|_| j.shared().set_hidden_ram(board.hidden_ram()))
                 .and_then(|_| j.run(&mut cpu, &mut board));

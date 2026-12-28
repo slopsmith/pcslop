@@ -39,7 +39,8 @@ struct Slot {
 }
 
 struct Inner {
-    fb: Option<Framebuffer>,
+    /// The linear framebuffer and the VGA window.
+    fbs: [Option<Framebuffer>; 2],
     shadowed_rom: [Option<bool>; 16],
     hidden_ram: Range<u32>,
     /// The CPUs that translated code on each physical page, a bit for each.
@@ -92,7 +93,7 @@ impl SharedVm {
             ram_len,
             cpus: (0..cpus).map(|_| slot()).collect(),
             code_cache: default_code_cache(cpus),
-            inner: Mutex::new(Inner { fb: None, shadowed_rom: [None; 16], hidden_ram: 0..0, code_pages: HashMap::default() }),
+            inner: Mutex::new(Inner { fbs: [None, None], shadowed_rom: [None; 16], hidden_ram: 0..0, code_pages: HashMap::default() }),
         })
     }
 
@@ -257,17 +258,30 @@ impl SharedVm {
     /// # Safety
     /// The host memory must stay valid and 16 KiB aligned while mapped.
     pub unsafe fn set_framebuffer(&self, fb: Option<(u32, *mut u8, usize)>) -> hvf::Result<()> {
+        unsafe { self.set_fb(0, fb) }
+    }
+
+    /// Maps the VRAM behind 0xA0000..0xB0000 like `set_framebuffer`, or leaves that range to the bus.
+    ///
+    /// # Safety
+    /// As for `set_framebuffer`.
+    pub unsafe fn set_vga_window(&self, host: Option<*mut u8>) -> hvf::Result<()> {
+        unsafe { self.set_fb(1, host.map(|h| (0xa_0000, h, 0x1_0000))) }
+    }
+
+    unsafe fn set_fb(&self, which: usize, fb: Option<(u32, *mut u8, usize)>) -> hvf::Result<()> {
         let want = fb.map(|(ipa, host, len)| (ipa as u64, host as usize, len));
         let mut inner = self.inner();
-        if inner.fb.as_ref().map(|f| (f.ipa, f.host, f.len)) == want {
+        let fb = &mut inner.fbs[which];
+        if fb.as_ref().map(|f| (f.ipa, f.host, f.len)) == want {
             return Ok(());
         }
-        if let Some(f) = inner.fb.take() {
+        if let Some(f) = fb.take() {
             self.vm.unmap(f.ipa, f.len)?;
         }
         if let Some((ipa, host, len)) = want {
             unsafe { self.vm.map(host as *mut u8, ipa, len, mem::READ)? };
-            inner.fb = Some(Framebuffer { ipa, host, len, written: false });
+            *fb = Some(Framebuffer { ipa, host, len, written: false });
         }
         Ok(())
     }
@@ -275,7 +289,7 @@ impl SharedVm {
     /// Lets the write to `ipa` through that just faulted, if the framebuffer is there.
     pub(crate) fn framebuffer_fault(&self, ipa: u64) -> hvf::Result<bool> {
         let mut inner = self.inner();
-        let Some(f) = inner.fb.as_mut().filter(|f| (f.ipa..f.ipa + f.len as u64).contains(&ipa)) else { return Ok(false) };
+        let Some(f) = inner.fbs.iter_mut().flatten().find(|f| (f.ipa..f.ipa + f.len as u64).contains(&ipa)) else { return Ok(false) };
         self.vm.protect(f.ipa, f.len, mem::READ | mem::WRITE)?;
         f.written = true;
         Ok(true)
@@ -284,10 +298,13 @@ impl SharedVm {
     /// True if translated code wrote the framebuffer since the last call.
     pub fn take_framebuffer_written(&self) -> hvf::Result<bool> {
         let mut inner = self.inner();
-        let Some(f) = inner.fb.as_mut().filter(|f| f.written) else { return Ok(false) };
-        self.vm.protect(f.ipa, f.len, mem::READ)?;
-        f.written = false;
-        Ok(true)
+        let mut any = false;
+        for f in inner.fbs.iter_mut().flatten().filter(|f| f.written) {
+            self.vm.protect(f.ipa, f.len, mem::READ)?;
+            f.written = false;
+            any = true;
+        }
+        Ok(any)
     }
 
     /// Maps the 16 KiB chunks of 0xC0000..0x100000 that read from RAM, as

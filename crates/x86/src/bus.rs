@@ -193,8 +193,13 @@ pub trait Bus {
     /// Tells the bus what the CPU's own registers say about memory below 1 MiB.
     fn set_legacy_memory(&mut self, _m: LegacyMemory) {}
 
-    /// Whether RAM and ROM traded places since the last call, so that a JIT
-    /// has to map them again.
+    /// Whether `take_remapped` would say so.
+    fn remapped(&self) -> bool {
+        false
+    }
+
+    /// Whether RAM, ROM and display memory traded places since the last call,
+    /// so that a JIT has to map them again.
     fn take_remapped(&mut self) -> bool {
         false
     }

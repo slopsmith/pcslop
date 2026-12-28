@@ -1267,6 +1267,30 @@ fn the_geforce_shows_its_registers_and_frame_buffer_and_the_makers_ids() {
 }
 
 #[test]
+fn the_geforces_bank_at_a0000_is_offered_for_mapping_until_it_moves_or_smram_covers_it() {
+    let mut b = geforce_board();
+    let crtc = |b: &mut Board, index: u8, v: u8| b.io_write(0x3d4, 2, (v as u32) << 8 | index as u32);
+    b.io_write(0x3c2, 1, 1);
+    assert_eq!(b.vga_window(), None, "a text mode has planes there");
+    b.take_remapped();
+    for (index, v) in [(0x1f, 0x57), (0x28, 3), (0x1d, 4), (0x1e, 4)] {
+        crtc(&mut b, index, v);
+    }
+    assert!(b.take_remapped());
+    let window = b.vga_window().unwrap();
+    b.write8(0xa_0010, 0x5a);
+    assert_eq!((unsafe { *window.add(0x10) }, b.read8(0xe002_0010)), (0x5a, 0x5a));
+    assert!(!b.take_remapped());
+    crtc(&mut b, 0x1e, 6);
+    assert!(b.take_remapped());
+    assert_eq!(b.vga_window(), None, "reads and writes reach different banks");
+    crtc(&mut b, 0x1e, 4);
+    assert!(b.vga_window().is_some());
+    b.set_smm(true);
+    assert!(b.take_remapped());
+}
+
+#[test]
 fn the_geforce_can_move_its_frame_buffer_through_its_own_registers() {
     let mut b = geforce_board();
     b.write32(0xe000_0000, 0xcafe_f00d);
