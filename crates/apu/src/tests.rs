@@ -294,6 +294,21 @@ fn a_22050_hz_sine_comes_out_at_its_frequency_and_half_level() {
 }
 
 #[test]
+fn output_that_starts_between_two_frames_plays_only_what_the_apu_has_written() {
+    let mut r = Rig::new();
+    r.program(GP, GP_SCRATCH, &GP_PROGRAM, &GP_BLOCK);
+    r.run(2);
+    r.set(reg::GPOFBASE0 + 8, 0);
+    r.samples(0..20_000);
+    r.voice(FLAT, PCM16_MONO, 20_000);
+    r.start(FLAT, 1);
+    r.listen(GP_RING);
+    r.run(100);
+    let left: Vec<i16> = r.heard().iter().map(|frame| frame[0]).collect();
+    assert!(left.len() > 2 * RING as usize / 4 && left.windows(2).all(|pair| (0..=1).contains(&(pair[1] - pair[0]))));
+}
+
+#[test]
 fn methods_choose_where_the_global_processor_writes() {
     let mut r = Rig::with_gp();
     r.method(method::SET_CURRENT_OUTBUF_SGE, 1);
@@ -515,6 +530,18 @@ fn the_encode_processor_writes_scratch_memory_to_its_fifo_every_eighth_frame() {
     assert_eq!(r.card.apu.read(reg::EPOFBASE0 + 8), 0x800);
     assert_eq!(r.peek(EP_RING), 0x0001_7fff);
     assert_eq!(r.peek(EP_RING + 0x3fc), 0x01ff_01fe);
+}
+
+#[test]
+fn a_program_that_sets_itself_up_first_still_handles_the_first_frame() {
+    let mut r = Rig::new();
+    let setup = [0x08f485, 0x000002]; // movep #2,x:$ffffc5
+    let program: Vec<u32> = setup.into_iter().chain(EP_PROGRAM.iter().enumerate().map(|(i, &word)| if i == 1 { word + 2 } else { word })).collect();
+    let (last, wait) = (program.len() - 1, 0x0c0002);
+    let program: Vec<u32> = program.into_iter().enumerate().map(|(i, word)| if i == last { wait } else { word }).collect();
+    r.program(EP, EP_SCRATCH, &program, EP_BLOCKS.as_flattened());
+    r.bin(0, 1);
+    assert_eq!(r.card.apu.read(reg::EPOFBASE0 + 8), 0x400);
 }
 
 #[test]

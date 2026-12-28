@@ -274,6 +274,8 @@ pub const RESET: u32 = 0xfffc;
 
 /// Bytes of scratch memory that become the program when a processor starts.
 const BOOT_LEN: usize = 0x2000;
+/// Cycles that a program has to set itself up before the first frame, 1 ms.
+const BOOT_CYCLES: i64 = 160_000;
 
 impl Processor {
     pub fn global() -> Processor {
@@ -347,6 +349,7 @@ impl Processor {
         for (address, word) in program.as_chunks::<4>().0.iter().enumerate() {
             self.core.memory.set_p(address as u32, u32::from_le_bytes(*word));
         }
+        self.core.run(BOOT_CYCLES, &mut Io { peripherals: &mut self.peripherals, regs, mem });
     }
 
     /// Lets the program handle a new frame, for `cycles` at most.

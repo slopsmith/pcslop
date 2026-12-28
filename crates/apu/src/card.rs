@@ -101,7 +101,13 @@ impl Card {
     pub fn ac97_write(&mut self, offset: u32, size: u8, value: u32, mem: &mut dyn DmaMemory) {
         match offset {
             0..MIXER_LEN => self.ac97.nam_write(offset as u16, size, value),
-            _ if MASTERS.contains(&offset) => self.ac97.nabm_write((offset - MIXER_LEN) as u16, size, value, mem),
+            _ if MASTERS.contains(&offset) => {
+                let played = self.ac97.playing();
+                self.ac97.nabm_write((offset - MIXER_LEN) as u16, size, value, mem);
+                if !played && self.ac97.playing() {
+                    self.ahead = 0;
+                }
+            }
             _ => {}
         }
     }
