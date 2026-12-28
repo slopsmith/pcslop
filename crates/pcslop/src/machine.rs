@@ -220,6 +220,7 @@ const CARDS: [(&str, &str, Card); 13] = [
     ("rtl8139", "Realtek RTL8139", Card::Nic(pc::nic::Model::Rtl8139)),
     ("ne2k-pci", "NE2000 PCI (Realtek RTL8029)", Card::Nic(pc::nic::Model::Ne2kPci)),
     ("yukon2", "Marvell Yukon 88E8053", Card::Nic(pc::nic::Model::Yukon2)),
+    ("nvnet", "NVIDIA nForce Ethernet", Card::Nic(pc::nic::Model::Nvnet)),
     ("voodoo2", "3dfx Voodoo 2", Card::Voodoo2),
     ("sblive", "Sound Blaster Live! Value", Card::Live),
 ];

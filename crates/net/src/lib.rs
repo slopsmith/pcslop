@@ -3,6 +3,7 @@
 mod eeprom;
 pub mod mcast;
 pub mod ne2000;
+pub mod nvnet;
 pub mod rtl8139;
 #[cfg(slirp)]
 pub mod slirp;
@@ -14,6 +15,7 @@ use libc as _;
 
 pub use eeprom::Eeprom93c46;
 pub use ne2000::Ne2000;
+pub use nvnet::Nvnet;
 pub use rtl8139::Rtl8139;
 pub use yukon2::Yukon2;
 

@@ -205,7 +205,7 @@ extension MachineConfig {
     var networkSummary: String {
         guard !networkSlots.isEmpty else { return "Off" }
         return networkSlots.compactMap { hardware.slots[$0] }.map { card in
-            let model = [CardID.rtl8139: "RTL8139", CardID.ne2k: "NE2000", CardID.yukon2: "Yukon 88E8053"][card.card] ?? card.card
+            let model = [CardID.rtl8139: "RTL8139", CardID.ne2k: "NE2000", CardID.yukon2: "Yukon 88E8053", CardID.nvnet: "nForce"][card.card] ?? card.card
             guard let network = card.network else { return "\(model), not connected" }
             switch network.kind {
             case .user:

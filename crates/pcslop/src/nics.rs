@@ -19,7 +19,7 @@ pub struct NicSpec {
     pub network: Network,
 }
 
-pub const USAGE: &str = "user[,hostfwd=...] | socket,mcast=ADDR:PORT[,localaddr=ADDR] | none, then [,model=rtl8139|ne2k_pci|yukon2][,mac=XX:XX:XX:XX:XX:XX]";
+pub const USAGE: &str = "user[,hostfwd=...] | socket,mcast=ADDR:PORT[,localaddr=ADDR] | none, then [,model=rtl8139|ne2k_pci|yukon2|nvnet][,mac=XX:XX:XX:XX:XX:XX]";
 
 /// Checks a `--nic` value.
 pub fn parse(spec: &str) -> Result<String, String> {
