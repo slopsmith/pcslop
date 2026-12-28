@@ -121,6 +121,30 @@ fn a_pointer_without_a_width_has_its_full_size() {
     }
 }
 
+#[test]
+fn a_two_color_pointer_inverts_keeps_or_replaces_screen_pixels() {
+    let mut r = card();
+    r.vram_mut()[0x1000..0x1000 + 640 * 4 * 2].fill(0x40);
+    // The top and the stem of XP's text cursor, as ATI's driver stores them.
+    r.vram_mut()[0x8000..0x8008].copy_from_slice(&[0xaa, 0xea, 0xef, 0xaf, 0xaa, 0xaa, 0xaa, 0xaa]);
+    r.vram_mut()[0x8010..0x8018].copy_from_slice(&[0xa4, 0xaa, 0xba, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]);
+    for (reg, v) in [
+        (D1CUR_CONTROL, 1),
+        (D1CUR_SURFACE_ADDRESS, 0x8000),
+        (D1CUR_SIZE, 0x1f_0001),
+        (D1CUR_COLOR1, 0x11_2233),
+        (D1CUR_COLOR2, 0xff_ffff),
+    ] {
+        write(&mut r, reg, v);
+    }
+    let mut out = Vec::new();
+    r.render(&mut out);
+    let inverted = |line: usize| (0..32).filter(|x| out[line * 640 + x] == 0xbf_bfbf).collect::<Vec<_>>();
+    assert_eq!(inverted(0), [7, 8, 9, 11, 12, 13]);
+    assert_eq!(inverted(1), [10]);
+    assert_eq!(out[640..643], [0x11_2233, 0xff_ffff, 0x40_4040]);
+}
+
 fn i2c(r: &mut Radeon, line: u32, bytes: &[u8], receive: u32) -> u32 {
     write(r, DC_I2C_STATUS1, DC_I2C_EVENTS);
     write(r, DC_I2C_RESET, 1);

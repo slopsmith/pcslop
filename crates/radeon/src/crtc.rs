@@ -193,8 +193,9 @@ fn expand6(v: u32) -> u32 {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CursorKind {
-    /// 16 pixels of AND bits, then 16 of XOR bits.
-    Mono,
+    /// Two bits a pixel, lowest first: one of these colors, the screen or its
+    /// inverse. The manual's 16 AND bits, then 16 XOR bits, is not what drivers write.
+    Mono([u32; 2]),
     /// Bit 31 keeps the screen pixel, then the low 24 bits are XORed on.
     AndXor,
     Premultiplied,
@@ -247,10 +248,12 @@ impl Radeon {
                 }
                 let dst = &mut out[y as usize * m.width as usize + x as usize];
                 let (i, j) = (i as usize, j as usize);
-                if c.kind == CursorKind::Mono {
-                    let at = j * 16 + i / 16 * 4 + i % 16 / 8;
-                    let bit = |b: u8| if b >> (7 - i % 8) & 1 != 0 { 0xff_ffff } else { 0 };
-                    *dst = (*dst & bit(byte(at))) ^ bit(byte(at + 2));
+                if let CursorKind::Mono(colors) = c.kind {
+                    *dst = match byte(j * 16 + i / 4) >> (i % 4 * 2) & 3 {
+                        2 => *dst,
+                        3 => *dst ^ 0xff_ffff,
+                        solid => colors[solid as usize],
+                    };
                     continue;
                 }
                 let at = j * 256 + i * 4;

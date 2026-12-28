@@ -63,6 +63,8 @@ const D1CUR_SURFACE_ADDRESS: u32 = 0x6408;
 const D1CUR_SIZE: u32 = 0x6410;
 const D1CUR_POSITION: u32 = 0x6414;
 const D1CUR_HOT_SPOT: u32 = 0x6418;
+const D1CUR_COLOR1: u32 = 0x641c;
+const D1CUR_COLOR2: u32 = 0x6420;
 const DC_LUT_RW_SELECT: u32 = 0x6480;
 const DC_LUT_RW_INDEX: u32 = 0x6488;
 const DC_LUT_SEQ_COLOR: u32 = 0x648c;
@@ -202,7 +204,7 @@ impl Radeon {
         let h = self.head()?;
         let ctl = self.reg(D1CUR_CONTROL + h);
         let kind = match (ctl >> 8) & 3 {
-            0 => CursorKind::Mono,
+            0 => CursorKind::Mono([D1CUR_COLOR1, D1CUR_COLOR2].map(|r| self.reg(r + h) & 0xff_ffff)),
             1 => CursorKind::AndXor,
             2 => CursorKind::Premultiplied,
             _ => CursorKind::Alpha,
