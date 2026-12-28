@@ -40,6 +40,7 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         public var serial: [String]
         public var drives: [String]
         public var options: [String]
+        public var freeUSBPorts: Int
         public var ownBIOS: Bool
         public var ownSound: Bool
         // Whether the board has an Apple SMC of its own.
@@ -59,6 +60,14 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
         public var hasFixedFloppy: Bool { ownBIOS && drives.contains("floppy-a") }
         public var networkSlots: [Slot] { slots.filter { HardwareCatalog.isNetworkSlot($0.id) } }
         public var takesVoodoo2: Bool { slot(for: CardID.voodoo2) != nil }
+        public var takesUSBKeyboard: Bool { options.contains("usbKeyboard") }
+
+        // Those of the devices that the board has ports for, the first ones first.
+        func plugged(_ devices: [USBDevice]?) -> [USBDevice]? {
+            let fit = devices?.filter { $0 != .keyboard || takesUSBKeyboard }.prefix(freeUSBPorts) ?? []
+            return fit.isEmpty ? nil : Array(fit)
+        }
+
         public var soundCards: [String] { slots.first { $0.id == "sound" }?.cards ?? [] }
     }
 
@@ -66,8 +75,9 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
     public var cpus: [Named]
     public var cards: [Card]
     public var drives: [Named]
+    public var printers: [Named]
 
-    public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [])
+    public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [], printers: [])
     public static let displayCards = [CardID.stdvga, CardID.radeon, CardID.x1600]
 
     // Cards that share the PCI slots with the network cards.
@@ -80,6 +90,16 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
     public func cpuName(_ id: String) -> String { cpus.first { $0.id == id }?.name ?? id }
     public func card(_ id: String) -> Card? { cards.first { $0.id == id } }
     public func cardName(_ id: String) -> String { card(id)?.name ?? id }
+
+    public func printerName(_ id: String) -> String { printers.first { $0.id == id }?.name ?? id }
+
+    func name(of device: USBDevice) -> String {
+        switch device {
+        case .keyboard: "USB keyboard"
+        case .named(let name): name
+        case .printer(let id, _): printerName(id)
+        }
+    }
 
     public static func ask(_ pcslop: URL) throws -> HardwareCatalog {
         let child = Process()
@@ -182,7 +202,7 @@ extension MachineConfig {
         }
         hardware.serial = hardware.serial.filter { board.serial.contains($0.key) }
         hardware.drives = hardware.drives.filter { board.drives.contains($0.key) }
-        if !board.options.contains("usbKeyboard") { hardware.usb = nil }
+        hardware.usb = board.plugged(hardware.usb)
         hardware.memory = board.memory.modules.map { Self.modules($0, slots: board.memory.slots, near: ramMiB) } ?? [ramMiB]
     }
 

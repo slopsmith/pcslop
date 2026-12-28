@@ -3,7 +3,7 @@ import ManagerCore
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case information, system, display, network, serial, sound, input, power, drives, advanced
+    case information, system, display, network, serial, sound, input, usb, power, drives, advanced
 
     var id: String { rawValue }
 
@@ -16,6 +16,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .serial: "Serial Ports"
         case .sound: "Sound"
         case .input: "Input"
+        case .usb: "USB"
         case .power: "Power"
         case .drives: "Disks and CD"
         case .advanced: "Advanced"
@@ -31,6 +32,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .serial: "cable.connector"
         case .sound: "speaker.wave.2"
         case .input: "computermouse"
+        case .usb: "printer"
         case .power: "battery.75percent"
         case .drives: "internaldrive"
         case .advanced: "wrench.and.screwdriver"
@@ -131,6 +133,7 @@ struct MachineSettings: View {
                 if board?.serial.isEmpty != true { row(.serial) }
                 row(.sound)
                 row(.input)
+                if board?.freeUSBPorts != 0 { row(.usb) }
                 if has("battery") { row(.power) }
             }
             Section("Drives") {
@@ -188,6 +191,7 @@ struct MachineSettings: View {
         case .serial: serial
         case .sound: sound
         case .input: input
+        case .usb: usb
         case .power: power
         case .drives: drives
         case .advanced: advanced
@@ -678,17 +682,50 @@ struct MachineSettings: View {
                 Text("On a click, until the guest's tablet driver loads").tag(CaptureMode.auto)
             }
             .pickerStyle(.radioGroup)
-            if has("usbKeyboard") {
-                Toggle("USB keyboard", isOn: Binding(
-                    get: { machine.config.hardware.usb?.contains("keyboard") == true },
-                    set: { machine.config.hardware.usb = $0 ? ["keyboard"] : nil }))
+        } footer: {
+            Text("With a USB tablet driver, Windows follows the Mac's pointer without capturing it.")
+        }
+    }
+
+    @ViewBuilder private var usb: some View {
+        let ports = board?.freeUSBPorts ?? 2
+        let full = (machine.config.hardware.usb?.count ?? 0) >= ports
+        if board?.takesUSBKeyboard != false {
+            Section {
+                Toggle("USB keyboard", isOn: $machine.config.usbKeyboard)
+                    .disabled(full && !machine.config.usbKeyboard)
+            } footer: {
+                Text("Keys go to the USB keyboard while the guest uses it, and to the PS/2 keyboard otherwise; Mac OS X has no PS/2 driver.")
+            }
+        }
+        Section {
+            Picker("Printer", selection: Binding(
+                get: { machine.config.printer?.id },
+                set: { id in machine.config.printer = id.map { ($0, machine.config.printer?.folder ?? "") } })
+            ) {
+                Text("None").tag(String?.none)
+                ForEach(printers, id: \.self) { Text(catalog.printerName($0)).tag(String?.some($0)) }
+            }
+            .disabled(full && machine.config.printer == nil)
+            if machine.config.printer != nil {
+                FileField(
+                    title: "Save PDFs to", path: Binding(
+                        get: { machine.config.printer?.folder }, set: { machine.config.printer?.folder = $0 ?? "" }),
+                    placeholder: "No folder", message: "Choose a folder for the printer's PDFs.", directory: true)
             }
         } footer: {
             Text(
-                "With a USB tablet driver, Windows follows the Mac's pointer without capturing it."
-                    + (has("usbKeyboard")
-                        ? " Keys go to the USB keyboard while the guest uses it, and to the PS/2 keyboard otherwise; Mac OS X has no PS/2 driver." : ""))
+                full && machine.config.printer == nil
+                    ? "The USB keyboard has the only free port. Turn it off to connect a printer."
+                    : "Every print becomes a PDF in the folder. This needs Ghostscript on the Mac; without it, the printer saves PostScript files."
+                        + (ports == 1 ? " The board has one free port, for a keyboard or a printer." : ""))
         }
+    }
+
+    // A printer that only the file knows stays available.
+    private var printers: [String] {
+        let ids = catalog.printers.map(\.id)
+        return ids + [machine.config.printer?.id].compactMap { $0 }.filter { !ids.contains($0) }
     }
 
     private var power: some View {

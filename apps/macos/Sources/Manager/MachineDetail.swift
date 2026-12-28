@@ -173,6 +173,9 @@ struct MachineDetail: View {
                 if let serial = c.serialSummary {
                     InfoRow("cable.connector", "Serial", serial)
                 }
+                if let printer = c.printerSummary(catalog) {
+                    InfoRow("printer", "Printer", printer)
+                }
                 if let mac = c.macHardwareSummary {
                     InfoRow("apple.logo", "Mac hardware", mac)
                 }

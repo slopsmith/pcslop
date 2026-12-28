@@ -24,7 +24,7 @@ struct MachineTests {
             "com1": SerialPort(kind: .stderr), "com2": SerialPort(kind: .tcp, target: "localhost:5300"),
             "com3": SerialPort(kind: .file, target: "com3.log"),
         ]
-        config.hardware.usb = ["keyboard"]
+        config.hardware.usb = [.keyboard, .printer(id: "from-a-newer-pcslop", folder: "/Prints")]
         config.hardware.clock = ClockConfig(date: Date(timeIntervalSince1970: 998_658_300))
         config.host.renderer = .cpu
         config.host.captureMouse = .auto
@@ -73,6 +73,33 @@ struct MachineTests {
         #expect(config.problems(on: .init(fileExists: { $0 == "/here.iso" })).count == 1)
     }
 
+    @Test func usbDevicesAreWrittenAsPcslopReadsThem() throws {
+        let json = #"["keyboard",{"folder":"/Prints","printer":"hp-color-laserjet-4550"}]"#
+        let devices = try JSONDecoder().decode([USBDevice].self, from: Data(json.utf8))
+        #expect(devices == [.keyboard, .printer(id: "hp-color-laserjet-4550", folder: "/Prints")])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        #expect(String(decoding: try encoder.encode(devices), as: UTF8.self) == json)
+    }
+
+    @Test func aPrinterNeedsAFolderWhichItMakesItself() {
+        var config = MachineConfig()
+        config.printer = ("hp-color-laserjet-4550", "")
+        #expect(config.problems(on: .init(fileExists: { _ in false })).count == 1)
+        config.printer?.folder = "/new"
+        #expect(config.problems(on: .init(fileExists: { _ in false })).isEmpty)
+    }
+
+    @Test func theKeyboardAndThePrinterComeAndGoAlone() {
+        var config = MachineConfig()
+        config.usbKeyboard = true
+        config.printer = ("hp-color-laserjet-4550", "/Prints")
+        config.usbKeyboard = false
+        #expect(config.hardware.usb == [.printer(id: "hp-color-laserjet-4550", folder: "/Prints")])
+        config.printer = nil
+        #expect(config.hardware.usb == nil)
+    }
+
     @Test func aDiskGoesWithItsImageButADriveStays() {
         var config = MachineConfig()
         config.setImage("primary-master", .disk, "/d.img")
@@ -92,19 +119,20 @@ struct HardwareCatalogTests {
                "slots": [{"id": "agp", "name": "AGP", "cards": ["radeon-9700-pro"]}, {"id": "video", "name": "Video", "cards": ["stdvga"]},
                          {"id": "sound", "name": "Sound", "cards": ["ac97-ich", "hda-ich7"]},
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}, {"id": "pci8", "name": "PCI 8", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}],
-               "serial": ["com1", "com2", "com3", "com4"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["ide", "hpet", "smc", "battery", "boot", "usbKeyboard"], "ownBIOS": false, "ownSound": false, "ownSMC": false, "hasBIOS": true},
+               "serial": ["com1", "com2", "com3", "com4"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["ide", "hpet", "smc", "battery", "boot", "usbKeyboard"], "freeUSBPorts": 1, "ownBIOS": false, "ownSound": false, "ownSMC": false, "hasBIOS": true},
               {"id": "asus-p4b", "name": "ASUS P4B", "cpus": ["pentium4-400"], "sockets": 1, "memory": {"slots": 3, "modules": [64, 128, 256, 512]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga", "radeon-9700-pro"]}, {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}],
-               "serial": ["com1", "com2"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["usbKeyboard"], "ownBIOS": true, "ownSound": true, "ownSMC": false, "hasBIOS": false},
+               "serial": ["com1", "com2"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["usbKeyboard"], "freeUSBPorts": 3, "ownBIOS": true, "ownSound": true, "ownSMC": false, "hasBIOS": false},
               {"id": "sony-pcv-rx360ds", "name": "Sony VAIO", "cpus": ["pentium3-133"], "sockets": 1, "memory": {"slots": 2, "modules": [64, 128, 256]},
                "slots": [{"id": "agp", "name": "AGP", "cards": ["stdvga"]}, {"id": "lan", "name": "Built-in LAN", "cards": ["rtl8139"]},
                          {"id": "pci1", "name": "PCI 1", "cards": ["rtl8139", "ne2k-pci", "voodoo2", "sblive"]}],
-               "serial": ["com1", "com2"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["usbKeyboard"], "ownBIOS": true, "ownSound": true, "ownSMC": false, "hasBIOS": true},
+               "serial": ["com1", "com2"], "drives": ["floppy-a", "floppy-b", "primary-master", "primary-slave", "secondary-master"], "options": ["usbKeyboard"], "freeUSBPorts": 3, "ownBIOS": true, "ownSound": true, "ownSMC": false, "hasBIOS": true},
               {"id": "apple-imac41", "name": "Apple iMac4,1", "cpus": ["core-duo"], "sockets": 1, "memory": {"slots": 2, "modules": [256, 512, 1024]},
                "slots": [{"id": "graphics", "name": "Built-in graphics", "cards": ["radeon-x1600"]}, {"id": "lan", "name": "Built-in Ethernet", "cards": ["yukon2"]}],
-               "serial": [], "drives": ["primary-master", "primary-slave", "secondary-master"], "options": [], "ownBIOS": true, "ownSound": true, "ownSMC": true, "hasBIOS": true}],
+               "serial": [], "drives": ["primary-master", "primary-slave", "secondary-master"], "options": [], "freeUSBPorts": 5, "ownBIOS": true, "ownSound": true, "ownSMC": true, "hasBIOS": true}],
              "cpus": [], "cards": [{"id": "stdvga", "name": "Standard VGA"}, {"id": "sblive", "name": "Sound Blaster Live! Value"}, {"id": "voodoo2", "name": "3dfx Voodoo 2"}, {"id": "radeon-9700-pro", "name": "ATI Radeon 9700 Pro", "hasBIOS": false},
-                       {"id": "radeon-x1600", "name": "ATI Radeon X1600", "hasBIOS": true}], "drives": []}
+                       {"id": "radeon-x1600", "name": "ATI Radeon X1600", "hasBIOS": true}], "drives": [],
+             "printers": [{"id": "hp-color-laserjet-4550", "name": "HP Color LaserJet 4550"}]}
             """.utf8))
 
     @Test func movingToARealBoardKeepsWhatFits() throws {
@@ -225,12 +253,24 @@ struct HardwareCatalogTests {
     @Test func anIMacBringsItsOwnGraphicsAndTheNextBoardGetsAPlainCard() throws {
         var config = MachineConfig()
         config.hardware.drives["floppy-a"] = Drive(type: .floppy)
-        config.hardware.usb = ["keyboard"]
+        config.hardware.usb = [.keyboard]
         config.move(to: try #require(Self.catalog.board("apple-imac41")))
         #expect(config.hardware.drives["floppy-a"] == nil && config.hardware.usb == nil, "an iMac takes neither")
         #expect(config.hardware.slots == ["graphics": SlotCard(card: CardID.x1600), "lan": SlotCard(card: CardID.yukon2, network: NetworkConfig())])
         config.move(to: try #require(Self.catalog.board("asus-p4b")))
         #expect(config.displayCard == CardID.stdvga)
+    }
+
+    @Test(arguments: [
+        ("asus-p4b", ["USB keyboard", "HP Color LaserJet 4550"]),
+        ("apple-imac41", ["HP Color LaserJet 4550"]),
+        ("virtual-i440bx", ["USB keyboard"]),
+    ])
+    func usbDevicesMoveToABoardWithPortsForThem(board: String, after: [String]) throws {
+        var config = MachineConfig()
+        config.hardware.usb = [.keyboard, .printer(id: "hp-color-laserjet-4550", folder: "/Prints")]
+        config.move(to: try #require(Self.catalog.board(board)))
+        #expect(config.hardware.usb?.map(Self.catalog.name) == after)
     }
 
     @Test func boardsOfferOnlyTheDisplayCardsThatFit() throws {

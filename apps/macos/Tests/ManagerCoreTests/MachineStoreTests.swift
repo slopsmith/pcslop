@@ -132,9 +132,12 @@ struct MachineStoreTests {
         let disk = try store.createDisk(for: m.id, mebibytes: 1).path
         m.config.setImage("primary-master", .disk, disk)
         m.config.setImage("secondary-master", .cdrom, "/isos/xp.iso")
+        m.config.printer = ("hp-color-laserjet-4550", store.folder(of: m.id).appendingPathComponent("Prints").path)
         try store.save(m)
         let text = try String(contentsOf: store.file(of: m.id), encoding: .utf8)
         #expect(text.contains(#""image" : "disk.img""#) && text.contains(#""image" : "/isos/xp.iso""#))
+        #expect(text.contains(#""folder" : "Prints""#))
+        #expect(store.loadAll().first?.config.printer?.folder.hasSuffix("/\(m.id.uuidString)/Prints") == true)
         #expect(store.loadAll().first?.config.image("primary-master").map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }
             == URL(fileURLWithPath: disk).resolvingSymlinksInPath())
         var copy = m

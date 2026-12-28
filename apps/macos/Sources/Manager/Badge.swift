@@ -239,9 +239,13 @@ extension MachineConfig {
     var macHardwareSummary: String? {
         let parts = [
             hardware.board.hpet == true ? "HPET" : nil, hardware.board.smc == true ? "Apple SMC" : nil,
-            hardware.usb?.contains("keyboard") == true ? "USB keyboard" : nil,
+            usbKeyboard ? "USB keyboard" : nil,
         ].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
+    func printerSummary(_ catalog: HardwareCatalog) -> String? {
+        printer.map { "\(catalog.printerName($0.id)) to \(fileName($0.folder) ?? "nowhere")" }
     }
 
     static func memory(_ mib: Int) -> String {

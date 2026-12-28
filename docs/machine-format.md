@@ -60,7 +60,7 @@ Later sources win: the file, then its `host.args`, then the command line's optio
 | `slots` | A card for each slot, below |
 | `drives` | `floppy-a`, `floppy-b` (`"type": "floppy"`), `primary-master`, `primary-slave` (`"disk"`), `secondary-master` (`"cdrom"`), each with an `image`. Floppy and CD-ROM drives may be empty. On the `aopen-i945gtm-vhl`, `gigabyte-ga-k8n51gmf` and `apple-imac41` the disks are on Serial ATA ports 0 and 2 and the CD-ROM drive is the parallel ATA master |
 | `serial` | `com1` to `com4`: `{ "type": "none" }`, `"stderr"`, `"file"` with a `path`, or `"tcp"` with an `address` to dial |
-| `usb` | `["keyboard"]` plugs in a USB keyboard |
+| `usb` | A list of devices: `"keyboard"`, and `{ "printer": "hp-color-laserjet-4550", "folder": "Prints" }`, which saves every print as a PDF in the folder. `--list-hardware` tells how many a board has ports for |
 | `clock.start` | Local date and time at which the guest's clock starts, such as `1999-12-31T23:59` |
 
 The keys under `board` other than `model` are for the virtual boards. A real board has the parts it was built with, and its boot order is in its BIOS setup.

@@ -84,6 +84,22 @@ struct BoardChooserTests {
         #expect(config == start)
     }
 
+    @Test func aPrinterWithoutAPortIsNamedAndComesBack() throws {
+        var start = MachineConfig()
+        start.move(to: try #require(catalog.board("asus-p4b")))
+        start.hardware.usb = [.keyboard, .printer(id: "hp-color-laserjet-4550", folder: "/Prints")]
+        var (config, boards) = (start, BoardChooser(start))
+        try move(&config, &boards, to: BoardID.bx)
+        #expect(boards.change?.dropped.contains("HP Color LaserJet 4550") == true)
+        try move(&config, &boards, to: "asus-p4b")
+        #expect(config == start)
+        try move(&config, &boards, to: "apple-imac41")
+        #expect(boards.change?.dropped.contains("USB keyboard") == true)
+        config.printer?.folder = "/Other"
+        try move(&config, &boards, to: "asus-p4b")
+        #expect(config.hardware.usb == [.keyboard, .printer(id: "hp-color-laserjet-4550", folder: "/Other")])
+    }
+
     @Test func realBoardsHaveAFloppyDriveWithoutASetting() {
         let config = MachineConfig()
         #expect(config.hasFloppyA(on: catalog.board("asus-p4b")))

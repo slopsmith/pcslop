@@ -116,7 +116,7 @@ extension MachineV1.Config {
             let target = port.target.trimmingCharacters(in: .whitespaces)
             if !target.isEmpty { out.hardware.serial["com\(n + 1)"] = SerialPort(kind: kind, target: target) }
         }
-        out.hardware.usb = usbKeyboard == true ? ["keyboard"] : nil
+        out.hardware.usb = usbKeyboard == true ? [.keyboard] : nil
         out.hardware.clock = rtcBase.map { ClockConfig(date: $0) }
 
         out.host.renderer = radeon ? renderer.flatMap(Renderer.init) : nil

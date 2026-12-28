@@ -82,7 +82,7 @@ public struct MachineStore: Sendable {
         switch try Self.decoder.decode(Version.self, from: data).version {
         case Machine.fileVersion:
             var machine = try Self.decoder.decode(Machine.self, from: data)
-            machine.mapImages { $0.hasPrefix("/") ? $0 : dir.appendingPathComponent($0).path }
+            machine.mapPaths { $0.hasPrefix("/") ? $0 : dir.appendingPathComponent($0).path }
             return machine
         case nil:
             let machine = try Self.decoder.decode(MachineV1.self, from: data).machine
@@ -133,7 +133,7 @@ public struct MachineStore: Sendable {
     private func write(_ machine: Machine, in dir: URL) throws {
         var machine = machine
         let inside = dir.path + "/"
-        machine.mapImages { $0.hasPrefix(inside) ? String($0.dropFirst(inside.count)) : $0 }
+        machine.mapPaths { $0.hasPrefix(inside) ? String($0.dropFirst(inside.count)) : $0 }
         try Self.encoder.encode(machine).write(to: dir.appendingPathComponent(Self.machineFile), options: .atomic)
     }
 
@@ -200,10 +200,11 @@ struct MachineFileError: Error {
 }
 
 extension Machine {
-    mutating func mapImages(_ change: (String) -> String) {
+    mutating func mapPaths(_ change: (String) -> String) {
         for bay in config.hardware.drives.keys {
             if let image = config.hardware.drives[bay]?.image { config.hardware.drives[bay]?.image = change(image) }
         }
+        if let printer = config.printer, !printer.folder.isEmpty { config.printer?.folder = change(printer.folder) }
     }
 }
 

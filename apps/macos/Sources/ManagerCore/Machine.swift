@@ -288,6 +288,41 @@ public struct ClockConfig: Sendable, Hashable, Codable {
     }
 }
 
+public enum USBDevice: Sendable, Hashable, Codable {
+    // By name, "keyboard" being the only one that pcslop has.
+    case named(String)
+    // Its PDFs go into the folder, which is an absolute path here, as a drive's image is.
+    case printer(id: String, folder: String)
+
+    public static let keyboard = USBDevice.named("keyboard")
+
+    var isPrinter: Bool { if case .printer = self { true } else { false } }
+    func isSameKind(as other: USBDevice) -> Bool { self == other || isPrinter && other.isPrinter }
+
+    private enum Keys: String, CodingKey { case printer, folder }
+
+    public init(from decoder: Decoder) throws {
+        if let name = try? decoder.singleValueContainer().decode(String.self) {
+            self = .named(name)
+        } else {
+            let c = try decoder.container(keyedBy: Keys.self)
+            self = .printer(id: try c.decode(String.self, forKey: .printer), folder: try c.decodeIfPresent(String.self, forKey: .folder) ?? "")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case .named(let name):
+            var c = encoder.singleValueContainer()
+            try c.encode(name)
+        case .printer(let id, let folder):
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode(id, forKey: .printer)
+            try c.encode(folder, forKey: .folder)
+        }
+    }
+}
+
 public struct HardwareConfig: Sendable, Hashable, Codable {
     public var board = BoardConfig(model: BoardID.fx, battery: .host)
     public var cpu: CPUConfig? = CPUConfig(model: "pentium4")
@@ -300,7 +335,7 @@ public struct HardwareConfig: Sendable, Hashable, Codable {
     ]
     public var drives = ["secondary-master": Drive(type: .cdrom)]
     public var serial: [String: SerialPort] = [:]
-    public var usb: [String]?
+    public var usb: [USBDevice]?
     public var clock: ClockConfig?
 
     public init() {}
@@ -313,7 +348,7 @@ public struct HardwareConfig: Sendable, Hashable, Codable {
         slots = try c.decodeIfPresent([String: SlotCard].self, forKey: .slots) ?? [:]
         drives = try c.decodeIfPresent([String: Drive].self, forKey: .drives) ?? [:]
         serial = try c.decodeIfPresent([String: SerialPort].self, forKey: .serial) ?? [:]
-        usb = try c.decodeIfPresent([String].self, forKey: .usb)
+        usb = try c.decodeIfPresent([USBDevice].self, forKey: .usb)
         clock = try c.decodeIfPresent(ClockConfig.self, forKey: .clock)
     }
 
@@ -358,6 +393,27 @@ public struct MachineConfig: Sendable, Hashable {
     public var ramMiB: Int { hardware.memory.reduce(0, +) }
     public var networkSlots: [String] {
         hardware.slots.filter { HardwareCatalog.isNetworkSlot($0.key) && !HardwareCatalog.otherCards.contains($0.value.card) }.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    public var usbKeyboard: Bool {
+        get { hardware.usb?.contains(.keyboard) == true }
+        set { setUSB(newValue ? .keyboard : nil) { $0 == .keyboard } }
+    }
+
+    public var printer: (id: String, folder: String)? {
+        get {
+            for case .printer(let id, let folder) in hardware.usb ?? [] { return (id, folder) }
+            return nil
+        }
+        set { setUSB(newValue.map { .printer(id: $0.id, folder: $0.folder) }) { $0.isPrinter } }
+    }
+
+    private mutating func setUSB(_ device: USBDevice?, where isOld: (USBDevice) -> Bool) {
+        var all = hardware.usb ?? []
+        let at = all.firstIndex(where: isOld) ?? all.endIndex
+        all.removeAll(where: isOld)
+        if let device { all.insert(device, at: at) }
+        hardware.usb = all.isEmpty ? nil : all
     }
 
     public func image(_ bay: String) -> String? {
@@ -419,6 +475,7 @@ public struct MachineConfig: Sendable, Hashable {
         for (port, config) in hardware.serial.sorted(by: { $0.key < $1.key }) {
             if let problem = config.problem(name: port.uppercased()) { out.append(problem) }
         }
+        if let printer, printer.folder.nonBlank == nil { out.append("Choose a folder for the printer's PDFs.") }
         return out
     }
 }

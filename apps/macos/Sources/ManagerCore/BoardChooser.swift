@@ -33,7 +33,7 @@ public struct BoardChooser: Sendable {
             let here = catalog.board(current.board.model)
             known.drives = known.drives.filter { here?.drives.contains($0.key) == false }.merging(current.drives) { $1 }
                 .filter { next.drives.contains($0.key) }
-            if here?.options.contains("usbKeyboard") == true { known.usb = current.usb }
+            known.usb = Self.usb(known.usb ?? [], changedOn: here, to: current.usb ?? [], next: next)
             known.clock = current.clock
             config.hardware = known
             chosen = known
@@ -45,6 +45,17 @@ public struct BoardChooser: Sendable {
         moved = config.hardware
         let change = Self.change(from: from, to: moved, in: catalog)
         self.change = change.isEmpty ? nil : change
+    }
+
+    // What the user has plugged in by now, with the devices that the board in between had no port for.
+    private static func usb(
+        _ known: [USBDevice], changedOn here: HardwareCatalog.Board?, to current: [USBDevice], next: HardwareCatalog.Board
+    ) -> [USBDevice]? {
+        let kept = here?.plugged(known) ?? []
+        let back = known.compactMap { device in
+            current.first { $0.isSameKind(as: device) } ?? (kept.contains(device) ? nil : device)
+        }
+        return next.plugged(back + current.filter { device in !known.contains { $0.isSameKind(as: device) } })
     }
 
     private static func change(from old: HardwareConfig, to new: HardwareConfig, in catalog: HardwareCatalog) -> Change {
@@ -63,12 +74,13 @@ public struct BoardChooser: Sendable {
         let drives = old.drives.keys.filter { new.drives[$0] == nil }.sorted().map { bay in
             catalog.drives.first { $0.id == bay }?.name ?? bay
         }
+        let usb = (old.usb ?? []).filter { device in !(new.usb ?? []).contains { $0.isSameKind(as: device) } }.map(catalog.name)
         let options = [
             old.board.hpet == true && new.board.hpet != true ? "HPET" : nil,
             old.board.smc == true && new.board.smc != true ? "Apple SMC" : nil,
         ].compactMap { $0 }
         return Change(
-            dropped: cards.map(catalog.cardName) + ports + drives + options, cpu: old.cpu?.model != new.cpu?.model || old.cpu?.count != new.cpu?.count,
+            dropped: cards.map(catalog.cardName) + ports + drives + usb + options, cpu: old.cpu?.model != new.cpu?.model || old.cpu?.count != new.cpu?.count,
             memory: old.memory.reduce(0, +) != new.memory.reduce(0, +))
     }
 }

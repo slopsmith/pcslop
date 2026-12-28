@@ -31,6 +31,7 @@ struct FileField: View {
     var kinds: [UTType] = FileKind.any
     var message: String?
     var detail: String?
+    var directory = false
 
     var body: some View {
         LabeledContent(title) {
@@ -47,7 +48,7 @@ struct FileField: View {
                 }
                 Spacer(minLength: 0)
                 Button("Choose…") {
-                    if let url = FilePicker.open(kinds: kinds, message: message) { path = url.path }
+                    if let url = FilePicker.open(kinds: kinds, message: message, directory: directory) { path = url.path }
                 }
                 if shown != nil {
                     Button("Clear", systemImage: "xmark.circle.fill") { path = nil }
