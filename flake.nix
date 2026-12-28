@@ -59,6 +59,7 @@
             pkgs.acpica-tools
             pkgs.cargo
             pkgs.clippy
+            pkgs.ghostscript
             pkgs.nasm
             pkgs.pkg-config
             pkgs.rustc

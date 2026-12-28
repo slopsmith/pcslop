@@ -65,6 +65,8 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | USB | [OHCI 1.0a](https://www.usb.org/sites/default/files/documents/hcir1_0a.pdf) | The MCP51's USB 1.1 controller |
 | USB | [`lsusb -v` of an Apple IR receiver](https://lkml.iu.edu/hypermail/linux/kernel/1311.0/02887.html), posted by James Henstridge | The descriptors of 05AC:8240 |
 | USB | [Descriptors of a CH340S cable](https://bugs.launchpad.net/ubuntu/+source/cups/+bug/910272/comments/35) and USB Printing Devices 1.1 | The USB to parallel cable |
+| Printer | HP PJL Technical Reference Manual (5021-0380), Adobe Document Structuring Conventions 3.0 (5001) | The LaserJet's answers |
+| Printer | [Red Hat bug 139799](https://bugzilla.redhat.com/show_bug.cgi?id=139799) | The device ID of a real Color LaserJet 4550 |
 | Network | Linux 2.6.24 `drivers/net/sky2.c`, by Stephen Hemminger | GPL-2.0, facts only and no code: what the driver expects of the iMac4,1's Marvell 88E8053, for which there is no public manual |
 | Chipset | Intel 82093AA I/O APIC (290566), MultiProcessor Spec 1.4 (242016) | |
 | Chipset | PCI Local Bus Spec 2.2 | PCI-SIG copyright; bitsavers copy, strictly local |

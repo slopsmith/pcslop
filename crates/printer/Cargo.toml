@@ -1,0 +1,11 @@
+[package]
+name = "printer"
+description = "Laser printers for a parallel port, whose pages become PDFs on the host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+parallel = { path = "../parallel" }
+snapshot = { path = "../snapshot" }
