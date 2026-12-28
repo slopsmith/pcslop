@@ -439,6 +439,43 @@ fn methods_wait_until_the_driver_has_finished_with_an_interrupt() {
 }
 
 #[test]
+fn the_older_3d_class_draws_a_masked_picture() {
+    const TARGET: u32 = 0x10000;
+    let mut r = Rig::new();
+    for (address, texels) in [(0x4000, 0x0011_2233), (0x4004, 0x0044_5566), (0x5000, 0x0000_ff00)] {
+        r.put_pixel(address, texels);
+    }
+    r.object(1, 0x96, 0);
+    r.send(1, 0x184, &[VRAM_DMA]);
+    r.send(1, 0x194, &[VRAM_DMA]);
+    r.send(1, 0x200, &[64 << 16, 64 << 16, 0x108, 0x0100_0100, TARGET]);
+    r.send(1, 0x2c0, &[0x7ff_0800]);
+    r.send(1, 0x2e0, &[0x7ff_0800]);
+    r.send(1, 0x358, &[0x0101_0101]);
+    r.send(1, 0x398, &[65536f32.to_bits()]);
+    r.send(1, 0x6e8, &[(-2048f32).to_bits(), (-2048f32).to_bits()]);
+    for i in 0..4 {
+        r.send(1, 0x500 + 20 * i, &[1f32.to_bits()]);
+    }
+    let picture = 0x3300_1951;
+    let mask = 0x3300_1dd1;
+    r.send(1, 0x218, &[0x4000, 0x5000, picture, mask, 1 << 30, 1 << 30, 64 << 16, 64 << 16]);
+    r.send(1, 0x240, &[2 << 16 | 1, 2 << 16 | 1, 0x1100_0000, 0x1100_0000]);
+    r.send(1, 0x260, &[0x1819_0000, 0, 0x0819_0000, 0]);
+    r.send(1, 0x278, &[0xc00, 0, 0xc00, 0x1800_0000, 0x300c_0000, 0x1c80]);
+    r.send(1, 0xdfc, &[8]);
+    for (x, y) in [(0u32, 0u32), (2, 0), (2, 1), (0, 1)] {
+        r.send(1, 0xc98, &[y << 16 | x]);
+        r.send(1, 0xcc0, &[y << 16 | x]);
+        r.send(1, 0xc00, &[(x as f32 + 1.0).to_bits(), (y as f32).to_bits(), 0]);
+    }
+    r.send(1, 0xdfc, &[0]);
+    r.run();
+    assert_eq!([0, 4, 8, 12].map(|x| r.pixel(TARGET + x) & 0xff_ffff), [0, 0, 0x44_5566, 0]);
+    assert_eq!(r.g.graph.unknown, 0);
+}
+
+#[test]
 fn a_flip_reaches_a_channel_whose_context_is_put_away() {
     let mut r = Rig::new();
     r.object(1, 0x97, 0);

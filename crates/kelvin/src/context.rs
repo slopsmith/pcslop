@@ -448,7 +448,7 @@ fn short(v: u32) -> f32 {
 }
 
 impl Context {
-    pub(crate) fn reg(&self, method: u32) -> u32 {
+    pub fn reg(&self, method: u32) -> u32 {
         self.regs[method as usize / 4]
     }
 

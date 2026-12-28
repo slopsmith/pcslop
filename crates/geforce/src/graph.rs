@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use kelvin::{Dma, Engine, Event, Order, Target};
 
+use crate::celsius::{self, CLASS_CELSIUS};
 use crate::mem::{DmaObject, ramin_word};
 use crate::regs::*;
 use crate::twod::{SubchannelState, TwoD};
@@ -427,6 +428,9 @@ impl GeForce {
         if self.object_class(subc) == CLASS_KELVIN {
             return self.run_kelvin(subc, method, increasing, words, bus);
         }
+        if self.object_class(subc) == CLASS_CELSIUS {
+            return self.run_celsius(subc, method, increasing, words, bus);
+        }
         if self.tracing() {
             let class = self.object_class(subc);
             for (i, w) in words.iter().enumerate().take(if method >= 0x400 { 4 } else { usize::MAX }) {
@@ -476,6 +480,24 @@ impl GeForce {
             self.graph_sync(bus);
         }
         ran.taken
+    }
+
+    fn run_celsius(&mut self, subc: u32, method: u32, increasing: bool, words: &[u32], bus: &mut dyn BusMemory) -> usize {
+        for (i, &data) in words.iter().enumerate() {
+            let m = if increasing { method + 4 * i as u32 } else { method };
+            let Some(methods) = celsius::translate(&self.graph.channel.kelvin, m, data) else {
+                self.graph.unknown += 1;
+                self.note(|| format!("graph unknown method: class {CLASS_CELSIUS:#04x} {m:#06x} = {data:#x}"));
+                continue;
+            };
+            for (to, data) in methods.into_iter().flatten() {
+                self.run_kelvin(subc, to, false, &[data], bus);
+            }
+            if self.graph_interrupted() || self.graph.channel.flip_stalled {
+                return i + 1;
+            }
+        }
+        words.len()
     }
 
     /// The driver finds the notifier of an interrupt in the object's words.

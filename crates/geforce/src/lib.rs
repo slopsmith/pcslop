@@ -12,6 +12,7 @@
 //! Borgerson and others).
 
 mod card;
+mod celsius;
 mod display;
 mod fifo;
 mod graph;
