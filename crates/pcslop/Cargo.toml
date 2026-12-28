@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 default = ["window"]
-window = ["dep:winit", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quartz-core", "dep:objc2-core-foundation", "dep:objc2-core-graphics"]
+window = ["dep:winit", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quartz-core", "dep:objc2-core-foundation", "dep:objc2-core-graphics", "dep:objc2-game-controller", "dep:objc2-core-haptics", "dep:block2"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
@@ -36,6 +36,9 @@ objc2-metal = { version = "0.3", optional = true, default-features = false, feat
 objc2-quartz-core = { version = "0.3", optional = true, default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal", "objc2-core-foundation", "objc2-core-graphics"] }
 objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "CFCGTypes", "CFString"] }
 objc2-core-graphics = { version = "0.3", optional = true, default-features = false, features = ["std", "CGColorSpace", "CGEventSource", "CGEventTypes"] }
+objc2-game-controller = { version = "0.3", optional = true, default-features = false, features = ["std", "block2", "objc2-core-haptics", "GCController", "GCControllerAxisInput", "GCControllerButtonInput", "GCControllerDirectionPad", "GCControllerElement", "GCDevice", "GCDeviceHaptics", "GCExtendedGamepad", "GCPhysicalInputProfile"] }
+objc2-core-haptics = { version = "0.3", optional = true, default-features = false, features = ["std", "block2", "CHHapticEngine", "CHHapticEvent", "CHHapticPattern", "CHHapticPatternPlayer", "CHHapticParameter"] }
+block2 = { version = "0.6", optional = true }
 
 [dev-dependencies]
 zune-jpeg = "0.5"

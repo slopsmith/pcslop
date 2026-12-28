@@ -6,6 +6,7 @@ mod host_power;
 mod keys;
 mod machine;
 mod nics;
+mod pads;
 mod savestate;
 mod serial;
 mod terminate;
@@ -17,7 +18,7 @@ use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -192,9 +193,13 @@ fn parse_osk(s: &str) -> Result<[u8; pc::smc::OSK_LEN], String> {
 enum Event {
     /// A key the window or VNC client pressed (true) or released, straight away.
     Key(u16, bool),
-    /// Scancodes to press (true) and release, in order at a typing pace; the
-    /// sender hears "ok" once the last one reached the guest.
-    Keys(Vec<(u16, bool)>, Sender<String>),
+    /// Input to pass on in order at a human pace; the sender hears "ok" once
+    /// the last of it reached the guest.
+    Inputs(Vec<Input>, Sender<String>),
+    /// Everything on a gamepad, from the window.
+    Gamepad(usize, usb::GamepadState),
+    /// How many game controllers the window sees.
+    HostGamepads(usize),
     /// Bytes for the guest to receive on a COM port, counted from 0.
     Serial(usize, Vec<u8>),
     /// PS/2 mouse motion (positive dy is up), wheel detents and buttons.
@@ -238,11 +243,25 @@ struct Shared {
     /// The guest gets relative PS/2 motion only and tablet input is dropped.
     mouse_captured: AtomicBool,
     tablet_in_use: AtomicBool,
+    /// How hard the motors of each gamepad run: the left one in the upper half, the right one in the lower.
+    rumble: [AtomicU32; 4],
     /// Wakes the window when a frame, the capture state or `done` changes.
     wake: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Shared {
+    fn follow_rumble(&self, board: &Board) {
+        let mut changed = false;
+        for (n, to) in self.rumble.iter().enumerate() {
+            let [left, right] = board.gamepad(n).map_or([0; 2], |g| g.gamepad().rumble());
+            let now = (left as u32) << 16 | right as u32;
+            changed |= to.swap(now, Ordering::Relaxed) != now;
+        }
+        if changed {
+            self.wake();
+        }
+    }
+
     fn wake(&self) {
         if let Some(wake) = &*self.wake.lock().unwrap() {
             wake();
@@ -325,7 +344,7 @@ fn save_png_in_background(path: PathBuf, shared: &Shared) {
 }
 
 /// Steps from a `--script` file, run against the text-mode screen:
-/// `wait TEXT`, `key NAME[+NAME]`, `type TEXT`, `sleep SECONDS`, `shot PATH`, `quit`.
+/// `wait TEXT`, `key NAME[+NAME]`, `type TEXT`, `pad NAME`, `sleep SECONDS`, `shot PATH`, `quit`.
 struct Script {
     steps: VecDeque<String>,
     sleep_until: Option<Instant>,
@@ -359,9 +378,9 @@ impl Script {
                 eprintln!("script: saw {rest:?}");
                 ScriptAction::Idle
             }
-            "key" | "type" => {
-                if let Ok(Some(keys)) = input_keys(&step) {
-                    keyq.pending.extend(keys.into_iter().map(|(c, down)| Queued::Key(c, down)));
+            "key" | "type" | "pad" => {
+                if let Ok(Some(inputs)) = queued_inputs(&step) {
+                    keyq.pending.extend(inputs.into_iter().map(Queued::Input));
                 }
                 ScriptAction::Idle
             }
@@ -381,12 +400,18 @@ impl Script {
     }
 }
 
-enum Queued {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Input {
     Key(u16, bool),
+    Gamepad(pads::Move),
+}
+
+enum Queued {
+    Input(Input),
     Done(Sender<String>),
 }
 
-/// Keys from scripts and control commands, released into the guest at a human pace.
+/// Input from scripts and control commands, released into the guest at a human pace.
 #[derive(Default)]
 struct KeyQueue {
     pending: VecDeque<Queued>,
@@ -394,7 +419,7 @@ struct KeyQueue {
 }
 
 impl KeyQueue {
-    fn poll(&mut self, board: &mut Board) {
+    fn poll(&mut self, board: &mut Board, players: &mut pads::Players) {
         loop {
             match self.pending.front() {
                 Some(Queued::Done(_)) => {
@@ -402,19 +427,46 @@ impl KeyQueue {
                         tx.send("ok".into()).ok();
                     }
                 }
-                Some(&Queued::Key(code, down)) => {
+                Some(&Queued::Input(input)) => {
                     let now = Instant::now();
                     if self.next.is_some_and(|t| now < t) {
                         return;
                     }
                     self.pending.pop_front();
-                    board.key(code, down);
-                    self.next = Some(now + Duration::from_millis(25));
+                    let pause = match input {
+                        Input::Key(code, down) => {
+                            players.key(board, code, down);
+                            KEY_PAUSE
+                        }
+                        Input::Gamepad(m) => {
+                            pads::apply(board, &m);
+                            m.hold
+                        }
+                    };
+                    self.next = Some(now + pause);
                 }
                 None => return,
             }
         }
     }
+}
+
+const KEY_PAUSE: Duration = Duration::from_millis(25);
+
+/// What a command puts into the queue, or None for any other command.
+fn queued_inputs(line: &str) -> Result<Option<Vec<Input>>, String> {
+    if let Some(rest) = pad_command(line) {
+        return Ok(match pads::parse(rest)? {
+            pads::Command::Moves(moves) => Some(moves.into_iter().map(Input::Gamepad).collect()),
+            _ => None,
+        });
+    }
+    let keys = input_keys(line)?;
+    Ok(keys.map(|keys| keys.into_iter().map(|(code, down)| Input::Key(code, down)).collect()))
+}
+
+fn pad_command(line: &str) -> Option<&str> {
+    line.strip_prefix("pad").filter(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 /// The scancodes a `type`, `key`, `down` or `up` command presses and
@@ -710,6 +762,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
     let started = Instant::now();
     let mut executed: u64 = 0;
     let mut keyq = KeyQueue::default();
+    let mut players = pads::Players::default();
     let mut mirror_host = matches!(args.machine.battery, BatterySource::Host);
     let mut paused = false;
     let pause_on_reset = std::env::var_os("PCSLOP_PAUSE_ON_RESET").is_some();
@@ -844,7 +897,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             eprintln!("guest powered off");
             break ExitCode::SUCCESS;
         }
-        keyq.poll(&mut board);
+        keyq.poll(&mut board, &mut players);
         if let Some(sc) = script.as_mut() {
             match sc.poll(&mut board, &mut keyq) {
                 ScriptAction::Idle => {}
@@ -862,13 +915,24 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             }
         }
         shared.tablet_in_use.store(board.tablet_in_use(), Ordering::Relaxed);
+        shared.follow_rumble(&board);
         while let Ok(ev) = events.try_recv() {
             match ev {
-                Event::Key(code, down) => board.key(code, down),
-                Event::Keys(keys, done) => {
-                    keyq.pending.extend(keys.into_iter().map(|(c, down)| Queued::Key(c, down)));
+                Event::Key(code, down) => players.key(&mut board, code, down),
+                Event::Inputs(inputs, done) => {
+                    let missing = inputs.iter().find_map(|i| match i {
+                        Input::Gamepad(m) if board.gamepad(m.pad).is_none() => Some(m.pad),
+                        _ => None,
+                    });
+                    if let Some(n) = missing {
+                        let _ = done.send(pads::missing(n));
+                        continue;
+                    }
+                    keyq.pending.extend(inputs.into_iter().map(Queued::Input));
                     keyq.pending.push_back(Queued::Done(done));
                 }
+                Event::Gamepad(n, state) => players.gamepad(&mut board, n, state),
+                Event::HostGamepads(count) => pads::follow_host(&mut board, count),
                 Event::Serial(port, bytes) => board.serial_input(port, &bytes),
                 Event::Mouse(dx, dy, wheel, b) => board.mouse_motion(dx, dy, wheel, b),
                 // With a tablet driver, PS/2 too would move the cursor and click twice.
@@ -892,6 +956,7 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
                     let (cmd, rest) = q.split_once(' ').unwrap_or((q.as_str(), ""));
                     let answer = match cmd {
                         "screen" => text_screen(&mut board),
+                        "pad" => pads::parse(rest).and_then(|c| pads::run(&mut board, c)).unwrap_or_else(|e| e),
                         "cdrom" if rest.trim().is_empty() => board.cdrom().unwrap_or("empty").to_string(),
                         "cdrom" => match board.change_cdrom(Some(rest.trim())) {
                             Ok(()) => "ok".into(),
@@ -1440,7 +1505,9 @@ fn address_space(cpu: &Cpu, space: Option<&str>) -> Cpu {
 fn run_command(line: &str, tx: &Sender<Event>) -> Option<String> {
     let cmd = line.split_whitespace().next().unwrap_or("");
     let battery_query = cmd == "battery" && line.split_whitespace().nth(1).is_none();
+    let pad_query = pad_command(line).is_some_and(|rest| !matches!(pads::parse(rest), Ok(pads::Command::Moves(_)) | Err(_)));
     if battery_query
+        || pad_query
         || matches!(
             cmd,
             "screen"
@@ -1467,11 +1534,11 @@ fn run_command(line: &str, tx: &Sender<Event>) -> Option<String> {
         let wait = Duration::from_secs(if matches!(cmd, "save" | "load") { 120 } else { 10 });
         return Some(rrx.recv_timeout(wait).unwrap_or_else(|_| "no answer".into()));
     }
-    match input_keys(line) {
+    match queued_inputs(line) {
         Ok(Some(keys)) => {
             let wait = Duration::from_secs(10) + Duration::from_millis(25) * keys.len() as u32;
             let (rtx, rrx) = channel();
-            tx.send(Event::Keys(keys, rtx)).ok()?;
+            tx.send(Event::Inputs(keys, rtx)).ok()?;
             return Some(rrx.recv_timeout(wait).unwrap_or_else(|_| "no answer".into()));
         }
         Err(e) => return Some(e),
@@ -1518,9 +1585,11 @@ fn command_event(line: &str) -> Result<Vec<Event>, String> {
         "battery" => vec![Event::Battery(parse_battery(rest.trim())?)],
         "quit" => vec![Event::Quit],
         _ => {
-            return Err("commands: screen | status | regs | mem HEXADDR [LEN [CR3]] | dump HEXADDR HEXLEN PATH [CR3] | poke HEXADDR HEXBYTES [CR3] | profile [on|off] | pause | resume | save DIR | load DIR | shot PATH | type TEXT | serial LINE | key NAME[+NAME] | down NAME | up NAME | mouse DX DY [BUTTONS [WHEEL]] | tablet X Y [BUTTONS [WHEEL]] | capture [on|off|toggle] | power | battery [host|off|PERCENT[:ac]] | cdrom [ISO] | fda [IMG] | fdb [IMG] | eject [cdrom|fda|fdb] | stall MS EVERY_MS | quit\n\
+            return Err("commands: pad [[N] NAME [down|up|VALUE]] | screen | status | regs | mem HEXADDR [LEN [CR3]] | dump HEXADDR HEXLEN PATH [CR3] | poke HEXADDR HEXBYTES [CR3] | profile [on|off] | pause | resume | save DIR | load DIR | shot PATH | type TEXT | serial LINE | key NAME[+NAME] | down NAME | up NAME | mouse DX DY [BUTTONS [WHEEL]] | tablet X Y [BUTTONS [WHEEL]] | capture [on|off|toggle] | power | battery [host|off|PERCENT[:ac]] | cdrom [ISO] | fda [IMG] | fdb [IMG] | eject [cdrom|fda|fdb] | stall MS EVERY_MS | quit\n\
                  down and up press or release one key and hold it in between;\n\
                  mouse sends relative PS/2 motion; tablet moves the USB tablet to guest screen pixel (X, Y);\n\
+                 pad taps, holds or moves a control of Xbox controller N (up down left right start back ls rs a b x y black white lt rt lx ly rx ry),\n\
+                 and pad plug|unplug [N], pad [N] insert SLOT PATH and pad [N] eject SLOT plug in controllers and memory units;\n\
                  capture sends the window's mouse as PS/2 motion only and drops tablet input;\n\
                  stall sleeps the emulation thread for MS every EVERY_MS, to test devices under load".into());
         }

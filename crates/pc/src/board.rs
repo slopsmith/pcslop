@@ -22,7 +22,7 @@ use crate::rtc::Rtc;
 use crate::seabios::{self, BootDevice, SeaBios};
 use crate::storage::Drives;
 use crate::uart::{self, Uart};
-use crate::usb_host::UsbHost;
+use crate::usb_host::{self, UsbHost};
 use crate::interrupts::Signals;
 use crate::{BoardModel, Config, acpi, apic, boards, nic, nonvolatile, pic, pm, roms, voodoo};
 
@@ -326,6 +326,32 @@ impl Board {
     pub fn plug_usb_printer(&mut self, printer: Box<dyn parallel::Peripheral>) -> Result<(), String> {
         let plugged = self.devices.get_mut(self.parts.printer_usb).plug_parallel(printer);
         plugged.then_some(()).ok_or_else(|| format!("every USB port of the {} is taken", self.model.spec().name))
+    }
+
+    /// Plugs in Xbox controller `n`, counted from 0, if it is not there yet.
+    pub fn plug_gamepad(&mut self, n: usize) -> Result<(), String> {
+        let plugged = n < usb_host::GAMEPADS && self.devices.get_mut(self.parts.printer_usb).plug_gamepad(n, &mut self.core);
+        plugged.then_some(()).ok_or_else(|| format!("the {} has no USB port for gamepad {}", self.model.spec().name, n + 1))
+    }
+
+    pub fn unplug_gamepad(&mut self, n: usize) {
+        if n < usb_host::GAMEPADS {
+            self.devices.get_mut(self.parts.printer_usb).unplug_gamepad(n, &mut self.core);
+        }
+    }
+
+    /// Xbox controller `n`, if it is plugged in.
+    pub fn gamepad(&self, n: usize) -> Option<&usb::XboxController> {
+        self.devices.get(self.parts.printer_usb).gamepad(n)
+    }
+
+    pub fn gamepad_mut(&mut self, n: usize) -> Option<&mut usb::XboxController> {
+        self.devices.get_mut(self.parts.printer_usb).gamepad_mut(n)
+    }
+
+    /// Whether a gamepad is all a player has: no keyboard of either kind.
+    pub fn only_gamepads(&self) -> bool {
+        self.parts.keyboard.is_none() && !self.devices.get(self.parts.usb).has_keyboard() && self.gamepad(0).is_some()
     }
 
     fn free_slot(&self, slot: usize) -> Result<Bdf, String> {

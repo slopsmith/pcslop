@@ -1,5 +1,6 @@
 //! The window: winit for the window and input, Metal for drawing.
 
+mod gamepads;
 mod layout;
 mod present;
 
@@ -20,6 +21,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::capture::{self, Accumulator, CaptureMode};
 use crate::{Event, Shared, keys};
+use gamepads::Gamepads;
 use layout::{Wheel, picture_position, window_size_for};
 use present::Presenter;
 
@@ -86,6 +88,7 @@ struct App {
     rel: Accumulator,
     rate_at: (Instant, u64),
     mips: f64,
+    gamepads: Gamepads,
 }
 
 impl App {
@@ -119,6 +122,7 @@ impl App {
             rel: Accumulator::default(),
             rate_at: (Instant::now(), 0),
             mips: 0.0,
+            gamepads: Gamepads::default(),
         }
     }
 
@@ -429,6 +433,7 @@ impl ApplicationHandler for App {
         self.sync_capture();
         self.flush_pointer();
         self.sync_early_option(false);
+        self.gamepads.poll(&self.tx, &self.shared, self.focused);
         let elapsed = self.rate_at.0.elapsed();
         if elapsed >= TITLE_INTERVAL {
             let n = self.shared.instructions.load(Ordering::Relaxed);

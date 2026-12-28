@@ -1532,6 +1532,21 @@ impl parallel::Peripheral for PrinterStub {
 }
 
 #[test]
+fn a_snapshot_brings_its_gamepads_with_it() {
+    let mut b = board();
+    b.plug_gamepad(1).unwrap();
+    let held = usb::GamepadState { buttons: usb::button::START, ..Default::default() };
+    b.gamepad_mut(1).unwrap().gamepad_mut().input(held);
+    let mut w = Writer::new();
+    b.save_devices(&mut w);
+    b.unplug_gamepad(1);
+    b.plug_gamepad(0).unwrap();
+    b.load_devices(&mut Reader::new(&w.buf)).unwrap();
+    assert_eq!(b.gamepad(1).map(|g| g.gamepad().state()), Some(held));
+    assert!(b.gamepad(0).is_none());
+}
+
+#[test]
 fn a_usb_printer_takes_the_last_port_and_belongs_to_the_snapshot() {
     let printer = || Box::new(PrinterStub);
     let mut b = board();

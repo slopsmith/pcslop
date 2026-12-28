@@ -12,6 +12,9 @@ const OHCI_BAR: usize = 0;
 const TABLET_PORT: usize = 0;
 const KEYBOARD_PORT: usize = 1;
 const IR_RECEIVER_PORT: usize = 0;
+pub const GAMEPADS: usize = 4;
+/// The root ports behind the Xbox's controller ports 1 to 4.
+const XBOX_PORTS: [usize; GAMEPADS] = [2, 3, 0, 1];
 
 /// The ICH's USB legacy support register, through which firmware takes the
 /// controller's interrupts as SMIs.
@@ -47,6 +50,10 @@ pub(crate) struct UsbHost {
     pirq: bool,
     /// Where the parallel cable is plugged in.
     cable_port: Option<usize>,
+    /// Where each Xbox controller is plugged in.
+    gamepad_ports: [Option<usize>; GAMEPADS],
+    /// Where they have to go, on a board with sockets for them.
+    gamepad_sockets: Option<[usize; GAMEPADS]>,
 }
 
 impl UsbHost {
@@ -70,8 +77,23 @@ impl UsbHost {
         UsbHost::with(Controller::Ohci(usb::Ohci::new()), function).plug_in(keyboard)
     }
 
+    /// The OHCI controller behind the Xbox's four controller ports, with nothing plugged in.
+    #[allow(dead_code)]
+    pub fn xbox(function: usize) -> UsbHost {
+        let host = UsbHost::with(Controller::Ohci(usb::Ohci::with_ports(GAMEPADS)), function);
+        UsbHost { gamepad_sockets: Some(XBOX_PORTS), ..host }
+    }
+
     fn with(controller: Controller, function: usize) -> UsbHost {
-        UsbHost { controller, function, legacy_support: false, pirq: true, cable_port: None }
+        UsbHost {
+            controller,
+            function,
+            legacy_support: false,
+            pirq: true,
+            cable_port: None,
+            gamepad_ports: [None; GAMEPADS],
+            gamepad_sockets: None,
+        }
     }
 
     fn plug_in(mut self, keyboard: bool) -> UsbHost {
@@ -99,6 +121,50 @@ impl UsbHost {
 
     fn cable(&mut self) -> Option<&mut usb::ParallelCable> {
         self.device_mut(self.cable_port?)
+    }
+
+    /// Plugs in Xbox controller `n` (0-based). Returns false if every port is taken.
+    pub fn plug_gamepad(&mut self, n: usize, core: &mut Core) -> bool {
+        if self.gamepad_ports[n].is_some() {
+            return true;
+        }
+        let port = match self.gamepad_sockets {
+            Some(sockets) => Some(sockets[n]),
+            None => either!(&self.controller, c => c.free_port()),
+        };
+        let Some(port) = port else { return false };
+        self.put_gamepad(n, Some(port));
+        self.route_irq(core);
+        true
+    }
+
+    pub fn unplug_gamepad(&mut self, n: usize, core: &mut Core) {
+        self.put_gamepad(n, None);
+        self.route_irq(core);
+    }
+
+    fn put_gamepad(&mut self, n: usize, port: Option<usize>) {
+        let old = std::mem::replace(&mut self.gamepad_ports[n], port);
+        either!(&mut self.controller, c => {
+            if let Some(p) = old {
+                c.unplug(p);
+            }
+            if let Some(p) = port {
+                c.plug(p, Box::new(usb::XboxController::default()));
+            }
+        });
+    }
+
+    pub fn gamepad(&self, n: usize) -> Option<&usb::XboxController> {
+        self.device((*self.gamepad_ports.get(n)?)?)
+    }
+
+    pub fn gamepad_mut(&mut self, n: usize) -> Option<&mut usb::XboxController> {
+        self.device_mut((*self.gamepad_ports.get(n)?)?)
+    }
+
+    pub fn has_keyboard(&self) -> bool {
+        self.device::<usb::Keyboard>(KEYBOARD_PORT).is_some()
     }
 
     fn irq(&self) -> bool {
@@ -279,22 +345,38 @@ impl Device for UsbHost {
             Controller::Uhci(_) => usb::Uhci::SCHEMA,
             Controller::Ohci(_) => usb::Ohci::SCHEMA,
         };
-        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA, usb::IrReceiver::SCHEMA, usb::ParallelCable::SCHEMA])
+        snapshot::mix(host, &[usb::Tablet::SCHEMA, usb::Keyboard::SCHEMA, usb::IrReceiver::SCHEMA, usb::ParallelCable::SCHEMA, usb::XboxController::SCHEMA])
     }
 
     fn save(&mut self, w: &mut Writer) {
+        w.put(&self.gamepad_ports);
         either!(&self.controller, c => w.put(c));
         save_plugged(w, self.device::<usb::Tablet>(TABLET_PORT));
         save_plugged(w, self.device::<usb::Keyboard>(KEYBOARD_PORT));
         save_plugged(w, self.device::<usb::IrReceiver>(IR_RECEIVER_PORT));
         save_plugged(w, self.cable().as_deref());
+        for n in 0..GAMEPADS {
+            save_plugged(w, self.gamepad(n));
+        }
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let mut ports = [None; GAMEPADS];
+        r.get(&mut ports)?;
+        for n in 0..GAMEPADS {
+            self.put_gamepad(n, None);
+        }
+        for (n, port) in ports.into_iter().enumerate() {
+            self.put_gamepad(n, port);
+        }
         either!(&mut self.controller, c => r.get(c))?;
         load_plugged(r, self.device_mut::<usb::Tablet>(TABLET_PORT), "USB tablet")?;
         load_plugged(r, self.device_mut::<usb::Keyboard>(KEYBOARD_PORT), "USB keyboard")?;
         load_plugged(r, self.device_mut::<usb::IrReceiver>(IR_RECEIVER_PORT), "infrared receiver")?;
-        load_plugged(r, self.cable(), "USB printer")
+        load_plugged(r, self.cable(), "USB printer")?;
+        for n in 0..GAMEPADS {
+            load_plugged(r, self.gamepad_mut(n), "gamepad")?;
+        }
+        Ok(())
     }
 }
