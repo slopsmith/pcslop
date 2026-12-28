@@ -7,6 +7,7 @@ use snapshot::Snap;
 
 use crate::Flip;
 use crate::methods::*;
+use crate::vertex::{arrays, inline_words};
 
 /// Groups of state for the renderers to know what changed between draws.
 pub(crate) mod dirty {
@@ -267,6 +268,8 @@ pub(crate) enum Op {
     Element32,
     DrawArrays,
     InlineArray,
+    /// Repeats a vertex.
+    Repeat,
     /// Acts at once, in the engine.
     Action,
 }
@@ -390,6 +393,7 @@ fn op_of(method: u32) -> Op {
         ARRAY_ELEMENT32 => Element32,
         DRAW_ARRAYS => DrawArrays,
         INLINE_ARRAY => InlineArray,
+        IDX_UNK1828 => Repeat,
         SET_TEXTURE_OFFSET..0x1c00 => State(d::TEXTURE << ((method - SET_TEXTURE_OFFSET) / 64) | d::PIXEL),
         SET_ZMIN_MAX_CONTROL => State(d::PIXEL | d::RASTER),
         SET_ANTI_ALIASING_CONTROL => State(d::RASTER),
@@ -514,6 +518,11 @@ impl Context {
             Op::Element16 | Op::Element32 | Op::DrawArrays | Op::InlineArray => {
                 return self.vertices(method, &[data]);
             }
+            Op::Repeat => {
+                if data != 0 || !self.repeat_inline() {
+                    return Then::Act;
+                }
+            }
             Op::Action => {
                 self.regs[at] = data;
                 return Then::Act;
@@ -544,6 +553,22 @@ impl Context {
             _ => a.inline(data),
         }
         Then::Nothing
+    }
+
+    /// Appends the last inline vertex again. False if there is none.
+    ///
+    /// The drivers of Windows XP do this with IDX_UNK1828 = 0 where a triangle
+    /// starts with the last corner of the one before. Nothing is known of
+    /// other values and of vertices from arrays.
+    fn repeat_inline(&mut self) -> bool {
+        let words = inline_words(&arrays(self));
+        let a = &mut self.assembly;
+        let n = a.words.len();
+        let repeats = a.source == Source::Inline && words != 0 && n != 0 && n.is_multiple_of(words);
+        if repeats && n < ASSEMBLY_LIMIT {
+            a.words.extend_from_within(n - words..);
+        }
+        repeats
     }
 
     fn set_constant(&mut self, row: usize, col: usize, data: u32) {

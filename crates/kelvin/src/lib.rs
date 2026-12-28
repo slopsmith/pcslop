@@ -250,6 +250,9 @@ pub struct Fill2d {
 pub struct Stats {
     pub draws: u64,
     pub vertices: u64,
+    /// Methods whose data had no known meaning and was ignored, and the last.
+    pub ignored: u64,
+    pub last_ignored: Option<(u32, u32)>,
     /// Draws the CPU renderer did although Metal is running.
     pub cpu_draws: u64,
     pub pipelines: u64,
@@ -394,6 +397,10 @@ impl Engine {
                 }
             }
             CLEAR_SURFACE => self.clear(ctx, data, mem),
+            IDX_UNK1828 => {
+                self.stats.ignored += 1;
+                self.stats.last_ignored = Some((method, data));
+            }
             NOTIFY | BACK_END_WRITE_SEMAPHORE_RELEASE | GET_REPORT => {
                 let (object, offset, size, what) = match method {
                     NOTIFY => (SET_CONTEXT_DMA_NOTIFIES, 0, 16, Finish::Notify { awaken: data == 1 }),

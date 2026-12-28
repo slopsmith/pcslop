@@ -74,6 +74,42 @@ fn every_way_to_submit_gives_the_same_picture() {
 }
 
 #[test]
+fn an_inline_vertex_can_be_repeated_by_method_1828() {
+    on_both(1, |rig| {
+        let vertex = |x: f32, y: f32| [x.to_bits(), y.to_bits(), 0xffff_8040];
+        rig.m(SET_VERTEX_DATA_ARRAY_FORMAT, 0x22);
+        rig.m(SET_VERTEX_DATA_ARRAY_FORMAT + 12, 0x40);
+        rig.begin(prim::TRIANGLES);
+        rig.fixed(INLINE_ARRAY, &[vertex(0.0, 0.0), vertex(32.0, 0.0), vertex(32.0, 32.0)].concat());
+        rig.m(IDX_UNK1828, 0);
+        rig.fixed(INLINE_ARRAY, &[vertex(0.0, 32.0), vertex(0.0, 0.0)].concat());
+        rig.end();
+        assert_eq!(rig.covered(), 32 * 32);
+        assert_eq!(rig.engine.stats().vertices, 6);
+        assert_eq!(rig.engine.stats().ignored, 0);
+    });
+}
+
+#[test]
+fn method_1828_is_counted_where_its_meaning_is_unknown() {
+    let mut rig = Rig::new();
+    let ignored = |rig: &Rig| (rig.engine.stats().ignored, rig.engine.stats().last_ignored);
+    rig.m(SET_VERTEX_DATA_ARRAY_FORMAT, 0x22);
+    rig.begin(prim::TRIANGLES);
+    rig.m(IDX_UNK1828, 0);
+    assert_eq!(ignored(&rig), (1, Some((IDX_UNK1828, 0))));
+    rig.fixed(INLINE_ARRAY, &[0; 6]);
+    rig.m(IDX_UNK1828, 1);
+    assert_eq!(ignored(&rig), (2, Some((IDX_UNK1828, 1))));
+    rig.end();
+    rig.begin(prim::TRIANGLES);
+    rig.fixed(ARRAY_ELEMENT32, &[0, 1, 2]);
+    rig.m(IDX_UNK1828, 0);
+    assert_eq!(ignored(&rig), (3, Some((IDX_UNK1828, 0))));
+    rig.end();
+}
+
+#[test]
 fn an_attribute_that_starts_late_keeps_its_old_value_before() {
     on_both(1, |rig| {
         rig.color([1.0, 0.0, 0.0, 1.0]);

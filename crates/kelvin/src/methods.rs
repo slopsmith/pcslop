@@ -5,7 +5,7 @@
 pub(crate) const METHODS: usize = 0x2000 / 4;
 
 macro_rules! methods {
-    ($($name:ident = $at:expr;)*) => { $(pub const $name: u32 = $at;)* };
+    ($($(#[$doc:meta])* $name:ident = $at:expr;)*) => { $($(#[$doc])* pub const $name: u32 = $at;)* };
 }
 
 methods! {
@@ -169,6 +169,8 @@ methods! {
     ARRAY_ELEMENT32 = 0x1808;
     DRAW_ARRAYS = 0x1810;
     INLINE_ARRAY = 0x1818;
+    /// Named in envytools' tests of the class, without an explanation.
+    IDX_UNK1828 = 0x1828;
     SET_VERTEX_DATA2F = 0x1880;
     SET_VERTEX_DATA2S = 0x1900;
     SET_VERTEX_DATA4UB = 0x1940;
