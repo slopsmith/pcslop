@@ -94,7 +94,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let ac97 = d.add_pci(&mut core, mcpx::AC97, mcpx::ac97(), |f| apu::ac97(&sound, f));
 
     let timer = d.add(SystemTimer::with_clock(mcpx::PIT_HZ));
-    let rtc = d.add(Rtc::ich());
+    let rtc = d.add(Rtc::mcpx());
     let serial = d.add(SerialPorts(Vec::new()));
     let (trace, metal) = match cfg.gpu {
         Gpu::Card(card) => (card.trace, card.metal),

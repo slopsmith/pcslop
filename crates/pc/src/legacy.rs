@@ -176,11 +176,15 @@ impl Device for Rtc {
     }
 
     fn claims(&self, _pci: &PciBus, c: &mut Claims) {
-        c.ports(0, 0x70..if self.kind() == rtc::Kind::Ich { 0x78 } else { 0x72 });
+        c.ports(0, 0x70..match self.kind() {
+            rtc::Kind::Ich => 0x78,
+            rtc::Kind::Mcpx => 0x74,
+            rtc::Kind::Virtual => 0x72,
+        });
     }
 
     fn nonvolatile(&self) -> Option<(&'static str, Vec<u8>)> {
-        (self.kind() == rtc::Kind::Ich).then(|| ("cmos.bin", self.cmos()))
+        (self.kind() != rtc::Kind::Virtual).then(|| ("cmos.bin", self.cmos()))
     }
 
     fn restore_nonvolatile(&mut self, data: &[u8]) {

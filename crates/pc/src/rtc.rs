@@ -27,6 +27,7 @@ const C_IRQF: u8 = 0x80;
 const CENTURY: usize = 0x32;
 /// The IBM PS/2 century byte, which the non-ACPI Windows HAL reads.
 const CENTURY_PS2: usize = 0x37;
+const CENTURY_MCPX: usize = 0x7f;
 
 /// Which RTC a board has.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +38,8 @@ pub enum Kind {
     Virtual,
     /// An ICH's: 256 battery-backed bytes that belong to the board's firmware.
     Ich,
+    /// The Xbox's: one index reaches all 256 bytes, and the time is in UTC.
+    Mcpx,
 }
 
 /// An ICH answers at 0x74 to 0x77 as at 0x70 to 0x73, and here lets the index be read.
@@ -161,15 +164,20 @@ pub fn parse_date(s: &str) -> Result<i64, String> {
 impl Rtc {
     /// Host time in seconds since 1970 in the local time zone, since PC
     /// operating systems (Windows in particular) keep the RTC in local time.
-    fn host_seconds() -> i64 {
+    fn host_seconds(&self) -> i64 {
         let utc = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        utc + local_offset(utc)
+        if self.kind == Kind::Mcpx { utc } else { utc + local_offset(utc) }
+    }
+
+    fn century(&self) -> usize {
+        if self.kind == Kind::Mcpx { CENTURY_MCPX } else { CENTURY }
     }
 
     /// Starts the clock at `local_seconds` (seconds since 1970 in local
     /// time, as [`parse_date`] gives) from now on, as if the guest had set it.
     pub fn set_base(&mut self, local_seconds: i64) {
-        self.offset = local_seconds - Self::host_seconds();
+        let base = if self.kind == Kind::Mcpx { local_seconds - local_offset(local_seconds) } else { local_seconds };
+        self.offset = base - self.host_seconds();
         self.last_second = None;
     }
 
@@ -185,7 +193,7 @@ impl Rtc {
         if self.ram[REG_B] & B_SET != 0 {
             return;
         }
-        let t = Self::host_seconds() + self.offset;
+        let t = self.host_seconds() + self.offset;
         let days = t.div_euclid(86_400);
         let secs = t.rem_euclid(86_400) as u32;
         let (y, mo, d) = civil_from_days(days);
@@ -202,7 +210,7 @@ impl Rtc {
         self.ram[0x07] = self.enc(d);
         self.ram[0x08] = self.enc(mo);
         self.ram[0x09] = self.enc((y % 100) as u32);
-        self.ram[CENTURY] = self.enc((y / 100) as u32);
+        self.ram[self.century()] = self.enc((y / 100) as u32);
         if self.kind == Kind::Virtual {
             self.ram[CENTURY_PS2] = self.ram[CENTURY];
         }
@@ -216,10 +224,10 @@ impl Rtc {
             let h = self.dec(hour_raw & 0x7f) % 12;
             h + if hour_raw & 0x80 != 0 { 12 } else { 0 }
         };
-        let year = self.dec(self.ram[CENTURY]) as i64 * 100 + self.dec(self.ram[0x09]) as i64;
+        let year = self.dec(self.ram[self.century()]) as i64 * 100 + self.dec(self.ram[0x09]) as i64;
         let days = days_from_civil(year, self.dec(self.ram[0x08]).max(1), self.dec(self.ram[0x07]).max(1));
         let t = days * 86_400 + hour as i64 * 3600 + self.dec(self.ram[0x02]) as i64 * 60 + self.dec(self.ram[0x00]) as i64;
-        self.offset = t - Self::host_seconds();
+        self.offset = t - self.host_seconds();
     }
 
     fn periodic_ns(&self) -> Option<u64> {
@@ -233,6 +241,14 @@ impl Rtc {
 
     pub fn ich() -> Rtc {
         Rtc { kind: Kind::Ich, ..Rtc::default() }
+    }
+
+    /// An Xbox's, with the pattern by which kernels tell that the clock never lost power.
+    pub fn mcpx() -> Rtc {
+        let pattern = |i: usize| if i.is_multiple_of(2) { 0x55 } else { 0xaa };
+        let mut rtc = Rtc { kind: Kind::Mcpx, upper: std::array::from_fn(pattern), ..Rtc::default() };
+        (0x10..0x70).for_each(|i| rtc.ram[i] = pattern(i));
+        rtc
     }
 
     pub fn kind(&self) -> Kind {
@@ -262,7 +278,7 @@ impl Rtc {
         let periodic = self.poll_periodic(now_ns);
         // Reading the host clock costs a time zone lookup, so skip it while nothing listens.
         let second = if self.ram[REG_B] & (B_UIE | B_AIE) != 0 {
-            self.poll_second(Self::host_seconds())
+            self.poll_second(self.host_seconds())
         } else {
             self.last_second = None;
             false
@@ -342,11 +358,13 @@ impl Rtc {
 
     /// Whether index `i` holds part of the date or time.
     fn is_time(&self, i: usize) -> bool {
-        matches!(i, 0x00..=0x09 | CENTURY) || (i == CENTURY_PS2 && self.kind == Kind::Virtual)
+        i <= 0x09 || i == self.century() || (i == CENTURY_PS2 && self.kind == Kind::Virtual)
     }
 
     pub fn read(&mut self, port: u16) -> u8 {
         match port {
+            0x71 | UPPER_DATA if self.kind == Kind::Mcpx && self.index >= 0x80 => self.upper[self.index as usize - 0x80],
+            UPPER_DATA if self.kind == Kind::Mcpx => self.read_indexed(),
             0x70 => 0xff,
             INDEX_ALIAS => self.index | self.nmi_off,
             UPPER_INDEX | 0x76 => self.upper_index,
@@ -385,6 +403,9 @@ impl Rtc {
 
     pub fn write(&mut self, port: u16, v: u8) {
         match port {
+            UPPER_INDEX if self.kind == Kind::Mcpx => self.index = v,
+            0x71 | UPPER_DATA if self.kind == Kind::Mcpx && self.index >= 0x80 => self.upper[self.index as usize - 0x80] = v,
+            UPPER_DATA if self.kind == Kind::Mcpx => self.write_indexed(v),
             0x70 | INDEX_ALIAS => {
                 self.index = v & 0x7f;
                 self.nmi_off = v & 0x80;
@@ -589,5 +610,20 @@ mod tests {
         assert_eq!(rtc.read(0x71), 0x20);
         rtc.write(0x70, 0x08);
         assert_ne!(rtc.read(0x71), 0);
+    }
+
+    #[test]
+    fn the_xbox_reaches_every_byte_through_one_index() {
+        let mut rtc = Rtc::mcpx();
+        let mut read = |i: u8| {
+            rtc.write(0x72, i);
+            rtc.read(0x71)
+        };
+        let power_was_never_lost = (0x10..0x70).chain(0x80..=0xff).all(|i| read(i) == if i % 2 == 0 { 0x55 } else { 0xaa });
+        assert!(power_was_never_lost);
+        assert_eq!(read(0x7f), 0x20);
+        rtc.write(0x72, 0x80);
+        rtc.write(0x71, 0x12);
+        assert_eq!((rtc.read(0x71), rtc.cmos()[0x80]), (0x12, 0x12));
     }
 }
