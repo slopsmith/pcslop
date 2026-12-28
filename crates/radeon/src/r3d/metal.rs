@@ -39,6 +39,8 @@ const SUBMIT_AFTER: std::time::Duration = std::time::Duration::from_micros(50);
 /// Pipelines kept at most. Each compiled variant costs the driver about a
 /// megabyte; past this the cache starts over.
 const MAX_PIPELINES: usize = 1024;
+/// Arenas that none of this many command buffers needed are given back.
+const TRIM_EVERY: u64 = 1024;
 pub(super) const ALIGN: usize = 256;
 /// Occlusion counters: draws count passed pixels into the current one, and
 /// each ZB_ZPASS_ADDR write starts a new one so later draws stay out of it.
@@ -239,6 +241,8 @@ pub(crate) struct MetalR3d {
     committed: u64,
     completed: u64,
     free: Vec<Arena>,
+    /// The fewest free arenas since the last ones were given back.
+    spare: usize,
     draws: u64,
     fallbacks: u64,
     waits: u64,
@@ -331,6 +335,7 @@ impl MetalR3d {
             committed: 0,
             completed: 0,
             free: Vec::new(),
+            spare: 0,
             draws: 0,
             fallbacks: 0,
             waits: 0,
@@ -436,8 +441,10 @@ impl MetalR3d {
     }
 
     fn arena(&mut self) -> Option<Arena> {
-        if let Some(a) = self.free.pop() {
-            return Some(a);
+        let free = self.free.pop();
+        self.spare = self.spare.min(self.free.len());
+        if free.is_some() {
+            return free;
         }
         let buf = self.device.newBufferWithLength_options(ARENA_SIZE, MTLResourceOptions::StorageModeShared)?;
         Some(Arena { buf, used: 0, dirty: Vec::new(), reads: Vec::new(), keep: Vec::new() })
@@ -898,6 +905,10 @@ impl MetalR3d {
             b.cmd.commit();
             self.committed += 1;
             self.inflight.push_back((b.cmd, b.arena, self.committed));
+            if self.committed.is_multiple_of(TRIM_EVERY) {
+                self.free.drain(..self.spare);
+                self.spare = self.free.len();
+            }
         }
         while self.inflight.len() > MAX_INFLIGHT {
             let (cmd, arena, serial) = self.inflight.pop_front().unwrap();
