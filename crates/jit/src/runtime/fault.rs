@@ -23,6 +23,8 @@ const PHYS_VA: Reg = r(8);
 const RAM: Reg = r(9);
 const USER: Reg = r(11);
 
+const SS: u32 = 2;
+
 /// What `walk` takes, and returns: where the runtime sees the byte, the AND
 /// of the entries on the way, the last entry and the physical address. It
 /// also clobbers x16 and x17.
@@ -217,6 +219,8 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
     let esp = guest_reg(4);
     let walk = a.label();
     identify(a, space, at, probe, host);
+    a.ldr(Width::X, t, STATE, state::KEY_CTX as i32);
+    a.cbnz(Size::X, t, host);
 
     a.ldr(Width::W, LIN, STATE, state::IDT_BASE as i32);
     read_gate(a, 8, walk, host);
@@ -300,6 +304,9 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
     a.isb();
     a.ldr(Width::X, t, STATE, state::ROOTS as i32);
     a.str(Width::X, t, STATE, state::SHADOW_ROOT as i32);
+    a.ldr(Width::W, t, STATE, state::SEG_LOADED as i32);
+    logic(a, Logic::And, Size::W, t, t, !(1 << SS) & 0xffff_ffff);
+    a.str(Width::W, t, STATE, state::SEG_LOADED as i32);
     a.bind(entered);
     a.lsr_imm(Size::X, r(0), GATE, 32);
     a.bfxil(Size::X, r(0), GATE, 0, 16);

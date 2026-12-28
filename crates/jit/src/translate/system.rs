@@ -1,6 +1,6 @@
 //! Kernel entry and exit without leaving the VM: SYSENTER and SYSEXIT switch
 //! CPL and the shadow tree themselves (the host catches up in `sync_mode`),
-//! FS and GS loads read their descriptor from the GDT, and reading a control
+//! segment loads read their descriptor in the runtime, and reading a control
 //! register comes from the runtime state. Anything unusual goes to the
 //! interpreter, which raises the right fault.
 
@@ -13,6 +13,7 @@ use crate::runtime::{STATE, guest_reg};
 use crate::state;
 
 const ES: usize = 0;
+const SS: usize = 2;
 const DS: usize = 3;
 const FS: usize = 4;
 const GS: usize = 5;
@@ -81,22 +82,22 @@ impl Emit {
         self.a.isb();
         self.a.ldr(Width::X, T_B, STATE, state::ROOTS as i32 + 8 * r);
         self.a.str(Width::X, T_B, STATE, state::SHADOW_ROOT as i32);
+        // An earlier load of SS no longer counts.
+        self.a.ldr(Width::W, T_B, STATE, state::SEG_LOADED as i32);
+        self.and_imm32(T_B, T_B, !(1 << SS) & 0xffff_ffff);
+        self.a.str(Width::W, T_B, STATE, state::SEG_LOADED as i32);
     }
 
     /// POP to a segment register (07, 1F, 0F A1, 0F A9).
-    pub(super) fn pop_seg(&mut self, eip: u32, seg: usize) {
-        let (slow, done) = (self.a.label(), self.a.label());
+    pub(super) fn pop_seg(&mut self, eip: u32, next: u32, seg: usize) {
         let esp = guest_reg(4);
         self.a.mov(Size::W, T_ADDR, esp);
         self.load(Width::H, T_A);
-        self.load_seg(seg, slow);
-        self.a.add_imm(Size::W, esp, esp, 4);
-        self.cold_exit(slow, eip);
-        self.a.bind(done);
+        self.load_sreg(seg, eip, next, move |e| e.a.add_imm(Size::W, esp, esp, 4));
     }
 
     /// MOV Sreg, r/m16 (8E) for ES, DS, FS and GS.
-    pub(super) fn mov_to_seg(&mut self, insn: &Insn, eip: u32) -> bool {
+    pub(super) fn mov_to_seg(&mut self, insn: &Insn, eip: u32, next: u32) -> bool {
         let seg = insn.reg();
         if !matches!(seg, ES | DS | FS | GS) {
             return false;
@@ -110,66 +111,8 @@ impl Emit {
             }
             None => self.a.uxth(T_A, guest_reg(insn.rm())),
         }
-        let (slow, done) = (self.a.label(), self.a.label());
-        self.load_seg(seg, slow);
-        self.cold_exit(slow, eip);
-        self.a.bind(done);
+        self.load_sreg(seg, eip, next, |_| {});
         true
-    }
-
-    /// Loads `seg` with the selector in T_A or branches to `slow`: ES, SS and DS keep
-    /// their selector; FS and GS take a present, accessed GDT data descriptor.
-    pub(super) fn load_seg(&mut self, seg: usize, slow: Label) {
-        if !matches!(seg, FS | GS) {
-            let at = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_SEL][seg];
-            self.a.ldr(Width::W, T_B, STATE, at as i32);
-            self.a.eor(Size::W, T_B, T_B, T_A);
-            self.a.cbnz(Size::W, T_B, slow);
-            return;
-        }
-        let (base_at, sel_at) = if seg == FS { (state::FS_BASE, state::FS_SEL) } else { (state::GS_BASE, state::GS_SEL) };
-        let (null, store) = (self.a.label(), self.a.label());
-        self.and_imm32(T_B, T_A, 0xfffc);
-        self.a.cbz(Size::W, T_B, null);
-        if self.user {
-            self.a.b(slow);
-        } else {
-            self.a.tbnz(T_A, 2, slow);
-            self.and_imm32(T_C, T_A, 0xfff8);
-            self.a.add_imm(Size::W, T_E, T_C, 7);
-            self.a.ldr(Width::W, T_D, STATE, state::GDT_LIMIT as i32);
-            self.a.sub(Size::W, T_D, T_D, T_E);
-            self.a.tbnz(T_D, 31, slow);
-            self.a.ldr(Width::W, T_D, STATE, state::GDT_BASE as i32);
-            self.a.add(Size::W, T_ADDR, T_D, T_C);
-            self.a.ldr(Width::X, T_D, T_ADDR, 0);
-            self.a.ubfx(Size::X, T_E, T_D, 40, 8);
-            self.a.mov_imm(Size::W, T_B, 0x98);
-            self.a.and(Size::W, T_E, T_E, T_B);
-            self.a.mov_imm(Size::W, T_B, 0x90);
-            self.a.eor(Size::W, T_E, T_E, T_B);
-            self.a.cbnz(Size::W, T_E, slow);
-            // Loading a descriptor sets its Accessed bit, as on x86.
-            let accessed = self.a.label();
-            self.a.tbnz(T_D, 40, accessed);
-            let ok = self.a.logic_imm(Logic::Orr, Size::X, T_D, T_D, 1 << 40);
-            assert!(ok);
-            self.a.str(Width::X, T_D, T_ADDR, 0);
-            self.a.bind(accessed);
-            self.a.ubfx(Size::X, T_E, T_D, 45, 2);
-            self.and_imm32(T_B, T_A, 3);
-            self.a.sub(Size::W, T_E, T_E, T_B);
-            self.a.tbnz(T_E, 31, slow);
-            self.a.ubfx(Size::X, T_B, T_D, 16, 24);
-            self.a.lsr_imm(Size::X, T_E, T_D, 56);
-            self.a.logic_shift(Logic::Orr, false, Size::W, T_B, T_B, T_E, Shift::Lsl, 24);
-            self.a.b(store);
-        }
-        self.a.bind(null);
-        self.a.movz(Size::W, T_B, 0, 0);
-        self.a.bind(store);
-        self.a.str(Width::W, T_B, STATE, base_at as i32);
-        self.a.str(Width::W, T_A, STATE, sel_at as i32);
     }
 
     /// MOV CR0, r32 (`src`) changing only TS, MP and EM, or CLTS, at CPL 0: XP

@@ -179,6 +179,7 @@ struct Emit {
     exit_va: u64,
     unstale_va: u64,
     desc_read_va: u64,
+    load_seg_va: u64,
     /// Linear page of the block start; jumps within it may be chained.
     page: Option<u32>,
     /// The linear page of code that runs at any address (see `runtime::moves`),
@@ -314,6 +315,7 @@ impl Emit {
             exit_va: 0x2000,
             unstale_va: 0x3000,
             desc_read_va: 0x4000,
+            load_seg_va: 0x5000,
             page: None,
             moves: None,
             chains: Vec::new(),
@@ -2560,7 +2562,7 @@ impl Emit {
                     0x1a1 => 4,
                     _ => 5,
                 };
-                self.pop_seg(eip, seg);
+                self.pop_seg(eip, next, seg);
             }
             0x8c if insn.reg() <= 5 => {
                 let at = [state::ES_SEL, state::CS_SEL, state::SS_SEL, state::DS_SEL, state::FS_SEL, state::GS_SEL][insn.reg()];
@@ -2576,7 +2578,7 @@ impl Emit {
                 }
             }
             0x8e => {
-                if !self.mov_to_seg(insn, eip) {
+                if !self.mov_to_seg(insn, eip, next) {
                     return Step::Unsupported;
                 }
             }
@@ -3679,6 +3681,7 @@ fn compile_pass(
         exit_va: rt_va + rt.exit as u64,
         unstale_va: rt_va + rt.unstale as u64,
         desc_read_va: rt_va + rt.desc_read as u64,
+        load_seg_va: rt_va + rt.load_seg as u64,
         page: chain.then_some(lin(eip) & !0xfff),
         moves: moves.then_some(eip & !0xfff),
         chains: emptied(&mut s.chains),

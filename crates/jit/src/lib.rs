@@ -531,7 +531,8 @@ fn ctx(cpu: &Cpu) -> Ctx {
     let cs = &cpu.segs[CS];
     let flat = |s: usize| cpu.segs[s].base == 0 && cpu.segs[s].limit == 0xffff_ffff;
     let pm = cpu.protected_mode() && !cpu.v86_mode();
-    if pm && matches!(cpu.cpl(), 0 | 3) && cs.big() && [CS, SS, DS, ES].iter().all(|&s| flat(s)) {
+    let whole = |s: usize| flat(s) && seg_limits(cpu, s) == (0, 1 << 32, 1 << 32);
+    if pm && matches!(cpu.cpl(), 0 | 3) && cs.big() && flat(CS) && [SS, DS, ES].iter().all(|&s| whole(s)) {
         return Ctx::Flat;
     }
     if !seg_enabled() {
@@ -588,6 +589,11 @@ fn seg_key(s: &translate::Seg) -> u64 {
 /// at an EIP depends on.
 fn epoch_key(s: &translate::Seg, user: bool) -> u64 {
     s.cs_base as u64 | (s.kind as u64) << 32 | (s.code16 as u64) << 34 | (s.stack16 as u64) << 35 | (user as u64) << 36
+}
+
+/// Whether an `epoch_key` is that of `state::WINDOW`, at either CPL.
+fn in_window(c: u64) -> bool {
+    c & !(1 << 36) == (translate::SegKind::Pm as u64) << 32
 }
 
 /// The EIP of the block with lookup key `key`.
@@ -1220,7 +1226,6 @@ impl Jit {
         let vm_fill = self.vm_fill;
         let pf_in_vm = vm_fill
             && !self.verify
-            && seg.is_none()
             && cpu.eflags & x86::cpu::flags::TF == 0
             && cpu.tr.present()
             && matches!(cpu.tr.attr & 0x1f, 9 | 11)
@@ -1338,20 +1343,34 @@ impl Jit {
         if self.epoch_ctx == ctx {
             return;
         }
-        if self.epoch_ctx.is_none() {
-            let s = self.state();
-            self.flat_epochs = (s.vepoch, s.gepoch);
-        }
+        let flat = self.flat_epochs();
         self.epoch_ctx = ctx;
-        let (v, g) = match ctx {
-            Some(c) => {
-                let e = self.seg_epoch(c);
-                (e, e)
-            }
-            None => self.flat_epochs,
+        self.set_flat_epochs(flat);
+        if let Some(c) = ctx.filter(|&c| !in_window(c)) {
+            let e = self.seg_epoch(c);
+            let s = self.state();
+            (s.vepoch, s.gepoch) = (e, e);
+        }
+    }
+
+    fn flat_epochs(&mut self) -> (u32, u32) {
+        let s = self.state();
+        let live = (s.vepoch & !state::WINDOW_EPOCH, s.gepoch & !state::WINDOW_EPOCH);
+        match self.epoch_ctx {
+            Some(c) if !in_window(c) => self.flat_epochs,
+            _ => live,
+        }
+    }
+
+    /// Gives flat code and `state::WINDOW` these epochs, now or when they run again.
+    fn set_flat_epochs(&mut self, (v, g): (u32, u32)) {
+        let bit = match self.epoch_ctx {
+            None => 0,
+            Some(c) if in_window(c) => state::WINDOW_EPOCH,
+            Some(_) => return self.flat_epochs = (v, g),
         };
         let s = self.state();
-        (s.vepoch, s.gepoch) = (v, g);
+        (s.vepoch, s.gepoch) = (v | bit, g | bit);
     }
 
     /// The epoch of segmented context `c`, whose index also goes into
@@ -1411,7 +1430,7 @@ impl Jit {
     /// code may sit on any page.
     fn forget_seg_epochs(&mut self) {
         self.new_seg_generation();
-        if let Some(c) = self.epoch_ctx {
+        if let Some(c) = self.epoch_ctx.filter(|&c| !in_window(c)) {
             let e = self.seg_epoch(c);
             let s = self.state();
             (s.vepoch, s.gepoch) = (e, e);
@@ -1511,9 +1530,9 @@ impl Jit {
         }
     }
 
-    /// Takes in a SYSENTER, SYSEXIT or FS/GS load that translated code did,
-    /// which switched CPL, segments and the shadow tree without an exit.
-    fn sync_mode<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) {
+    /// Takes in what SYSENTER, SYSEXIT, IRET and segment loads did in the VM:
+    /// they switch CPL, segments and the shadow tree without an exit.
+    fn sync_mode(&mut self, cpu: &mut Cpu) {
         self.sync_mappings(cpu);
         let long = self.long;
         let s = self.state();
@@ -1526,42 +1545,37 @@ impl Jit {
             return self.sync_long(cpu);
         }
         use x86::cpu::{Segment, attr};
-        let (user, cs, fs, gs, fs_base, gs_base) = {
-            let s = self.state();
-            (s.user, s.cs_sel, s.fs_sel, s.gs_sel, s.fs_base as u64, s.gs_base as u64)
-        };
-        if std::mem::take(&mut self.state().ldtr_nulled) != 0 {
-            let sel = self.state().ldtr_sel as u16;
-            cpu.ldtr = x86::cpu::Segment { selector: sel, ..Default::default() };
+        let s = self.state();
+        let (user, cs, ss, key_ctx, loaded) = (s.user, s.cs_sel, s.ss_sel, s.key_ctx, s.seg_loaded);
+        if std::mem::take(&mut s.ldtr_nulled) != 0 {
+            cpu.ldtr = Segment { selector: s.ldtr_sel as u16, ..Default::default() };
         }
         self.root = user as usize;
-        if let Some(g) = self.seg {
-            return self.sync_segs(cpu, g);
+        if key_ctx != self.key_ctx && (key_ctx == 0 || key_ctx == state::WINDOW) {
+            let window = translate::Seg { kind: translate::SegKind::Pm, code16: false, stack16: false, cs_base: 0 };
+            self.key_ctx = key_ctx;
+            self.seg = (key_ctx != 0).then_some(window);
         }
-        if cs != cpu.segs[CS].selector as u32 {
-            let flat = attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G;
-            let dpl = if user != 0 { 3 << 5 } else { 0 };
-            let base = cpu.sysenter_cs as u16 & !3;
-            let (cs_sel, ss_sel) = if user != 0 { ((base + 16) | 3, (base + 24) | 3) } else { (base, base + 8) };
-            cpu.segs[CS] = Segment { selector: cs_sel, attr: flat | attr::CODE | dpl, base: 0, limit: 0xffff_ffff };
-            cpu.segs[SS] = Segment { selector: ss_sel, attr: flat | dpl, base: 0, limit: 0xffff_ffff };
-        }
-        // XP and Linux rewrite these descriptors per thread; when the GDT entry
-        // changed again since the load, keep what the load cached.
-        for (seg, sel, base) in [(FS, fs, fs_base), (GS, gs, gs_base)] {
-            if sel != cpu.segs[seg].selector as u32 || base != cpu.segs[seg].base {
-                if !interp::load_segment(cpu, bus, seg, sel as u16) {
-                    let flat = attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G;
-                    cpu.segs[seg] = Segment { selector: sel as u16, attr: flat | ((sel as u16 & 3) << 5), base, limit: 0xffff_ffff };
+        // A change of CPL in the VM moves between these two; flat code and the window share their epochs.
+        if self.seg.is_none() || key_ctx == state::WINDOW {
+            self.epoch_ctx = self.seg.map(|g| epoch_key(&g, user != 0));
+            let flat = attr::P | attr::S | attr::RW | attr::ACCESSED | attr::DB | attr::G | if user != 0 { 3 << 5 } else { 0 };
+            // A kick may have come between the stores that switch CPL, with CS new and `user` old.
+            let switched = (user != 0) != (cpu.cpl() == 3);
+            if switched || cs != cpu.segs[CS].selector as u32 {
+                cpu.segs[CS] = Segment { selector: cs as u16, attr: flat | attr::CODE, base: 0, limit: 0xffff_ffff };
+                if switched || loaded & 1 << SS == 0 {
+                    cpu.segs[SS] = Segment { selector: ss as u16, attr: flat, base: 0, limit: 0xffff_ffff };
                 }
-                cpu.segs[seg].base = base;
             }
         }
+        let kind = self.seg.map_or(translate::SegKind::Pm, |g| g.kind);
+        self.sync_segs(cpu, kind);
     }
 
-    /// Takes in the segment registers segmented code loaded in the VM, and the
+    /// Takes in the segment registers translated code loaded in the VM, and the
     /// context a far transfer there switched to.
-    fn sync_segs(&mut self, cpu: &mut Cpu, g: translate::Seg) {
+    fn sync_segs(&mut self, cpu: &mut Cpu, kind: translate::SegKind) {
         use x86::cpu::{Segment, attr};
         let loaded = std::mem::take(&mut self.state().seg_loaded);
         if loaded == 0 {
@@ -1574,7 +1588,7 @@ impl Jit {
         for seg in (0..6).filter(|&i| loaded & 1 << i != 0) {
             let sel = sels[seg] as u16;
             let s = &mut cpu.segs[seg];
-            match g.kind {
+            match kind {
                 translate::SegKind::Pm => {
                     let d = descs[seg];
                     *s = if d == 0 {
@@ -1630,10 +1644,7 @@ impl Jit {
 
     fn bump_epochs(&mut self, global: bool) {
         self.stats.vcache_bumps += 1;
-        let (mut v, mut g) = match self.epoch_ctx {
-            None => (self.state().vepoch, self.state().gepoch),
-            Some(_) => self.flat_epochs,
-        };
+        let (mut v, mut g) = if self.long { (self.state().vepoch, self.state().gepoch) } else { self.flat_epochs() };
         v = v.wrapping_add(1);
         if global {
             g = g.wrapping_add(1);
@@ -1647,17 +1658,11 @@ impl Jit {
             (s.vepoch, s.gepoch) = (v, g);
             return self.set_tags();
         }
-        if v.max(g) >= SEG_EPOCH0 {
+        if v.max(g) >= state::WINDOW_EPOCH {
             self.recycle_epochs();
             (v, g) = (0, 0);
         }
-        match self.epoch_ctx {
-            None => {
-                let s = self.state();
-                (s.vepoch, s.gepoch) = (v, g);
-            }
-            Some(_) => self.flat_epochs = (v, g),
-        }
+        self.set_flat_epochs((v, g));
         self.forget_seg_epochs();
     }
 
@@ -2657,7 +2662,7 @@ impl Jit {
                 let dispatching = !mid_block && self.state().reason != reason::FAULT;
                 self.take_requests(dispatching);
             }
-            self.sync_mode(cpu, bus);
+            self.sync_mode(cpu);
             let t1 = self.timing.then(std::time::Instant::now);
             if let (Some(a), Some(b)) = (t0, t1) {
                 self.stats.vm_ns += (b - a).as_nanos() as u64;

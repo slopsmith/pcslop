@@ -11,6 +11,7 @@ use x86::decode::{Insn, Rep};
 
 use super::{CHAIN_TMP, Emit, Ow, SS, Seg, SegKind, Step, T_A, T_ADDR, T_B, T_C, T_D, T_E, T_RES, rel_target};
 use crate::layout;
+use crate::runtime::seg::{self as load, outcome};
 use crate::runtime::{AF_AUX, PF_RESULT, STATE, guest_reg};
 use crate::state;
 
@@ -139,14 +140,13 @@ impl Emit {
                     0x1a1 => 4,
                     _ => 5,
                 };
-                let (slow, done) = (self.a.label(), self.a.label());
                 self.stack_at(0);
                 self.load(Width::H, T_A);
-                self.load_sreg(s, slow);
-                self.a.add_imm(Size::W, T_B, guest_reg(4), if insn.op32 { 4 } else { 2 });
-                self.set_sp(T_B);
-                self.cold_exit(slow, eip);
-                self.a.bind(done);
+                let n = if insn.op32 { 4 } else { 2 };
+                self.load_sreg(s, eip, next, move |e| {
+                    e.a.add_imm(Size::W, T_B, guest_reg(4), n);
+                    e.set_sp(T_B);
+                });
                 if s == SS { Step::Sti } else { Step::Next }
             }
             0x8e if insn.reg() < 6 && insn.reg() != 1 => {
@@ -155,10 +155,7 @@ impl Emit {
                 if v != T_A {
                     self.a.uxth(T_A, v);
                 }
-                let (slow, done) = (self.a.label(), self.a.label());
-                self.load_sreg(s, slow);
-                self.cold_exit(slow, eip);
-                self.a.bind(done);
+                self.load_sreg(s, eip, next, |_| {});
                 if s == SS { Step::Sti } else { Step::Next }
             }
             0xc4 | 0xc5 | 0x1b2 | 0x1b4 | 0x1b5 if insn.mem.is_some() => {
@@ -175,11 +172,8 @@ impl Emit {
                 self.a.mov(Size::W, T_RES, T_A);
                 self.ea(insn, &x86::decode::MemOperand { disp: m.disp.wrapping_add(if insn.op32 { 4 } else { 2 }), ..m });
                 self.load(Width::H, T_A);
-                let (slow, done) = (self.a.label(), self.a.label());
-                self.load_sreg(s, slow);
-                self.cold_exit(slow, eip);
-                self.a.bind(done);
-                self.write_gpr(ow, insn.reg(), T_RES);
+                let reg = insn.reg();
+                self.load_sreg(s, eip, next, move |e| e.write_gpr(ow, reg, T_RES));
                 if s == SS { Step::Sti } else { Step::Next }
             }
             0x70..=0x7f | 0x180..=0x18f => {
@@ -442,9 +436,83 @@ impl Emit {
         })
     }
 
-    /// `seg_load`, or in flat code `load_seg`.
-    fn load_sreg(&mut self, s: usize, slow: Label) {
-        if self.seg.is_some() { self.seg_load(s, slow) } else { self.load_seg(s, slow) }
+    /// Loads segment register `s` with the selector in T_A and emits `finish`,
+    /// the rest of the instruction, which changes nothing if the interpreter
+    /// has to run it. T_RES survives until then.
+    pub(super) fn load_sreg(&mut self, s: usize, eip: u32, next: u32, finish: impl Fn(&mut Emit) + Copy + 'static) {
+        let slow = self.a.label();
+        let window = self.seg.map(|g| g == FLAT);
+        if window == Some(false) {
+            self.seg_load(s, slow);
+            finish(self);
+            return self.cold_exit(slow, eip);
+        }
+        let loaded = self.a.label();
+        if window.is_none() && s < 4 {
+            let change = self.a.label();
+            self.a.ldr(Width::W, T_B, STATE, SEL[s] as i32);
+            self.a.eor(Size::W, T_B, T_B, T_A);
+            self.a.cbnz(Size::W, T_B, change);
+            self.defer(move |e| {
+                e.a.bind(change);
+                e.load_descriptor(s, slow, next, finish);
+                e.a.b(loaded);
+            });
+        } else {
+            self.load_descriptor(s, slow, next, finish);
+        }
+        self.a.bind(loaded);
+        finish(self);
+        self.cold_exit(slow, eip);
+    }
+
+    /// Calls the runtime to load `s`, and leaves for `next` when that puts the
+    /// CPU in or out of `state::WINDOW`.
+    fn load_descriptor(&mut self, s: usize, slow: Label, next: u32, finish: impl Fn(&mut Emit) + Copy + 'static) {
+        let (again, other) = (self.a.label(), self.a.label());
+        self.a.bind(again);
+        self.a.movz(Size::W, load::SEG, s as u32, 0);
+        let off = self.branch_offset(self.load_seg_va);
+        self.a.bl_offset(off);
+        self.a.cbnz(Size::W, load::RESULT, other);
+        self.set_selector(s);
+        self.defer(move |e| {
+            let switch = e.a.label();
+            e.a.bind(other);
+            e.a.tbnz(load::RESULT, outcome::REFUSED, slow);
+            e.a.tbnz(load::RESULT, outcome::SWITCH, switch);
+            e.a.ldr(Width::B, T_B, load::AT, 5);
+            e.orrw(T_B, T_B, 1);
+            e.a.str(Width::B, T_B, load::AT, 5);
+            e.a.b(again);
+            e.a.bind(switch);
+            e.set_selector(s);
+            finish(e);
+            e.leave_or_enter_window();
+            e.a.mov_imm(Size::W, r(0), next as u64);
+            e.goto_reg(r(0));
+        });
+    }
+
+    fn set_selector(&mut self, s: usize) {
+        self.a.str(Width::W, T_A, STATE, SEL[s] as i32);
+        self.mark_loaded(s);
+    }
+
+    /// Goes on in `state::WINDOW` from flat code, or the other way round.
+    fn leave_or_enter_window(&mut self) {
+        let enter = self.seg.is_none();
+        self.a.mov_imm(Size::X, T_B, if enter { state::WINDOW } else { 0 });
+        self.a.str(Width::X, T_B, STATE, state::KEY_CTX as i32);
+        for at in [state::VEPOCH, state::GEPOCH] {
+            self.a.ldr(Width::W, T_B, STATE, at as i32);
+            if enter {
+                self.orrw(T_B, T_B, state::WINDOW_EPOCH);
+            } else {
+                self.andw(T_B, T_B, !state::WINDOW_EPOCH);
+            }
+            self.a.str(Width::W, T_B, STATE, at as i32);
+        }
     }
 
     /// Loads segment register `s` with the selector in T_A, or branches to

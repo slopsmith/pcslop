@@ -75,6 +75,13 @@ pub mod site {
     pub const BYTES: usize = 16;
 }
 
+/// `State::key_ctx` of code whose data segments are not flat: 32-bit protected
+/// mode with a stack that uses ESP and a CS base of 0. Its EIPs are linear
+/// addresses, so its epochs are flat code's with `WINDOW_EPOCH` set and it can
+/// follow flat code inside the VM.
+pub const WINDOW: u64 = 1 << 63 | 2 << 53;
+pub const WINDOW_EPOCH: u32 = 1 << 28;
+
 /// How the runtime continues after a FAULT exit (`State::resume`).
 pub mod resume {
     /// Re-execute the faulting ARM instruction.

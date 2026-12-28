@@ -5,6 +5,7 @@ mod coverage;
 mod forms;
 mod moving;
 mod page_faults;
+mod segments;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use x86::cpu::{Segment, attr, cr0};

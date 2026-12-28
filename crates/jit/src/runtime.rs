@@ -5,6 +5,7 @@ use a64::{Asm, Cond, Extend, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, 
 
 mod fault;
 pub mod long;
+pub mod seg;
 
 use crate::layout::{self, Space};
 use crate::state::{self, fill, reason, walk};
@@ -49,6 +50,8 @@ pub struct Entries {
     /// Called with BL: x15 = the 8 bytes at linear address x9 read as a
     /// supervisor would, or 0 when they are not present or not in RAM. Uses x16.
     pub desc_read: usize,
+    /// See `seg::load`.
+    pub load_seg: usize,
     /// Does what `State::ctl` asks for and exits with HVC 2, for the host to
     /// put back x0..x2 from `State::flush_saved`. NZCV stays.
     pub flush: usize,
@@ -72,7 +75,7 @@ const FAR_JUMP: usize = 4;
 
 impl Entries {
     /// The entries translated code branches to, and a register each leaves its callers.
-    fn used_by_blocks(&mut self) -> [(&mut usize, Reg); 9] {
+    fn used_by_blocks(&mut self) -> [(&mut usize, Reg); 10] {
         [
             (&mut self.dispatch, Reg(30)),
             (&mut self.exit, Reg(30)),
@@ -81,6 +84,7 @@ impl Entries {
             (&mut self.iret, Reg(30)),
             (&mut self.unstale, Reg(15)),
             (&mut self.desc_read, Reg(16)),
+            (&mut self.load_seg, Reg(16)),
             (&mut self.invlpg, Reg(1)),
             (&mut self.write_cr3, Reg(1)),
         ]
@@ -929,6 +933,8 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
 
     // The fill on a fault in the load uses x30; x16 survives it.
     a.assume_pan(true);
+    let desc_read = a.label();
+    a.bind(desc_read);
     let desc_read_pos = a.pos();
     a.mov(Size::X, r(16), r(30));
     a.bind(desc_load);
@@ -938,6 +944,9 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
     a.bind(desc_fail);
     a.movz(Size::X, r(15), 0, 0);
     a.ret_to(r(16));
+
+    let load_seg_pos = a.pos();
+    seg::load(&mut a, desc_read);
 
     let flush_pos = a.pos();
     a.pan(false);
@@ -955,6 +964,7 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
         exit: exit_pos * 4,
         unstale: unstale_pos * 4,
         desc_read: desc_read_pos * 4,
+        load_seg: load_seg_pos * 4,
         flush: flush_pos * 4,
         smp,
         space,

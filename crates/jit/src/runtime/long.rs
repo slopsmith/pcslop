@@ -728,6 +728,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
         exit: at(exit_pos),
         unstale: 0,
         desc_read: 0,
+        load_seg: 0,
         flush: at(flush_pos),
         smp,
         space: SPACE,
