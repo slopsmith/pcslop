@@ -26,9 +26,10 @@ unsafe extern "C" {
 pub struct HostMemory {
     ptr: *mut u8,
     len: usize,
+    borrowed: bool,
 }
 
-// SAFETY: it owns the memory.
+// SAFETY: it owns the memory, or whoever made it vouched for that.
 unsafe impl Send for HostMemory {}
 
 impl HostMemory {
@@ -45,7 +46,16 @@ impl HostMemory {
             mach_port_deallocate(task, entry);
             check(mapped)?;
         }
-        Ok(HostMemory { ptr: at as *mut u8, len })
+        Ok(HostMemory { ptr: at as *mut u8, len, borrowed: false })
+    }
+
+    /// The `len` bytes at `ptr`, which belong to someone else.
+    ///
+    /// # Safety
+    /// They must stay valid and in place for as long as the result lives, and
+    /// its owner must expect others to change them.
+    pub unsafe fn borrowed(ptr: *mut u8, len: usize) -> HostMemory {
+        HostMemory { ptr, len, borrowed: true }
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
@@ -71,6 +81,9 @@ impl DerefMut for HostMemory {
 
 impl Drop for HostMemory {
     fn drop(&mut self) {
+        if self.borrowed {
+            return;
+        }
         // SAFETY: nothing else uses the mapping.
         unsafe { mach_vm_deallocate(mach_task_self_, self.ptr as u64, self.len as u64) };
     }
@@ -87,5 +100,16 @@ mod tests {
         assert!(m.iter().all(|&b| b == 0));
         m[2 * PAGE - 1] = 7;
         assert_eq!(m[2 * PAGE - 1], 7);
+    }
+
+    #[test]
+    fn borrowed_memory_outlives_the_borrower() {
+        let mut m = HostMemory::new(PAGE).unwrap();
+        // SAFETY: `m` lives longer.
+        let mut b = unsafe { HostMemory::borrowed(m.as_ptr(), m.len()) };
+        b[3] = 9;
+        drop(b);
+        assert_eq!(m[3], 9);
+        m[3] = 1;
     }
 }

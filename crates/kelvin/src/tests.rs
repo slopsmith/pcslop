@@ -243,31 +243,36 @@ impl Rig {
     }
 }
 
-/// Runs a test on the CPU and with Metal, where the pictures may differ by
-/// `tolerance` in each byte.
+/// Runs a test on the CPU and with Metal, in a card's memory and in shared
+/// memory. The pictures may differ by `tolerance` in each byte.
 fn on_both(tolerance: u8, test: impl Fn(&mut Rig)) {
     let mut cpu = Rig::new();
     test(&mut cpu);
     cpu.engine.sync(&mut cpu.mem);
 
-    let mut gpu = Rig::new();
-    let vram = unsafe { &mut *gpu.mem.vram };
-    let started = unsafe { gpu.engine.start_metal(vram) };
-    assert_eq!(started, cfg!(target_os = "macos"), "Metal did not start");
-    if !started {
-        return;
-    }
-    test(&mut gpu);
-    gpu.engine.sync(&mut gpu.mem);
-    let stats = gpu.engine.stats();
-    assert_eq!(stats.cpu_draws, 0);
-    assert!(stats.submits > 0, "Metal did nothing");
-    let differs = |(a, b): (&u8, &u8)| a.abs_diff(*b) > tolerance;
-    let first = cpu.mem.vram().iter().zip(gpu.mem.vram().iter()).position(differs);
-    if let Some(at) = first {
-        let at = at & !3;
-        let n = cpu.mem.vram().iter().zip(gpu.mem.vram().iter()).filter(|p| differs(*p)).count();
-        panic!("{n} bytes differ, first at {at:#x}: {:#010x} on the CPU, {:#010x} with Metal", cpu.word(at), gpu.word(at));
+    for shared in [false, true] {
+        let mut gpu = Rig::new();
+        if shared {
+            gpu.engine.note_written(std::sync::Arc::new(WrittenPages::new(VRAM)));
+        }
+        let vram = unsafe { &mut *gpu.mem.vram };
+        let started = unsafe { gpu.engine.start_metal(vram) };
+        assert_eq!(started, cfg!(target_os = "macos"), "Metal did not start");
+        if !started {
+            return;
+        }
+        test(&mut gpu);
+        gpu.engine.sync(&mut gpu.mem);
+        let stats = gpu.engine.stats();
+        assert_eq!(stats.cpu_draws, 0);
+        assert!(stats.submits > 0, "Metal did nothing");
+        let differs = |(a, b): (&u8, &u8)| a.abs_diff(*b) > tolerance;
+        let first = cpu.mem.vram().iter().zip(gpu.mem.vram().iter()).position(differs);
+        if let Some(at) = first {
+            let at = at & !3;
+            let n = cpu.mem.vram().iter().zip(gpu.mem.vram().iter()).filter(|p| differs(*p)).count();
+            panic!("{n} bytes differ, first at {at:#x}: {:#010x} on the CPU, {:#010x} with Metal", cpu.word(at), gpu.word(at));
+        }
     }
 }
 

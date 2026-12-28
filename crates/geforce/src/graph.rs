@@ -2,17 +2,18 @@
 //! interrupts. 2D objects run in `twod`, 3D ones in `kelvin`.
 //!
 //! Object and interrupt handling follow envytools' docs/hw/graph and nouveau's
-//! nvkm/engine/gr/nv04.c, nv10.c and nv20.c.
+//! nvkm/engine/gr/nv04.c, nv10.c and nv20.c. What the Xbox does differently
+//! follows xemu's hw/xbox/nv2a/pgraph and nxdk's pbkit (openxdk's authors).
 
 use std::collections::VecDeque;
 
-use kelvin::{Dma, Engine, Event, Order, Target};
+use kelvin::{Chip, Dma, Engine, Event, Order, Target};
 
 use crate::celsius::{self, CLASS_CELSIUS};
 use crate::mem::{DmaObject, ramin_word};
 use crate::regs::*;
 use crate::twod::{SubchannelState, TwoD};
-use crate::{BusMemory, GeForce, VRAM_SIZE};
+use crate::{BusMemory, GeForce};
 
 pub(crate) const CLASS_NULL: u32 = 0x30;
 const CLASS_KELVIN: u32 = kelvin::CLASS_NV20 as u32;
@@ -32,6 +33,8 @@ const CONTEXT_TAG: u32 = 4;
 /// Word of a context image that holds PGRAPH_SURFACE. Drivers advance the read
 /// index there when the channel that flips is not the loaded one.
 const CONTEXT_SURFACE: u32 = 0xb8;
+/// Where the vertex constants are in the NV2A's context image.
+const CONTEXT_CONSTANTS: u32 = 0x231c;
 /// Saved contexts kept before those whose images are gone are dropped.
 const SAVED_CONTEXTS: usize = 40;
 const CACHE_WORDS: u32 = 40;
@@ -100,10 +103,10 @@ pub(crate) struct Graph {
     pub unknown: u64,
 }
 
-impl Default for Graph {
-    fn default() -> Self {
+impl Graph {
+    pub fn new(chip: Chip) -> Self {
         Graph {
-            engine: Engine::new(kelvin::Chip::Nv20),
+            engine: Engine::new(chip),
             channel: Box::default(),
             saved: Vec::new(),
             next_tag: 1,
@@ -114,9 +117,7 @@ impl Default for Graph {
             unknown: 0,
         }
     }
-}
 
-impl Graph {
     /// The contexts in instance memory outlast the engine: drivers reset it to change the mode.
     pub fn reset(&mut self) {
         self.engine.reset();
@@ -151,6 +152,11 @@ impl Graph {
         self.flip.at_frame.is_some()
     }
 
+    /// Frames are counted anew, and it is `now`.
+    pub fn restart_frame(&mut self, now: u64) {
+        self.flip.at_frame = self.flip.at_frame.map(|_| now + 1);
+    }
+
     /// Whether unfinished drawing goes to VRAM between `start` and `end`.
     pub fn writes_pending(&mut self, start: usize, end: usize) -> bool {
         self.engine.writes_pending(start, end)
@@ -178,6 +184,8 @@ struct EngineMemory<'a> {
     vram: &'a mut [u8],
     bus: &'a mut dyn BusMemory,
     now: u64,
+    /// The VRAM is the guest's memory.
+    unified: bool,
 }
 
 impl kelvin::Memory for EngineMemory<'_> {
@@ -189,20 +197,24 @@ impl kelvin::Memory for EngineMemory<'_> {
         if handle == 0 {
             return None;
         }
-        let o = DmaObject::load(self.vram, handle);
+        let o = DmaObject::load(self.vram, handle, self.unified);
         if o.class == CLASS_NULL {
             return None;
         }
         let target = if o.vram { Target::Vram } else { Target::System };
-        Some(Dma { handle, target, base: if o.vram { o.base() % VRAM_SIZE as u32 } else { 0 }, limit: o.limit })
+        let size = self.vram.len() as u32;
+        let base = if o.vram { o.base() % size } else { 0 };
+        // The Xbox's drivers make objects of 128 MiB whatever the memory is.
+        let limit = if self.unified { o.limit.min(size - 1 - base) } else { o.limit };
+        Some(Dma { handle, target, base, limit })
     }
 
     fn read(&mut self, dma: &Dma, offset: u32, buf: &mut [u8]) {
-        DmaObject::load(self.vram, dma.handle).read(self.vram, self.bus, offset, buf);
+        DmaObject::load(self.vram, dma.handle, self.unified).read(self.vram, self.bus, offset, buf);
     }
 
     fn write(&mut self, dma: &Dma, offset: u32, data: &[u8]) {
-        DmaObject::load(self.vram, dma.handle).write(self.vram, self.bus, offset, data);
+        DmaObject::load(self.vram, dma.handle, self.unified).write(self.vram, self.bus, offset, data);
     }
 
     fn now(&mut self) -> u64 {
@@ -236,8 +248,28 @@ impl GeForce {
                 let (f, k) = (self.graph.flip, self.graph.channel.kelvin.flip);
                 f.write << 8 | f.read << 12 | f.modulo << 16 | k.write << 20 | k.read << 24 | k.modulo << 28
             }
+            PGRAPH_RDI_DATA if self.is_nv2a() => self.table_word(None),
+            PGRAPH_PARAMETER_A if self.is_nv2a() => self.graph.channel.kelvin.reg(kelvin::methods::SET_ZSTENCIL_CLEAR_VALUE),
+            PGRAPH_PARAMETER_B if self.is_nv2a() => self.graph.channel.kelvin.reg(kelvin::methods::SET_COLOR_CLEAR_VALUE),
             _ => self.reg(reg),
         }
+    }
+
+    /// The word of PGRAPH's internal memories that PGRAPH_RDI_INDEX selects, which it then moves
+    /// on. Only the vertex constants are behind it here.
+    fn table_word(&mut self, write: Option<u32>) -> u32 {
+        let index = self.reg(PGRAPH_RDI_INDEX);
+        self.set_reg(PGRAPH_RDI_INDEX, index & !0x1ffc | (index + 4) & 0x1ffc);
+        let word = (index >> 2 & 0x7ff) as usize;
+        let (row, column) = (word / 4, 3 - word % 4);
+        if !matches!(index >> 16 & 0x1ff, RDI_VERTEX_CONSTANTS_0 | RDI_VERTEX_CONSTANTS_1) || row >= kelvin::CONSTANTS {
+            return 0;
+        }
+        let context = &mut self.graph.channel.kelvin;
+        if let Some(v) = write {
+            context.set_constant(row, column, v);
+        }
+        context.constant(row, column)
     }
 
     pub(crate) fn graph_write(&mut self, reg: u32, written: u32, new: u32) {
@@ -250,6 +282,10 @@ impl GeForce {
                 return;
             }
             PGRAPH_STATUS => return,
+            PGRAPH_RDI_DATA if self.is_nv2a() => {
+                self.table_word(Some(new));
+                return;
+            }
             PGRAPH_SURFACE => self.set_surface(new),
             PGRAPH_INCREMENT => {
                 if new & INCREMENT_READ_2D != 0 {
@@ -264,7 +300,12 @@ impl GeForce {
             PGRAPH_CHANNEL_CTX_TRIGGER => {
                 let image = self.reg(PGRAPH_CHANNEL_CTX_POINTER) << 4;
                 match new & 3 {
-                    1 => self.load_context(image),
+                    1 => {
+                        self.load_context(image);
+                        if self.is_nv2a() {
+                            self.load_context_registers(image);
+                        }
+                    }
                     2 => self.save_context(image),
                     _ => {}
                 }
@@ -306,7 +347,7 @@ impl GeForce {
         self.set_reg(PGRAPH_TRAPPED_ADDR, ch << 20 | subc << 16 | method);
         self.set_reg(PGRAPH_TRAPPED_DATA, data);
         self.set_reg(PGRAPH_INTR, self.reg(PGRAPH_INTR) | intr);
-        if self.graph_interrupted() {
+        if self.graph_interrupted() && !self.is_nv2a() {
             // Methods stay out until the driver has finished, not only until it has acknowledged.
             self.set_reg(PGRAPH_FIFO, self.reg(PGRAPH_FIFO) & !1);
         }
@@ -354,6 +395,12 @@ impl GeForce {
         let surface = self.graph_read(PGRAPH_SURFACE);
         self.ramin_write(image + CONTEXT_SURFACE, surface);
         let mut channel = std::mem::take(&mut self.graph.channel);
+        if self.is_nv2a() {
+            self.ramin_write(image, self.reg(PGRAPH_CTX_USER));
+            for i in 0..4 * kelvin::CONSTANTS {
+                self.ramin_write(image + CONTEXT_CONSTANTS + 4 * i as u32, channel.kelvin.constant(i / 4, 3 - i % 4));
+            }
+        }
         channel.cache = (0..CACHE_WORDS).map(|i| self.reg(PGRAPH_CTX_CACHE + i * 4)).collect();
         if self.graph.saved.len() >= SAVED_CONTEXTS {
             let vram = self.vga.vram();
@@ -380,6 +427,18 @@ impl GeForce {
         self.graph.channel = channel;
         let surface = self.ramin_read(image + CONTEXT_SURFACE);
         self.set_surface(surface);
+    }
+
+    /// The Xbox's software makes contexts in instance memory itself, so what it can put there counts.
+    fn load_context_registers(&mut self, image: u32) {
+        let user = self.ramin_read(image);
+        self.set_reg(PGRAPH_CTX_USER, user);
+        if user & CTX_USER_3D != 0 {
+            for i in 0..4 * kelvin::CONSTANTS {
+                let v = self.ramin_read(image + CONTEXT_CONSTANTS + 4 * i as u32);
+                self.graph.channel.kelvin.set_constant(i / 4, 3 - i % 4, v);
+            }
+        }
     }
 
     /// The words of the object on subchannel `subc`.
@@ -464,7 +523,8 @@ impl GeForce {
         }
         let now = self.time();
         let order = if increasing { Order::Increasing } else { Order::Fixed };
-        let mut mem = EngineMemory { vram: self.vga.vram_mut(), bus, now };
+        let unified = self.is_nv2a();
+        let mut mem = EngineMemory { vram: self.vga.vram_mut(), bus, now, unified };
         let ran = self.graph.engine.run(&mut self.graph.channel.kelvin, method, order, words, &mut mem);
         match ran.event {
             Some(Event::Trap(t)) => self.graph_interrupt(PGRAPH_INTR_ERROR, t.cause.nsource(), subc, t.method, t.data),
@@ -576,7 +636,8 @@ impl GeForce {
             if n.dma != 0 {
                 let mut record = [0; 16];
                 record[..8].copy_from_slice(&now.to_le_bytes());
-                self.dma_object(n.dma).write(self.vga.vram_mut(), bus, n.offset, &record);
+                let dma = self.dma_object(n.dma);
+                self.dma_write(&dma, bus, n.offset, &record);
             }
             if n.interrupt != 0 {
                 self.graph_interrupt(n.interrupt, NSOURCE_NOTIFICATION, n.subc, n.method, n.data);
@@ -591,8 +652,8 @@ impl GeForce {
             self.advance_flip();
         }
         if self.graph.busy() {
-            let now = self.time();
-            let woken = self.graph.engine.poll(&mut EngineMemory { vram: self.vga.vram_mut(), bus, now });
+            let (now, unified) = (self.time(), self.is_nv2a());
+            let woken = self.graph.engine.poll(&mut EngineMemory { vram: self.vga.vram_mut(), bus, now, unified });
             self.kelvin_notified(woken);
             self.deliver_notifiers(bus);
         }
@@ -608,8 +669,8 @@ impl GeForce {
     /// Waits until everything drawn is in memory.
     pub(crate) fn graph_sync(&mut self, bus: &mut dyn BusMemory) {
         if self.graph.busy() {
-            let now = self.time();
-            let woken = self.graph.engine.sync(&mut EngineMemory { vram: self.vga.vram_mut(), bus, now });
+            let (now, unified) = (self.time(), self.is_nv2a());
+            let woken = self.graph.engine.sync(&mut EngineMemory { vram: self.vga.vram_mut(), bus, now, unified });
             self.kelvin_notified(woken);
             self.deliver_notifiers(bus);
         }

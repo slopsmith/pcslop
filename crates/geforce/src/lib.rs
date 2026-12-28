@@ -1,10 +1,12 @@
-//! NVIDIA GeForce 3 (NV20): the PCI function's registers and its legacy VGA.
+//! NVIDIA GeForce 3 (NV20) and the Xbox's NV2A: the PCI function's registers
+//! and its legacy VGA.
 //!
 //! The 16 MiB register file is reached through BAR0, or in real mode through
 //! ports 0x3d0 to 0x3d3 once CRTC register 0x38 says so. All of it ends in
 //! [`GeForce::access`]. The legacy VGA keeps its planes interleaved at the
 //! start of VRAM. Commands run in `fifo` and `graph`; the 3D engine is the
-//! `kelvin` crate.
+//! `kelvin` crate. The NV2A has no VRAM and no ROM: it takes the machine's
+//! memory for its own.
 //!
 //! What the registers do follows envytools (Marcelina Kościelnicka and
 //! others), Linux's nouveau (Ben Skeggs and others) and nvidiafb (Mark
@@ -25,10 +27,13 @@ mod twod;
 mod tests;
 
 use std::io::Write;
+use std::sync::Arc;
 
 pub use card::{Card, CardTurn, CardWait, Presenter};
-use display::FRAME_NS;
 pub use display::Mode;
+use display::{FRAME_NS, NV2A_FRAME_NS};
+use hostmem::HostMemory;
+pub use kelvin::{Chip, WrittenPages};
 pub use mem::{BusMemory, NoBus, RAMIN_SIZE};
 use regs::*;
 use vga::ddc::Ddc;
@@ -39,6 +44,11 @@ pub const PCI_DEVICE: u16 = 0x0200;
 pub const PCI_CLASS: u32 = 0x03_00_00;
 /// Silicon A3, the one the retail cards' BIOS names.
 pub const PCI_REVISION: u8 = 0xa3;
+pub const NV2A_PCI_DEVICE: u16 = 0x02a0;
+pub const NV2A_PCI_REVISION: u8 = 0xa1;
+/// The aperture that shows the Xbox's memory.
+pub const NV2A_VRAM_BAR: u32 = 128 << 20;
+/// The GeForce 3's.
 pub const VRAM_SIZE: usize = 64 << 20;
 pub const MMIO_SIZE: u32 = 16 << 20;
 /// Byte offset of the channels' own registers, 64 KiB for each.
@@ -54,6 +64,15 @@ const PRAMIN: u32 = 0x70_0000;
 /// A 13.5 MHz crystal, no TV encoder, AGP 4x without sideband addressing and
 /// fast writes left out, a 64 MiB frame buffer aperture, and memory type 0.
 const STRAPS: u32 = 1 << 0 | 1 << 1 | 3 << 7 | 1 << 14 | 1 << 15;
+
+/// The first word of the NV2A's registers, as xemu has it.
+const NV2A_BOOT_0: u32 = 0x02a0_00a3;
+/// Hertz of the NV2A's crystal.
+const NV2A_CRYSTAL: u64 = 16_666_666;
+/// The memory controller's set-up for 64 MiB and what 128 MiB add to it, as Cromwell writes them.
+const NV2A_CFG0: u32 = 0x0307_0003;
+const NV2A_CFG0_128M: u32 = 0x100;
+const NV2A_CFG1: u32 = 0x1144_8000;
 
 /// Registers with storage: ranges of BAR0, which follow each other in `GeForce::regs`.
 const STORED: [(u32, u32); 5] =
@@ -88,6 +107,8 @@ struct RealModeAccess {
 
 #[derive(snapshot::Snap)]
 pub struct GeForce {
+    #[snap(skip)]
+    chip: Chip,
     /// Goes before `vga`, whose VRAM it draws into.
     pub(crate) graph: graph::Graph,
     pub(crate) vga: Vga,
@@ -104,6 +125,14 @@ pub struct GeForce {
     pub(crate) fifo_touched: bool,
     #[snap(skip)]
     pub(crate) now_ns: u64,
+    /// How long a frame takes on screen.
+    pub(crate) frame_ns: u64,
+    /// The pages of the machine's memory that the NV2A wrote.
+    #[snap(skip)]
+    pub(crate) written: Option<Arc<WrittenPages>>,
+    /// A checksum of the picture that `picture_changed` last saw.
+    #[snap(skip)]
+    pub(crate) shown_sum: u64,
     /// What PTIMER is ahead of the guest's clock.
     time_offset: u64,
     /// When PTIMER reaches its alarm next.
@@ -150,21 +179,43 @@ impl IrqInputs {
     }
 }
 
-/// PTIMER counts nanoseconds in steps of 32.
+/// PTIMER counts in steps of 32, which are nanoseconds on the GeForce 3.
 const TIME_STEP: u64 = 32;
 const ALARM_PERIOD: u64 = 1 << 32;
 
 impl GeForce {
     pub fn new(rom: Vec<u8>) -> Self {
+        Self::with_chip(Chip::Nv20, HostMemory::new(VRAM_SIZE).expect("out of memory for VRAM"), rom)
+    }
+
+    /// The Xbox's chip, whose VRAM is the machine's memory.
+    ///
+    /// # Safety
+    /// The `len` bytes at `ram` must stay valid and in place until the result is dropped.
+    pub unsafe fn nv2a(ram: *mut u8, len: usize) -> Self {
+        assert!(len.is_power_of_two() && len >= 2 * RAMIN_SIZE as usize, "an Xbox has 64 or 128 MiB");
+        // SAFETY: as the caller says.
+        let mut g = Self::with_chip(Chip::Nv2a, unsafe { HostMemory::borrowed(ram, len) }, Vec::new());
+        let written = Arc::new(WrittenPages::new(len));
+        g.graph.engine_mut().note_written(written.clone());
+        g.written = Some(written);
+        g
+    }
+
+    fn with_chip(chip: Chip, vram: HostMemory, rom: Vec<u8>) -> Self {
         let mut g = GeForce {
-            graph: graph::Graph::default(),
-            vga: Vga::with_vram(VRAM_SIZE, false),
+            chip,
+            graph: graph::Graph::new(chip),
+            vga: Vga::with_memory(vram, false),
             rom,
             regs: vec![0; STORED_SIZE / 4],
             config: [0; 256],
             config_writes: Vec::new(),
             fifo_touched: false,
             now_ns: 0,
+            frame_ns: if chip == Chip::Nv2a { NV2A_FRAME_NS } else { FRAME_NS },
+            written: None,
+            shown_sum: 0,
             time_offset: 0,
             alarm_ns: 0,
             vblank_acked: 0,
@@ -189,9 +240,20 @@ impl GeForce {
         self.time_offset = 0;
         self.alarm_ns = u64::MAX;
         self.vblank_acked = self.frame();
-        self.set_reg(PSTRAPS, STRAPS);
         self.set_reg(PMC_ENABLE, u32::MAX);
-        self.set_reg(PFB_MEM_AMOUNT, VRAM_SIZE as u32);
+        self.set_reg(PFB_MEM_AMOUNT, self.vram_size() as u32);
+        if self.is_nv2a() {
+            let more = if self.vram_size() > 64 << 20 { NV2A_CFG0_128M } else { 0 };
+            self.set_reg(PFB_CFG0, NV2A_CFG0 | more);
+            self.set_reg(PFB_CFG1, NV2A_CFG1);
+            self.set_reg(PTIMER_CLOCK_DIV, 1);
+            self.set_reg(PTIMER_CLOCK_MUL, 1);
+            self.frame_ns = NV2A_FRAME_NS;
+            // It starts with the color ports.
+            self.vga.io_write(0x3c2, 1, 1);
+        } else {
+            self.set_reg(PSTRAPS, STRAPS);
+        }
         // The reset values that xemu's nv2a uses.
         self.set_reg(PRAMDAC_NVPLL, 0x0001_1c01);
         self.set_reg(PRAMDAC_VPLL, 0x0003_c20d);
@@ -199,7 +261,21 @@ impl GeForce {
             self.vga.io_write(0x3d4, 1, i);
             self.vga.io_write(0x3d5, 1, 0);
         }
+        if self.is_nv2a() {
+            for (i, v) in [(cr::LOCK, 3), (cr::INTERLACE, cr::NOT_INTERLACED)] {
+                self.vga.io_write(0x3d4, 1, i as u32);
+                self.vga.io_write(0x3d5, 1, v as u32);
+            }
+        }
         self.extended_mode_changed();
+    }
+
+    pub fn is_nv2a(&self) -> bool {
+        self.chip == Chip::Nv2a
+    }
+
+    pub(crate) fn vram_size(&self) -> usize {
+        self.vga.vram().len()
     }
 
     pub fn set_trace(&mut self, out: Box<dyn Write + Send>) {
@@ -242,27 +318,62 @@ impl GeForce {
         }
     }
 
+    /// Units of PTIMER for each nanosecond, as a fraction.
+    fn time_rate(&self) -> (u128, u128) {
+        if !self.is_nv2a() {
+            return (1, 1);
+        }
+        let pll = self.reg(PRAMDAC_NVPLL) as u64;
+        let (m, n, p) = ((pll & 0xff).max(1), pll >> 8 & 0xff, pll >> 16 & 7);
+        let clock = (NV2A_CRYSTAL * n / m) >> p;
+        let factor = |reg| (self.reg(reg) & 0xffff) as u128;
+        (clock as u128 * TIME_STEP as u128 * factor(PTIMER_CLOCK_MUL), 1_000_000_000 * factor(PTIMER_CLOCK_DIV).max(1))
+    }
+
+    /// PTIMER without what the driver set it to.
+    fn time_passed(&self) -> u64 {
+        let (mul, div) = self.time_rate();
+        (self.now_ns as u128 * mul / div) as u64
+    }
+
+    /// How long PTIMER takes for `units`.
+    fn time_until(&self, units: u64) -> u64 {
+        let (mul, div) = self.time_rate();
+        (units as u128 * div).checked_div(mul).map_or(u64::MAX, |ns| ns as u64 + (ns * mul < units as u128 * div) as u64)
+    }
+
     pub(crate) fn time(&self) -> u64 {
-        self.now_ns.wrapping_add(self.time_offset) & !(TIME_STEP - 1)
+        self.time_passed().wrapping_add(self.time_offset) & !(TIME_STEP - 1)
+    }
+
+    /// Writes a register that PTIMER's rate depends on, without making the time jump.
+    fn change_rate(&mut self, reg: u32, v: u32) {
+        let now = self.time();
+        self.set_reg(reg, v);
+        self.time_offset = now.wrapping_sub(self.time_passed());
+        if self.alarm_ns != u64::MAX {
+            self.set_alarm(self.reg(PTIMER_ALARM));
+        }
     }
 
     fn set_time_part(&mut self, shift: u32, v: u32) {
         let now = self.time();
         let kept = now & !(0xffff_ffff << shift);
-        self.time_offset = (kept | (v as u64) << shift).wrapping_sub(self.now_ns);
+        self.time_offset = (kept | (v as u64) << shift).wrapping_sub(self.time_passed());
         self.set_alarm(self.reg(PTIMER_ALARM));
     }
 
     fn set_alarm(&mut self, at: u32) {
         let left = at.wrapping_sub(self.time() as u32) as u64;
-        self.alarm_ns = self.now_ns + if left == 0 { ALARM_PERIOD } else { left };
+        self.alarm_ns = self.now_ns.saturating_add(self.time_until(if left == 0 { ALARM_PERIOD } else { left }));
     }
 
     /// Latches what the clock has brought about.
     pub(crate) fn catch_up(&mut self) {
         self.overlay_catch_up();
         if self.now_ns >= self.alarm_ns {
-            self.alarm_ns += ((self.now_ns - self.alarm_ns) / ALARM_PERIOD + 1) * ALARM_PERIOD;
+            let period = self.time_until(ALARM_PERIOD);
+            self.alarm_ns = self.alarm_ns.saturating_add(((self.now_ns - self.alarm_ns) / period + 1).saturating_mul(period));
             self.set_reg(PTIMER_INTR, 1);
         }
     }
@@ -277,7 +388,7 @@ impl GeForce {
                 | raised(PVIDEO_INTR, PVIDEO_INTR_EN, INTR_PVIDEO)
                 | raised(PTIMER_INTR, PTIMER_INTR_EN, INTR_PTIMER),
             enabled: self.reg(PMC_INTR_EN),
-            vblank_at: if self.reg(PCRTC_INTR_EN) & 1 != 0 { (self.vblank_acked + 1) * FRAME_NS } else { u64::MAX },
+            vblank_at: if self.reg(PCRTC_INTR_EN) & 1 != 0 { (self.vblank_acked + 1) * self.frame_ns } else { u64::MAX },
             alarm_at: if self.reg(PTIMER_INTR_EN) & 1 != 0 { self.alarm_ns } else { u64::MAX },
             overlay_at: self.overlay_interrupt_at(),
         }
@@ -297,6 +408,8 @@ impl GeForce {
                 (0..size as usize).fold(0, |v, i| v | (byte(i) as u32) << (8 * i))
             }
             _ => match off & !0xfff {
+                // Nothing on an Xbox draws through the VGA's planes, which would be the kernel's memory.
+                PRMFB..PRMVIO if self.is_nv2a() => 0,
                 PRMFB..PRMVIO => {
                     let addr = off - PRMFB + 0xa_0000;
                     match write {
@@ -353,7 +466,9 @@ impl GeForce {
 
     fn read_reg(&mut self, reg: u32) -> u32 {
         match reg {
+            PMC_BOOT_0 if self.is_nv2a() => NV2A_BOOT_0,
             PMC_BOOT_0 => 0x0202_0000 | PCI_REVISION as u32,
+            PVIDEO_STOP | PFB_WBC if self.is_nv2a() => 0,
             PMC_INTR | PMC_INTR_READ => self.irq_inputs().pending_at(self.now_ns),
             PBUS_CONFIG..=0x18ff => {
                 let i = (reg - PBUS_CONFIG) as usize;
@@ -401,6 +516,8 @@ impl GeForce {
                 self.set_reg(reg, new);
                 self.set_alarm(new);
             }
+            PTIMER_CLOCK_DIV | PTIMER_CLOCK_MUL | PRAMDAC_NVPLL if self.is_nv2a() => self.change_rate(reg, new),
+            PSTRAPS if self.is_nv2a() => self.set_reg(reg, new),
             PSTRAPS => self.set_reg(reg, if new & STRAPS_OVERRIDE != 0 { new } else { STRAPS }),
             PGRAPH..=0x40_7fff => self.graph_write(reg, v, new),
             PCRTC_INTR => {
@@ -409,7 +526,7 @@ impl GeForce {
                 }
             }
             PCRTC_START => {
-                self.set_reg(reg, new & (VRAM_SIZE as u32 - 4));
+                self.set_reg(reg, new & (self.vram_size() as u32 - 4));
                 self.vga.touch();
             }
             _ => {
@@ -518,6 +635,8 @@ impl GeForce {
         };
         self.vga.io_write(port, 1, v as u32);
         match index {
+            // The Xbox's modes leave other values there than PCRTC has.
+            cr::START_HIGH | cr::START_LOW | cr::REPAINT_0 | cr::CURSOR_0 | cr::CURSOR_1 | cr::CURSOR_2 if self.is_nv2a() => {}
             cr::START_HIGH | cr::START_LOW | cr::REPAINT_0 => self.start_from_crtc(),
             cr::WRITE_BANK | cr::READ_BANK | cr::PIXEL => self.extended_mode_changed(),
             cr::CURSOR_0 | cr::CURSOR_1 | cr::CURSOR_2 => self.cursor_from_crtc(),

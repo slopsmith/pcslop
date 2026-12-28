@@ -54,14 +54,17 @@ mod texture;
 mod vertex;
 mod vp;
 mod vs;
+mod written;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use context::{Op, Then};
 use metal::{Counted, Metal};
 use target::{Clear, Surface};
 
-pub use context::Context;
+pub use context::{CONSTANTS, Context};
+pub use written::WrittenPages;
 
 /// Object classes this engine executes.
 pub const CLASS_NV20: u16 = 0x0097;
@@ -281,6 +284,8 @@ pub struct Engine {
     deferred: VecDeque<Deferred>,
     #[snap(skip)]
     metal: Option<Metal>,
+    #[snap(skip)]
+    written: Option<Arc<WrittenPages>>,
 }
 
 /// A semaphore, report or notifier that waits for the drawing before it.
@@ -301,11 +306,20 @@ enum Finish {
 impl Engine {
     /// An engine that draws on the CPU.
     pub fn new(chip: Chip) -> Self {
-        Engine { chip, zpass: 0, stats: Stats::default(), deferred: VecDeque::new(), metal: None }
+        Engine { chip, zpass: 0, stats: Stats::default(), deferred: VecDeque::new(), metal: None, written: None }
     }
 
     pub fn chip(&self) -> Chip {
         self.chip
+    }
+
+    /// Notes every page of VRAM that drawing writes in `pages`, too. A page is
+    /// noted when its drawing is queued.
+    pub fn note_written(&mut self, pages: Arc<WrittenPages>) {
+        if let Some(m) = &mut self.metal {
+            m.note_written(pages.clone());
+        }
+        self.written = Some(pages);
     }
 
     /// Draws with Metal from now on. False if there is no suitable GPU, and
@@ -320,6 +334,9 @@ impl Engine {
     pub unsafe fn start_metal(&mut self, vram: &mut [u8]) -> bool {
         self.stop_metal();
         self.metal = Metal::new(vram);
+        if let (Some(m), Some(pages)) = (&mut self.metal, &self.written) {
+            m.note_written(pages.clone());
+        }
         self.metal.is_some()
     }
 
@@ -521,6 +538,9 @@ impl Engine {
                     let at = d.to.base as usize + d.offset as usize;
                     if let Some(to) = mem.vram().get_mut(at..at + bytes.len()) {
                         to.copy_from_slice(bytes);
+                        if let Some(pages) = &self.written {
+                            pages.mark(at, at + bytes.len());
+                        }
                     }
                 }
             }
@@ -561,6 +581,8 @@ impl Engine {
     pub fn vram_written(&mut self, start: usize, end: usize) {
         if let Some(m) = &mut self.metal {
             m.vram_written(start, end);
+        } else if let Some(pages) = &self.written {
+            pages.mark(start, end);
         }
     }
 

@@ -1,7 +1,8 @@
-//! Registers of the NV20, as byte offsets into BAR0.
+//! Registers of the NV20 and the NV2A, as byte offsets into BAR0.
 //!
 //! Names and meanings follow envytools' register database and documentation
-//! (Marcelina Kościelnicka and the Nouveau project).
+//! (Marcelina Kościelnicka and the Nouveau project). Those that only the NV2A has
+//! here follow xemu's nv2a_regs.h and nxdk's pbkit.
 
 pub const PMC_BOOT_0: u32 = 0x00_0000;
 pub const PMC_INTR: u32 = 0x00_0100;
@@ -86,6 +87,9 @@ pub const PUSH1_DMA: u32 = 1 << 8;
 
 pub const PTIMER_INTR: u32 = 0x00_9100;
 pub const PTIMER_INTR_EN: u32 = 0x00_9140;
+/// The timer counts the core clock times MUL over DIV.
+pub const PTIMER_CLOCK_DIV: u32 = 0x00_9200;
+pub const PTIMER_CLOCK_MUL: u32 = 0x00_9210;
 pub const PTIMER_TIME_LOW: u32 = 0x00_9400;
 pub const PTIMER_TIME_HIGH: u32 = 0x00_9410;
 pub const PTIMER_ALARM: u32 = 0x00_9420;
@@ -95,6 +99,8 @@ pub const PFB_CFG1: u32 = 0x10_0204;
 /// Bytes of VRAM in bits 31:24.
 pub const PFB_MEM_AMOUNT: u32 = 0x10_020c;
 pub const PFB_TILE: u32 = 0x10_0240;
+/// Bit 16 flushes the write-back cache, and reads as one until that is done.
+pub const PFB_WBC: u32 = 0x10_0410;
 
 pub const PSTRAPS: u32 = 0x10_1000;
 pub const STRAPS_OVERRIDE: u32 = 1 << 31;
@@ -120,10 +126,21 @@ pub const PGRAPH_SURFACE: u32 = 0x40_0710;
 pub const PGRAPH_NOTIFY: u32 = 0x40_0718;
 pub const PGRAPH_INCREMENT: u32 = 0x40_071c;
 pub const PGRAPH_FIFO: u32 = 0x40_0720;
+/// Selects a word of PGRAPH's internal memories for PGRAPH_RDI_DATA.
+pub const PGRAPH_RDI_INDEX: u32 = 0x40_0750;
+pub const PGRAPH_RDI_DATA: u32 = 0x40_0754;
 pub const PGRAPH_CHANNEL_CTX_TABLE: u32 = 0x40_0780;
 pub const PGRAPH_CHANNEL_CTX_POINTER: u32 = 0x40_0784;
 pub const PGRAPH_CHANNEL_CTX_TRIGGER: u32 = 0x40_0788;
 
+/// Two of the 3D object's methods, which pass parameters to the driver's interrupt handler.
+pub const PGRAPH_PARAMETER_A: u32 = 0x40_1a88;
+pub const PGRAPH_PARAMETER_B: u32 = 0x40_186c;
+
+pub const RDI_VERTEX_CONSTANTS_0: u32 = 0x17;
+pub const RDI_VERTEX_CONSTANTS_1: u32 = 0xcc;
+/// The channel has a 3D context.
+pub const CTX_USER_3D: u32 = 1;
 pub const DEBUG_3_HW_CONTEXT_SWITCH: u32 = 1 << 2;
 pub const PGRAPH_INTR_NOTIFY: u32 = 1 << 0;
 pub const PGRAPH_INTR_CONTEXT_SWITCH: u32 = 1 << 12;
@@ -207,6 +224,9 @@ pub mod cr {
     pub const DDC0_STATUS: u8 = 0x36;
     pub const DDC0_WRITE: u8 = 0x37;
     pub const RMA: u8 = 0x38;
+    /// Where the second field of an interlaced frame starts within a line.
+    pub const INTERLACE: u8 = 0x39;
+    pub const NOT_INTERLACED: u8 = 0xff;
     pub const DDC1_STATUS: u8 = 0x3e;
     pub const DDC1_WRITE: u8 = 0x3f;
     pub const EXTRA_VERTICAL_11: u8 = 0x41;

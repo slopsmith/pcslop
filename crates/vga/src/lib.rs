@@ -92,8 +92,13 @@ impl Vga {
 
     /// A VGA with `vram_size` bytes of VRAM, and the Bochs VBE registers only if `dispi` is set.
     pub fn with_vram(vram_size: usize, dispi: bool) -> Self {
+        Self::with_memory(HostMemory::new(vram_size).expect("out of memory for VRAM"), dispi)
+    }
+
+    /// Like `with_vram`, with `vram` as the VRAM.
+    pub fn with_memory(vram: HostMemory, dispi: bool) -> Self {
         Vga {
-            vram: HostMemory::new(vram_size).expect("out of memory for VRAM"),
+            vram,
             ext_window: None,
             misc: 0,
             feature: 0,
@@ -130,7 +135,12 @@ impl Vga {
     /// in text mode, where the cursor and blinking change the picture anyway.
     pub fn take_changed(&mut self) -> bool {
         let text = !self.vbe.enabled() && self.gfx[6] & 1 == 0;
-        std::mem::replace(&mut self.changed, false) || text
+        self.take_touched() || text
+    }
+
+    /// `take_changed` for a card that shows a picture of its own in a text mode.
+    pub fn take_touched(&mut self) -> bool {
+        std::mem::replace(&mut self.changed, false)
     }
 
     pub fn vram(&self) -> &[u8] {

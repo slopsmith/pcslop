@@ -1,12 +1,13 @@
 [package]
 name = "geforce"
-description = "NVIDIA GeForce 3 (NV20) display adapter"
+description = "NVIDIA GeForce 3 (NV20) display adapter and the Xbox's NV2A"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hostmem = { path = "../hostmem" }
 kelvin = { path = "../kelvin" }
 snapshot = { path = "../snapshot" }
 vga = { path = "../vga" }

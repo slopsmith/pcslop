@@ -45,7 +45,8 @@ pub(crate) mod xfctx {
     pub const TEXTURE_MATRIX: usize = 0x44;
 }
 
-pub(crate) const CONSTANTS: usize = 192;
+/// Rows of vertex constants.
+pub const CONSTANTS: usize = 192;
 pub(crate) const PROGRAM_SLOTS: usize = 136;
 pub(crate) const ATTRIBUTES: usize = 16;
 
@@ -455,6 +456,11 @@ impl Context {
         self.regs[method as usize / 4]
     }
 
+    /// Word `column` of row `row` of the vertex constants.
+    pub fn constant(&self, row: usize, column: usize) -> u32 {
+        self.constants.get(row).map_or(0, |c| c[column])
+    }
+
     pub(crate) fn regf(&self, method: u32) -> f32 {
         f32::from_bits(self.reg(method))
     }
@@ -605,7 +611,7 @@ impl Context {
         true
     }
 
-    fn set_constant(&mut self, row: usize, col: usize, data: u32) {
+    pub fn set_constant(&mut self, row: usize, col: usize, data: u32) {
         let at = &mut self.constants[row][col];
         if *at != data {
             *at = data;

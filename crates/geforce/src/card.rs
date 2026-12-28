@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use crate::regs::*;
-use crate::{BusMemory, ConfigWrite, GeForce, IrqInputs, MMIO_SIZE, NoBus, USER, VRAM_SIZE};
+use crate::{BusMemory, ConfigWrite, GeForce, IrqInputs, MMIO_SIZE, NoBus, USER, WrittenPages};
 
 /// Steps of the FIFO the worker takes before it lets go of the lock.
 const SLICE: u32 = 32;
@@ -50,6 +50,7 @@ struct Status {
     vblank_at: AtomicU64,
     alarm_at: AtomicU64,
     overlay_at: AtomicU64,
+    frame_ns: AtomicU64,
     /// The worker changed what the interrupt line depends on.
     irq_changed: AtomicBool,
     waits_for_vblank: AtomicBool,
@@ -101,6 +102,7 @@ impl Status {
     fn publish(&self, g: &GeForce) -> bool {
         self.get.store((g.fifo_channel() as u64) << 32 | g.reg(CACHE1_DMA_GET) as u64, Release);
         self.graph_busy.store(g.graph.busy(), Release);
+        self.frame_ns.store(g.frame_ns, Relaxed);
         self.waits_for_vblank.store(g.graph.waits_for_vblank(), Relaxed);
         let new = g.irq_inputs();
         let changed = new != self.irq_inputs();
@@ -175,6 +177,9 @@ pub struct Card {
     st: Arc<Status>,
     worker: Option<JoinHandle<()>>,
     vram: *mut u8,
+    vram_size: usize,
+    /// The pages the NV2A wrote.
+    written: Option<Arc<WrittenPages>>,
     rom: Vec<u8>,
     tracing: bool,
     config_writes: Vec<ConfigWrite>,
@@ -182,17 +187,56 @@ pub struct Card {
     skipped: u32,
 }
 
-// `vram` points into the VRAM `core` owns, which never moves.
+// `vram` points into the VRAM of `core`, which never moves.
 unsafe impl Send for Card {}
 
 impl Card {
     pub fn new(rom: Vec<u8>) -> Self {
-        let mut g = GeForce::new(rom.clone());
-        let vram = g.vram_mut().as_mut_ptr();
+        Self::with_core(GeForce::new(rom))
+    }
+
+    /// The Xbox's GPU, which works in the machine's memory.
+    ///
+    /// # Safety
+    /// The `len` bytes at `ram`, 64 or 128 MiB on a 16 KiB boundary, must stay
+    /// valid and in place until the card is dropped. The card's thread and
+    /// Metal read and write them at any time.
+    pub unsafe fn nv2a(ram: *mut u8, len: usize) -> Self {
+        // SAFETY: as the caller says.
+        Self::with_core(unsafe { GeForce::nv2a(ram, len) })
+    }
+
+    fn with_core(mut g: GeForce) -> Self {
+        let (vram, vram_size) = (g.vram_mut().as_mut_ptr(), g.vram_size());
+        let (rom, written) = (g.rom().to_vec(), g.written.clone());
         let st = Arc::new(Status::default());
         st.publish(&g);
         let core = Arc::new(Mutex::new(g));
-        Card { core, st, worker: None, vram, rom, tracing: false, config_writes: Vec::new(), skipped: 0 }
+        Card { core, st, worker: None, vram, vram_size, written, rom, tracing: false, config_writes: Vec::new(), skipped: 0 }
+    }
+
+    pub fn is_nv2a(&self) -> bool {
+        self.written.is_some()
+    }
+
+    /// Whether `take_written` has something.
+    pub fn any_written(&self) -> bool {
+        self.written.as_ref().is_some_and(|w| w.any())
+    }
+
+    /// Calls `f` with the offset of each page of the machine's memory that the
+    /// NV2A wrote since the last call.
+    pub fn take_written(&self, f: impl FnMut(usize)) {
+        if let Some(w) = &self.written {
+            w.drain(f);
+        }
+    }
+
+    /// Changes how long the picture stays on screen, as the video encoder has it.
+    pub fn set_frame_ns(&mut self, ns: u64) {
+        let mut g = self.lock();
+        g.set_frame_ns(ns);
+        self.st.publish(&g);
     }
 
     fn lock(&self) -> MutexGuard<'_, GeForce> {
@@ -281,7 +325,7 @@ impl Card {
 
     /// Draws 3D with Metal from now on, if this Mac can.
     pub fn use_metal(&mut self) -> bool {
-        let vram = unsafe { std::slice::from_raw_parts_mut(self.vram, VRAM_SIZE) };
+        let vram = unsafe { std::slice::from_raw_parts_mut(self.vram, self.vram_size) };
         // The engine and VRAM belong to `GeForce`, which drops the engine first.
         unsafe { self.lock().graph.engine_mut().start_metal(vram) }
     }
@@ -290,8 +334,9 @@ impl Card {
         let g = self.lock();
         let mode = g.mode().map_or("vga".into(), |m| format!("{}x{}x{} at {:#x}", m.width, m.height, m.bits, m.offset));
         let s = g.graph.stats();
+        let name = if self.is_nv2a() { "nv2a" } else { "geforce" };
         let mut text = format!(
-            "geforce: {mode} | methods {} unknown {} 2d {} | 3d draws {} cpu {} uploads {} submits {} waits {}",
+            "{name}: {mode} | methods {} unknown {} 2d {} | 3d draws {} cpu {} uploads {} submits {} waits {}",
             g.graph.methods, g.graph.unknown, g.graph.blits, s.draws, s.cpu_draws, s.uploads, s.submits, s.waits
         );
         if let Some((method, data)) = s.last_ignored {
@@ -316,7 +361,8 @@ impl Card {
     /// When the clock alone raises the interrupt line, or lets drawing go on.
     pub fn next_event_ns(&self) -> Option<u64> {
         let now = self.st.now_ns.load(Relaxed);
-        let frame = self.st.waits_for_vblank.load(Relaxed).then(|| (now / crate::FRAME_NS + 1) * crate::FRAME_NS);
+        let length = self.st.frame_ns.load(Relaxed);
+        let frame = self.st.waits_for_vblank.load(Relaxed).then(|| (now / length + 1) * length);
         self.st.irq_inputs().next(now).into_iter().chain(frame).min()
     }
 
@@ -371,11 +417,11 @@ impl Card {
 
     /// VRAM, read without synchronising with the engines, as the guest's own mapping of it does.
     pub fn vram(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.vram, VRAM_SIZE) }
+        unsafe { std::slice::from_raw_parts(self.vram, self.vram_size) }
     }
 
     pub fn vram_mut(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.vram, VRAM_SIZE) }
+        unsafe { std::slice::from_raw_parts_mut(self.vram, self.vram_size) }
     }
 
     /// Where VRAM lives in host memory, for mapping it into a VM.
@@ -414,7 +460,14 @@ impl Card {
                 }
                 Some(mut g) => {
                     g.now_ns = self.st.now_ns.load(Relaxed);
-                    if !(g.vga().take_changed() || written || self.skipped > 0) {
+                    let known = written || self.skipped > 0;
+                    let changed = if g.is_nv2a() {
+                        let known = g.vga().take_touched() || known;
+                        g.picture_changed(known)
+                    } else {
+                        g.vga().take_changed() || known
+                    };
+                    if !changed {
                         (None, false)
                     } else {
                         match g.render_unless_drawing(out, wait) {

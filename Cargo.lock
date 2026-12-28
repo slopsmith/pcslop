@@ -502,6 +502,7 @@ dependencies = [
 name = "geforce"
 version = "0.1.0"
 dependencies = [
+ "hostmem",
  "kelvin",
  "snapshot",
  "vga",

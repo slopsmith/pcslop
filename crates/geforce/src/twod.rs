@@ -10,7 +10,7 @@ use kelvin::{Copy2d, Fill2d};
 use crate::display::{expand555, expand565};
 use crate::graph::object;
 use crate::mem::DmaObject;
-use crate::{BusMemory, GeForce, VRAM_SIZE};
+use crate::{BusMemory, GeForce};
 
 const METHODS: usize = 0x2000 / 4;
 
@@ -289,9 +289,9 @@ impl Surface {
         self.offset.wrapping_add(at)
     }
 
-    /// The part of VRAM from the first byte of `r` to its last, None if the surface is not in VRAM or the
+    /// The part of `vram` bytes of VRAM from the first byte of `r` to its last, None if the surface is not in VRAM or the
     /// rectangle runs past the DMA object.
-    fn range(&self, r: Rect) -> Option<(usize, usize)> {
+    fn range(&self, vram: usize, r: Rect) -> Option<(usize, usize)> {
         if r.is_empty() || !self.dma.vram {
             return None;
         }
@@ -303,14 +303,14 @@ impl Surface {
                 (row(r.t) + r.l as u64 * b, row(r.b - 1) + r.r as u64 * b)
             }
         };
-        let base = self.dma.base() as u64;
-        (last <= self.dma.limit as u64 + 1 && base + last <= VRAM_SIZE as u64)
+        let base = self.dma.base() as u64 % vram as u64;
+        (last <= self.dma.limit as u64 + 1 && base + last <= vram as u64)
             .then_some(((base + first) as usize, (base + last) as usize))
     }
 
     /// Any rectangle's worst case: all of VRAM.
-    fn range_or_all(&self, r: Rect) -> (usize, usize) {
-        self.range(r).unwrap_or((0, VRAM_SIZE))
+    fn range_or_all(&self, vram: usize, r: Rect) -> (usize, usize) {
+        self.range(vram, r).unwrap_or((0, vram))
     }
 }
 
@@ -713,7 +713,7 @@ impl GeForce {
         if r.is_empty() {
             return;
         }
-        let range = p.to.range(r);
+        let range = p.to.range(self.vram_size(), r);
         let bytes = p.to.bytes() as usize;
         let value = match p.op {
             OP_ROP if p.rop == 0 => Some(p.to.fixed(0)),
@@ -735,7 +735,7 @@ impl GeForce {
             }
             return;
         }
-        self.settle(&[], Some(p.to.range_or_all(r)));
+        self.settle(&[], Some(p.to.range_or_all(self.vram_size(), r)));
         let pixels = vec![Some(c); (r.r - r.l) as usize];
         for y in r.t..r.b {
             self.draw_row(p, r.l, y, &pixels, &mut crate::NoBus);
@@ -790,7 +790,7 @@ impl GeForce {
         if all.is_empty() {
             return;
         }
-        self.settle(&[], Some(p.to.range_or_all(all)));
+        self.settle(&[], Some(p.to.range_or_all(self.vram_size(), all)));
         let (sx, sy) = ((to.0 - from.0).signum(), (to.1 - from.1).signum());
         let (mut x, mut y) = from;
         let (long, short) = (dx.max(dy), dx.min(dy));
@@ -941,7 +941,7 @@ impl GeForce {
         if area.is_empty() {
             return;
         }
-        self.settle(&[], Some(p.to.range_or_all(area)));
+        self.settle(&[], Some(p.to.range_or_all(self.vram_size(), area)));
         let mut pixels = Vec::with_capacity(w as usize);
         for row in 0..rows {
             pixels.clear();
@@ -967,7 +967,7 @@ impl GeForce {
         if area.is_empty() {
             return;
         }
-        self.settle(&[], Some(p.to.range_or_all(area)));
+        self.settle(&[], Some(p.to.range_or_all(self.vram_size(), area)));
         for y in 0..size {
             let pixels: Vec<_> = (0..size)
                 .map(|x| {
@@ -994,7 +994,7 @@ impl GeForce {
         let (width, rows) = ((r.r - r.l) as usize, (r.b - r.t) as usize);
         let bytes = p.to.bytes() as usize;
         let same = from.bytes() as usize == bytes && p.to.swizzle.is_none();
-        let ranges = from.range(read).zip(p.to.range(r));
+        let ranges = from.range(self.vram_size(), read).zip(p.to.range(self.vram_size(), r));
         if p.copies() && same && let Some((src, dst)) = ranges {
             let copy = Copy2d {
                 src: src.0,
@@ -1017,7 +1017,7 @@ impl GeForce {
             if copy.dst > copy.src { (0..rows).rev().for_each(&mut line) } else { (0..rows).for_each(&mut line) }
             return;
         }
-        self.settle(&[from.range_or_all(read)], Some(p.to.range_or_all(r)));
+        self.settle(&[from.range_or_all(self.vram_size(), read)], Some(p.to.range_or_all(self.vram_size(), r)));
         let format = from.color_format();
         let bytes = from.bytes() as usize;
         let mut line = vec![0; width * bytes];
@@ -1110,7 +1110,7 @@ impl GeForce {
         if area.is_empty() {
             return;
         }
-        self.settle(&[], Some(p.to.range_or_all(area)));
+        self.settle(&[], Some(p.to.range_or_all(self.vram_size(), area)));
         let pixels: Vec<_> = pixels.iter().copied().map(Some).collect();
         self.draw_row(p, x, y, &pixels, bus);
     }
@@ -1239,12 +1239,12 @@ impl GeForce {
         let (u0, v0) = (((point & 0xffff) as i64) << 16, ((point >> 16) as i64) << 16);
         let at = |start: i64, step: i64, i: i32| start + step * i as i64 + if center { 0 } else { step / 2 - (1 << 19) };
         let read = if dma.vram {
-            let base = dma.base() as usize + offset as usize;
-            (base, (base + pitch as usize * h as usize).min(VRAM_SIZE))
+            let base = dma.base() as usize % self.vram_size() + offset as usize;
+            (base, (base + pitch as usize * h as usize).min(self.vram_size()))
         } else {
             (0, 0)
         };
-        self.settle(if dma.vram { std::slice::from_ref(&read) } else { &[] }, Some(p.to.range_or_all(r)));
+        self.settle(if dma.vram { std::slice::from_ref(&read) } else { &[] }, Some(p.to.range_or_all(self.vram_size(), r)));
         let row_bytes = (w as u32 * bytes).next_multiple_of(4) as usize;
         let mut lines: [(i64, Vec<u32>); 2] = [(-1, Vec::new()), (-1, Vec::new())];
         let mut raw = vec![0; row_bytes];
@@ -1294,10 +1294,11 @@ impl GeForce {
         let (src_pitch, dst_pitch) = (a(0x314), a(0x318));
         let (length, count) = (a(0x31c) as usize, a(0x320));
         let (step_in, step_out) = ((a(0x324) & 0xff).max(1) as usize, (a(0x324) >> 8 & 0xff).max(1) as usize);
+        let all = self.vram_size();
         let place = |d: &DmaObject, off: u32, pitch: u32| {
-            let start = d.base() as usize + off as usize;
+            let start = d.base() as usize % all + off as usize;
             let rows = pitch as i32 as i64 * (count as i64 - 1).max(0);
-            (d.vram && rows >= 0).then(|| (start, start + rows as usize + length)).filter(|r| r.1 <= VRAM_SIZE)
+            (d.vram && rows >= 0).then(|| (start, start + rows as usize + length)).filter(|r| r.1 <= all)
         };
         let ranges = (place(&from, src, src_pitch), place(&to, dst, dst_pitch));
         if let (Some(s), Some(d)) = ranges
@@ -1311,8 +1312,8 @@ impl GeForce {
                 return;
             }
         }
-        let read = if from.vram { Some(ranges.0.unwrap_or((0, VRAM_SIZE))) } else { None };
-        let write = if to.vram { Some(ranges.1.unwrap_or((0, VRAM_SIZE))) } else { None };
+        let read = if from.vram { Some(ranges.0.unwrap_or((0, all))) } else { None };
+        let write = if to.vram { Some(ranges.1.unwrap_or((0, all))) } else { None };
         self.settle(read.as_slice(), write);
         let mut line = vec![0; length];
         for _ in 0..count {

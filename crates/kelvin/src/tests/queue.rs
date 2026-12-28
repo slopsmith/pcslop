@@ -157,3 +157,26 @@ fn arrays_and_textures_can_be_in_system_memory() {
         assert_eq!(rig.pixel(1, 1), 0x8040_2010);
     });
 }
+
+#[test]
+fn drawing_in_shared_memory_leaves_a_surface_that_it_does_not_use_alone() {
+    let mut rig = Rig::new();
+    rig.engine.note_written(std::sync::Arc::new(WrittenPages::new(VRAM)));
+    let vram = unsafe { &mut *rig.mem.vram };
+    if !unsafe { rig.engine.start_metal(vram) } {
+        return;
+    }
+    let zeta = unsafe { (rig.mem.vram as *mut u32).byte_add(ZETA) };
+    let words = SIZE as usize * PITCH / 4;
+    rig.color([1.0; 4]);
+    for round in 1..=300 {
+        rig.all(0.0);
+        rig.engine.flush();
+        for i in 0..words {
+            unsafe { zeta.add(i).write_volatile(round) };
+        }
+        let old = (0..words).find(|&i| unsafe { zeta.add(i).read_volatile() } != round);
+        assert_eq!(old, None, "an older value came back in round {round}");
+    }
+    assert_eq!(rig.pixel(3, 3), u32::MAX);
+}

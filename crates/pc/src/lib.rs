@@ -29,6 +29,7 @@ pub mod ioapic;
 mod legacy;
 pub mod nic;
 mod nonvolatile;
+mod nv2a;
 pub mod pci;
 mod pci_bus;
 pub mod pic;

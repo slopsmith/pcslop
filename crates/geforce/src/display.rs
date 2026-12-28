@@ -3,12 +3,15 @@
 //!
 //! How the registers combine into a mode follows nvidiafb's
 //! drivers/video/fbdev/nvidia/nv_hw.c (Mark Vojkovich and Antonino Daplas) and
-//! nouveau's dispnv04; the cursor formats follow both and envytools' rnndb.
+//! nouveau's dispnv04; the cursor formats follow both and envytools' rnndb. The
+//! interlaced modes of the NV2A follow xemu's hw/xbox/nv2a/pgraph.
 
 use crate::regs::*;
-use crate::{GeForce, VRAM_SIZE};
+use crate::GeForce;
 
 pub(crate) const FRAME_NS: u64 = 1_000_000_000 / 60;
+/// NTSC's 60000/1001 fields per second, until the board's video encoder says otherwise.
+pub(crate) const NV2A_FRAME_NS: u64 = 1_001_000_000 / 60;
 const MAX_DIM: u32 = 4096;
 
 /// What the display hardware scans out in its extended modes.
@@ -54,7 +57,8 @@ impl GeForce {
         };
         let double_scan = self.vga.crtc(9) & 0x80 != 0;
         let width = (self.crtc_field(1, &[(cr::EXTRA_HORIZONTAL, 1, 8)]) + 1) * 8;
-        let height = self.v_display() / if double_scan { 2 } else { 1 };
+        let fields = if self.is_nv2a() && self.vga.crtc(cr::INTERLACE) != cr::NOT_INTERLACED { 2 } else { 1 };
+        let height = self.v_display() * fields / if double_scan { 2 } else { 1 };
         let pitch = (self.vga.crtc(0x13) as u32
             | (self.vga.crtc(cr::REPAINT_0) as u32 & 0xe0) << 3
             | (self.vga.crtc(cr::EXTRA_VERTICAL) as u32 & 0x20) << 6)
@@ -82,15 +86,24 @@ impl GeForce {
         self.set_reg(PCRTC_CURSOR_CONFIG, config);
     }
 
+    /// Changes how long a frame takes.
+    pub(crate) fn set_frame_ns(&mut self, ns: u64) {
+        let waiting = self.frame() > self.vblank_acked;
+        self.frame_ns = ns.max(1);
+        self.vblank_acked = self.frame() - (waiting && self.frame() > 0) as u64;
+        self.overlay.since = self.frame();
+        self.graph.restart_frame(self.frame());
+    }
+
     pub(crate) fn frame(&self) -> u64 {
-        self.now_ns / FRAME_NS
+        self.now_ns / self.frame_ns
     }
 
     /// The scanline being shown. A frame begins with the vertical blank, which
     /// is also when the interrupt comes.
     pub(crate) fn raster(&self) -> u32 {
         let total = self.v_total().max(self.v_display() + 1);
-        let into = ((self.now_ns % FRAME_NS) * total as u64 / FRAME_NS) as u32;
+        let into = ((self.now_ns % self.frame_ns) * total as u64 / self.frame_ns) as u32;
         (self.v_display() + into) % total
     }
 
@@ -106,7 +119,8 @@ impl GeForce {
     /// The picture on screen as 0x00RRGGBB pixels.
     pub fn render(&mut self, out: &mut Vec<u32>) -> Option<(u32, u32)> {
         if !self.extended() {
-            return self.vga.render(out);
+            // The NV2A has no memory of its own for a VGA picture.
+            return if self.is_nv2a() { None } else { self.vga.render(out) };
         }
         self.catch_up();
         let m = self.mode()?;
@@ -123,12 +137,12 @@ impl GeForce {
         let mut wrapped = Vec::new();
         let mut overlay = self.overlay_picture();
         for (y, row) in out.chunks_exact_mut(w).enumerate() {
-            let base = (m.offset as usize + y * m.pitch as usize) % VRAM_SIZE;
+            let base = (m.offset as usize + y * m.pitch as usize) % self.vram_size();
             let src = match self.vram().get(base..base + row_bytes) {
                 Some(s) => s,
                 None => {
                     wrapped.clear();
-                    wrapped.extend((base..base + row_bytes).map(|i| self.vram()[i % VRAM_SIZE]));
+                    wrapped.extend((base..base + row_bytes).map(|i| self.vram()[i % self.vram_size()]));
                     &wrapped
                 }
             };
@@ -147,22 +161,40 @@ impl GeForce {
         Some((m.width, m.height))
     }
 
+    /// The parts of VRAM that are on screen.
+    fn shown_ranges(&self) -> [Option<(usize, usize)>; 2] {
+        let shown = self.mode().map(|m| {
+            let end = (m.offset as usize + m.pitch as usize * m.height as usize).min(self.vram_size());
+            ((m.offset as usize).min(end), end)
+        });
+        [shown, shown.and(self.overlay_range())]
+    }
+
     /// The picture on screen, or None without waiting if `wait` is false and
     /// unfinished 3D work still draws into it.
     pub(crate) fn render_unless_drawing(&mut self, out: &mut Vec<u32>, wait: bool) -> Option<Option<(u32, u32)>> {
-        if let Some(m) = self.mode() {
-            let start = m.offset as usize;
-            let end = (start + m.pitch as usize * m.height as usize).min(VRAM_SIZE);
-            for (start, end) in [Some((start, end)), self.overlay_range()].into_iter().flatten() {
-                if self.graph.writes_pending(start, end) {
-                    if !wait {
-                        return None;
-                    }
-                    self.graph.settle(&[(start, end)], &[]);
+        for (start, end) in self.shown_ranges().into_iter().flatten() {
+            if self.graph.writes_pending(start, end) {
+                if !wait {
+                    return None;
                 }
+                self.graph.settle(&[(start, end)], &[]);
             }
         }
         Some(self.render(out))
+    }
+
+    /// Whether the picture is another than at the last call, or `known` to be.
+    /// The CPU can write the NV2A's memory without the card noticing, so this
+    /// looks at the bytes on screen. Unfinished drawing counts as a change.
+    pub(crate) fn picture_changed(&mut self, known: bool) -> bool {
+        // Take in new buffers of the overlay, which change what is shown.
+        self.catch_up();
+        if self.shown_ranges().into_iter().flatten().any(|(start, end)| self.graph.writes_pending(start, end)) {
+            return true;
+        }
+        let sum = self.shown_ranges().into_iter().flatten().fold(0, |sum: u64, (start, end)| sum.rotate_left(1) ^ checksum(&self.vram()[start..end]));
+        std::mem::replace(&mut self.shown_sum, sum) != sum || known
     }
 
     /// The sequencer has turned the screen off.
@@ -185,7 +217,7 @@ impl GeForce {
         let double = config & CURSOR_DOUBLE_SCAN != 0;
         let vram = self.vram();
         let read = |off: u32| -> u32 {
-            let i = if in_vram { (at + off) as usize % VRAM_SIZE } else { crate::mem::ramin_to_vram(at + off) };
+            let i = if in_vram { (at + off) as usize % vram.len() } else { crate::mem::ramin_to_vram(vram.len(), at + off) };
             match bytes {
                 4 => u32::from_le_bytes([vram[i], vram[i + 1], vram[i + 2], vram[i + 3]]),
                 _ => u16::from_le_bytes([vram[i], vram[i + 1]]) as u32,
@@ -212,6 +244,20 @@ impl GeForce {
             }
         }
     }
+}
+
+/// A quick checksum that no single changed word leaves as it was.
+fn checksum(data: &[u8]) -> u64 {
+    const PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut lanes = [1u64, 2, 3, 4, 5, 6, 7, 8];
+    let (blocks, rest) = data.as_chunks::<64>();
+    for block in blocks {
+        for (lane, word) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane = (*lane ^ u64::from_le_bytes(*word)).wrapping_mul(PRIME);
+        }
+    }
+    let tail = rest.iter().fold(rest.len() as u64, |t, &b| (t ^ b as u64).wrapping_mul(PRIME));
+    lanes.iter().fold(tail, |sum, lane| (sum.rotate_left(23) ^ lane).wrapping_mul(PRIME))
 }
 
 fn sign12(v: u32) -> i32 {

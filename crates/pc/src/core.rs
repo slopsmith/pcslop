@@ -250,7 +250,9 @@ pub(crate) struct Core {
     pub aperture: Option<Aperture>,
     /// Whether the chipset may cache aperture translations.
     pub gtlb: bool,
-    /// Counts events that flush the GTLB or move the aperture.
+    /// Where all of RAM appears a second time, for the Xbox's GPU.
+    ram_alias: Option<u32>,
+    /// Counts events that flush the GTLB or move the aperture or the alias.
     pub gtlb_epoch: u64,
     /// Guest accesses to the aperture that the board translated itself.
     pub aperture_accesses: u64,
@@ -310,6 +312,7 @@ impl Core {
             vga_bank: None,
             aperture: None,
             gtlb: false,
+            ram_alias: None,
             gtlb_epoch: 0,
             aperture_accesses: 0,
             bars_changed: false,
@@ -435,8 +438,28 @@ impl Core {
         0u32.wrapping_sub(self.rom_window)
     }
 
-    /// The RAM address the aperture maps `addr` to.
+    pub fn set_ram_alias(&mut self, base: Option<u32>) {
+        if self.ram_alias != base {
+            self.ram_alias = base;
+            self.gtlb_epoch += 1;
+        }
+    }
+
+    fn in_ram_alias(&self, addr: u32) -> Option<u32> {
+        self.ram_alias.map(|base| addr.wrapping_sub(base)).filter(|&at| (at as usize) < self.mem.ram.len())
+    }
+
+    /// The RAM page at the page `addr` for as long as `gtlb_epoch` stays the same.
+    pub fn lasting_page(&self, addr: u32) -> Option<u32> {
+        let page = self.in_ram_alias(addr).or_else(|| self.gart(addr).filter(|_| self.gtlb))?;
+        self.plain_ram(page, 0x1000).then_some(page)
+    }
+
+    /// The RAM address the aperture or the alias maps `addr` to.
     pub fn gart(&self, addr: u32) -> Option<u32> {
+        if let Some(at) = self.in_ram_alias(addr) {
+            return Some(at);
+        }
         self.aperture.and_then(|a| a.translate(&self.mem.ram, addr))
     }
 

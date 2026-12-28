@@ -8,9 +8,8 @@
 
 use snapshot::Snap;
 
-use crate::display::FRAME_NS;
 use crate::regs::*;
-use crate::{GeForce, VRAM_SIZE};
+use crate::GeForce;
 
 const FORMAT_PITCH: u32 = 0x1fff;
 const FORMAT_YUY2: u32 = 1 << 16;
@@ -27,7 +26,7 @@ pub(crate) struct Overlay {
     shown: Option<u32>,
     /// The buffer handed in last, and in which frame.
     next: u32,
-    since: u64,
+    pub(crate) since: u64,
 }
 
 /// An overlay on screen.
@@ -123,7 +122,7 @@ impl Picture {
         row.clear();
         let start = self.offset + line * self.pitch;
         for x in 0..self.source[0] {
-            let pair: [u8; 4] = std::array::from_fn(|b| vram[(start + x / 2 * 4 + b) % VRAM_SIZE]);
+            let pair: [u8; 4] = std::array::from_fn(|b| vram[(start + x / 2 * 4 + b) % vram.len()]);
             let [y0, u, y1, v] = if self.yuy2 { pair } else { [pair[1], pair[0], pair[3], pair[2]] };
             row.push(self.colors.rgb(if x & 1 == 0 { y0 } else { y1 }, u, v));
         }
@@ -157,7 +156,7 @@ impl GeForce {
     /// When the vertical blank comes that takes over a buffer and raises an interrupt for it.
     pub(crate) fn overlay_interrupt_at(&self) -> u64 {
         let raises = self.reg(PVIDEO_BUFFER) & self.reg(PVIDEO_INTR_EN) != 0;
-        if raises { (self.overlay.since + 1) * FRAME_NS } else { u64::MAX }
+        if raises { (self.overlay.since + 1) * self.frame_ns } else { u64::MAX }
     }
 
     pub(crate) fn overlay_catch_up(&mut self) {
@@ -187,7 +186,7 @@ impl GeForce {
             start: [(point & 0x7fff) << (FRACTION - 4), (point >> 17) << (FRACTION - 3)],
             step: [reg(PVIDEO_DS_DX), reg(PVIDEO_DT_DY)],
             source,
-            offset: reg(PVIDEO_BASE).wrapping_add(reg(PVIDEO_OFFSET)) as usize % VRAM_SIZE,
+            offset: reg(PVIDEO_BASE).wrapping_add(reg(PVIDEO_OFFSET)) as usize % self.vram_size(),
             pitch: (format & FORMAT_PITCH) as usize,
             yuy2: format & FORMAT_YUY2 != 0,
             key: (format & FORMAT_COLOR_KEY != 0).then(|| self.reg(PVIDEO_COLOR_KEY)),
@@ -199,6 +198,6 @@ impl GeForce {
     /// The VRAM that the overlay shows.
     pub(crate) fn overlay_range(&self) -> Option<(usize, usize)> {
         let p = self.overlay_picture()?;
-        Some((p.offset, (p.offset + p.pitch * p.source[1]).min(VRAM_SIZE)))
+        Some((p.offset, (p.offset + p.pitch * p.source[1]).min(self.vram_size())))
     }
 }

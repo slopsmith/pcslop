@@ -38,9 +38,11 @@ impl BusMemory for Ram {
     }
 }
 
-/// A card with channel 0 set up as a driver does, and guest memory.
+/// A card with channel 0 set up as a driver does, and guest memory, which the
+/// NV2A shares.
 struct Rig {
     g: GeForce,
+    _shared: Option<hostmem::HostMemory>,
     ram: Ram,
     put: u32,
     next: u32,
@@ -51,7 +53,18 @@ const BUS_DMA: u32 = 0xd1;
 
 impl Rig {
     fn new() -> Rig {
-        let mut r = Rig { g: GeForce::new(vec![0x55, 0xaa]), ram: Ram(vec![0; 1 << 20]), put: PUSH, next: 0x2000 };
+        Self::with(GeForce::new(vec![0x55, 0xaa]), None)
+    }
+
+    fn nv2a() -> Rig {
+        let mut memory = hostmem::HostMemory::new(64 << 20).unwrap();
+        // The rig drops `g` first.
+        let g = unsafe { GeForce::nv2a(memory.as_mut_ptr(), memory.len()) };
+        Self::with(g, Some(memory))
+    }
+
+    fn with(g: GeForce, shared: Option<hostmem::HostMemory>) -> Rig {
+        let mut r = Rig { g, _shared: shared, ram: Ram(vec![0; 1 << 20]), put: PUSH, next: 0x2000 };
         r.g.write(PFIFO_RAMHT, 0x0300_0100);
         r.g.write(PFIFO_RAMFC, 1 << 16 | 0x110);
         let vram = r.dma(0, VRAM_SIZE as u32 - 1, 0);
@@ -118,7 +131,11 @@ impl Rig {
     }
 
     fn word(&mut self, v: u32) {
-        self.ram.write(self.put, &v.to_le_bytes());
+        if self.g.is_nv2a() {
+            self.put_pixel(self.put, v);
+        } else {
+            self.ram.write(self.put, &v.to_le_bytes());
+        }
         self.put += 4;
     }
 
@@ -873,4 +890,113 @@ fn the_push_buffer_address_becomes_valid_again_after_a_driver_invalidates_it() {
     let mut c = Card::new(Vec::new());
     c.write(CACHE1_DMA_CTL, 0x1234);
     assert_eq!(c.mmio_read(CACHE1_DMA_CTL, 4), 0x8000_1234);
+}
+
+const TARGET: u32 = 0x10_0000;
+
+/// Has an object of class 0x97 on subchannel 1 draw 64 x 32 pixels of 32 bits at `TARGET`.
+fn kelvin_surface(r: &mut Rig) {
+    r.object(1, 0x97, 0);
+    r.send(1, 0x194, &[VRAM_DMA, VRAM_DMA]);
+    r.send(1, 0x200, &[64 << 16, 32 << 16, 0x128, 256 << 16 | 256, TARGET, TARGET + 0x1_0000]);
+}
+
+fn written_pages(r: &Rig) -> Vec<usize> {
+    let mut pages = Vec::new();
+    r.g.written.as_ref().unwrap().drain(|at| pages.push(at));
+    pages
+}
+
+#[test]
+fn the_nv2a_takes_commands_from_the_memory_it_draws_in_and_reports_the_pages() {
+    let mut r = Rig::nv2a();
+    kelvin_surface(&mut r);
+    written_pages(&r);
+    r.send(1, 0x1d90, &[0xff12_3456]);
+    r.send(1, 0x1d98, &[63 << 16, 31 << 16]);
+    r.send(1, 0x1d94, &[0xf0]);
+    assert_eq!((r.pixel(TARGET), r.pixel(TARGET + 256 * 31 + 252)), (0xff12_3456, 0xff12_3456));
+    assert_eq!(written_pages(&r)[..2], [TARGET as usize, TARGET as usize + 0x1000]);
+}
+
+#[test]
+fn a_semaphore_of_the_nv2a_lands_in_the_machines_memory() {
+    let mut r = Rig::nv2a();
+    let at = r.dma(0x20_0000, 0xfff, 2);
+    r.name(0x55, at, 0, 0);
+    r.object(1, 0x97, 0);
+    r.send(1, 0x1a4, &[0x55]);
+    written_pages(&r);
+    r.send(1, 0x1d6c, &[0x20, 0x600d]);
+    assert_eq!(r.pixel(0x20_0020), 0x600d);
+    assert_eq!(written_pages(&r), [0x20_0000]);
+}
+
+#[test]
+fn a_blit_of_the_nv2a_copies_between_two_places_in_memory() {
+    let mut r = Rig::nv2a();
+    r.put_pixel(TARGET + 4, 0xabcd);
+    r.surface(ARGB, 256, TARGET, TARGET + 0x1_0000);
+    r.object(1, BLIT, SRCCOPY);
+    r.send(1, 0x19c, &[r.handle(0)]);
+    r.send(1, 0x300, &[0, 1 << 16 | 2, 1 << 16 | 4]);
+    assert_eq!(r.pixel(TARGET + 0x1_0000 + 256 + 12), 0xabcd);
+    assert_eq!(r.g.graph.unknown, 0);
+}
+
+#[test]
+fn instance_memory_of_the_nv2a_counts_down_from_the_end_of_memory() {
+    let mut r = Rig::nv2a();
+    let end = r.g.vram_size() as u32;
+    r.g.write(PRAMIN + 0x14, 0x1234_5678);
+    assert_eq!(r.pixel(end - 0x20 + 4), 0x1234_5678);
+}
+
+#[test]
+fn the_timer_of_the_nv2a_runs_from_its_core_clock() {
+    let mut r = Rig::nv2a();
+    r.g.write(PRAMDAC_NVPLL, 0x0001_1c01);
+    r.g.write(PTIMER_CLOCK_DIV, 112);
+    r.g.write(PTIMER_CLOCK_MUL, 15);
+    let start = r.g.read(PTIMER_TIME_LOW);
+    r.g.now_ns = 1_000_000;
+    let passed = r.g.read(PTIMER_TIME_LOW) - start;
+    assert!((999_900..=1_000_000).contains(&passed), "233 MHz * 15 / 112 counts nanoseconds in steps of 32: {passed}");
+    r.g.write(PTIMER_CLOCK_MUL, 30);
+    assert!(r.g.read(PTIMER_TIME_LOW) - start - passed <= 32, "a new rate does not move the time");
+}
+
+#[test]
+fn an_interlaced_mode_of_the_nv2a_has_the_lines_of_both_fields() {
+    let mut r = Rig::nv2a();
+    small_mode(&mut r.g, 0x83, 4);
+    assert_eq!(r.g.mode().map(|m| (m.width, m.height, m.bits)), Some((64, 32, 32)));
+    r.g.set_crtc(cr::INTERLACE, 0x3f);
+    assert_eq!(r.g.mode().map(|m| (m.width, m.height)), Some((64, 64)));
+}
+
+#[test]
+fn vertex_constants_of_the_nv2a_can_be_read_and_written_through_registers() {
+    let mut r = Rig::nv2a();
+    r.object(1, 0x97, 0);
+    r.send(1, 0x1ea4, &[5]);
+    r.send(1, 0xb80, &[1, 2, 3, 4]);
+    r.g.write(PGRAPH_RDI_INDEX, RDI_VERTEX_CONSTANTS_0 << 16 | 5 << 4);
+    let row = [(); 4].map(|_| r.g.read(PGRAPH_RDI_DATA));
+    let mut sorted = row;
+    sorted.sort();
+    assert_eq!(sorted, [1, 2, 3, 4]);
+    r.g.write(PGRAPH_RDI_INDEX, RDI_VERTEX_CONSTANTS_0 << 16 | 6 << 4);
+    row.iter().for_each(|&v| r.g.write(PGRAPH_RDI_DATA, v));
+    r.g.write(PGRAPH_RDI_INDEX, RDI_VERTEX_CONSTANTS_0 << 16 | 6 << 4);
+    assert_eq!([(); 4].map(|_| r.g.read(PGRAPH_RDI_DATA)), row);
+}
+
+#[test]
+fn a_longer_frame_moves_the_next_vertical_blank() {
+    let mut r = Rig::nv2a();
+    r.g.write(PCRTC_INTR_EN, 1);
+    r.g.write(PMC_INTR_EN, 1);
+    r.g.set_frame_ns(20_000_000);
+    assert_eq!(r.g.irq_inputs().next(0), Some(20_000_000));
 }

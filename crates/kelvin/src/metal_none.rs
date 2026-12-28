@@ -1,8 +1,10 @@
 //! Stands in for metal.rs where there is no Metal.
 
+use std::sync::Arc;
+
 use crate::context::Context;
 use crate::target::{Clear, Surface};
-use crate::{Copy2d, Fill2d, Memory, Stats};
+use crate::{Copy2d, Fill2d, Memory, Stats, WrittenPages};
 
 pub(crate) enum Metal {}
 
@@ -37,6 +39,10 @@ impl Metal {
     }
 
     pub fn doorbell(&mut self) {
+        match *self {}
+    }
+
+    pub fn note_written(&mut self, _: Arc<WrittenPages>) {
         match *self {}
     }
 

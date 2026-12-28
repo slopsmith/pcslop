@@ -412,6 +412,20 @@ Each line gives the pixels whose color is off by more than 2, 8 and 32 of 255, t
 - Specular light of point lights with the viewer at infinity is up to 24 of 255 too bright.
 - Unknown methods are stored, not reported as illegal.
 
+## Xbox (NV2A)
+
+The Xbox's GPU is `geforce::Card::nv2a`: the GeForce 3's card with `Chip::Nv2a` and the machine's RAM in place of VRAM. `crates/pc/src/nv2a.rs` puts it on a board, on bus 1 as `10de:02a0`, with registers in BAR0 and 128 MB of address space for memory in BAR1. It has no video BIOS and answers at no VGA port or address.
+
+- **Memory:** the card borrows the board's RAM and Metal wraps the same bytes, so neither a draw into RAM nor a texture that the CPU wrote needs a copy. Instance memory is the end of RAM. Every DMA object is memory of the GPU, whatever target it names.
+- **Passes in shared memory** attach only the surfaces that a draw uses and store only those it wrote. Storing an unused one, often a depth surface at address 0, would undo what the CPU wrote there meanwhile.
+- **BAR1 is RAM a second time** (`Core::set_ram_alias`). The JIT maps its pages like those of an AGP aperture with a cached GATT, so accesses do not leave the VM and code written through them is noticed. Addresses in BAR1 beyond the RAM float.
+- **Code watch:** `kelvin::WrittenPages` collects the pages that the GPU writes when the drawing is queued. The board hands them to the JIT at its next look at the card.
+- **Display:** the CPU can write the picture without the card noticing, so each refresh takes a checksum of the bytes on screen. Interlaced modes (CRTC register 0x39) show both fields. `Display::set_frame_ns` is for the video encoder, which sets how long a frame takes. It is 1001/60 ms until then.
+- **PTIMER** counts from the core clock (NVPLL, from a crystal of 16.6667 MHz) times `0x9210` over `0x9200`, in steps of 32.
+- **PGRAPH:** an interrupt leaves its FIFO access open. Contexts hold the user word and the vertex constants. Vertex constants can also be reached through `0x400750` and `0x400754`, which Direct3D uses in the interrupts it raises with NO_OPERATION.
+
+Missing: the frame's flip between fields of interlaced modes, tiled memory (`PFB_TILE`) and compressed Z, which only matter where a program looks at the raw bytes, and the size and place of the picture that the video encoder scales.
+
 ## Open questions
 
 - **CCC.** Catalyst Control Center needs .NET 2.0. With it installed, check that CCC opens and lists the card's settings.

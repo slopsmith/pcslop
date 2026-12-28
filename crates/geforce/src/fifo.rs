@@ -382,7 +382,8 @@ impl GeForce {
                 self.graph_sync(bus);
                 let v = self.reg(CACHE1_SEMAPHORE);
                 self.note(|| format!("fifo releases semaphore {v:#x}: {data:#x}"));
-                self.dma_object(v >> 12 << 4).write(self.vga.vram_mut(), bus, v & 0xfff, &data.to_le_bytes());
+                let dma = self.dma_object(v >> 12 << 4);
+                self.dma_write(&dma, bus, v & 0xfff, &data.to_le_bytes());
                 Pulled::Done
             }
             1..0x100 => Pulled::Error(PULL0_SOFTWARE),
@@ -582,6 +583,8 @@ impl GeForce {
             Some(v) if dma => {
                 if reg == 0x40 {
                     self.set_channel_put(ch, v);
+                } else if self.is_nv2a() && current && matches!(reg, 0x44 | 0x48) {
+                    self.fifo_write(CONTEXT[(reg as usize - 0x40) / 4].1, v, v);
                 }
                 0
             }

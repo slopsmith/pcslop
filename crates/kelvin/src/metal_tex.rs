@@ -13,6 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -22,7 +23,7 @@ use objc2_metal::*;
 use crate::metal::{Batch, Buffer, MetalTexture, Running, bytes_of};
 use crate::texture::{Image, Layout, Sampler, Shape, Texel, Unit, Wrap, swizzle_masks};
 use crate::vertex::read;
-use crate::{Memory, Target, msl};
+use crate::{Memory, Target, WrittenPages, msl};
 
 /// Bytes of copies kept at most.
 const MAX_BYTES: usize = 1 << 30;
@@ -245,6 +246,8 @@ pub(crate) struct Textures {
     bells: u64,
     idle: u64,
     pub uploads: u64,
+    /// Where to note writes for the card's owner as well.
+    pub pages: Option<Arc<WrittenPages>>,
 }
 
 pub(crate) fn resource_id(id: MTLResourceID) -> u64 {
@@ -296,6 +299,7 @@ impl Textures {
             bells: 0,
             idle: 0,
             uploads: 0,
+            pages: None,
         })
     }
 
@@ -308,6 +312,9 @@ impl Textures {
 
     pub fn written(&mut self, start: usize, end: usize) {
         self.log.write(start, end);
+        if let Some(pages) = &self.pages {
+            pages.mark(start, end);
+        }
     }
 
     fn sampler(&mut self, device: &ProtocolObject<dyn MTLDevice>, s: &Sampler, white: bool) -> Option<u64> {

@@ -35,7 +35,7 @@ use crate::texture::{Unit, swizzle_masks};
 use crate::vertex::{self, Array, arrays, inline_words, kind};
 use crate::vp::{self, Instr};
 use crate::vs::{Lights, VsState, point_size};
-use crate::{Copy2d, Fill2d, Memory, Stats, Target};
+use crate::{Copy2d, Fill2d, Memory, Stats, Target, WrittenPages};
 
 pub(crate) type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub(crate) type MetalTexture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -139,6 +139,8 @@ struct Pass {
     key: PassKey,
     /// Values that fill the attachments when the pass begins.
     clears: [Option<u32>; 2],
+    /// Which attachments changed. Only those go back to shared memory.
+    drawn: [bool; 2],
     encoder: Option<RenderEncoder>,
     /// VRAM this pass writes. Whoever reads it needs a new pass.
     written: Vec<(usize, usize)>,
@@ -158,6 +160,8 @@ pub(crate) struct Batch {
     /// The textures of the draw being prepared.
     pub bound: Vec<(u64, MetalTexture)>,
     opened: Instant,
+    /// The CPU's own data lies next to the surfaces.
+    shared: bool,
 }
 
 impl Batch {
@@ -234,6 +238,12 @@ impl Batch {
             self.begin(&mut pass);
         }
         if let Some(e) = pass.encoder {
+            if self.shared && pass.key.tile {
+                for (i, _) in [pass.key.color, pass.key.zeta].iter().enumerate().filter(|(_, p)| p.is_some()) {
+                    let action = if pass.drawn[i] { MTLStoreAction::Store } else { MTLStoreAction::DontCare };
+                    unsafe { e.setColorStoreAction_atIndex(action, i) };
+                }
+            }
             e.endEncoding();
         }
     }
@@ -265,7 +275,7 @@ impl Batch {
                 let texture = self.vram.newTextureWithDescriptor_offset_bytesPerRow(&target, plane.base, plane.pitch)?;
                 let a = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
                 a.setTexture(Some(&texture));
-                a.setStoreAction(MTLStoreAction::Store);
+                a.setStoreAction(if self.shared { MTLStoreAction::Unknown } else { MTLStoreAction::Store });
                 a.setLoadAction(if clear.is_some() { MTLLoadAction::Clear } else { MTLLoadAction::Load });
                 a.setClearColor(MTLClearColor { red: clear.unwrap_or(0) as f64, green: 0.0, blue: 0.0, alpha: 0.0 });
             }
@@ -614,6 +624,7 @@ impl Metal {
                 arena,
                 bound: Vec::new(),
                 opened: Instant::now(),
+                shared: self.textures.pages.is_some(),
             });
         }
         self.batch.as_mut()
@@ -708,6 +719,10 @@ impl Metal {
 
     pub fn doorbell(&mut self) {
         self.textures.doorbell(self.event.signaledValue());
+    }
+
+    pub fn note_written(&mut self, pages: Arc<WrittenPages>) {
+        self.textures.pages = Some(pages);
     }
 
     pub fn vram_written(&mut self, start: usize, end: usize) {
@@ -967,7 +982,7 @@ impl Metal {
 
         // The pass.
         let uses = (b.rop.color_mask != 0, b.rop.reads_zeta());
-        let key = pass_key(&surface, uses);
+        let key = batch.key(&surface, uses);
         let access = if key.tile { Access::Tile } else { Access::Memory { swizzled: surface.swizzled.is_some() } };
         if batch.pass.as_ref().is_some_and(|p| p.written.iter().any(|&w| reads.iter().any(|&r| overlaps(w, r)))) {
             batch.end_pass();
@@ -1135,6 +1150,7 @@ impl Metal {
                     }
                 }
             }
+            pass.drawn = [pass.drawn[0] | uses.0, pass.drawn[1] | b.rop.writes_zeta()];
             for &w in &writes {
                 note(&mut pass.written, w);
                 note(&mut batch.arena.written, w);
@@ -1152,9 +1168,9 @@ impl Metal {
 
     fn queue_clear(&mut self, surface: &Surface, c: &Clear) -> Option<()> {
         let uses = (c.color_mask != 0, c.zeta_mask != 0);
-        let key = pass_key(surface, uses);
         self.open(1 << 12)?;
         let batch = self.batch.as_mut()?;
+        let key = batch.key(surface, uses);
         for range in [surface.color_range().filter(|_| uses.0), surface.zeta_range().filter(|_| uses.1)].into_iter().flatten() {
             note(&mut batch.arena.written, range);
             self.textures.written(range.0, range.1);
@@ -1194,6 +1210,7 @@ impl Metal {
         let covers = c.rect[0] == 0 && c.rect[1] == 0 && c.rect[2] >= key.width && c.rect[3] >= key.height;
         let full = |bytes: usize| !0u32 >> (32 - 8 * bytes);
         let mut left = *c;
+        pass.drawn = [pass.drawn[0] | uses.0, pass.drawn[1] | uses.1];
         if covers && pass.encoder.is_none() {
             if let Some((_, bytes)) = key.color
                 && c.color_mask == full(bytes)
@@ -1350,13 +1367,24 @@ fn dispatch(e: &ProtocolObject<dyn MTLComputeCommandEncoder>, from: &Buffer, to:
 }
 
 impl Batch {
+    /// The pass for a surface. In shared memory only what a draw uses belongs
+    /// to it, unless the current pass has the rest already.
+    fn key(&self, s: &Surface, uses: (bool, bool)) -> PassKey {
+        let key = pass_key(s, uses);
+        if !self.shared || !key.tile || self.pass.as_ref().is_some_and(|p| p.key == key) {
+            return key;
+        }
+        let used = PassKey { color: key.color.filter(|_| uses.0), zeta: key.zeta.filter(|_| uses.1), ..key };
+        if used.color.is_some() || used.zeta.is_some() { used } else { key }
+    }
+
     /// Makes the pass for these surfaces the current one.
     fn set_pass(&mut self, key: PassKey) {
         if self.pass.as_ref().is_some_and(|p| p.key == key) {
             return;
         }
         self.end_pass();
-        self.pass = Some(Pass { key, clears: [None; 2], encoder: None, written: Vec::new(), resident: Default::default(), pipeline: None, scissor: None });
+        self.pass = Some(Pass { key, clears: [None; 2], drawn: [false; 2], encoder: None, written: Vec::new(), resident: Default::default(), pipeline: None, scissor: None });
     }
 }
 

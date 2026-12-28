@@ -162,6 +162,18 @@ pub(crate) fn card(card: VideoCard) -> (ConfigSpace, impl FnOnce(usize) -> Displ
 }
 
 impl Display {
+    pub fn with_geforce(card: geforce::Card, function: usize) -> Display {
+        Display { card: Card::GeForce(Box::new(card)), function, thread_bus: None }
+    }
+
+    /// Changes how long a frame of the NV2A takes, which is up to the video encoder.
+    #[allow(dead_code)]
+    pub fn set_frame_ns(&mut self, ns: u64) {
+        if let Card::GeForce(g) = &mut self.card {
+            g.set_frame_ns(ns);
+        }
+    }
+
     pub fn with_vga<R>(&mut self, f: impl FnOnce(&mut vga::Vga) -> R) -> R {
         match &mut self.card {
             Card::Std { vga, .. } => f(vga),
@@ -222,6 +234,7 @@ impl Display {
         match &mut self.card {
             Card::Std { vga, .. } => Some((base(FRAMEBUFFER)?, vga.vram_ptr(), vga::VRAM_SIZE)),
             Card::Radeon(r) => Some((base(FRAMEBUFFER)?, r.vram_ptr(), r.visible_vram())),
+            Card::GeForce(g) if g.is_nv2a() => None,
             Card::GeForce(g) => Some((base(GEFORCE_VRAM)?, g.vram_ptr(), geforce::VRAM_SIZE)),
         }
     }
@@ -229,6 +242,9 @@ impl Display {
     /// The bank that 0xA0000..0xB0000 shows, if reads and writes go to the same one: its offset in VRAM and where that is.
     pub fn vga_window(&mut self) -> Option<(u32, *mut u8)> {
         let Card::GeForce(g) = &mut self.card else { return None };
+        if g.is_nv2a() {
+            return None;
+        }
         let at = g.with_vga(|vga| vga.plain_bank())?;
         Some((at, unsafe { g.vram_ptr().add(at as usize) }))
     }
@@ -241,11 +257,12 @@ impl Display {
         }
     }
 
-    pub fn vram_mut(&mut self) -> &mut [u8] {
+    /// The card's memory, unless that is the machine's.
+    pub fn vram_mut(&mut self) -> Option<&mut [u8]> {
         match &mut self.card {
-            Card::Std { vga, .. } => vga.vram_mut(),
-            Card::Radeon(r) => r.vram_mut(),
-            Card::GeForce(g) => g.vram_mut(),
+            Card::Std { vga, .. } => Some(vga.vram_mut()),
+            Card::Radeon(r) => Some(r.vram_mut()),
+            Card::GeForce(g) => (!g.is_nv2a()).then(|| g.vram_mut()),
         }
     }
 
@@ -275,6 +292,9 @@ impl Display {
             b.set(reach);
             b.drain_written(&mut core.mem.watch);
         }
+        if let Card::GeForce(g) = &self.card {
+            g.take_written(|at| core.mem.watch.note_write(at as u32));
+        }
         reach
     }
 
@@ -300,10 +320,13 @@ impl Display {
         let Card::GeForce(g) = &mut self.card else { return };
         let before = g.irq();
         f(g, &mut CardBus { mem: &mut core.mem, reach });
+        g.take_written(|at| core.mem.watch.note_write(at as u32));
         if g.irq() != before || g.take_irq_change() {
             core.irq.pci_changed = true;
         }
-        core.set_vga_bank(g.with_vga(|vga| vga.plain_bank()));
+        if !g.is_nv2a() {
+            core.set_vga_bank(g.with_vga(|vga| vga.plain_bank()));
+        }
         let writes = g.take_config_writes();
         if !writes.is_empty() {
             for w in writes {
@@ -315,9 +338,13 @@ impl Display {
     }
 
     /// Keeps the card's view of its BARs and configuration space current.
-    fn follow_bars(&mut self, core: &Core) {
+    fn follow_bars(&mut self, core: &mut Core) {
         if let Card::GeForce(g) = &mut self.card {
-            g.set_config(core.pci.cfg(self.function).data);
+            let cfg = core.pci.cfg(self.function);
+            g.set_config(cfg.data);
+            if g.is_nv2a() {
+                core.set_ram_alias(cfg.mem_bar(GEFORCE_VRAM as usize));
+            }
         }
         if let Card::Radeon(r) = &mut self.card {
             let c = core.pci.cfg(self.function);
@@ -342,11 +369,17 @@ impl Device for Display {
         match self.card {
             Card::Std { .. } => "stdvga",
             Card::Radeon(_) => "radeon",
+            Card::GeForce(ref g) if g.is_nv2a() => "nv2a",
             Card::GeForce(_) => "geforce",
         }
     }
 
     fn claims(&self, pci: &PciBus, c: &mut Claims) {
+        if matches!(&self.card, Card::GeForce(g) if g.is_nv2a()) {
+            c.mem_bar(pci, self.function, GEFORCE_REGS as usize);
+            c.mem_bar(pci, self.function, GEFORCE_VRAM as usize);
+            return;
+        }
         c.ports(LEGACY, 0x1ce..0x1d0);
         c.ports(LEGACY, 0x3b0..0x3e0);
         c.mem_bar(pci, self.function, FRAMEBUFFER as usize);
@@ -486,7 +519,7 @@ impl Device for Display {
             }
             Card::GeForce(g) => {
                 g.set_time(now);
-                if g.wants_poll() || written {
+                if g.wants_poll() || written || g.any_written() {
                     self.run_geforce(core, |g, bus| g.poll(bus));
                 }
             }
@@ -501,11 +534,16 @@ impl Device for Display {
         }
     }
 
-    fn reset(&mut self, _core: &mut Core) {
+    fn reset(&mut self, core: &mut Core) {
         match &mut self.card {
             Card::Std { .. } => {}
             Card::Radeon(r) => r.reset(),
-            Card::GeForce(g) => g.reset(),
+            Card::GeForce(g) => {
+                g.reset();
+                if g.is_nv2a() {
+                    self.follow_bars(core);
+                }
+            }
         }
     }
 

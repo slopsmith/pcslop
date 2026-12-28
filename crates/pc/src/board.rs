@@ -817,9 +817,9 @@ impl Board {
         self.devices.get_mut(self.parts.display).mark_changed();
     }
 
-    /// The display's VRAM, which a snapshot stores beside the device state.
+    /// The display's own VRAM, which a snapshot stores beside the device state.
     pub fn vram_mut(&mut self) -> Option<&mut [u8]> {
-        Some(self.devices.get_mut(self.parts.display).vram_mut())
+        self.devices.get_mut(self.parts.display).vram_mut()
     }
 
     /// For each 16 KiB chunk of 0xC0000..0x100000: `Some(writable)` when
@@ -1381,11 +1381,7 @@ impl Bus for Board {
     }
 
     fn aperture_page(&mut self, addr: u32) -> Option<u32> {
-        if !self.core.gtlb {
-            return None;
-        }
-        let page = self.core.gart(addr & !0xfff)?;
-        self.core.plain_ram(page, 0x1000).then_some(page)
+        self.core.lasting_page(addr & !0xfff)
     }
 
     fn aperture_epoch(&self) -> u64 {
