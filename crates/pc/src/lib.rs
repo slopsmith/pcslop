@@ -5,6 +5,7 @@ pub mod acpi;
 mod address_map;
 mod agp;
 pub mod apic;
+mod apu;
 mod audio;
 pub mod battery;
 mod board;

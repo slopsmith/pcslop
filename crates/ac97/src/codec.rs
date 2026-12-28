@@ -128,6 +128,8 @@ pub enum Model {
     Cs4299,
     Vt1612a,
     Alc850,
+    /// The Xbox's Wolfson codec, which only has its ID in registers and plays at full volume.
+    Wm9709,
 }
 
 impl Model {
@@ -193,6 +195,14 @@ impl Model {
                 (0x66, 0x8808),
                 (reg::VENDOR_ID1, 0x414c),
                 (reg::VENDOR_ID2, 0x4790),
+            ],
+            Model::Wm9709 => &[
+                (reg::PCM_OUT_VOLUME, 0x0808),
+                (reg::POWERDOWN, 0x000f),
+                (reg::FRONT_DAC_RATE, FIXED_RATE),
+                (reg::LR_ADC_RATE, FIXED_RATE),
+                (reg::VENDOR_ID1, 0x574d),
+                (reg::VENDOR_ID2, 0x4c09),
             ],
             Model::Vt1612a => &[
                 (reg::RESET, 0x6d50),
@@ -273,6 +283,7 @@ impl Codec {
             Model::Stac9700 => self.write_stac9700(r & !1, v),
             Model::Cs4299 => self.write_masked(r & !1, v, CS4299_WRITABLE, reg::HEADPHONE_VOLUME, cs4299_rate),
             Model::Alc850 => self.write_masked(r & !1, v, ALC850_WRITABLE, reg::MASTER_VOLUME, |v| v.clamp(8000, FIXED_RATE)),
+            Model::Wm9709 => {}
             Model::Vt1612a => self.write_masked(r & !1, v, VT1612A_WRITABLE, reg::MASTER_VOLUME, |v| v.clamp(8000, FIXED_RATE)),
         }
     }
@@ -339,7 +350,7 @@ impl Codec {
     pub fn mic_rate(&self) -> u32 {
         match self.model {
             Model::Stac9700 => self.read(reg::MIC_ADC_RATE) as u32,
-            Model::Cs4299 | Model::Vt1612a | Model::Alc850 => FIXED_RATE as u32,
+            Model::Cs4299 | Model::Vt1612a | Model::Alc850 | Model::Wm9709 => FIXED_RATE as u32,
         }
     }
 

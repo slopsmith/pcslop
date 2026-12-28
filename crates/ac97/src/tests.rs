@@ -443,6 +443,21 @@ fn nvidias_digital_output_runs_at_48_khz_without_a_sound() {
 }
 
 #[test]
+fn the_xbox_plays_its_last_valid_buffer_over_and_over_and_interrupts_each_time() {
+    let mut r = Rig::new(&[(10, BD_IOC)]);
+    r.a = Ac97::xbox(Box::new(r.sink.clone()));
+    r.nabm_write(PCM_OUT + bm::BDBAR, 4, BDL);
+    r.start(0, cr::IOCE);
+    for _ in 0..3 {
+        r.play(10);
+        assert_eq!(r.sink.take(), [[1; 2]; 10]);
+        assert!(r.a.irq() && r.status() & sr::DCH == 0);
+        r.nabm_write(PO_SR, 2, (sr::BCIS | sr::LVBCI) as u32);
+        assert!(!r.a.irq());
+    }
+}
+
+#[test]
 fn glob_sta_reports_the_primary_codec_ready() {
     let mut r = Rig::new(&[]);
     assert_ne!(r.a.nabm_read(GLOB_STA, 4) & 1 << 8, 0);

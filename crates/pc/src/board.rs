@@ -6,6 +6,7 @@ use std::sync::Arc;
 use x86::bus::{ApicImage, Bus, LegacyMemory};
 
 use crate::address_map::AddressMap;
+use crate::apu::XboxAudio;
 use crate::audio::{self, Audio};
 use crate::battery::{self, PowerDevice};
 use crate::chipset::{mcp51, vt82c686};
@@ -80,6 +81,8 @@ pub(crate) enum Sound {
     Onboard { at: Bdf, pin: u8, model: Ac97Model },
     /// The south bridge's own HD Audio function, with its configuration space.
     OnboardHda { at: Bdf, config: fn() -> ConfigSpace },
+    /// The Xbox's APU and AC'97 controller, of which this is the second.
+    Xbox(Handle<XboxAudio>),
     /// Only the PC speaker.
     None,
 }
@@ -208,7 +211,7 @@ impl Board {
             Sound::Slot(at) => (at, 1, model.unwrap_or_default()),
             Sound::Onboard { at, pin, model: own } if model.is_none_or(|m| m == own) => (at, pin, own),
             Sound::Onboard { .. } => return Err(format!("the {} has another AC'97 controller built in", self.model.spec().name)),
-            Sound::OnboardHda { .. } | Sound::None => return Err(format!("the {} has no place for an AC'97 controller", self.model.spec().name)),
+            Sound::OnboardHda { .. } | Sound::Xbox(_) | Sound::None => return Err(format!("the {} has no place for an AC'97 controller", self.model.spec().name)),
         };
         let device = match model {
             Ac97Model::Ich => ac97::PCI_DEVICE,
@@ -255,13 +258,17 @@ impl Board {
 
     /// Whether the board has a sound chip of its own.
     pub fn has_onboard_sound(&self) -> bool {
-        matches!(self.slots.sound, Sound::Onboard { .. } | Sound::OnboardHda { .. })
+        matches!(self.slots.sound, Sound::Onboard { .. } | Sound::OnboardHda { .. } | Sound::Xbox(_))
     }
 
     /// Connects the board's own sound chip to `out`.
     pub fn connect_onboard_sound(&mut self, out: Box<dyn sound::AudioOut>) -> Result<(), String> {
         match self.slots.sound {
             Sound::OnboardHda { .. } => self.add_hda(out),
+            Sound::Xbox(h) => {
+                self.devices.get_mut(h).plug_speakers(out);
+                Ok(())
+            }
             _ => self.add_ac97(None, out),
         }
     }
@@ -306,6 +313,9 @@ impl Board {
         let wake: Arc<dyn Fn() + Send + Sync> = wake.into();
         for h in [self.parts.sound, self.live].into_iter().flatten() {
             let wake = wake.clone();
+            self.devices.get_mut(h).start_thread(Box::new(move || wake()), &mut self.core);
+        }
+        if let Sound::Xbox(h) = self.slots.sound {
             self.devices.get_mut(h).start_thread(Box::new(move || wake()), &mut self.core);
         }
     }
@@ -400,7 +410,11 @@ impl Board {
 
     /// The state of each sound card, for debugging.
     pub fn describe_audio(&self) -> Vec<String> {
-        [self.parts.sound, self.live].into_iter().flatten().map(|h| self.devices.get(h).describe()).collect()
+        let console = match self.slots.sound {
+            Sound::Xbox(h) => Some(self.devices.get(h).describe()),
+            _ => None,
+        };
+        [self.parts.sound, self.live].into_iter().flatten().map(|h| self.devices.get(h).describe()).chain(console).collect()
     }
 
     pub fn describe_gpu(&self) -> Option<String> {

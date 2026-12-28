@@ -1,0 +1,12 @@
+[package]
+name = "apu"
+description = "NVIDIA MCPX APU, the audio processor of the Xbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ac97 = { path = "../ac97" }
+snapshot = { path = "../snapshot" }
+sound = { path = "../sound" }

@@ -66,15 +66,28 @@ impl sound::DmaMemory for ThreadDma {
         let Some(at) = self.range(addr, buf.len()) else { return };
         let mut pages = self.written.lock().unwrap();
         for page in (addr >> 12)..=((addr as usize + buf.len().max(1) - 1) >> 12) as u32 {
-            pages.push(page << 12);
+            if !pages.iter().rev().take(RECENT).any(|&p| p == page << 12) {
+                pages.push(page << 12);
+            }
         }
         drop(pages);
         unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), self.ram.add(at), buf.len()) }
     }
 }
 
-/// The worker that runs the card, and the pages it wrote since the last tick.
-type CardThread = (sound::Worker<Card>, Arc<Mutex<Vec<u32>>>);
+/// The last pages written that a write is compared with, to queue a page once.
+const RECENT: usize = 16;
+
+/// The worker that runs a card, and the pages it wrote since the last tick.
+pub(crate) type CardThread<C = Card> = (sound::Worker<C>, Arc<Mutex<Vec<u32>>>);
+
+/// Runs `card` on a thread of its own. `wake` gets the CPU to look at the interrupts.
+pub(crate) fn spawn<C: sound::Card + 'static>(card: &Arc<sound::Shared<C>>, wake: Box<dyn Fn() + Send>, core: &mut Core) -> CardThread<C> {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let mem = ThreadDma { ram: core.mem.ram.as_mut_ptr(), len: core.mem.ram.len(), written: written.clone() };
+    let clock = core.clock.shared.clone();
+    (sound::Worker::spawn(card.clone(), Box::new(mem), Box::new(move || clock.now_ns()), wake), written)
+}
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Card {
@@ -311,11 +324,7 @@ impl Audio {
 
     /// Moves the bus masters onto a thread of their own. `wake` gets the CPU to look at INTA#.
     pub fn start_thread(&mut self, wake: Box<dyn Fn() + Send>, core: &mut Core) {
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let mem = ThreadDma { ram: core.mem.ram.as_mut_ptr(), len: core.mem.ram.len(), written: written.clone() };
-        let clock = core.clock.shared.clone();
-        let worker = sound::Worker::spawn(self.shared.clone(), Box::new(mem), Box::new(move || clock.now_ns()), wake);
-        self.thread = Some((worker, written));
+        self.thread = Some(spawn(&self.shared, wake, core));
     }
 }
 

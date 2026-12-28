@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 snapshot = { path = "../snapshot" }
 ac97 = { path = "../ac97" }
+apu = { path = "../apu" }
 sound = { path = "../sound" }
 emu10k1 = { path = "../emu10k1" }
 geforce = { path = "../geforce" }

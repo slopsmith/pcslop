@@ -5,6 +5,7 @@
 
 use x86::cpuid::Model;
 
+use crate::apu;
 use crate::board::{Board, Parts, Slots, Sound};
 use crate::boards::{self, BoardModel, Config, MemorySlots, SlotKind, Spec};
 use crate::chipset::mcpx::{self, Mcpx};
@@ -46,7 +47,7 @@ pub(crate) const SPEC: Spec = Spec {
     memory: MemorySlots::Dimms { count: 1, smallest: 64, largest: 128 },
     slots: &[boards::slot("graphics", "Graphics", SlotKind::BuiltInNv2a), boards::slot("lan", "Ethernet", SlotKind::Lan(nic::Model::Nvnet))],
     serial_ports: 0,
-    onboard_sound: false,
+    onboard_sound: true,
     free_usb_ports: 0,
 };
 
@@ -87,9 +88,9 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
     let usb = d.add_pci(&mut core, mcpx::USB[0], mcpx::usb(), UsbHost::xbox);
     d.add_pci(&mut core, mcpx::USB[1], mcpx::usb(), UsbHost::xbox_unused);
     let ide = d.add_pci(&mut core, mcpx::IDE, mcpx::ide(), Ide::new);
-    for (at, config) in [(mcpx::APU, mcpx::apu()), (mcpx::AC97, mcpx::ac97())] {
-        d.add_pci(&mut core, at, config, |f| stub::Registers::new(f, stub::Kind::Plain));
-    }
+    let sound = apu::card(Box::new(sound::NullOut));
+    d.add_pci(&mut core, mcpx::APU, mcpx::apu(), |f| apu::apu(&sound, f));
+    let ac97 = d.add_pci(&mut core, mcpx::AC97, mcpx::ac97(), |f| apu::ac97(&sound, f));
     d.add_pci(&mut core, Bdf::new(mcpx::GRAPHICS_BUS, 0, 0), stub::nv2a(), |f| stub::Registers::new(f, stub::Kind::Nv2a));
 
     let timer = d.add(SystemTimer::with_clock(mcpx::PIT_HZ));
@@ -120,7 +121,7 @@ pub(crate) fn build(cfg: Config) -> Result<Board, String> {
         nics: Vec::new(),
         watchdog: false,
     };
-    let mut board = Board::assemble(BoardModel::Xbox, d, core, parts, Slots { sound: Sound::None, pci: &[mcpx::NETWORK] }, None);
+    let mut board = Board::assemble(BoardModel::Xbox, d, core, parts, Slots { sound: Sound::Xbox(ac97), pci: &[mcpx::NETWORK] }, None);
     board.add_onboard_lan(mcpx::NETWORK, nic::Model::Nvnet, NO_MAC);
     board.plug_gamepad(0)?;
     board.reset();

@@ -150,7 +150,7 @@ impl Channel {
 
     /// Moves up to `budget` bytes through the buffer descriptor list. `data`
     /// gets each guest buffer piece as (address, length). Returns the bytes moved.
-    fn transfer(&mut self, mut budget: u32, mem: &mut dyn DmaMemory, data: &mut dyn FnMut(&mut dyn DmaMemory, u32, u32)) -> u32 {
+    fn transfer(&mut self, mut budget: u32, loops: bool, mem: &mut dyn DmaMemory, data: &mut dyn FnMut(&mut dyn DmaMemory, u32, u32)) -> u32 {
         let mut moved = 0;
         for _ in 0..2 * BDL_ENTRIES {
             if !self.running() || budget < 2 {
@@ -179,7 +179,10 @@ impl Channel {
                 if self.bd_ctl & BD_IOC != 0 {
                     new_sr |= sr::BCIS;
                 }
-                if self.civ == self.lvi {
+                if self.civ == self.lvi && loops {
+                    new_sr |= sr::LVBCI;
+                    self.fetch(mem);
+                } else if self.civ == self.lvi {
                     new_sr |= sr::LVBCI | sr::DCH | sr::CELV;
                 } else {
                     self.advance(mem);
@@ -202,6 +205,9 @@ pub struct Ac97 {
     ch: [Channel; 4],
     #[snap(skip)]
     nvidia: bool,
+    /// The last valid buffer plays over and over instead of stopping its channel.
+    #[snap(skip)]
+    loops: bool,
     glob_cnt: u32,
     glob_sta: u32,
     cas: bool,
@@ -221,6 +227,7 @@ impl Ac97 {
             codec: Codec::new(codec),
             ch: std::array::from_fn(|_| Channel::new()),
             nvidia: false,
+            loops: false,
             glob_cnt: 0,
             glob_sta: 0,
             cas: false,
@@ -234,6 +241,18 @@ impl Ac97 {
     /// NVIDIA's controller, with a fourth bus master.
     pub fn nvidia(codec: codec::Model, out: Box<dyn AudioOut>) -> Self {
         Ac97 { nvidia: true, ..Ac97::new(codec, out) }
+    }
+
+    /// The Xbox's controller. Its kernel plays the boot sound from a ring that
+    /// is a single buffer, and only clears the interrupt when that ends.
+    pub fn xbox(out: Box<dyn AudioOut>) -> Self {
+        Ac97 { loops: true, ..Ac97::nvidia(codec::Model::Wm9709, out) }
+    }
+
+    /// Plays into `out` from now on.
+    pub fn plug_speakers(&mut self, out: Box<dyn AudioOut>) {
+        self.out = out;
+        self.pacer.restart();
     }
 
     /// Power-on reset. The codec is reset too: QEMU found that XP's driver
@@ -377,7 +396,13 @@ impl Ac97 {
 
     /// Runs the bus masters up to host time `now_ns`.
     pub fn run(&mut self, now_ns: u64, mem: &mut dyn DmaMemory) {
-        self.run_output(now_ns, mem);
+        let due = self.output_due(now_ns);
+        self.play(due, mem);
+        self.run_unheard(now_ns, mem);
+    }
+
+    /// Runs the bus masters whose samples nobody hears up to host time `now_ns`.
+    pub fn run_unheard(&mut self, now_ns: u64, mem: &mut dyn DmaMemory) {
         for (slot, i) in UNHEARD.into_iter().enumerate() {
             let rate = match i {
                 0 => self.codec.adc_rate() as u64,
@@ -396,7 +421,7 @@ impl Ac97 {
             self.unheard_ns[slot] = Some(since + frames * 1_000_000_000 / rate);
             let frame_bytes = if i == 2 { 2 } else { 4 };
             let budget = (frames * frame_bytes).min(u32::MAX as u64) as u32;
-            self.ch[i].transfer(budget, mem, &mut |mem, addr, len| {
+            self.ch[i].transfer(budget, self.loops, mem, &mut |mem, addr, len| {
                 if i != DIGITAL_OUT {
                     pcm::fill(mem, addr, len, 0)
                 }
@@ -404,20 +429,30 @@ impl Ac97 {
         }
     }
 
-    fn run_output(&mut self, now_ns: u64, mem: &mut dyn DmaMemory) {
-        let rate = self.codec.dac_rate();
-        if !self.ch[1].running() || rate == 0 {
+    /// Whether PCM out has samples to play.
+    pub fn playing(&self) -> bool {
+        self.ch[1].running() && self.codec.dac_rate() != 0
+    }
+
+    /// Frames that the host output needs from PCM out at host time `now_ns`.
+    pub fn output_due(&mut self, now_ns: u64) -> u32 {
+        if !self.playing() {
             self.pacer.restart();
+            return 0;
+        }
+        self.pacer.due(now_ns, self.codec.dac_rate(), &*self.out) as u32
+    }
+
+    /// Plays the next `frames` of PCM out.
+    pub fn play(&mut self, frames: u32, mem: &mut dyn DmaMemory) {
+        if frames == 0 || !self.playing() {
             return;
         }
-        let due = self.pacer.due(now_ns, rate, &*self.out) as u32;
-        if due == 0 {
-            return;
-        }
+        let rate = self.codec.dac_rate();
         let gain = self.codec.out_gain();
         let (out, carry) = (&mut *self.out, &mut self.carry);
-        let budget = (due * 4).saturating_sub(carry.len() as u32);
-        self.ch[1].transfer(budget, mem, &mut |mem, addr, len| pcm::play(out, carry, pcm::Format::STEREO_16, rate, gain, mem, addr, len));
+        let budget = (frames * 4).saturating_sub(carry.len() as u32);
+        self.ch[1].transfer(budget, self.loops, mem, &mut |mem, addr, len| pcm::play(out, carry, pcm::Format::STEREO_16, rate, gain, mem, addr, len));
         if !self.ch[1].running() {
             self.pacer.restart();
         }
