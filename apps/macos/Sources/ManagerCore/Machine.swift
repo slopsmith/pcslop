@@ -552,7 +552,7 @@ public struct Machine: Sendable, Hashable, Codable, Identifiable {
     /// A new machine around the first disk image and the first CD image in `files`. Nil if there is neither.
     public static func new(from files: [URL]) -> Machine? {
         func first(_ kinds: [String]) -> URL? { files.first { kinds.contains($0.pathExtension.lowercased()) } }
-        let (disk, cd) = (first(["img", "raw", "hdd", "bin"]), first(["iso", "cdr"]))
+        let (disk, cd) = (first(["img", "raw", "hdd", "bin", "vhd"]), first(["iso", "cdr"]))
         guard let named = disk ?? cd else { return nil }
         let name = named.deletingPathExtension().lastPathComponent
         var machine = Machine.new(name: name, os: OSKind(guessedFrom: name))

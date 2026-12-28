@@ -265,6 +265,8 @@ final class MachineSession {
 @Observable
 final class Sessions {
     private(set) var all: [Machine.ID: MachineSession] = [:]
+    // What the manager is doing with the disks of a machine that is off.
+    private(set) var reserved: [Machine.ID: String] = [:]
     var lastError: String?
     var onExit: ((Machine.ID) -> Void)?
     var onThumbnail: ((Machine.ID) -> Void)?
@@ -275,8 +277,18 @@ final class Sessions {
 
     func isRunning(_ id: Machine.ID) -> Bool { all[id]?.isRunning ?? false }
 
+    func isIdle(_ id: Machine.ID) -> Bool { !isRunning(id) && reserved[id] == nil }
+
+    func reserve(_ id: Machine.ID, for work: String) -> Bool {
+        guard isIdle(id) else { return false }
+        reserved[id] = work
+        return true
+    }
+
+    func release(_ id: Machine.ID) { reserved[id] = nil }
+
     func start(_ machine: Machine, settings: LaunchSettings?, store: MachineStore, load: SavedState? = nil) {
-        guard !isRunning(machine.id) else { return }
+        guard isIdle(machine.id) else { return }
         guard let settings else {
             lastError =
                 "pcslop or its BIOS was not found. Set them in Settings, set PCSLOP_BIN, or build target/release/pcslop."

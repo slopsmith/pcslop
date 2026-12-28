@@ -916,7 +916,7 @@ struct DiskField: View {
     @State private var error: String?
 
     var body: some View {
-        FileField(title: title, path: $path, message: "Choose a raw disk image.", detail: fileSize(path))
+        FileField(title: title, path: $path, message: "Choose a raw or VHD disk image.", detail: fileSize(path))
             .contextMenu {
                 Menu("New Blank Disk") { sizes }
             }

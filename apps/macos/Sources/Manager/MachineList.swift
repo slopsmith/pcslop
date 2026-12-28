@@ -148,14 +148,15 @@ struct MachineMenu: View {
         }
         Divider()
         Button("Edit…", systemImage: "slider.horizontal.3") { editor.edit(machine) }
-        Button("Duplicate", systemImage: "plus.square.on.square") { _ = library.duplicate(machine) }
+        Button("Duplicate", systemImage: "plus.square.on.square") { Task { await library.duplicate(machine, sessions: sessions) } }
+            .disabled(!sessions.isIdle(machine.id))
         moveMenu
         Button("Show in Finder", systemImage: "folder") {
             NSWorkspace.shared.activateFileViewerSelecting([library.store.folder(of: machine.id)])
         }
         Divider()
         Button("Delete…", systemImage: "trash", role: .destructive) { confirmDelete(machine, library: library) }
-            .disabled(sessions.isRunning(machine.id))
+            .disabled(!sessions.isIdle(machine.id))
     }
 
     private var moveMenu: some View {
@@ -188,7 +189,7 @@ func confirmDelete(_ machine: Machine, library: Library) {
     let alert = NSAlert()
     alert.messageText = "Delete \(machine.name)?"
     alert.informativeText =
-        "This deletes its settings, screenshot, save states and any disk made for it in its folder. Disk and CD images chosen from elsewhere stay where they are."
+        "This deletes its settings, screenshot, save states, snapshots and any disk made for it in its folder. Disk and CD images chosen from elsewhere stay where they are."
     alert.alertStyle = .warning
     alert.addButton(withTitle: "Delete")
     alert.addButton(withTitle: "Cancel")

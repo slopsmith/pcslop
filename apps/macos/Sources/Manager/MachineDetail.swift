@@ -22,6 +22,7 @@ struct MachineDetail: View {
                 }
                 problems
                 details
+                Snapshots(machine: machine)
                 SavedStates(machine: machine)
                 if !machine.notes.isEmpty {
                     DetailSection("Notes") {
@@ -103,9 +104,11 @@ struct MachineDetail: View {
         } else {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button("Delete", systemImage: "trash") { confirmDelete(machine, library: library) }
+                    .disabled(!sessions.isIdle(machine.id))
                     .help("Delete this machine")
-                Button("Duplicate", systemImage: "plus.square.on.square") { _ = library.duplicate(machine) }
-                    .help("Make a copy of this machine's settings")
+                Button("Duplicate", systemImage: "plus.square.on.square") { Task { await library.duplicate(machine, sessions: sessions) } }
+                    .disabled(!sessions.isIdle(machine.id))
+                    .help("Make a copy of this machine with its own disks")
                 Button("Show in Finder", systemImage: "folder") {
                     NSWorkspace.shared.activateFileViewerSelecting([store.folder(of: machine.id)])
                 }

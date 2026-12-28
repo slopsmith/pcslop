@@ -60,7 +60,8 @@ public struct MachineStore: Sendable {
     // Converts machine files of older versions on the way, keeping each original next to the new file.
     public func load() -> (machines: [Machine], problems: [String]) {
         let fm = FileManager.default
-        let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        // Listing URLs would resolve symbolic links, and paths in the machines would no longer match `folder(of:)`.
+        let dirs = ((try? fm.contentsOfDirectory(atPath: root.path)) ?? []).map { root.appendingPathComponent($0, isDirectory: true) }
         var machines: [Machine] = []
         var problems: [String] = []
         for dir in dirs {
@@ -81,9 +82,7 @@ public struct MachineStore: Sendable {
         struct Version: Decodable { var version: Int? }
         switch try Self.decoder.decode(Version.self, from: data).version {
         case Machine.fileVersion:
-            var machine = try Self.decoder.decode(Machine.self, from: data)
-            machine.mapPaths { $0.hasPrefix("/") ? $0 : dir.appendingPathComponent($0).path }
-            return machine
+            return absolute(try Self.decoder.decode(Machine.self, from: data), in: dir)
         case nil:
             let machine = try Self.decoder.decode(MachineV1.self, from: data).machine
             try backUp(data, in: dir)
@@ -117,8 +116,8 @@ public struct MachineStore: Sendable {
     }
 
     // pcslop keeps the files here, see docs/machine-format.md.
-    private func nvram(of id: Machine.ID) -> URL {
-        folder(of: id).appendingPathComponent("nvram", isDirectory: true)
+    func nvram(of id: Machine.ID) -> URL {
+        folder(of: id).appendingPathComponent(Self.nvramFolder, isDirectory: true)
     }
 
     public func hasNVRAM(_ id: Machine.ID) -> Bool {
@@ -131,10 +130,20 @@ public struct MachineStore: Sendable {
     }
 
     private func write(_ machine: Machine, in dir: URL) throws {
+        try Self.encoder.encode(relative(machine, to: dir)).write(to: dir.appendingPathComponent(Self.machineFile), options: .atomic)
+    }
+
+    func relative(_ machine: Machine, to dir: URL) -> Machine {
         var machine = machine
         let inside = dir.path + "/"
         machine.mapPaths { $0.hasPrefix(inside) ? String($0.dropFirst(inside.count)) : $0 }
-        try Self.encoder.encode(machine).write(to: dir.appendingPathComponent(Self.machineFile), options: .atomic)
+        return machine
+    }
+
+    func absolute(_ machine: Machine, in dir: URL) -> Machine {
+        var machine = machine
+        machine.mapPaths { $0.hasPrefix("/") ? $0 : dir.appendingPathComponent($0).path }
+        return machine
     }
 
     public func delete(_ id: Machine.ID) throws {
@@ -163,8 +172,11 @@ public struct MachineStore: Sendable {
     }
 
     public func newStateFolder(of id: Machine.ID, date: Date = .now) -> URL {
+        unusedFolder(in: statesFolder(of: id), date: date)
+    }
+
+    func unusedFolder(in parent: URL, date: Date) -> URL {
         let base = Self.stateName.string(from: date)
-        let parent = statesFolder(of: id)
         var name = base
         var n = 2
         while FileManager.default.fileExists(atPath: parent.appendingPathComponent(name).path) {

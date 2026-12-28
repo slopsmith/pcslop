@@ -11,4 +11,13 @@ public enum DiskImage {
         defer { try? handle.close() }
         try handle.truncate(atOffset: mebibytes << 20)
     }
+
+    /// Copies an image. On the same APFS volume the copy is instant and shares its space until one of the two changes.
+    static func clone(_ image: URL, to copy: URL) throws {
+        let source = image.resolvingSymlinksInPath()
+        // Without a common volume it copies the data, and leaves the holes out if the file system can.
+        if copyfile(source.path, copy.path, nil, copyfile_flags_t(COPYFILE_CLONE | COPYFILE_DATA_SPARSE)) == 0 { return }
+        throw CocoaError(errno == ENOENT ? .fileReadNoSuchFile : errno == ENOSPC ? .fileWriteOutOfSpace : .fileWriteUnknown,
+            userInfo: [NSFilePathErrorKey: image.path, NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)])
+    }
 }
