@@ -332,3 +332,23 @@ fn a_cr3_switch_with_an_apic_mapping_that_is_not_global_stays_in_the_vm() {
     assert_eq!(cpu.regs[3], 0x5005_0014u32.wrapping_mul(100) as u64);
     assert!(stats.vm_cr3_switches >= 195, "{stats:?}");
 }
+
+#[test]
+fn invlpg_of_32_bit_code_drops_all_of_a_large_page() {
+    let code = [
+        0xa1, 0x00, 0x30, 0x40, 0, // mov eax, [0x403000]
+        0xc7, 0x05, 0x10, 0x10, 0x01, 0, 0x87, 0, 0x20, 0, // mov dword [0x11010], 0x200087
+        0x0f, 0x01, 0x3d, 0, 0, 0x40, 0, // invlpg [0x400000]
+        0x8b, 0x1d, 0x00, 0x30, 0x40, 0, // mov ebx, [0x403000]
+        0xf4,
+    ];
+    let mut cpu = flat_cpu(0x1000, 0x8000);
+    let mut bus = bus_with(0x1000, &code);
+    paged_pae(&mut cpu, &mut bus, false);
+    let mem = bus.ram.as_mut_slice();
+    mem[0x11010..0x11018].copy_from_slice(&0x87u64.to_le_bytes());
+    mem[0x3000..0x3004].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+    mem[0x20_3000..0x20_3004].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+    run_jit(&mut cpu, &mut bus);
+    assert_eq!((cpu.regs[0], cpu.regs[3]), (0x1111_1111, 0x2222_2222));
+}

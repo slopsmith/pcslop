@@ -311,6 +311,9 @@ impl Emit {
             return false;
         }
         let (slow, done, apic_ok) = (self.a.label(), self.a.label(), self.a.label());
+        // This may be a large page (see `x86::cpu::invlpg_pages`).
+        self.a.ubfx(Size::W, T_B, T_ADDR, 12, 9);
+        self.a.cbz(Size::W, T_B, slow);
         self.a.ldr(Width::X, T_B, STATE, state::APIC_VA as i32);
         self.a.cbz(Size::X, T_B, apic_ok);
         self.and_imm32(T_C, T_ADDR, 0xffff_f000);
