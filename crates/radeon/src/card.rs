@@ -74,7 +74,21 @@ pub(crate) struct Status {
 /// height; it may swap the buffer for another.
 pub type Presenter = Box<dyn FnMut(&mut Vec<u32>, u32, u32) + Send>;
 
+/// Spins, or sleeps once it has done so for a while. A yield would take the
+/// thread's priority away for 10 ms on macOS.
+fn wait_a_little(spins: &mut u32) {
+    *spins += 1;
+    if *spins < 1000 { std::hint::spin_loop() } else { thread::sleep(Duration::from_micros(5)) }
+}
+
 impl Status {
+    fn let_others_lock(&self) {
+        let mut spins = 0;
+        while self.want_lock.load(Relaxed) > 0 {
+            wait_a_little(&mut spins);
+        }
+    }
+
     pub(crate) fn ring_pending(&self) -> bool {
         self.submitted.load(SeqCst) != self.done.load(Acquire)
     }
@@ -255,6 +269,7 @@ impl Card {
     fn lock_within(&self, limit: Duration) -> Option<MutexGuard<'_, Radeon>> {
         self.st.want_lock.fetch_add(1, SeqCst);
         let deadline = Instant::now() + limit;
+        let mut spins = 0;
         let g = loop {
             if let Some(g) = self.try_lock() {
                 break Some(g);
@@ -262,7 +277,7 @@ impl Card {
             if Instant::now() >= deadline {
                 break None;
             }
-            thread::yield_now();
+            wait_a_little(&mut spins);
         };
         self.st.want_lock.fetch_sub(1, SeqCst);
         g
@@ -728,9 +743,7 @@ fn worker(core: &Mutex<Radeon>, st: &Status, mut bus: Box<dyn BusMemory + Send>,
                     break;
                 }
                 drop(g);
-                while st.want_lock.load(Relaxed) > 0 {
-                    thread::yield_now();
-                }
+                st.let_others_lock();
                 g = lock(core, st);
             }
             if !st.present_wanted.load(Acquire) {
@@ -760,9 +773,7 @@ fn worker(core: &Mutex<Radeon>, st: &Status, mut bus: Box<dyn BusMemory + Send>,
             }
             drop(g);
             if fenced && fence_since.get_or_insert_with(Instant::now).elapsed() < FENCE_SPIN {
-                while st.want_lock.load(Relaxed) > 0 {
-                    thread::yield_now();
-                }
+                st.let_others_lock();
                 std::hint::spin_loop();
             } else {
                 st.sleeping.store(true, SeqCst);

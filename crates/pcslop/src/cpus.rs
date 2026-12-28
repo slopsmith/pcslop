@@ -29,6 +29,12 @@ const DEVICE_WAITS: u32 = 4;
 /// How long a CPU waits for one that it started at most.
 const START_LIMIT: Duration = Duration::from_millis(20);
 
+/// Leaves the core to others for a few microseconds. A yield would take the
+/// thread's priority away for 10 ms on macOS, and let any busy program go first.
+fn nap() {
+    std::thread::sleep(Duration::from_micros(5));
+}
+
 /// A lock that serves CPUs in the order they came, so that one which keeps
 /// taking it cannot starve the rest.
 struct BoardLock {
@@ -43,11 +49,7 @@ impl BoardLock {
         let mut spins = 0u32;
         while self.serving.load(Ordering::Acquire) != ticket {
             spins += 1;
-            match spins {
-                0..2000 => std::hint::spin_loop(),
-                2000..20_000 => std::thread::yield_now(),
-                _ => std::thread::sleep(Duration::from_micros(50)),
-            }
+            if spins < 2000 { std::hint::spin_loop() } else { nap() }
         }
     }
 
@@ -176,7 +178,7 @@ impl CpuBus {
                 if !self.others_starting() || start.elapsed() > START_LIMIT {
                     break;
                 }
-                std::thread::yield_now();
+                nap();
             }
         }
     }
