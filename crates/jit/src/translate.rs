@@ -181,6 +181,7 @@ struct Emit {
     desc_read_va: u64,
     load_seg_va: u64,
     write_cr3_va: u64,
+    int_va: u64,
     /// Linear page of the block start; jumps within it may be chained.
     page: Option<u32>,
     /// The linear page of code that runs at any address (see `runtime::moves`),
@@ -318,6 +319,7 @@ impl Emit {
             desc_read_va: 0x4000,
             load_seg_va: 0x5000,
             write_cr3_va: 0x6000,
+            int_va: 0x7000,
             page: None,
             moves: None,
             chains: Vec::new(),
@@ -2595,6 +2597,7 @@ impl Emit {
                     return Step::Unsupported;
                 }
             }
+            0xcd => return self.int(insn, eip, next),
             0x134 => return self.sysenter(eip),
             0x135 => return self.sysexit(eip),
             0x122 if insn.reg() == 0 && insn.mem.is_none() => {
@@ -2658,16 +2661,8 @@ impl Emit {
                     }
                     self.store(Width::W, T_C);
                 } else {
-                    // Only a load that keeps the control bits stays here: FPCR,
-                    // SSE_FP_OK and the x87 rounding check all follow them.
                     self.load(Width::W, T_B);
-                    self.a.ldr(Width::W, T_C, STATE, state::MXCSR as i32);
-                    self.a.eor(Size::W, T_C, T_C, T_B);
-                    self.a.lsr_imm(Size::W, T_C, T_C, 6);
-                    self.a.cbnz(Size::W, T_C, slow);
-                    self.a.str(Width::W, T_B, STATE, state::MXCSR as i32);
-                    self.a.str(Width::W, ZR, STATE, state::FPSR as i32);
-                    self.a.msr(a64::sysreg::FPSR, ZR);
+                    x87::load_mxcsr(&mut self.a, T_B, state::SSE_FP_OK, slow, [T_A, T_C, T_D, T_E]);
                 }
                 self.cold_exit(slow, eip);
                 self.a.bind(done);
@@ -3685,6 +3680,7 @@ fn compile_pass(
         desc_read_va: rt_va + rt.desc_read as u64,
         load_seg_va: rt_va + rt.load_seg as u64,
         write_cr3_va: rt_va + rt.write_cr3 as u64,
+        int_va: rt_va + rt.int as u64,
         page: chain.then_some(lin(eip) & !0xfff),
         moves: moves.then_some(eip & !0xfff),
         chains: emptied(&mut s.chains),

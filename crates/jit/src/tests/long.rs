@@ -696,6 +696,28 @@ fn saving_and_restoring_mxcsr_stays_in_translated_code() {
 }
 
 #[test]
+fn ldmxcsr_changes_the_rounding_in_64_bit_code() {
+    let code = [
+        0xb9, 0xe8, 0x03, 0, 0, // mov ecx, 1000
+        0x0f, 0xae, 0x14, 0x25, 0, 4, 2, 0, // 5: ldmxcsr [0x20400], rounding down
+        0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+        0x0f, 0xae, 0x14, 0x25, 4, 4, 2, 0, // ldmxcsr [0x20404], rounding up
+        0x0f, 0x58, 0xd1, // addps xmm2, xmm1
+        0xff, 0xc9, // dec ecx
+        0x75, 0xe6, // jnz 5
+        0xf4, // hlt
+    ];
+    let (_, stats, ..) = both(|| {
+        let (mut cpu, mut bus) = machine(&code);
+        let m = bus.ram.as_mut_slice();
+        m[0x20400..0x20408].copy_from_slice(&[0x80, 0x3f, 0, 0, 0x80, 0x5f, 0, 0]);
+        (cpu.xmm[0], cpu.xmm[1], cpu.xmm[2]) = (0x3f80_0000, 0x3dcc_cccd, 0x3f80_0000);
+        (cpu, bus)
+    });
+    assert!(stats.interp_exits < 20, "{stats:?}");
+}
+
+#[test]
 fn moves_between_rax_and_an_address_in_fs_or_gs_stay_in_translated_code() {
     let code = [
         0xb9, 0xe8, 0x03, 0, 0, // mov ecx, 1000

@@ -343,6 +343,108 @@ fn the_gate_need_not_lead_to_the_segments_of_sysenter() {
     assert!(stats.vm_page_faults >= COUNT as u64 - 4, "{stats:?}");
 }
 
+/// Mac OS X's kernel runs with a CS from its LDT but handles faults with one from the GDT.
+#[test]
+fn a_kernel_fault_may_go_to_another_flat_code_segment_and_back() {
+    let handler_in_0x30 = |c: &mut Cpu, bus: &mut FlatBus| {
+        gate(bus.ram.as_mut_slice(), 14, 0x30, HANDLER as u32, 0x8e);
+        c.gdtr.limit = 0x3f;
+    };
+    let from_gdt = Guest::new(false, READ).compare(handler_in_0x30);
+    let from_ldt = Guest::new(false, READ).compare(|c, bus| {
+        handler_in_0x30(c, bus);
+        bus.ram.as_mut_slice().copy_within(GDT + 8..GDT + 0x10, GDT + 0x100);
+        c.ldtr = Segment { selector: 0x38, attr: attr::P | 2, base: GDT as u64 + 0x100, limit: 7 };
+        c.segs[CS].selector = 4;
+    });
+    for stats in [from_gdt, from_ldt] {
+        assert!(stats.vm_page_faults >= COUNT as u64 - 4, "{stats:?}");
+        assert!(stats.interp_exits < 10, "IRET left translated code: {stats:?}");
+    }
+}
+
+#[test]
+fn iret_to_a_kernel_segment_that_is_not_flat_matches_the_interpreter() {
+    Guest::new(false, READ).compare(|_, bus| {
+        let ram = bus.ram.as_mut_slice();
+        gate(ram, 14, 0x30, HANDLER as u32, 0x8e);
+        ram[GDT + 0xe] = 0xc7;
+    });
+    Guest::new(false, READ).compare(|c, bus| {
+        gate(bus.ram.as_mut_slice(), 14, 0x30, HANDLER as u32, 0x8e);
+        bus.ram.as_mut_slice().copy_within(GDT + 8..GDT + 0x10, GDT + 0x100);
+        // The descriptor is past the LDT's limit, so IRET raises #GP.
+        c.ldtr = Segment { selector: 0x38, attr: attr::P | 2, base: GDT as u64 + 0x100, limit: 6 };
+        c.segs[CS].selector = 4;
+    });
+}
+
+/// Runs INT 0x81 in a loop, with a handler in the kernel that reads its frame.
+fn int_loop(user: bool, change: impl Fn(&mut Cpu, &mut FlatBus)) -> Stats {
+    let guest = Guest::new(user, READ);
+    let setup = || {
+        let (mut cpu, mut bus) = guest.setup();
+        let code = [
+            0x3d, 0x78, 0x56, 0x34, 0x12, // cmp eax, 0x12345678
+            0xcd, 0x81, // int 0x81
+            0x9c, 0x5d, 0x01, 0xeb, // pushfd; pop ebp; add ebx, ebp
+            0x05, 0xf3, 0xff, 0xff, 0x7f, // add eax, 0x7ffffff3
+            0x49, 0x75, 0xed, // dec ecx; jnz to the start
+            0xcd, 0x80, // int 0x80
+        ];
+        let handler = [
+            0x03, 0x1c, 0x24, // add ebx, [esp]
+            0x33, 0x5c, 0x24, 0x04, // xor ebx, [esp+4]
+            0x03, 0x5c, 0x24, 0x08, // add ebx, [esp+8]
+            0x9c, 0x5a, 0x01, 0xd3, // pushfd; pop edx; add ebx, edx
+            0x33, 0xdc, // xor ebx, esp
+            0xcf, // iretd
+        ];
+        let ram = bus.ram.as_mut_slice();
+        ram[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        ram[HANDLER..HANDLER + handler.len()].copy_from_slice(&handler);
+        gate(ram, 0x81, 0x08, HANDLER as u32, 0xee);
+        cpu.idtr.limit = 0x40f;
+        cpu.regs[1] = 500;
+        change(&mut cpu, &mut bus);
+        (cpu, bus)
+    };
+    let ((mut a, mut bus_a), (mut b, mut bus_b)) = (setup(), setup());
+    run_interp(&mut a, &mut bus_a);
+    let stats = run_jit(&mut b, &mut bus_b);
+    assert_eq!((a.regs, a.eip, a.cr2), (b.regs, b.eip, b.cr2));
+    assert_eq!(a.eflags & ARITH_MASK, b.eflags & ARITH_MASK);
+    assert_eq!(a.segs, b.segs);
+    assert!(bus_a.ram.as_slice() == bus_b.ram.as_slice(), "memory differs");
+    stats
+}
+
+#[test]
+fn int_enters_the_kernel_in_the_vm() {
+    for user in [true, false] {
+        for kind in [0xee, 0xef] {
+            let stats = int_loop(user, |_, bus| gate(bus.ram.as_mut_slice(), 0x81, 0x08, HANDLER as u32, kind));
+            assert!(stats.interp_exits < 10, "user {user}, gate {kind:x}: {stats:?}");
+        }
+    }
+}
+
+#[test]
+fn unusual_ints_match_the_interpreter() {
+    let cases: &[(&str, bool, Change)] = &[
+        ("a gate that user code may not use", true, |_, bus| gate(bus.ram.as_mut_slice(), 0x81, 8, HANDLER as u32, 0x8e)),
+        ("a gate past the end of the IDT", true, |c, _| c.idtr.limit = 0x40e),
+        ("a gate that is not present", false, |_, bus| gate(bus.ram.as_mut_slice(), 0x81, 8, HANDLER as u32, 0x6e)),
+        ("a stack across two pages", true, |_, bus| bus.ram.as_mut_slice()[TSS + 4] = 8),
+    ];
+    for &(what, user, change) in cases {
+        let stats = int_loop(user, change);
+        assert!(stats.interp_exits > 0, "{what}: {stats:?}");
+    }
+    let stats = int_loop(false, |_, bus| gate(bus.ram.as_mut_slice(), 0x81, 8, HANDLER as u32, 0x8e));
+    assert!(stats.interp_exits < 10, "the kernel may use a gate of DPL 0: {stats:?}");
+}
+
 type Change = fn(&mut Cpu, &mut FlatBus);
 
 #[test]
@@ -351,7 +453,6 @@ fn unusual_deliveries_go_to_the_host() {
         ("a gate that is not present", true, |_, bus| gate(bus.ram.as_mut_slice(), 14, 8, HANDLER as u32, 0x0e)),
         ("a 16-bit gate", true, |_, bus| gate(bus.ram.as_mut_slice(), 14, 8, HALT as u32, 0x86)),
         ("another kernel code segment", true, |_, bus| gate(bus.ram.as_mut_slice(), 14, 0x30, HANDLER as u32, 0x8e)),
-        ("another kernel code segment in the kernel", false, |_, bus| gate(bus.ram.as_mut_slice(), 14, 0x30, HANDLER as u32, 0x8e)),
         ("a null selector", true, |_, bus| gate(bus.ram.as_mut_slice(), 14, 0, HANDLER as u32, 0x8e)),
         ("a short IDT", true, |c, _| c.idtr.limit = 0x6f),
         ("a 16-bit TSS", true, |c, bus| {

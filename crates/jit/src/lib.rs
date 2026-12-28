@@ -1493,6 +1493,10 @@ impl Jit {
     }
 
     fn store_state(&mut self, cpu: &mut Cpu) {
+        if self.afp {
+            // A translated LDMXCSR may have changed it.
+            self.fpcr = state::fpcr_for(self.state().mxcsr);
+        }
         if self.long {
             return self.store_long(cpu);
         }
@@ -2669,12 +2673,14 @@ impl Jit {
             if self.apic.is_some_and(|(page, _)| bus.apic_page() != Some(page)) {
                 self.disarm_apic();
             }
-            let (tpr, threshold, quiet) = (bus.apic_tpr(), bus.tpr_threshold(), bus.apic_quiet());
+            let (tpr, threshold) = (bus.apic_tpr(), bus.tpr_threshold());
             {
                 let s = self.state();
-                s.apic_quiet = quiet.into();
                 s.tpr = tpr.into();
                 s.tpr_threshold = threshold.into();
+                if s.apic_va != 0 {
+                    bus.apic_image(&mut s.apic);
+                }
             }
             let t0 = self.timing.then(std::time::Instant::now);
             if smp {
@@ -2695,6 +2701,13 @@ impl Jit {
                 self.settle_port_data(bus);
             }
             bus.set_apic_tpr(self.state().tpr as u8);
+            if std::mem::take(&mut self.state().apic_eoi) != 0 {
+                bus.apic_eoi();
+            }
+            let apic = &mut self.state().apic;
+            if apic.timer_at != 0 {
+                bus.apic_timer(apic.regs[x86::bus::ApicImage::TIMER_INITIAL], std::mem::take(&mut apic.timer_at));
+            }
             self.stats.tpr_fast = self.state().tpr_fast;
             self.stats.syscalls = self.state().syscalls;
             self.stats.leaves_kept = self.state().leaves_kept;

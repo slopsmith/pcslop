@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use jit::{Jit, RunExit, SharedVm};
 use pc::Board;
-use x86::bus::{Bus, LegacyMemory};
+use x86::bus::{ApicImage, Bus, LegacyMemory};
 use x86::cpu::{Cpu, flags};
 use x86::interp::{Exit, step};
 
@@ -292,8 +292,16 @@ impl Bus for CpuBus {
         Bus::tpr_threshold(&**self)
     }
 
-    fn apic_quiet(&self) -> bool {
-        Bus::apic_quiet(&**self)
+    fn apic_image(&self, image: &mut ApicImage) {
+        Bus::apic_image(&**self, image)
+    }
+
+    fn apic_eoi(&mut self) {
+        Bus::apic_eoi(&mut **self)
+    }
+
+    fn apic_timer(&mut self, count: u32, at: u64) {
+        Bus::apic_timer(&mut **self, count, at)
     }
 
     fn watch_code_page(&mut self, addr: u32) {

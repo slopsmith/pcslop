@@ -4,9 +4,9 @@
 use a64::{Cond, Fcm, Label, Logic, Narrow, Shift, Size, V, Width};
 use x86::decode::Insn;
 
-use super::super::simd_three;
+use super::super::{simd_three, x87};
 use super::super::sse::{F2, F3, NP, P66, prefix};
-use super::{AF_AUX, Emit, Mem, PF_RESULT, STATE, Step, T_A, T_B, T_C, T_D, ZR, flags, guest_reg};
+use super::{AF_AUX, Emit, Mem, PF_RESULT, STATE, Step, T_A, T_B, T_C, T_D, T_E, flags, guest_reg};
 use crate::state::{self, long};
 
 const XB: V = V(1);
@@ -71,8 +71,7 @@ impl Emit {
         }
     }
 
-    /// LDMXCSR that keeps the control bits, which FPCR and other state follow,
-    /// and STMXCSR.
+    /// LDMXCSR and STMXCSR.
     pub(super) fn mxcsr(&mut self, insn: &Insn) -> Step {
         let Some(m) = insn.mem else { return Step::Unsupported };
         let Some(m) = self.ea(insn, &m) else { return Step::Unsupported };
@@ -80,13 +79,7 @@ impl Emit {
         self.check_sse(false, bail);
         if insn.ext() == 2 {
             self.load(Width::W, T_A, m);
-            self.a.ldr(Width::W, T_B, STATE, state::MXCSR as i32);
-            self.a.eor(Size::W, T_B, T_B, T_A);
-            self.a.lsr_imm(Size::W, T_B, T_B, 6);
-            self.a.cbnz(Size::W, T_B, bail);
-            self.a.str(Width::W, T_A, STATE, state::MXCSR as i32);
-            self.a.str(Width::W, ZR, STATE, state::FPSR as i32);
-            self.a.msr(a64::sysreg::FPSR, ZR);
+            x87::load_mxcsr(&mut self.a, T_A, long::SSE_FP_OK, bail, [T_B, T_C, T_D, T_E]);
             return Step::Next;
         }
         self.a.mrs(T_A, a64::sysreg::FPSR);

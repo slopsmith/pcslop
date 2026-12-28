@@ -1,6 +1,8 @@
 //! The local APIC of a Pentium 4 in xAPIC mode (Intel SDM vol. 3A,
 //! chapter "Advanced Programmable Interrupt Controller (APIC)").
 
+use x86::bus::ApicImage;
+
 pub const DEFAULT_BASE: u32 = 0xfee0_0000;
 pub const SIZE: u32 = 0x1000;
 /// Nanoseconds per tick of the bus clock that drives the timer (100 MHz).
@@ -278,9 +280,26 @@ impl LocalApic {
         (v >> 4 > self.ppr() >> 4).then_some(v)
     }
 
-    /// Whether IRR and ISR are empty.
-    pub fn quiet(&self) -> bool {
-        self.irr == Bits::default() && self.isr == Bits::default()
+    /// What the registers in `ApicImage::READABLE` read as now.
+    pub fn image(&self, image: &mut ApicImage) {
+        let r = &mut image.regs;
+        r[reg::ID as usize >> 4] = (self.id as u32) << 24;
+        r[reg::VERSION as usize >> 4] = VERSION;
+        r[reg::LDR as usize >> 4] = self.ldr;
+        r[reg::DFR as usize >> 4] = self.dfr;
+        r[reg::SVR as usize >> 4] = self.svr;
+        for i in 0..8 {
+            r[0x10 + i] = self.isr.word(i);
+            r[0x18 + i] = self.tmr.word(i);
+            r[0x20 + i] = self.irr.word(i);
+        }
+        r[reg::ICR_LO as usize >> 4] = self.icr as u32;
+        r[reg::ICR_HI as usize >> 4] = (self.icr >> 32) as u32;
+        r[0x32..0x32 + LVTS].copy_from_slice(&self.lvt);
+        r[reg::TIMER_INITIAL as usize >> 4] = self.timer_initial;
+        r[reg::TIMER_DIVIDE as usize >> 4] = self.timer_divide;
+        let alone = self.isr.0.iter().map(|w| w.count_ones()).sum::<u32>() == 1;
+        image.eoi = (alone && self.irr == Bits::default() && !self.tmr.get(self.isrv())).into();
     }
 
     /// Whether `vector` waits in IRR.
@@ -561,15 +580,43 @@ mod tests {
     }
 
     #[test]
-    fn quiet_means_nothing_requested_or_in_service() {
+    fn image_offers_an_eoi_only_for_a_lone_edge_interrupt() {
+        let offers = |a: &LocalApic| {
+            let mut image = ApicImage::default();
+            a.image(&mut image);
+            image.eoi != 0
+        };
         let mut a = enabled();
-        assert!(a.quiet());
+        assert!(!offers(&a), "nothing is in service");
         a.accept(fixed(0x45, false));
-        assert!(!a.quiet());
-        assert_eq!(a.ack(), 0x45);
-        assert!(!a.quiet());
+        a.ack();
+        assert!(offers(&a));
+        a.accept(fixed(0x41, false));
+        assert!(!offers(&a), "0x41 must be delivered right after the EOI");
         a.write(reg::EOI, 0, 0);
-        assert!(a.quiet());
+        a.ack();
+        a.write(reg::EOI, 0, 0);
+        a.accept(fixed(0x50, true));
+        a.ack();
+        assert!(!offers(&a), "the I/O APIC must hear of the EOI");
+    }
+
+    #[test]
+    fn image_matches_every_register_it_offers() {
+        let mut a = enabled();
+        a.write(reg::TIMER_DIVIDE, 0xb, 0);
+        a.write(reg::ICR_HI, 0x0100_0000, 0);
+        a.write(reg::DFR, 0x0fff_ffff, 0);
+        a.write(reg::LDR, 0x0200_0000, 0);
+        a.accept(fixed(0x45, true));
+        a.ack();
+        a.accept(fixed(0x72, false));
+        let mut image = ApicImage::default();
+        a.image(&mut image);
+        for n in (0..64).filter(|n| ApicImage::READABLE >> n & 1 != 0) {
+            let offset = n as u32 * 16;
+            assert_eq!(image.regs[n], a.read(offset, 0), "register {offset:#x}");
+        }
     }
 
     #[test]

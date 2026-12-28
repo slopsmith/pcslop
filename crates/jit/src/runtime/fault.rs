@@ -1,4 +1,4 @@
-//! Delivery of guest page faults inside the VM. The fill handler comes here
+//! Delivery of guest page faults and INT n inside the VM. The fill handler comes here
 //! once the x86 page tables show that the guest has to handle the fault.
 //! Everything is checked before anything the guest can see changes, so any
 //! case that is not plain goes to the host as if this code had not run.
@@ -35,7 +35,7 @@ const LEAF: Reg = r(14);
 const PHYS: Reg = r(15);
 
 /// A flat 32-bit segment at DPL 0, accessed, with the bit that is free for software set.
-const FLAT_CODE: u64 = 0x00df_9b00_0000_ffff;
+pub const FLAT_CODE: u64 = 0x00df_9b00_0000_ffff;
 const FLAT_DATA: u64 = 0x00df_9300_0000_ffff;
 const FLAT_CODE64: u64 = 0x00bf_9b00_0000_ffff;
 
@@ -177,17 +177,19 @@ fn enter_flags(a: &mut Asm, t: Reg) {
         logic(a, Logic::And, Size::W, t, t, !(bits as u64) & 0xffff_ffff);
     }
     a.str(Width::W, t, STATE, state::EFLAGS_REST as i32);
-    a.ldr(Width::X, t, STATE, state::PF_DELIVERED as i32);
-    a.add_imm(Size::X, t, t, 1);
-    a.str(Width::X, t, STATE, state::PF_DELIVERED as i32);
 }
 
-/// GATE = the first half of the gate for page faults in the table at `LIN`,
-/// `size` bytes each, or `host` unless it is a present 32- or 64-bit
-/// interrupt or trap gate.
+/// Adds one to the 64-bit counter at `at` in the state.
+fn count(a: &mut Asm, at: usize, t: Reg) {
+    a.ldr(Width::X, t, STATE, at as i32);
+    a.add_imm(Size::X, t, t, 1);
+    a.str(Width::X, t, STATE, at as i32);
+}
+
+/// GATE = the first half of the `size`-byte gate at `LIN`, or `host` unless it
+/// is a present 32- or 64-bit interrupt or trap gate.
 fn read_gate(a: &mut Asm, size: u32, walk: Label, host: Label) {
     let (t, mask) = (r(16), r(17));
-    a.add_imm(Size::X, LIN, LIN, vector::PF as u32 * size);
     within_page(a, size, host);
     a.bl(walk);
     a.ldr(Width::X, GATE, AT, 0);
@@ -211,26 +213,77 @@ fn check_descriptor(a: &mut Asm, desc: Reg, want: u64, host: Label) {
     a.b_cond(Cond::Ne, host);
 }
 
-/// Delivers the fault to a 32-bit kernel. Its code segment and stack segment
-/// must be flat, as the host assumes after a change of CPL here (see
-/// `Jit::sync_mode`), or stay the same.
+/// Delivers the fault to a 32-bit kernel.
 pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, dispatch: Label, host: Label) {
-    let (t, t2, size) = (r(16), r(17), r(0));
-    let esp = guest_reg(4);
-    let walk = a.label();
+    let (t, walk) = (r(16), a.label());
     identify(a, space, at, probe, host);
     a.ldr(Width::X, t, STATE, state::KEY_CTX as i32);
     a.cbnz(Size::X, t, host);
-
     a.ldr(Width::W, LIN, STATE, state::IDT_BASE as i32);
+    a.add_imm(Size::W, LIN, LIN, vector::PF as u32 * 8);
     read_gate(a, 8, walk, host);
-    let from_user = a.label();
-    a.cbnz(Size::W, USER, from_user);
-    a.ldr(Width::W, t, STATE, state::CS_SEL as i32);
-    a.cmp(Size::W, t, SEL);
-    a.b_cond(Cond::Ne, host);
-    a.bind(from_user);
+    enter_kernel(a, space, smp, true, walk, dispatch, host);
+    a.assume_pan(false);
+    walk_tables(a, walk, host);
+}
 
+/// `Entries::int`: INT of the vector in w1, with the EIP after it in w2, in
+/// 32-bit code. Returns when it is up to the interpreter.
+pub fn int(a: &mut Asm, space: Space, smp: bool, dispatch: Label) {
+    let (vector, t, t2) = (r(1), r(16), r(17));
+    let (host, walk, from_kernel) = (a.label(), a.label(), a.label());
+    let saved = |r: Reg| (state::SCRATCH + 8 * r.0 as usize) as i32;
+    a.assume_pan(true);
+    a.pan(false);
+    a.str(Width::X, ICOUNT, STATE, saved(ICOUNT));
+    a.str(Width::X, r(30), STATE, saved(r(0)));
+    a.mrs(t, sysreg::NZCV);
+    a.msr(sysreg::SPSR_EL1, t);
+
+    a.ldr(Width::W, t, STATE, state::PF_IN_VM as i32);
+    a.cbz(Size::W, t, host);
+    a.ldr(Width::X, t, STATE, state::KEY_CTX as i32);
+    a.cbnz(Size::X, t, host);
+    a.ldr(Width::W, FLAGS, STATE, state::WALK_FLAGS as i32);
+    a.tbz(FLAGS, walk::ON.trailing_zeros(), host);
+    a.mov_imm(Size::X, PHYS_VA, space.phys_va());
+    a.ldr(Width::W, RAM, STATE, state::RAM_SIZE as i32);
+    a.ldr(Width::W, USER, STATE, state::USER as i32);
+
+    a.lsl_imm(Size::W, t, vector, 3);
+    a.ldr(Width::W, LIN, STATE, state::IDT_BASE as i32);
+    a.add(Size::W, LIN, LIN, t);
+    a.add_imm(Size::W, t, t, 7);
+    a.ldr(Width::W, t2, STATE, state::IDT_LIMIT as i32);
+    a.cmp(Size::W, t, t2);
+    a.b_cond(Cond::Hi, host);
+    read_gate(a, 8, walk, host);
+    a.cbz(Size::W, USER, from_kernel);
+    a.ubfx(Size::X, t, GATE, 45, 2);
+    a.cmp_imm(Size::W, t, 3);
+    a.b_cond(Cond::Ne, host);
+    a.bind(from_kernel);
+    enter_kernel(a, space, smp, false, walk, dispatch, host);
+
+    a.assume_pan(false);
+    a.bind(host);
+    a.ldr(Width::X, ICOUNT, STATE, saved(ICOUNT));
+    a.ldr(Width::X, r(30), STATE, saved(r(0)));
+    a.mrs(t, sysreg::SPSR_EL1);
+    a.msr(sysreg::NZCV, t);
+    a.pan(true);
+    a.ret();
+    a.assume_pan(false);
+    walk_tables(a, walk, host);
+}
+
+/// Goes through GATE from EIP, with the page fault of ERROR and FAR if `fault`.
+/// The kernel's code segment and stack segment must be flat, as the host
+/// assumes when they change here (see `Jit::sync_mode`).
+fn enter_kernel(a: &mut Asm, space: Space, smp: bool, fault: bool, walk: Label, dispatch: Label, host: Label) {
+    let (t, t2, size) = (r(16), r(17), r(0));
+    let esp = guest_reg(4);
+    let code_bytes = if fault { 4 } else { 0 };
     a.add_imm(Size::W, t, SEL, 15);
     a.ldr(Width::W, t2, STATE, state::GDT_LIMIT as i32);
     a.cmp(Size::W, t, t2);
@@ -255,11 +308,11 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
     a.sub_imm(Size::W, t, t, 8);
     a.cmp(Size::W, t, SEL);
     a.b_cond(Cond::Ne, host);
-    a.movz(Size::W, size, 24, 0);
+    a.movz(Size::W, size, 20 + code_bytes, 0);
     a.b(have_stack);
     a.bind(same_stack);
     a.mov(Size::W, SP, esp);
-    a.movz(Size::W, size, 16, 0);
+    a.movz(Size::W, size, 12 + code_bytes, 0);
     a.bind(have_stack);
     a.sub(Size::W, SP, SP, size);
     logic(a, Logic::And, Size::W, t, SP, 0xfff);
@@ -272,12 +325,16 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
 
     let stored = a.label();
     eflags(a, t, t2, PF_RESULT);
-    a.stp(Size::W, ERROR, EIP, AT, 0);
+    if fault {
+        a.str(Width::W, ERROR, AT, 0);
+        a.add_imm(Size::X, AT, AT, 4);
+    }
     a.ldr(Width::W, t2, STATE, state::CS_SEL as i32);
-    a.stp(Size::W, t2, t, AT, 8);
+    a.stp(Size::W, EIP, t2, AT, 0);
+    a.str(Width::W, t, AT, 8);
     a.cbz(Size::W, USER, stored);
     a.ldr(Width::W, t2, STATE, state::SS_SEL as i32);
-    a.stp(Size::W, esp, t2, AT, 16);
+    a.stp(Size::W, esp, t2, AT, 12);
     a.bind(stored);
     if smp {
         // Another CPU may have made code of the page since the check. The
@@ -287,11 +344,16 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
     }
 
     let entered = a.label();
-    a.str(Width::W, FAR, STATE, state::CR2 as i32);
     a.mov(Size::W, esp, SP);
     enter_flags(a, t);
-    a.cbz(Size::W, USER, entered);
+    if fault {
+        a.str(Width::W, FAR, STATE, state::CR2 as i32);
+        count(a, state::PF_DELIVERED, t);
+    } else {
+        count(a, state::SYSCALLS, t);
+    }
     a.str(Width::W, SEL, STATE, state::CS_SEL as i32);
+    a.cbz(Size::W, USER, entered);
     a.add_imm(Size::W, t, SEL, 8);
     a.str(Width::W, t, STATE, state::SS_SEL as i32);
     a.str(Width::W, ZR, STATE, state::USER as i32);
@@ -312,9 +374,6 @@ pub fn deliver(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Label, di
     a.ldr(Width::X, ICOUNT, STATE, (state::SCRATCH + 8 * ICOUNT.0 as usize) as i32);
     a.pan(true);
     a.b(dispatch);
-
-    a.assume_pan(false);
-    walk_tables(a, walk, host);
 }
 
 /// `deliver` for 64-bit code. The gate has to lead to the kernel's code segment
@@ -327,6 +386,7 @@ pub fn deliver_long(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Labe
     identify(a, space, at, probe, host);
 
     a.ldr(Width::X, LIN, STATE, long::IDT as i32);
+    a.add_imm(Size::X, LIN, LIN, vector::PF as u32 * 16);
     read_gate(a, 16, walk, host);
     a.ldr(Width::X, target, AT, 8);
     a.ubfx(Size::X, t, target, 40, 5);
@@ -394,6 +454,7 @@ pub fn deliver_long(a: &mut Asm, space: Space, smp: bool, at: Entry, probe: Labe
     a.str(Width::X, FAR, STATE, (long::CR + 16) as i32);
     a.mov(Size::X, rsp, SP);
     enter_flags(a, t);
+    count(a, state::PF_DELIVERED, t);
     a.cbz(Size::W, USER, entered);
     a.str(Width::W, SEL, STATE, state::CS_SEL as i32);
     a.str(Width::W, ZR, STATE, state::SS_SEL as i32);

@@ -13,7 +13,7 @@
 use a64::{Asm, Cond, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
 use x86::cpu::{SS, cr4, flags};
 
-use super::{Entries, HASH_MUL, STATE, STATE_AT, STATE_FAR, ctl_maintenance, fault, map_leaf, replace, restore_scratch, save_scratch, tpr_access};
+use super::{Entries, HASH_MUL, STATE, STATE_AT, STATE_FAR, ctl_maintenance, fault, map_leaf, replace, restore_scratch, save_scratch, apic_access};
 use crate::layout::{self, Space};
 use crate::shadow;
 use crate::state::{self, fill, long, reason, switched, walk};
@@ -624,7 +624,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
         save_scratch(&mut a);
         if why == reason::FAULT {
             let (slow, fill, other) = (a.label(), a.label(), a.label());
-            tpr_access(&mut a, fill);
+            apic_access(&mut a, fill);
             a.bind(fill);
             let guest = fault::Entry::new(&mut a);
             try_fill(&mut a, slow, guest, smp);
@@ -736,6 +736,7 @@ pub fn build(smp: bool) -> (Vec<u32>, Entries) {
         iret: at(iret_pos),
         invlpg: at(invlpg_pos),
         write_cr3: at(write_cr3_pos),
+        int: 0,
     };
     (code, entries)
 }

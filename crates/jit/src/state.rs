@@ -2,6 +2,8 @@
 
 use std::mem::offset_of;
 
+use x86::bus::ApicImage;
+
 use crate::layout::SPACES;
 
 /// Two sectors of a CD.
@@ -288,9 +290,8 @@ pub struct State {
     pub apic_va: u64,
     /// Whether the x86 mapping of `apic_va` is global.
     pub apic_global: u32,
-    /// Whether every IRR and ISR register of the local APIC reads as zero, which
-    /// the fault handler then answers itself.
-    pub apic_quiet: u32,
+    /// An EOI the fault handler took, which the local APIC has not seen yet.
+    pub apic_eoi: u32,
     pub tpr: u32,
     /// A TPR write below this priority class lets a held-back interrupt
     /// through, so it sets `pending`.
@@ -367,6 +368,7 @@ pub struct State {
     pub region_desc: u64,
     /// Registers saved in a CR3 load or a fill.
     pub cr3_saved: [u64; 3],
+    pub apic: ApicImage,
 }
 
 /// The state of a CPU in long mode, beside the fields of `State` that both
@@ -500,7 +502,8 @@ pub const CR3_SAVED: usize = offset_of!(State, cr3_saved);
 pub const CR3_SWITCHED: usize = offset_of!(State, cr3_switched);
 pub const INVLPGS: usize = offset_of!(State, invlpgs);
 pub const APIC_GLOBAL: usize = offset_of!(State, apic_global);
-pub const APIC_QUIET: usize = offset_of!(State, apic_quiet);
+pub const APIC_EOI: usize = offset_of!(State, apic_eoi);
+pub const APIC: usize = offset_of!(State, apic);
 pub const ICOUNT: usize = offset_of!(State, icount);
 pub const BUDGET: usize = offset_of!(State, budget);
 pub const INFO: usize = offset_of!(State, info);

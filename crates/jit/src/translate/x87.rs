@@ -5,7 +5,7 @@
 //! before any state changes. Nothing here may set NZCV, which holds the guest
 //! flags, except FCOMI writing them on purpose.
 
-use a64::{Fcm, Label, Logic, Reg, Shift, Size, V, Width, ZR, sysreg};
+use a64::{Asm, Fcm, Label, Logic, Reg, Shift, Size, V, Width, ZR, sysreg};
 use x86::decode::Insn;
 use x86::trig::{self, Op as TrigOp};
 
@@ -39,6 +39,62 @@ const PE_SHIFT: u32 = 5;
 const OE_SHIFT: u32 = 3;
 const SINGLE: u32 = 16;
 const SQRT: u32 = 9;
+
+/// Puts FPCR's RMode for the x86 rounding control at bit `rc` of `control` in `mode`.
+fn rounding_mode(a: &mut Asm, mode: Reg, control: Reg, rc: u32, t: Reg) {
+    a.ubfx(Size::W, t, control, rc, 1);
+    a.ubfx(Size::W, mode, control, rc + 1, 1);
+    a.logic_shift(Logic::Orr, false, Size::W, mode, mode, t, Shift::Lsl, 1);
+    a.lsl_imm(Size::W, mode, mode, 22);
+}
+
+/// Adds FPCR's FZ and FIZ for `mxcsr` to `mode`.
+fn flush_bits(a: &mut Asm, mode: Reg, mxcsr: Reg, [t, u]: [Reg; 2]) {
+    a.ubfx(Size::W, t, mxcsr, 15, 1);
+    a.ubfx(Size::W, u, mxcsr, 11, 1);
+    a.and(Size::W, t, t, u);
+    a.logic_shift(Logic::Orr, false, Size::W, mode, mode, t, Shift::Lsl, 24);
+    a.ubfx(Size::W, t, mxcsr, 6, 1);
+    a.orr(Size::W, mode, mode, t);
+}
+
+/// Sets the bits of FPCR that `fpcr_mode` tracks, unless they are `mode` already.
+fn write_fpcr_mode(a: &mut Asm, mode: Reg, [t, u, v]: [Reg; 3]) {
+    let same = a.label();
+    a.ldr(Width::W, u, STATE, state::FPCR_MODE as i32);
+    a.eor(Size::W, u, u, mode);
+    a.cbz(Size::W, u, same);
+    a.str(Width::W, mode, STATE, state::FPCR_MODE as i32);
+    a.mov_imm(Size::X, v, state::FPCR_MODE_MASK);
+    a.mrs(t, sysreg::FPCR);
+    a.bic(Size::X, t, t, v);
+    a.orr(Size::X, t, t, mode);
+    a.msr(sysreg::FPCR, t);
+    a.bind(same);
+}
+
+/// Loads `value` into MXCSR for code that has FPCR set up for SSE. Goes to
+/// `slow` for changes other than to the flags and, while `fp_ok`, RC and FTZ.
+pub(super) fn load_mxcsr(a: &mut Asm, value: Reg, fp_ok: usize, slow: Label, [t, u, v, w]: [Reg; 4]) {
+    let flags_only = a.label();
+    a.ldr(Width::W, t, STATE, state::MXCSR as i32);
+    a.eor(Size::W, t, t, value);
+    a.lsr_imm(Size::W, u, t, 6);
+    a.cbz(Size::W, u, flags_only);
+    a.ubfx(Size::W, u, t, 6, 7);
+    a.cbnz(Size::W, u, slow);
+    a.lsr_imm(Size::W, u, t, 16);
+    a.cbnz(Size::W, u, slow);
+    a.ldr(Width::W, u, STATE, fp_ok as i32);
+    a.cbz(Size::W, u, slow);
+    rounding_mode(a, t, value, 13, u);
+    flush_bits(a, t, value, [u, v]);
+    write_fpcr_mode(a, t, [u, v, w]);
+    a.bind(flags_only);
+    a.str(Width::W, value, STATE, state::MXCSR as i32);
+    a.str(Width::W, ZR, STATE, state::FPSR as i32);
+    a.msr(sysreg::FPSR, ZR);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FpcrFor {
@@ -1680,35 +1736,17 @@ impl Emit {
     fn set_fpcr(&mut self, code: FpcrFor) {
         self.fp_mode = FpMode::Unknown;
         self.mmx_known = None;
-        let same = self.a.label();
         if code == FpcrFor::ThreeDNow {
             self.a.movz(Size::W, M, 1, 0);
         } else {
             let (at, rc) = if code == FpcrFor::X87 { (state::FCW, 10) } else { (state::MXCSR, 13) };
             self.a.ldr(Width::W, T_E, STATE, at as i32);
-            self.a.ubfx(Size::W, S, T_E, rc, 1);
-            self.a.ubfx(Size::W, M, T_E, rc + 1, 1);
-            self.a.logic_shift(Logic::Orr, false, Size::W, M, M, S, Shift::Lsl, 1);
-            self.a.lsl_imm(Size::W, M, M, 22);
+            rounding_mode(&mut self.a, M, T_E, rc, S);
             if code == FpcrFor::Sse {
-                self.a.ubfx(Size::W, S, T_E, 15, 1);
-                self.a.ubfx(Size::W, U, T_E, 11, 1);
-                self.a.and(Size::W, S, S, U);
-                self.a.logic_shift(Logic::Orr, false, Size::W, M, M, S, Shift::Lsl, 24);
-                self.a.ubfx(Size::W, S, T_E, 6, 1);
-                self.a.orr(Size::W, M, M, S);
+                flush_bits(&mut self.a, M, T_E, [S, U]);
             }
         }
-        self.a.ldr(Width::W, U, STATE, state::FPCR_MODE as i32);
-        self.a.eor(Size::W, U, U, M);
-        self.a.cbz(Size::W, U, same);
-        self.a.str(Width::W, M, STATE, state::FPCR_MODE as i32);
-        self.a.mov_imm(Size::X, T_E, state::FPCR_MODE_MASK);
-        self.a.mrs(S, sysreg::FPCR);
-        self.a.bic(Size::X, S, S, T_E);
-        self.a.orr(Size::X, S, S, M);
-        self.a.msr(sysreg::FPCR, S);
-        self.a.bind(same);
+        write_fpcr_mode(&mut self.a, M, [S, U, T_E]);
     }
 
     /// The slot of ST(i), relative to TOP at the block's first x87 instruction.

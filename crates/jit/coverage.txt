@@ -5,14 +5,14 @@
 # there: 64 and 65 are FS and GS overrides, 67 the other address size, f0 LOCK.
 # Tier 1's lines end with the reason, from `reason` in tests/coverage.rs.
 #
-# k flat 32-bit, CPL 0: 876 of 67535 forms
+# k flat 32-bit, CPL 0: 870 of 67535 forms
 # u flat 32-bit, CPL 3: 489 of 66389 forms
-# s flat 32-bit, CPL 0, several CPUs: 948 of 67535 forms
+# s flat 32-bit, CPL 0, several CPUs: 942 of 67535 forms
 # r real mode: 879 of 66455 forms
 # v virtual-8086 mode: 300 of 65237 forms
 # p 16-bit protected mode, CPL 3: 336 of 66221 forms
 # w 32-bit code with segment bases, CPL 3: 498 of 66389 forms
-# tier 2: 45005 of the 66659 forms that tier 1 takes at CPL 0
+# tier 2: 45011 of the 66665 forms that tier 1 takes at CPL 0
 
 [tier 1]
 p       0f 00 /2 m [ | 64 | 64 66 | 64 66 f2 | 64 66 f3 | 64 f2 | 64 f3 | 65 | 65 66 | 65 66 f2 | 65 66 f3 | 65 f2 | 65 f3 | 66 | 66 f2 | 66 f3 | f2 | f3]  # LTR, and LLDT that faults outside CPL 0
@@ -52,7 +52,6 @@ kuswrvp ca  [66 | 66 f2 | 66 f3]  # far transfer that can change the code's mode
 kuswrvp cb  [66 | 66 f2 | 66 f3]  # far transfer that can change the code's mode, base or CPL
 w       cb  [ | f2 | f3]  # far transfer that can change the code's mode, base or CPL
 ksr     cc  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # interrupt through the IDT, which the host delivers
-ks      cd  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # interrupt through the IDT, which the host delivers
 kuswrvp cf  [66 | 66 f2 | 66 f3]  # IRET that can change the code's mode, base or CPL
 uwvp    cf  [ | f2 | f3]  # IRET that can change the code's mode, base or CPL
 kuswrvp d4  [66 | 66 f2 | 66 f3 |  | f2 | f3]  # AAM by 0 raises #DE
@@ -652,6 +651,7 @@ k       c7 /0 m [64 67 66 | 64 67 66 f2 | 64 67 66 f3 | 64 67 | 64 67 f2 | 64 67
 k       c8  [66 | 66 f2 | 66 f3 |  | f2 | f3]
 k       c9  [66 | 66 f2 | 66 f3]
 k       cb  [ | f2 | f3]
+k       cd  [66 | 66 f2 | 66 f3 |  | f2 | f3]
 k       ce  [66 | 66 f2 | 66 f3 |  | f2 | f3]
 k       cf  [ | f2 | f3]
 k       d0 /0123 m [64 66 | 64 66 f2 | 64 66 f3 | 64 | 64 f2 | 64 f3]

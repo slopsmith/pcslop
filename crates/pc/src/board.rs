@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use x86::bus::{Bus, LegacyMemory};
+use x86::bus::{ApicImage, Bus, LegacyMemory};
 
 use crate::address_map::AddressMap;
 use crate::audio::{self, Audio};
@@ -1282,8 +1282,26 @@ impl Bus for Board {
         self.lapic().map_or(0, |l| l.tpr_threshold())
     }
 
-    fn apic_quiet(&self) -> bool {
-        self.lapic().is_some_and(|l| l.quiet())
+    fn apic_image(&self, image: &mut ApicImage) {
+        if let Some(l) = self.lapic() {
+            l.image(image);
+        }
+    }
+
+    fn apic_eoi(&mut self) {
+        let now = self.now_ns();
+        if let Some(base) = self.apic_page() {
+            self.core.irq.write(base + apic::reg::EOI, 0, 4, || now);
+        }
+    }
+
+    fn apic_timer(&mut self, count: u32, at: u64) {
+        let (numer, denom) = x86::cpu::host_timebase();
+        let ago = x86::cpu::host_ticks().saturating_sub(at) * numer as u64 / denom as u64;
+        let then = self.now_ns().saturating_sub(ago);
+        if let Some(base) = self.apic_page() {
+            self.core.irq.write(base + apic::reg::TIMER_INITIAL, count, 4, || then);
+        }
     }
 
     fn watch_code_page(&mut self, addr: u32) {

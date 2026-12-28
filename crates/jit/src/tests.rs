@@ -9,6 +9,7 @@ mod segments;
 mod spaces;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use x86::bus::ApicImage;
 use x86::cpu::{Segment, attr, cr0};
 
 const RAM: usize = 4 << 20;
@@ -4187,7 +4188,9 @@ const APIC: u32 = 0xfee0_0000;
 
 struct ApicBus {
     flat: FlatBus,
-    quiet: bool,
+    image: ApicImage,
+    eois: u32,
+    timers: Vec<(u32, u64)>,
     tpr: u8,
     threshold: u8,
     host_tpr_accesses: u32,
@@ -4250,8 +4253,17 @@ impl Bus for ApicBus {
         self.threshold
     }
 
-    fn apic_quiet(&self) -> bool {
-        self.quiet
+    fn apic_image(&self, image: &mut ApicImage) {
+        *image = self.image;
+    }
+
+    fn apic_eoi(&mut self) {
+        self.eois += 1;
+        self.image.eoi = 0;
+    }
+
+    fn apic_timer(&mut self, count: u32, at: u64) {
+        self.timers.push((count, at));
     }
 
     fn smi_due(&self) -> bool {
@@ -4262,7 +4274,7 @@ impl Bus for ApicBus {
 /// A paged CPU at 0x1000 with the APIC mapped at its physical address, as XP's HAL maps it.
 fn apic_setup(code: &[u8]) -> (Cpu, ApicBus) {
     let mut cpu = flat_cpu(0x1000, 0x8000);
-    let mut bus = ApicBus { flat: bus_with(0x1000, code), quiet: false, tpr: 0, threshold: 0, host_tpr_accesses: 0, other: Vec::new() };
+    let mut bus = ApicBus { flat: bus_with(0x1000, code), image: ApicImage::default(), eois: 0, timers: Vec::new(), tpr: 0, threshold: 0, host_tpr_accesses: 0, other: Vec::new() };
     paged(&mut cpu, &mut bus.flat, false);
     let mem = bus.flat.ram.as_mut_slice();
     mem[0x10000 + 4 * (APIC >> 22) as usize..][..4].copy_from_slice(&0x12003u32.to_le_bytes());
@@ -4310,30 +4322,76 @@ fn apic_tpr_accesses_stay_in_the_vm() {
     assert!(stats.tpr_fast >= 2000);
 }
 
+/// 50 loops of `body` with ESI = APIC + `at` + 0x100, EBX = `value` and the APIC page armed.
+fn run_apic_loop(at: u32, value: u32, body: &[u8], image: ApicImage) -> (Cpu, ApicBus) {
+    let mut code = vec![0xa1]; // mov eax, [APIC], which arms the page
+    code.extend(APIC.to_le_bytes());
+    code.push(0xbe); // mov esi
+    code.extend((APIC + at + 0x100).to_le_bytes());
+    code.push(0xbb); // mov ebx
+    code.extend(value.to_le_bytes());
+    code.extend([0xb9, 50, 0, 0, 0]); // mov ecx, 50
+    code.extend(body);
+    code.extend([0x49, 0x75, -(body.len() as i8 + 3) as u8, 0xf4]); // dec ecx; jnz loop; hlt
+    let (mut cpu, mut bus) = apic_setup(&code);
+    bus.image = image;
+    run_apic(&mut cpu, &mut bus);
+    bus.other.remove(0);
+    (cpu, bus)
+}
+
 #[test]
-fn irr_and_isr_of_a_quiet_apic_read_as_zero_in_the_vm() {
-    for (at, in_vm) in [(0x100, true), (0x170, true), (0x200, true), (0x270, true), (0x0f0, false), (0x180, false), (0x280, false), (0x300, false)] {
-        for quiet in [true, false] {
-            let mut code = vec![0xa1]; // mov eax, [APIC], which arms the page
-            code.extend(APIC.to_le_bytes());
-            code.push(0xbe); // mov esi, APIC + at + 0x100
-            code.extend((APIC + at + 0x100).to_le_bytes());
-            code.extend([0xbf]); // mov edi, APIC + at
-            code.extend((APIC + at).to_le_bytes());
-            code.extend([0xb9, 50, 0, 0, 0]); // mov ecx, 50
-            code.extend([0x83, 0xca, 0x01]); // loop: or edx, 1
-            code.extend([0x8b, 0x9e, 0x00, 0xff, 0xff, 0xff]); // mov ebx, [esi-0x100]
-            code.extend([0x01, 0xda]); // add edx, ebx
-            code.extend([0x03, 0x17]); // add edx, [edi]
-            code.extend([0x49, 0x75, 0xf0, 0xf4]); // dec ecx; jnz loop; hlt
-            let (mut cpu, mut bus) = apic_setup(&code);
-            bus.quiet = quiet;
-            let (stats, _) = run_apic(&mut cpu, &mut bus);
-            let zero = quiet && in_vm;
-            assert_eq!(cpu.regs[2] == 1, zero, "{at:#x}, quiet {quiet}: {:#x}", cpu.regs[2]);
-            assert_eq!(bus.other.len(), if zero { 1 } else { 101 }, "{at:#x}, quiet {quiet}: {stats:?}");
+fn settled_apic_registers_are_read_in_the_vm() {
+    let image = ApicImage { regs: std::array::from_fn(|n| 0x0101_0000 + n as u32), eoi: 0, timer_at: 0 };
+    let body = [0x8b, 0x9e, 0x00, 0xff, 0xff, 0xff, 0x01, 0xda]; // mov ebx, [esi-0x100]; add edx, ebx
+    for n in (0..64).filter(|&n| n != 8) {
+        let (cpu, bus) = run_apic_loop(16 * n, 0, &body, image);
+        let in_vm = ApicImage::READABLE >> n & 1 != 0;
+        let each = if in_vm { image.regs[n as usize] } else { 0x5005_0014 };
+        assert_eq!(cpu.regs[2] as u32, each.wrapping_mul(50), "register {n:#x} read wrong");
+        assert_eq!(bus.other.len(), if in_vm { 0 } else { 50 }, "register {n:#x}");
+    }
+    let (_, bus) = run_apic_loop(0x204, 0, &body, image);
+    assert_eq!(bus.other.len(), 50, "only the first word of a register's 16 bytes is the register");
+}
+
+#[test]
+fn only_writes_that_change_an_apic_register_leave_the_vm() {
+    let image = ApicImage { regs: [0x0102_0304; 64], eoi: 0, timer_at: 0 };
+    let body = [0x89, 0x9e, 0x00, 0xff, 0xff, 0xff]; // mov [esi-0x100], ebx
+    for n in (0..64).filter(|&n| n != 8) {
+        for (value, same) in [(0x0102_0304, true), (0x0102_0305, false)] {
+            let (_, bus) = run_apic_loop(16 * n, value, &body, image);
+            let in_vm = n == ApicImage::TIMER_INITIAL as u32 || same && ApicImage::SETTLED >> n & 1 != 0;
+            assert_eq!(bus.other, vec![(APIC + 16 * n, Some(value)); if in_vm { 0 } else { 50 }], "register {n:#x}");
         }
     }
+}
+
+#[test]
+fn an_eoi_with_nothing_else_waiting_reaches_the_apic_once_at_the_next_exit() {
+    let mut image = ApicImage { regs: [0; 64], eoi: 1, timer_at: 0 };
+    image.regs[0x12] = 4;
+    // or edx, [esi-0x90]; mov [esi-0x100], ebx
+    let body = [0x0b, 0x96, 0x70, 0xff, 0xff, 0xff, 0x89, 0x9e, 0x00, 0xff, 0xff, 0xff];
+    let (cpu, bus) = run_apic_loop(0xb0, 0, &body, image);
+    assert_eq!(cpu.regs[2], 4, "the interrupt was in service before");
+    assert_eq!(bus.eois, 1);
+    assert_eq!(bus.other.len(), 49, "a second EOI ends another interrupt, which is not for the VM to decide");
+}
+
+#[test]
+fn the_apic_hears_at_the_next_exit_of_the_last_timer_count_and_when_it_was_set() {
+    // add ebx, 1; mov [esi-0x100], ebx; mov edx, [esi-0x100]
+    let body = [0x83, 0xc3, 0x01, 0x89, 0x9e, 0x00, 0xff, 0xff, 0xff, 0x8b, 0x96, 0x00, 0xff, 0xff, 0xff];
+    let before = x86::cpu::host_ticks();
+    let (cpu, bus) = run_apic_loop(0x380, 1000, &body, ApicImage::default());
+    assert_eq!(cpu.regs[2], 1050, "the count reads back");
+    assert!(bus.other.is_empty(), "{:?}", bus.other);
+    let &(count, at) = bus.timers.last().expect("the APIC never heard of the count");
+    assert_eq!(count, 1050);
+    assert!((before..=x86::cpu::host_ticks()).contains(&at));
+    assert!(bus.timers.len() < 10, "each count left the VM: {:?}", bus.timers);
 }
 
 #[test]
@@ -5524,6 +5582,53 @@ fn blocks_with_sse3_and_ssse3_match_the_interpreter_in_tier_2() {
     in_tier2(blocks_with_sse3_and_ssse3_match_the_interpreter);
 }
 
+#[test]
+fn ldmxcsr_changes_the_rounding_in_translated_code() {
+    let code = [
+        0xb9, 0xe8, 0x03, 0, 0, // mov ecx, 1000
+        0x0f, 0xae, 0x15, 0, 0x32, 0, 0, // 5: ldmxcsr [0x3200], rounding down
+        0x66, 0x0f, 0x5b, 0xd1, // cvtps2dq xmm2, xmm1
+        0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+        0x0f, 0xae, 0x15, 4, 0x32, 0, 0, // ldmxcsr [0x3204], to nearest
+        0x66, 0x0f, 0x5b, 0xd9, // cvtps2dq xmm3, xmm1
+        0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+        0x49, // dec ecx
+        0x75, 0xe1, // jnz 5
+        0xf4, // hlt
+    ];
+    let exits = compare_mxcsr(&code, [0x3f80, 0x1f80]);
+    assert!(exits.iter().all(|&eip| eip == 0x1000 || eip >= 0x1024), "left at {exits:x?}");
+}
+
+#[test]
+fn rounding_that_ldmxcsr_set_survives_leaving_the_vm() {
+    let code = [
+        0xb9, 0x40, 0, 0, 0, // mov ecx, 64
+        0x0f, 0xae, 0x15, 0, 0x32, 0, 0, // 5: ldmxcsr [0x3200], rounding up
+        0x0f, 0x09, // wbinvd
+        0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+        0x0f, 0xae, 0x15, 4, 0x32, 0, 0, // ldmxcsr [0x3204], denormal results to zero
+        0x0f, 0x09, // wbinvd
+        0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+        0x0f, 0x5e, 0xd4, // divps xmm2, xmm4
+        0x49, // dec ecx
+        0x75, 0xe2, // jnz 5
+        0xf4, // hlt
+    ];
+    compare_mxcsr(&code, [0x5f80, 0x9f80]);
+    compare_mxcsr(&code, [0x1f80, 0x7f80]);
+    // Unmasked exceptions and denormals as zero go to the interpreter.
+    compare_mxcsr(&code, [0x1f00, 0x1fc0]);
+}
+
+/// `compare_fx` with two values for LDMXCSR at 0x3200.
+fn compare_mxcsr(code: &[u8], values: [u32; 2]) -> Vec<u32> {
+    let mut all = code.to_vec();
+    all.resize(0x2200, 0);
+    all.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    compare_fx(&all)
+}
+
 /// Returns where the JIT left for the interpreter.
 fn compare_fx(code: &[u8]) -> Vec<u32> {
     let mut a = flat_cpu(0x1000, 0x8000);
@@ -5544,7 +5649,8 @@ fn compare_fx(code: &[u8]) -> Vec<u32> {
     exits.sort();
     assert_eq!(a.regs, b.regs, "registers");
     assert_eq!(a.fpu, b.fpu, "x87 state");
-    assert_eq!((a.xmm, a.mxcsr), (b.xmm, b.mxcsr), "SSE state");
+    // Translated code never sets DE.
+    assert_eq!((a.xmm, a.mxcsr | 2), (b.xmm, b.mxcsr | 2), "SSE state");
     let (ma, mb) = (bus_a.ram.as_slice(), bus_b.ram.as_slice());
     if let Some(i) = (0..RAM).find(|&i| ma[i] != mb[i]) {
         panic!("memory differs at {i:#x}: interp {:#04x} jit {:#04x}", ma[i], mb[i]);

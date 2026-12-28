@@ -4,11 +4,12 @@
 //! register comes from the runtime state. Anything unusual goes to the
 //! interpreter, which raises the right fault.
 
-use a64::{Label, Logic, Reg, Shift, Size, Width, ZR, sysreg};
+use a64::{Cond, Label, Logic, Reg, Shift, Size, Width, ZR, sysreg};
 use x86::decode::{Insn, MemOperand, NO_REG, Rep};
 
 use super::{Emit, Ow, SegKind, Step, T_A, T_ADDR, T_B, T_C, T_D, T_E};
 use crate::layout;
+use crate::runtime::fault::FLAT_CODE;
 use crate::runtime::{STATE, guest_reg};
 use crate::state;
 
@@ -47,6 +48,21 @@ impl Emit {
         self.switch_tree(false);
         self.goto_reg(T_C);
         self.a.bind(slow);
+        self.exit_interp(eip);
+        Step::End
+    }
+
+    /// INT n through the gate that `runtime::fault::int` checks.
+    pub(super) fn int(&mut self, insn: &Insn, eip: u32, next: u32) -> Step {
+        if self.seg.is_some() || self.window.is_some() || x86::interp::tracing_ints() {
+            return Step::Unsupported;
+        }
+        self.xmm_flush();
+        self.x87_leave();
+        self.a.movz(Size::W, Reg(1), insn.imm & 0xff, 0);
+        self.eip_to(Reg(2), next);
+        let off = self.branch_offset(self.int_va);
+        self.a.bl_offset(off);
         self.exit_interp(eip);
         Step::End
     }
@@ -343,7 +359,8 @@ impl Emit {
         true
     }
 
-    /// 32-bit IRET at CPL 0, to the same CS or to XP's flat CPL 3 segments.
+    /// 32-bit IRET at CPL 0, to a flat CS there or to the flat CPL 3 segments
+    /// of SYSEXIT.
     pub(super) fn iret(&mut self, insn: &Insn, eip: u32) -> Step {
         use x86::cpu::flags;
         if self.user || !insn.op32 {
@@ -351,7 +368,7 @@ impl Emit {
         }
         // x2 to x4 below are where x87 code keeps its state.
         self.x87_leave();
-        let (slow, outer) = (self.a.label(), self.a.label());
+        let (slow, outer, other_cs, same_cpl) = (self.a.label(), self.a.label(), self.a.label(), self.a.label());
         let esp = guest_reg(4);
         let (new_esp, ss, base) = (Reg(2), Reg(3), Reg(4));
         self.a.ldr(Width::W, T_B, STATE, state::EFLAGS_REST as i32);
@@ -367,10 +384,39 @@ impl Emit {
         self.a.cbnz(Size::W, T_C, outer);
         self.a.ldr(Width::W, T_C, STATE, state::CS_SEL as i32);
         self.a.eor(Size::W, T_C, T_C, T_D);
-        self.a.cbnz(Size::W, T_C, slow);
+        self.a.cbnz(Size::W, T_C, if self.seg.is_none() { other_cs } else { slow });
+        self.a.bind(same_cpl);
         self.load_eflags(slow, true);
         self.a.add_imm(Size::W, esp, esp, 12);
         self.goto_reg(T_E);
+
+        self.a.bind(other_cs);
+        if self.seg.is_none() {
+            let (local, have_table) = (self.a.label(), self.a.label());
+            let limit = Reg(2);
+            self.a.tbnz(T_D, 2, local);
+            self.a.cbz(Size::W, T_D, slow);
+            self.a.ldr(Width::W, limit, STATE, state::GDT_LIMIT as i32);
+            self.a.ldr(Width::W, T_ADDR, STATE, state::GDT_BASE as i32);
+            self.a.b(have_table);
+            self.a.bind(local);
+            self.a.ldr(Width::W, limit, STATE, state::LDT_LIMIT as i32);
+            self.a.ldr(Width::W, T_ADDR, STATE, state::LDT_BASE as i32);
+            self.a.bind(have_table);
+            self.and_imm32(T_C, T_D, 0xfff8);
+            self.a.add(Size::W, T_ADDR, T_ADDR, T_C);
+            self.a.add_imm(Size::W, T_C, T_C, 7);
+            self.a.cmp(Size::W, T_C, limit);
+            self.a.b_cond(Cond::Hi, slow);
+            self.load(Width::X, T_C);
+            let ok = self.a.logic_imm(Logic::Orr, Size::X, T_C, T_C, 1 << 52);
+            assert!(ok);
+            self.a.mov_imm(Size::X, T_B, FLAT_CODE);
+            self.a.eor(Size::X, T_C, T_C, T_B);
+            self.a.cbnz(Size::X, T_C, slow);
+            self.a.str(Width::W, T_D, STATE, state::CS_SEL as i32);
+            self.a.b(same_cpl);
+        }
 
         self.a.bind(outer);
         let ok = self.a.logic_imm(Logic::Eor, Size::W, T_C, T_C, 3);

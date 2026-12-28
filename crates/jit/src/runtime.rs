@@ -1,12 +1,16 @@
 //! Code that runs at EL1 inside the VM: exception vectors, the dispatcher and
 //! the paths that hand control back to the host.
 
+use std::mem::offset_of;
+
 use a64::{Asm, Cond, Extend, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, r, sysreg};
 
-mod fault;
+pub mod fault;
 pub mod long;
 mod cr3;
 pub mod seg;
+
+use x86::bus::ApicImage;
 
 use crate::layout::{self, Space};
 use crate::state::{self, fill, reason, walk};
@@ -70,6 +74,8 @@ pub struct Entries {
     /// For MOV CR3 in 32-bit code see `cr3::load`.
     pub invlpg: usize,
     pub write_cr3: usize,
+    /// Called with BL in 32-bit code, see `fault::int`.
+    pub int: usize,
 }
 
 /// Words of each of `Entries::far_jumps`.
@@ -77,7 +83,7 @@ const FAR_JUMP: usize = 4;
 
 impl Entries {
     /// The entries translated code branches to, and a register each leaves its callers.
-    fn used_by_blocks(&mut self) -> [(&mut usize, Reg); 10] {
+    fn used_by_blocks(&mut self) -> [(&mut usize, Reg); 11] {
         [
             (&mut self.dispatch, Reg(30)),
             (&mut self.exit, Reg(30)),
@@ -89,6 +95,7 @@ impl Entries {
             (&mut self.load_seg, Reg(16)),
             (&mut self.invlpg, Reg(1)),
             (&mut self.write_cr3, Reg(1)),
+            (&mut self.int, Reg(16)),
         ]
     }
 
@@ -648,11 +655,14 @@ fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
     a.bind(done);
 }
 
-/// CPL 0 TPR accesses on `State::apic_va` use `State::tpr`, and reads of IRR
-/// and ISR give 0 while `State::apic_quiet` is set; the rest go to `other` with
+/// Serves the CPL 0 accesses on `State::apic_va` that need no other part of the
+/// machine from `State::tpr` and `State::apic`; the rest go to `other` with
 /// x0..x17 still saved.
-fn tpr_access(a: &mut Asm, other: Label) {
-    let (esr, far, t2, t3, srt, val, t6, t7) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7));
+fn apic_access(a: &mut Asm, other: Label) {
+    const TPR: u32 = 0x8;
+    const EOI: u32 = 0xb;
+    const ISR: i32 = 0x10;
+    let (esr, far, t2, t3, srt, val, t6, t7, image) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7), r(8));
     let logic = |a: &mut Asm, op: Logic, sz: Size, rd: Reg, rn: Reg, imm: u64| {
         let ok = a.logic_imm(op, sz, rd, rn, imm);
         assert!(ok);
@@ -664,21 +674,13 @@ fn tpr_access(a: &mut Asm, other: Label) {
     logic(a, Logic::Orr, Size::X, t3, t3, 1);
     a.cmp(Size::X, t3, t2);
     a.b_cond(Cond::Ne, other);
-    let is_tpr = t2;
-    let known = a.label();
-    a.ubfx(Size::X, t3, far, 0, 12);
-    a.cmp_imm(Size::W, t3, 0x80);
-    a.cset(Size::W, is_tpr, Cond::Eq);
-    a.b_cond(Cond::Eq, known);
-    // Offsets 0x100 to 0x170 and 0x200 to 0x270.
-    a.movz(Size::W, t6, 0xc8f, 0);
-    a.and(Size::W, t6, t6, t3);
-    a.cbnz(Size::W, t6, other);
-    a.logic_shift(Logic::Eor, false, Size::W, t3, t3, t3, Shift::Lsr, 1);
-    a.tbz(t3, 8, other);
-    a.ldr(Width::W, t3, STATE, state::APIC_QUIET as i32);
-    a.cbz(Size::W, t3, other);
-    a.bind(known);
+    // The register's number: its offset in the page over 16.
+    let n = t2;
+    logic(a, Logic::And, Size::W, t3, far, 0xf);
+    a.cbnz(Size::W, t3, other);
+    a.ubfx(Size::X, n, far, 4, 8);
+    a.cmp_imm(Size::W, n, 64);
+    a.b_cond(Cond::Hs, other);
     a.ldr(Width::W, t3, STATE, state::USER as i32);
     a.cbnz(Size::W, t3, other);
     a.mrs(esr, sysreg::ESR_EL1);
@@ -701,13 +703,22 @@ fn tpr_access(a: &mut Asm, other: Label) {
     a.b_cond(Cond::Ne, other);
     a.bind(plain);
     a.ubfx(Size::X, srt, esr, 0, 5);
+    a.mov_imm(Size::X, image, state::APIC as u64);
+    a.add(Size::X, image, STATE, image);
+    let one_of = |a: &mut Asm, set: u64| {
+        a.mov_imm(Size::X, t3, set);
+        a.lsrv(Size::X, t3, t3, n);
+        a.tbz(t3, 0, other);
+    };
 
     let (write, done, got, high) = (a.label(), a.label(), a.label(), a.label());
     a.tbz(esr, 22, write);
     let have = a.label();
-    a.mov(Size::W, val, ZR);
-    a.cbz(Size::W, is_tpr, have);
     a.ldr(Width::W, val, STATE, state::TPR as i32);
+    a.cmp_imm(Size::W, n, TPR);
+    a.b_cond(Cond::Eq, have);
+    one_of(a, ApicImage::READABLE);
+    a.ldst_reg(true, Width::W, false, false, val, image, n, Extend::Uxtx, true);
     a.bind(have);
     a.cmp_imm(Size::W, srt, 31);
     a.b_cond(Cond::Eq, done);
@@ -730,7 +741,6 @@ fn tpr_access(a: &mut Asm, other: Label) {
 
     let (write_high, write_table) = (a.label(), a.label());
     a.bind(write);
-    a.cbz(Size::W, is_tpr, other);
     a.mov(Size::W, val, ZR);
     a.cmp_imm(Size::W, srt, 31);
     a.b_cond(Cond::Eq, got);
@@ -750,6 +760,36 @@ fn tpr_access(a: &mut Asm, other: Label) {
         a.b(got);
     }
     a.bind(got);
+    let (tpr, eoi, timer) = (a.label(), a.label(), a.label());
+    a.cmp_imm(Size::W, n, TPR);
+    a.b_cond(Cond::Eq, tpr);
+    a.cmp_imm(Size::W, n, ApicImage::TIMER_INITIAL as u32);
+    a.b_cond(Cond::Eq, timer);
+    a.cmp_imm(Size::W, n, EOI);
+    a.b_cond(Cond::Eq, eoi);
+    one_of(a, ApicImage::SETTLED);
+    a.ldst_reg(true, Width::W, false, false, t3, image, n, Extend::Uxtx, true);
+    a.cmp(Size::W, t3, val);
+    a.b_cond(Cond::Ne, other);
+    a.b(done);
+
+    a.bind(eoi);
+    a.ldr(Width::W, t3, image, offset_of!(ApicImage, eoi) as i32);
+    a.cbz(Size::W, t3, other);
+    a.str(Width::W, ZR, image, offset_of!(ApicImage, eoi) as i32);
+    a.str(Width::W, t3, STATE, state::APIC_EOI as i32);
+    for i in [0, 16] {
+        a.stp(Size::X, ZR, ZR, image, 4 * ISR + i);
+    }
+    a.b(done);
+
+    a.bind(timer);
+    a.str(Width::W, val, image, 4 * ApicImage::TIMER_INITIAL as i32);
+    a.mrs(t3, sysreg::CNTVCT_EL0);
+    a.str(Width::X, t3, image, offset_of!(ApicImage, timer_at) as i32);
+    a.b(done);
+
+    a.bind(tpr);
     logic(a, Logic::And, Size::W, val, val, 0xff);
     a.str(Width::W, val, STATE, state::TPR as i32);
     a.ldr(Width::W, t6, STATE, state::TPR_THRESHOLD as i32);
@@ -922,7 +962,7 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
         save_scratch(&mut a);
         if why == reason::FAULT {
             let (slow, fill) = (a.label(), a.label());
-            tpr_access(&mut a, fill);
+            apic_access(&mut a, fill);
             a.bind(fill);
             let guest = fault::Entry::new(&mut a);
             try_fill(&mut a, space, slow, guest, smp);
@@ -998,6 +1038,9 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
     let write_cr3_pos = a.pos();
     cr3::load(&mut a, space);
 
+    let int_pos = a.pos();
+    fault::int(&mut a, space, smp, dispatch);
+
     let flush_pos = a.pos();
     a.pan(false);
     a.stp(Size::X, r(0), r(1), STATE, state::FLUSH_SAVED as i32);
@@ -1021,6 +1064,7 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
         syscall: 0,
         invlpg: 0,
         write_cr3: write_cr3_pos * 4,
+        int: int_pos * 4,
         sysret: 0,
         iret: 0,
     };

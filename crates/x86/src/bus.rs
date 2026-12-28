@@ -16,6 +16,33 @@ pub struct LegacyMemory {
     pub smram: bool,
 }
 
+/// The registers of a local APIC, a word for each 16 bytes of its page.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct ApicImage {
+    pub regs: [u32; 64],
+    /// Whether an EOI would only clear ISR: it holds a single edge-triggered interrupt, and IRR is empty.
+    pub eoi: u32,
+    /// Host ticks when the VM last wrote the timer's initial count, or 0.
+    pub timer_at: u64,
+}
+
+impl ApicImage {
+    /// Registers that read as `regs` says, a bit for each: the version, LDR, DFR,
+    /// SVR, ISR, TMR, IRR, ICR, the LVT and the timer's initial count and divisor.
+    pub const READABLE: u64 = 0x41ff_00ff_ffff_e00c;
+    /// Registers where writing what `regs` says changes nothing: the upper half of ICR, the LVT and the divisor.
+    pub const SETTLED: u64 = 0x40fe_0000_0000_0000;
+    /// Where `regs` has the timer's initial count.
+    pub const TIMER_INITIAL: usize = 0x38;
+}
+
+impl Default for ApicImage {
+    fn default() -> Self {
+        ApicImage { regs: [0; 64], eoi: 0, timer_at: 0 }
+    }
+}
+
 /// The CPU's view of the outside world: physical memory, I/O ports and the
 /// interrupt line.
 pub trait Bus {
@@ -105,11 +132,15 @@ pub trait Bus {
         0
     }
 
-    /// Whether the local APIC has no interrupt requested or in service, so
-    /// that all of IRR and ISR reads as zero.
-    fn apic_quiet(&self) -> bool {
-        false
-    }
+    /// The local APIC's registers, for a JIT that serves accesses itself.
+    fn apic_image(&self, _image: &mut ApicImage) {}
+
+    /// Does what a write to the APIC's EOI register does.
+    fn apic_eoi(&mut self) {}
+
+    /// Does what a write of `count` to the APIC's initial count register did
+    /// when `host_ticks` was `at`.
+    fn apic_timer(&mut self, _count: u32, _at: u64) {}
 
     /// Asks the bus to report writes to the physical page containing `addr`,
     /// because translated code was made from it.
