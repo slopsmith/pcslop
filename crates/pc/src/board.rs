@@ -883,8 +883,9 @@ impl Board {
                 Some(m) => ide::xbox::Disc::new(m.as_mut(), security)?,
                 None => None,
             };
-            self.disc_problem = disc.as_ref().filter(|d| !d.has_security()).map(|_| {
-                problem.unwrap_or_else(|| "the kernel will refuse this disc without its security sector: put SS.bin from the disc's dump next to the image".into())
+            self.disc_problem = disc.as_ref().filter(|d| !d.has_security()).map(|d| {
+                let who = if d.is_burned() { "only a modified BIOS starts" } else { "no BIOS starts" };
+                problem.unwrap_or_else(|| format!("{who} this disc without its security sector: put SS.bin from the disc's dump next to the image"))
             });
             self.devices.get_mut(at.ide).ide.attach_xbox_drive(at.channel, at.slot, medium, disc);
         } else {

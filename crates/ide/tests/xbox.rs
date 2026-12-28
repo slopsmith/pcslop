@@ -33,6 +33,28 @@ fn image() -> Box<dyn BlockBackend> {
     Box::new(MemBackend::new(data, true))
 }
 
+/// The image of a whole disc, empty but for the mark of its game partition.
+struct WholeDisc;
+
+impl BlockBackend for WholeDisc {
+    fn len(&self) -> u64 {
+        0x1_d26a_8000
+    }
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        buf.fill(0);
+        if off == 0x1831_0000 {
+            buf[..20].copy_from_slice(b"MICROSOFT*XBOX*MEDIA");
+        }
+        Ok(())
+    }
+    fn write_at(&mut self, _: u64, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::ReadOnlyFilesystem.into())
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+}
+
 fn pc(security: Option<Security>) -> Pc {
     let mut pc = Pc::new();
     let mut image = image();
@@ -98,11 +120,24 @@ fn a_wrong_challenge_or_a_new_disc_locks_the_game_partition() {
 }
 
 #[test]
-fn a_disc_without_its_security_sector_stays_locked() {
+fn a_game_partition_without_its_security_sector_is_an_ordinary_disc() {
     let mut pc = pc(None);
+    assert_eq!(capacity(&mut pc), 8000);
+    assert_eq!(pc.packet_data(SEC, &[0x28, 0, 0, 0, 0, 32, 0, 0, 1, 0], 2048)[..9], *b"MICROSOFT");
     let (_, status) = pc.packet(SEC, &SECURITY_REQUEST, STRUCTURE_LEN as u16);
     assert_eq!(status & 1, 1);
     assert_eq!(challenge(&mut pc, 0, 0, true)[2..5], [0; 3]);
+}
+
+#[test]
+fn a_whole_disc_without_its_security_sector_stays_locked() {
+    let mut image = WholeDisc;
+    let disc = Disc::new(&mut image, None).unwrap();
+    let mut pc = Pc::new();
+    pc.ide.attach_xbox_drive(1, 0, Some(Box::new(image)), disc);
+    pc.clear_ua(SEC);
+    challenge(&mut pc, RIGHT.0, RIGHT.1, true);
+    assert_eq!(capacity(&mut pc), VIDEO_SECTORS);
 }
 
 #[test]

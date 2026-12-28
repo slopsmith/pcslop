@@ -145,6 +145,11 @@ impl Disc {
     pub fn has_security(&self) -> bool {
         self.security.is_some()
     }
+
+    /// Whether this is a game partition alone on an ordinary disc, which every drive shows at once.
+    pub fn is_burned(&self) -> bool {
+        self.game_at == 0 && self.security.is_none()
+    }
 }
 
 /// The page of the MODE commands for the dialogue.
@@ -179,6 +184,7 @@ impl Drive {
     pub fn view(&self, image_sectors: u64) -> Option<View> {
         let d = self.disc.as_ref()?;
         Some(match (self.game, d.game_at) {
+            _ if d.is_burned() => View::Image { first: 0, sectors: image_sectors },
             (true, at) => View::Image { first: at / SECTOR, sectors: image_sectors - at / SECTOR },
             (false, 0) => View::Blank { sectors: VIDEO_SECTORS },
             (false, _) => View::Image { first: 0, sectors: VIDEO_SECTORS },
