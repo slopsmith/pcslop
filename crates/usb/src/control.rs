@@ -175,3 +175,30 @@ impl ControlPipe {
         }
     }
 }
+
+/// Runs one request as a host would, in packets of 8 bytes. `data` goes to the
+/// device or takes its answer, whose length comes back unless the device stalled.
+#[cfg(test)]
+pub fn request(d: &mut dyn crate::UsbDevice, request_type: u8, request: u8, value: u16, index: u16, data: &mut [u8]) -> Option<usize> {
+    let ([v0, v1], [i0, i1], [l0, l1]) = (value.to_le_bytes(), index.to_le_bytes(), (data.len() as u16).to_le_bytes());
+    if d.transact(Pid::Setup, 0, &mut [request_type, request, v0, v1, i0, i1, l0, l1]) != Reply::Ack(8) {
+        return None;
+    }
+    let mut moved = 0;
+    if request_type & DIR_IN != 0 {
+        for packet in data.chunks_mut(8) {
+            let Reply::Ack(n) = d.transact(Pid::In, 0, packet) else { return None };
+            moved += n;
+            if n < 8 {
+                break;
+            }
+        }
+        d.transact(Pid::Out, 0, &mut []);
+        return Some(moved);
+    }
+    for packet in data.chunks_mut(8) {
+        let Reply::Ack(n) = d.transact(Pid::Out, 0, packet) else { return None };
+        moved += n;
+    }
+    (d.transact(Pid::In, 0, &mut []) == Reply::Ack(0)).then_some(moved)
+}

@@ -3,6 +3,7 @@
 
 use crate::{DmaMemory, Pid, Reply, UsbDevice};
 
+/// The most root ports a controller can have here.
 pub const PORTS: usize = 8;
 /// Bytes of memory-mapped registers.
 pub const REGS_LEN: u32 = 0x1000;
@@ -78,6 +79,7 @@ mod port {
     pub const SUSPENDED: u32 = 1 << 2;
     pub const RESET: u32 = 1 << 4;
     pub const POWER: u32 = 1 << 8;
+    pub const LOW_SPEED: u32 = 1 << 9;
     pub const CONNECT_CHANGE: u32 = 1 << 16;
     pub const SUSPEND_CHANGE: u32 = 1 << 18;
     pub const RESET_CHANGE: u32 = 1 << 20;
@@ -87,8 +89,8 @@ mod port {
     pub const RESUME: u32 = 1 << 3;
 }
 
-/// HcRhDescriptorA: ports are always powered and don't report overcurrent.
-const HUB_A: u32 = 0x0100_1200 | PORTS as u32;
+/// HcRhDescriptorA without the number of ports, which are always powered and don't report overcurrent.
+const HUB_A: u32 = 0x0100_1200;
 const FRAME_BITS: u32 = 12_000;
 const FRAME_INTERVAL: u32 = FRAME_BITS - 1;
 const LOW_SPEED: u32 = 0x628;
@@ -230,6 +232,8 @@ pub struct Ohci {
     low_speed: u32,
     frame_number: u16,
     ports: [Port; PORTS],
+    #[snap(skip)]
+    port_count: usize,
     /// Host time at which the next frame is due, while the controller is operational.
     next_frame: Option<u64>,
     /// Frames run since power-on.
@@ -244,7 +248,12 @@ impl Default for Ohci {
 
 impl Ohci {
     pub fn new() -> Ohci {
+        Ohci::with_ports(PORTS)
+    }
+
+    pub fn with_ports(port_count: usize) -> Ohci {
         Ohci {
+            port_count,
             control: 0,
             command: 0,
             status: 0,
@@ -269,13 +278,27 @@ impl Ohci {
     /// Plugs `dev` into root port `port` (0-based).
     pub fn attach(&mut self, port: usize, dev: Box<dyn UsbDevice>) {
         let p = &mut self.ports[port];
+        p.status |= port::CONNECTED | port::CONNECT_CHANGE | if dev.low_speed() { port::LOW_SPEED } else { 0 };
         p.dev = Some(dev);
-        p.status |= port::CONNECTED | port::CONNECT_CHANGE;
+    }
+
+    /// `attach` while the machine runs.
+    pub fn plug(&mut self, port: usize, dev: Box<dyn UsbDevice>) {
+        self.attach(port, dev);
+        self.note_hub_changes();
+    }
+
+    pub fn unplug(&mut self, port: usize) {
+        let p = &mut self.ports[port];
+        if p.dev.take().is_some() {
+            p.status = p.status & port::CHANGES | port::POWER | port::CONNECT_CHANGE;
+            self.note_hub_changes();
+        }
     }
 
     /// The first port with nothing plugged in.
     pub fn free_port(&self) -> Option<usize> {
-        self.ports.iter().position(|p| p.dev.is_none())
+        self.ports[..self.port_count].iter().position(|p| p.dev.is_none())
     }
 
     pub fn device<T: UsbDevice>(&self, port: usize) -> Option<&T> {
@@ -296,7 +319,7 @@ impl Ohci {
     /// Hardware reset.
     pub fn reset(&mut self) {
         let ports = std::mem::replace(&mut self.ports, Ohci::new().ports);
-        *self = Ohci { frames: self.frames, ..Ohci::new() };
+        *self = Ohci { frames: self.frames, ..Ohci::with_ports(self.port_count) };
         for (n, p) in ports.into_iter().enumerate() {
             if let Some(mut d) = p.dev {
                 d.reset();
@@ -308,7 +331,7 @@ impl Ohci {
     /// The reset that software asks for, which leaves the root hub alone.
     fn soft_reset(&mut self) {
         let ports = std::mem::replace(&mut self.ports, Ohci::new().ports);
-        *self = Ohci { frames: self.frames, ports, control: self.control & control::INTERRUPT_ROUTING | control::SUSPEND, ..Ohci::new() };
+        *self = Ohci { frames: self.frames, ports, control: self.control & control::INTERRUPT_ROUTING | control::SUSPEND, ..Ohci::with_ports(self.port_count) };
     }
 
     fn raised(&self) -> bool {
@@ -353,14 +376,14 @@ impl Ohci {
             reg::FRAME_NUMBER => self.frame_number as u32,
             reg::PERIODIC_START => self.periodic_start,
             reg::LOW_SPEED => self.low_speed,
-            reg::HUB_A => HUB_A,
+            reg::HUB_A => HUB_A | self.port_count as u32,
             reg::HUB_B | reg::HUB_STATUS => 0,
             _ => self.port(off).map_or(0, |n| self.ports[n].status),
         }
     }
 
     fn port(&self, off: u32) -> Option<usize> {
-        off.checked_sub(reg::PORTS).map(|o| o as usize / 4).filter(|&n| n < PORTS)
+        off.checked_sub(reg::PORTS).map(|o| o as usize / 4).filter(|&n| n < self.port_count)
     }
 
     pub fn write(&mut self, off: u32, v: u32, now: u64) {
@@ -545,9 +568,9 @@ impl Ohci {
         active
     }
 
-    fn find_device(&mut self, addr: u8) -> Option<&mut Box<dyn UsbDevice>> {
+    fn find_device(&mut self, addr: u8) -> Option<&mut dyn UsbDevice> {
         let ports = self.ports.iter_mut().filter(|p| p.status & (port::ENABLED | port::SUSPENDED) == port::ENABLED);
-        ports.filter_map(|p| p.dev.as_mut()).find(|d| d.address() == addr)
+        ports.filter_map(|p| p.dev.as_deref_mut()).find_map(|d| crate::at_address(d, addr))
     }
 
     /// Runs one packet of the first transfer in the endpoint's queue.
@@ -729,6 +752,32 @@ mod tests {
         o.write(reg::PORTS, port::CONNECT_CHANGE | port::RESET, 0);
         assert_eq!(o.read(reg::PORTS, 0), port::POWER | port::CONNECTED | port::ENABLED | port::RESET_CHANGE);
         assert_eq!(o.read(reg::INT_STATUS, 0), int::HUB);
+    }
+
+    #[test]
+    fn a_device_that_comes_or_goes_while_the_machine_runs_is_news_to_the_hub_driver() {
+        let mut o = Ohci::with_ports(4);
+        assert_eq!(o.read(reg::HUB_A, 0) & 0xff, 4);
+        o.plug(3, Box::new(Tablet::new()));
+        o.write(reg::PORTS + 12, port::RESET | port::CONNECT_CHANGE, 0);
+        o.write(reg::INT_STATUS, int::HUB, 0);
+        o.unplug(3);
+        assert_eq!(o.read(reg::INT_STATUS, 0), int::HUB);
+        assert_eq!(o.read(reg::PORTS + 12, 0) & !port::RESET_CHANGE, port::POWER | port::CONNECT_CHANGE);
+        assert_eq!(o.read(reg::PORTS + 16, 0), 0, "there is no fifth port");
+    }
+
+    #[test]
+    fn a_transfer_reaches_a_device_behind_a_hub() {
+        let (mut o, mut ram) = setup();
+        let mut hub = crate::Hub::default();
+        hub.attach(0, Box::new(Tablet::new()));
+        crate::control::request(&mut hub, 0x00, 5, 9, 0, &mut []).unwrap();
+        crate::control::request(&mut hub, 0x23, 3, 4, 1, &mut []).unwrap();
+        o.ports[0].dev = Some(Box::new(hub));
+        o.run(FRAME_NS, &mut ram);
+        assert_eq!(ram.word(DATA_BUF), 0x0100_0112);
+        assert_eq!(ram.word(0x7000) & 0xff, 0, "the tablet answered at address 0, not the hub");
     }
 
     #[test]

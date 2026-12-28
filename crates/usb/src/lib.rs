@@ -2,21 +2,29 @@
 //! controllers, and the devices plugged into their root ports.
 
 mod control;
+mod gamepad;
+mod hub;
 mod ir_receiver;
 mod keyboard;
+mod memory_unit;
 pub mod ohci;
 mod parallel_cable;
 mod tablet;
 mod uhci;
+mod xbox_controller;
 
 use std::any::Any;
 
+pub use gamepad::{Control, Gamepad, GamepadState, button, pressure};
+pub use hub::Hub;
 pub use ir_receiver::IrReceiver;
 pub use keyboard::Keyboard;
+pub use memory_unit::MemoryUnit;
 pub use ohci::Ohci;
 pub use parallel_cable::ParallelCable;
 pub use tablet::{MAX_COORD, Tablet};
 pub use uhci::Uhci;
+pub use xbox_controller::{SLOTS as XBOX_CONTROLLER_SLOTS, XboxController};
 
 pub const PCI_VENDOR: u16 = 0x8086;
 pub const PCI_DEVICE: u16 = 0x7020;
@@ -45,7 +53,7 @@ pub enum Reply {
     Stall,
 }
 
-/// A full-speed device on a root port.
+/// A device on a port of the host controller or of a hub.
 pub trait UsbDevice: Any {
     /// USB bus reset: back to the Default state at address 0.
     fn reset(&mut self);
@@ -57,6 +65,16 @@ pub trait UsbDevice: Any {
     /// bytes into it.
     fn transact(&mut self, pid: Pid, ep: u8, buf: &mut [u8]) -> Reply;
 
+    /// 1.5 Mbit/s instead of 12.
+    fn low_speed(&self) -> bool {
+        false
+    }
+
+    /// The device behind this one that answers to `addr`, if this is a hub.
+    fn downstream(&mut self, _addr: u8) -> Option<&mut dyn UsbDevice> {
+        None
+    }
+
     /// Called at the start of every frame with the controller's frame count (1 ms each).
     fn start_frame(&mut self, _frame: u64) {}
 
@@ -64,4 +82,9 @@ pub trait UsbDevice: Any {
     fn take_wakeup(&mut self) -> bool {
         false
     }
+}
+
+/// `dev` or the device behind it that answers to `addr`.
+fn at_address(dev: &mut dyn UsbDevice, addr: u8) -> Option<&mut dyn UsbDevice> {
+    if dev.address() == addr { Some(dev) } else { dev.downstream(addr) }
 }

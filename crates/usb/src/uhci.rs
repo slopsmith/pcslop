@@ -57,6 +57,7 @@ const PORT_ENC: u16 = 1 << 3;
 const PORT_RD: u16 = 1 << 6;
 /// Reserved, always reads as 1.
 const PORT_RSVD1: u16 = 1 << 7;
+const PORT_LOW_SPEED: u16 = 1 << 8;
 const PORT_RESET: u16 = 1 << 9;
 const PORT_SUSPEND: u16 = 1 << 12;
 const PORT_READ_ONLY: u16 = 0x1bb;
@@ -144,8 +145,22 @@ impl Uhci {
     /// Plugs `dev` into root port `port` (0-based).
     pub fn attach(&mut self, port: usize, dev: Box<dyn UsbDevice>) {
         let p = &mut self.ports[port];
+        p.sc |= PORT_CCS | PORT_CSC | if dev.low_speed() { PORT_LOW_SPEED } else { 0 };
         p.dev = Some(dev);
-        p.sc |= PORT_CCS | PORT_CSC;
+    }
+
+    /// `attach` while the machine runs.
+    pub fn plug(&mut self, port: usize, dev: Box<dyn UsbDevice>) {
+        self.attach(port, dev);
+        self.resume();
+    }
+
+    pub fn unplug(&mut self, port: usize) {
+        let p = &mut self.ports[port];
+        if p.dev.take().is_some() {
+            p.sc = PORT_RSVD1 | PORT_CSC;
+            self.resume();
+        }
     }
 
     /// The first port with nothing plugged in.
@@ -187,7 +202,7 @@ impl Uhci {
             p.sc = PORT_RSVD1;
             if let Some(d) = &mut p.dev {
                 d.reset();
-                p.sc |= PORT_CCS | PORT_CSC;
+                p.sc |= PORT_CCS | PORT_CSC | if d.low_speed() { PORT_LOW_SPEED } else { 0 };
             }
         }
     }
@@ -350,8 +365,8 @@ impl Uhci {
         }
     }
 
-    fn find_device(&mut self, addr: u8) -> Option<&mut Box<dyn UsbDevice>> {
-        self.ports.iter_mut().filter(|p| p.sc & PORT_EN != 0).filter_map(|p| p.dev.as_mut()).find(|d| d.address() == addr)
+    fn find_device(&mut self, addr: u8) -> Option<&mut dyn UsbDevice> {
+        self.ports.iter_mut().filter(|p| p.sc & PORT_EN != 0).filter_map(|p| p.dev.as_deref_mut()).find_map(|d| crate::at_address(d, addr))
     }
 
     /// Walks one frame's schedule and returns the USBINT causes it raised.
