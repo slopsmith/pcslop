@@ -249,6 +249,7 @@ impl GeForce {
                 f.write << 8 | f.read << 12 | f.modulo << 16 | k.write << 20 | k.read << 24 | k.modulo << 28
             }
             PGRAPH_RDI_DATA if self.is_nv2a() => self.table_word(None),
+            PGRAPH_PATTERN_COLOR_0 if self.is_nv2a() => self.graph.channel.two_d.pattern_color(),
             PGRAPH_PARAMETER_A if self.is_nv2a() => self.graph.channel.kelvin.reg(kelvin::methods::SET_ZSTENCIL_CLEAR_VALUE),
             PGRAPH_PARAMETER_B if self.is_nv2a() => self.graph.channel.kelvin.reg(kelvin::methods::SET_COLOR_CLEAR_VALUE),
             _ => self.reg(reg),

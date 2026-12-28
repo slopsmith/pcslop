@@ -133,6 +133,8 @@ pub const PGRAPH_CHANNEL_CTX_TABLE: u32 = 0x40_0780;
 pub const PGRAPH_CHANNEL_CTX_POINTER: u32 = 0x40_0784;
 pub const PGRAPH_CHANNEL_CTX_TRIGGER: u32 = 0x40_0788;
 
+/// The first color of the pattern, which the Xbox's Direct3D library uses as a fence.
+pub const PGRAPH_PATTERN_COLOR_0: u32 = 0x40_0b10;
 /// Two of the 3D object's methods, which pass parameters to the driver's interrupt handler.
 pub const PGRAPH_PARAMETER_A: u32 = 0x40_1a88;
 pub const PGRAPH_PARAMETER_B: u32 = 0x40_186c;

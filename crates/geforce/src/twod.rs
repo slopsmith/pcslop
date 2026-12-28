@@ -102,6 +102,13 @@ impl Default for TwoD {
     }
 }
 
+impl TwoD {
+    /// The first of the pattern's two colors, as it was set.
+    pub fn pattern_color(&self) -> u32 {
+        self.pattern.colors[0].value
+    }
+}
+
 #[derive(snapshot::Snap)]
 struct Pattern {
     shape: u32,

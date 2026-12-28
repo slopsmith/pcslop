@@ -933,6 +933,14 @@ fn a_semaphore_of_the_nv2a_lands_in_the_machines_memory() {
 }
 
 #[test]
+fn the_nv2a_shows_the_pattern_color_that_direct3d_waits_for() {
+    let mut r = Rig::nv2a();
+    r.object(1, 0x44, 0);
+    r.send(1, 0x310, &[0x1234_5674]);
+    assert_eq!(r.g.read(0x40_0b10), 0x1234_5674);
+}
+
+#[test]
 fn a_blit_of_the_nv2a_copies_between_two_places_in_memory() {
     let mut r = Rig::nv2a();
     r.put_pixel(TARGET + 4, 0xabcd);
