@@ -11,13 +11,17 @@
 
 use hostmem::HostMemory;
 
+pub mod ddc;
 mod memory;
 mod render;
 mod timing;
+mod trace;
 pub mod vbe;
 
 #[cfg(test)]
 mod tests;
+
+pub use trace::Trace;
 
 pub const PCI_VENDOR: u16 = 0x1234;
 pub const PCI_DEVICE: u16 = 0x1111;

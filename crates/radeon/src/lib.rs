@@ -11,7 +11,6 @@ mod avivo;
 mod card;
 mod cp;
 mod crtc;
-mod ddc;
 mod engine;
 mod i2c;
 mod mem;
@@ -19,7 +18,6 @@ mod names;
 mod r3d;
 pub mod regs;
 mod rv530;
-mod trace;
 
 #[cfg(test)]
 mod card_tests;
@@ -36,8 +34,8 @@ pub use card::{Card, CardTurn, CardWait, Presenter};
 pub use crtc::Mode;
 pub use mem::{BusMemory, NoBus};
 use regs::*;
-pub use trace::Trace;
-use vga::Vga;
+pub use vga::Trace;
+use vga::{Vga, ddc};
 
 pub const PCI_VENDOR: u16 = 0x1002;
 /// Radeon 9700 Pro ("ND"), the ID in the supplied ROM's PCI data structure.
