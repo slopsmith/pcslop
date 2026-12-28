@@ -1140,6 +1140,11 @@ impl Asm {
         self.sys(0, 8, 7, 1, rt)
     }
 
+    /// Invalidates EL1 TLB entries, but global ones, for the ASID in the top 16 bits of `rt`.
+    pub fn tlbi_aside1(&mut self, rt: Reg) {
+        self.sys(0, 8, 7, 2, rt)
+    }
+
     /// Like `tlbi_vae1`, for every ASID.
     pub fn tlbi_vaae1(&mut self, rt: Reg) {
         self.sys(0, 8, 7, 3, rt)

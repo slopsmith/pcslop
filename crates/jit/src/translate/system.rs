@@ -174,13 +174,14 @@ impl Emit {
         true
     }
 
-    /// MOV CR3, r32 at CPL 0 with CR4.PGE set: clears the non-global shadow
-    /// leaves recorded in `layout::NONGLOBAL` instead of exiting.
+    /// MOV CR3, r32 at CPL 0 with CR4.PGE set, by `runtime::cr3`.
     pub(super) fn write_cr3(&mut self, src: Reg, eip: u32) -> bool {
         use x86::cpu::cr4;
         if self.user {
             return false;
         }
+        // The runtime uses the registers of x87 code.
+        self.x87_leave();
         let (slow, done, keep_apic) = (self.a.label(), self.a.label(), self.a.label());
         self.a.ldr(Width::W, T_A, STATE, (state::CR0 + 12) as i32);
         self.a.tbz(T_A, cr4::PGE.trailing_zeros(), slow);
@@ -190,37 +191,18 @@ impl Emit {
             self.a.sub(Size::W, T_E, T_D, T_B);
             self.a.tbnz(T_E, 31, slow);
         }
-        self.a.ldr(Width::W, T_A, STATE, state::APIC_GLOBAL as i32);
-        self.a.cbnz(Size::W, T_A, keep_apic);
+        self.and_imm32(T_A, src, 0xffff_ffe0);
+        self.a.ldr(Width::W, T_B, STATE, state::RAM_SIZE as i32);
+        self.a.sub(Size::X, T_B, T_A, T_B);
+        self.a.tbz(T_B, 63, slow);
+        self.a.ldr(Width::W, T_B, STATE, state::APIC_GLOBAL as i32);
+        self.a.cbnz(Size::W, T_B, keep_apic);
         self.a.str(Width::X, ZR, STATE, state::APIC_VA as i32);
         self.a.bind(keep_apic);
         self.a.str(Width::W, src, STATE, (state::CR0 + 8) as i32);
-        self.and_imm32(T_A, src, 0xffff_ffe0);
         self.a.str(Width::W, T_A, STATE, state::WALK_CR3 as i32);
-        self.a.mov_imm(Size::X, T_D, self.space.runtime_va());
-        for r in 0..2 {
-            let (top, empty) = (self.a.label(), self.a.label());
-            self.a.ldr(Width::W, T_B, STATE, (state::NG_COUNT + 4 * r) as i32);
-            self.a.mov_imm(Size::X, T_C, self.space.va(layout::NONGLOBAL + r * layout::NONGLOBAL_ENTRIES * 4));
-            self.a.bind(top);
-            self.a.cbz(Size::W, T_B, empty);
-            self.a.sub_imm(Size::W, T_B, T_B, 1);
-            self.a.ldst_reg_h(true, Width::W, T_A, T_C, T_B, a64::Extend::Uxtw, true);
-            self.a.ldst_reg_h(false, Width::X, ZR, T_D, T_A, a64::Extend::Uxtw, false);
-            self.a.b(top);
-            self.a.bind(empty);
-            self.a.str(Width::W, ZR, STATE, (state::NG_COUNT + 4 * r) as i32);
-        }
-        self.a.dsb(0xb);
-        self.a.tlbi_vmalle1();
-        self.a.dsb(0xb);
-        self.a.isb();
-        self.a.ldr(Width::W, T_A, STATE, state::VEPOCH as i32);
-        self.a.add_imm(Size::W, T_A, T_A, 1);
-        self.a.str(Width::W, T_A, STATE, state::VEPOCH as i32);
-        self.a.ldr(Width::W, T_A, STATE, state::CR3_SWITCHED as i32);
-        self.a.add_imm(Size::W, T_A, T_A, 1);
-        self.a.str(Width::W, T_A, STATE, state::CR3_SWITCHED as i32);
+        let off = self.branch_offset(self.write_cr3_va);
+        self.a.bl_offset(off);
         self.cold_exit(slow, eip);
         self.a.bind(done);
         true
@@ -345,11 +327,12 @@ impl Emit {
         self.a.tlbi_vaae1(T_C);
         self.a.dsb(0xb);
         self.a.isb();
-        for at in [state::VEPOCH, state::GEPOCH, state::INVLPGS] {
+        for at in [state::GEPOCH, state::INVLPGS, state::EPOCH_NEXT] {
             self.a.ldr(Width::W, T_C, STATE, at as i32);
             self.a.add_imm(Size::W, T_C, T_C, 1);
             self.a.str(Width::W, T_C, STATE, at as i32);
         }
+        self.a.str(Width::W, T_C, STATE, state::VEPOCH as i32);
         self.cold_exit(slow, eip);
         self.a.bind(done);
         true

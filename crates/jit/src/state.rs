@@ -2,6 +2,8 @@
 
 use std::mem::offset_of;
 
+use crate::layout::SPACES;
+
 /// Two sectors of a CD.
 pub const PORT_DATA_LEN: usize = 4096;
 
@@ -82,6 +84,27 @@ pub mod site {
 pub const WINDOW: u64 = 1 << 63 | 2 << 53;
 pub const WINDOW_EPOCH: u32 = 1 << 28;
 
+pub const NO_CR3: u32 = u32::MAX;
+pub const NO_EPOCH: u32 = u32::MAX;
+
+/// An entry of `layout::LEAF_LISTS`.
+pub mod leaf {
+    pub const BYTES: usize = 32;
+    /// The leaf's offset in the runtime region (u32).
+    pub const AT: i32 = 0;
+    /// The linear page (u32), with `RECORDED` if the fields up to `PDE` are there.
+    pub const PAGE: i32 = 4;
+    pub const RECORDED: u32 = 1;
+    /// The physical addresses of the x86 PTE and PDE, and the low halves of
+    /// both after the fill (u32 each). For a large page all four are the PDE's.
+    pub const PTE_AT: i32 = 8;
+    pub const PDE_AT: i32 = 12;
+    pub const PTE: i32 = 16;
+    pub const PDE: i32 = 20;
+    /// The descriptor (u64), while the CPU is in another address space.
+    pub const DESC: i32 = 24;
+}
+
 /// How the runtime continues after a FAULT exit (`State::resume`).
 pub mod resume {
     /// Re-execute the faulting ARM instruction.
@@ -131,8 +154,9 @@ pub struct State {
     pub rs_top: u32,
     /// Like `vepoch`, for entries naming code on x86-global pages.
     pub gepoch: u32,
-    /// Entries used in each tree's part of `layout::NONGLOBAL`; past
-    /// `NONGLOBAL_ENTRIES` some went untracked and only a full flush clears them.
+    /// Entries used in each tree's list of non-global leaves (`ng_list`, or
+    /// `layout::NONGLOBAL` in long mode); past `NONGLOBAL_ENTRIES` some went
+    /// untracked and only a full flush clears them.
     pub ng_count: [u32; 2],
     /// MOV CR3s translated code did since the host last looked.
     pub cr3_switched: u32,
@@ -307,6 +331,21 @@ pub struct State {
     pub port_data: [u8; PORT_DATA_LEN],
     pub long: Long,
     pub ic_lines: [u64; IC_LINES_MAX],
+    /// The last epoch flat code got; `vepoch` may be an older one, of an
+    /// address space that came back.
+    pub epoch_next: u32,
+    /// Where 32-bit code's lists of non-global leaves are, for each tree.
+    pub ng_list: [u64; 2],
+    /// The address space the CPU is in, of `layout::SPACES`, and the next to give up.
+    pub space: u32,
+    pub space_next: u32,
+    /// `walk_cr3` of each address space, or `NO_CR3`.
+    pub space_cr3: [u32; SPACES],
+    /// For those the CPU is not in, `vepoch` when it left, or `NO_EPOCH`, and `ng_count`.
+    pub space_epoch: [u32; SPACES],
+    pub space_count: [[u32; 2]; SPACES],
+    /// Leaves that were still good when the CPU came back to their address space.
+    pub leaves_kept: u64,
 }
 
 /// The state of a CPU in long mode, beside the fields of `State` that both
@@ -421,7 +460,15 @@ pub const VLOOKUP: usize = offset_of!(State, vlookup);
 pub const VEPOCH: usize = offset_of!(State, vepoch);
 pub const RS_TOP: usize = offset_of!(State, rs_top);
 pub const GEPOCH: usize = offset_of!(State, gepoch);
+pub const EPOCH_NEXT: usize = offset_of!(State, epoch_next);
 pub const NG_COUNT: usize = offset_of!(State, ng_count);
+pub const NG_LIST: usize = offset_of!(State, ng_list);
+pub const SPACE: usize = offset_of!(State, space);
+pub const SPACE_NEXT: usize = offset_of!(State, space_next);
+pub const SPACE_CR3: usize = offset_of!(State, space_cr3);
+pub const SPACE_EPOCH: usize = offset_of!(State, space_epoch);
+pub const SPACE_COUNT: usize = offset_of!(State, space_count);
+pub const LEAVES_KEPT: usize = offset_of!(State, leaves_kept);
 pub const CR3_SWITCHED: usize = offset_of!(State, cr3_switched);
 pub const INVLPGS: usize = offset_of!(State, invlpgs);
 pub const APIC_GLOBAL: usize = offset_of!(State, apic_global);
@@ -559,6 +606,25 @@ const NZCV_C: u32 = 1 << 29;
 const NZCV_V: u32 = 1 << 28;
 
 impl State {
+    /// Has the address space the CPU is in go by `walk_cr3`.
+    pub fn enter_space(&mut self) {
+        let i = self.space as usize;
+        if self.space_cr3[i] != self.walk_cr3 {
+            for c in self.space_cr3.iter_mut().filter(|c| **c == self.walk_cr3) {
+                *c = NO_CR3;
+            }
+            self.space_cr3[i] = self.walk_cr3;
+        }
+    }
+
+    /// Forgets the shadow leaves of every address space.
+    pub fn forget_spaces(&mut self) {
+        self.ng_count = [0; 2];
+        self.space_cr3 = [NO_CR3; SPACES];
+        self.space_epoch = [NO_EPOCH; SPACES];
+        self.space_count = [[0; 2]; SPACES];
+    }
+
     /// Loads the x86 arithmetic flags into the runtime's representation.
     pub fn set_eflags(&mut self, eflags: u32) {
         use x86::cpu::flags::*;

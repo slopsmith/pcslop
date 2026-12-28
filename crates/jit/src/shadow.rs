@@ -208,6 +208,11 @@ impl Shadow {
     /// Returns true when it changed; the caller must invalidate the TLB.
     pub fn write_protect(&mut self, mem: &mut [u8], lin: u64, phys_page: u32) -> bool {
         let Some(off) = self.leaf(mem, lin) else { return false };
+        self.protect_leaf(mem, off, phys_page)
+    }
+
+    /// `write_protect` for the leaf at `off`.
+    pub fn protect_leaf(&mut self, mem: &mut [u8], off: usize, phys_page: u32) -> bool {
         let d = read_desc(mem, off);
         if d & VALID == 0 || d & AP_RO != 0 || (d & 0xffff_f000) as u32 != phys_page {
             return false;

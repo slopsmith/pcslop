@@ -106,13 +106,15 @@ impl Jit {
         // The tag of an unused entry is all ones, which epoch 0 would make a RIP.
         let first = on as u32;
         self.space = if on { Space::Full48 } else { self.home };
+        self.state().forget_spaces();
+        self.state().space = 0;
         let (tops, ttbr0, ttbr1) = (
             layout::LONG_TOP.map(|at| self.space.va(at)),
             [0, 1].map(|r| self.ttbr0(r)),
             [0, 1].map(|r| self.ttbr1(r)),
         );
         let s = self.state();
-        (s.vepoch, s.gepoch) = (first, first);
+        (s.vepoch, s.gepoch, s.epoch_next) = (first, first, first);
         (s.long.tops, s.long.ttbr0, s.long.ttbr1) = (tops, ttbr0, ttbr1);
         self.fpcr = u64::MAX;
         self.set_up_space().expect("setting up the vCPU's address space");

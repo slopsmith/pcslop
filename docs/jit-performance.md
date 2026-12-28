@@ -191,6 +191,44 @@ ours: XP's HAL (`806EB6E8` in the test image) polls bit 7 of the clock chip's
 register A, to calibrate its timers against real seconds. The guest would wait as
 long on a faster emulator.
 
+### Mac OS X
+
+The 32-bit kernels of 10.5 and 10.6 have an address space of their own: each
+system call loads CR3 twice, loads all data segments, and copies through a
+segment that is not flat. Nanoseconds for a system call by the number of pages
+that the program and the kernel each touch (`time_of_system_calls` in
+`crates/jit/src/tests/spaces.rs`):
+
+| Pages | Before | Segment loads in the VM | Address spaces kept |
+|---:|---:|---:|---:|
+| 1 | 4,838 | 1,653 | 142 |
+| 8 | 6,944 | 3,445 | 177 |
+| 32 | 14,109 | 11,205 | 294 |
+| 128 | 40,633 | 38,737 | 734 |
+| 256 | 77,381 | 76,205 | 1,318 |
+
+The Leopard disc on the iMac board, both builds side by side. The counts are for 72 s
+from power on, the times for the last 60 s of them:
+
+| | Before | After |
+|---|---:|---:|
+| Time in the VM | 19.9 s | 12.7 s |
+| Time in the interpreter | 1.63 s | 0.67 s |
+| Shadow fills in the VM | 21.6 M | 2.9 M |
+| MMIO exits | 5.97 M | 1.52 M |
+| Page faults the host delivered | 75,500 | 20,000 |
+
+- On other guests (3 pairs): `bench-cpu` 5.56 s to 5.03 s, of which md5sum takes 0.39 s
+  instead of 0.76 s. In `bench-xp`, creating files is 29% faster and starting processes 7%.
+  An XP system call takes 4 ns more, as loading FS now also keeps its limits.
+- What still leaves the VM is port I/O, `MONITOR` and `MWAIT`, and an `LDMXCSR`
+  that changes control bits.
+- The MMIO exits that went away are a driver's loop that polls all of the
+  APIC's IRR and ISR. They read 0 in the VM while no interrupt is there.
+- **Waiting for the board** with two CPUs: Ubuntu 8.04 logging in waits 6% of
+  each CPU's time, 91% of it behind translations, which hold the board for 2.9 us each.
+  A translation needs it only to read the guest's code. The Leopard disc waits 2%.
+
 ## Programs that run a lot of cold code
 
 Measured on `ypvyoqtq`, before the page faults of proposal 3.
@@ -479,13 +517,13 @@ Expect 0 to 3% from all of these together.
 | Large pages in the shadow tables, contiguous bit, 4 KiB stage-2 granule | Rejected by measurement: 12 to 18% in the worst case for large pages, nothing for the others |
 | Removing interrupt polls or the instruction counter | Rejected by measurement: no cycles gained |
 | One `TTBR0` for both trees | Would save two `ISB`s for each system call but adds an offset to every kernel address |
-| A shadow tree kept for each `CR3` | Not tested. x86 lets a guest edit page tables and rely on the `CR3` load, so it needs write protection on page tables |
+| A shadow tree kept for each `CR3` | Done differently: the leaves of eight address spaces are kept and compared with the x86 entries on the way back, see [Mac OS X](#mac-os-x) |
 | An LLVM back end | Rejected. [Instrew](https://doi.org/10.1145/3453933.3454022) has 53% overhead against native in user mode, with long compile times and no precise faults |
 | Apple's PF and AF in hardware | Not available in a Hypervisor.framework VM |
 
 ## Not measured
 
-- Guests with several CPUs: locks, requests between CPUs and what an invalidation
+- Guests with several CPUs: requests between CPUs and what an invalidation
   costs there.
 - Interrupt latency and waking up from HLT.
 - Misses of the instruction cache, the TLBs and the branch predictor, one by one.

@@ -180,6 +180,7 @@ struct Emit {
     unstale_va: u64,
     desc_read_va: u64,
     load_seg_va: u64,
+    write_cr3_va: u64,
     /// Linear page of the block start; jumps within it may be chained.
     page: Option<u32>,
     /// The linear page of code that runs at any address (see `runtime::moves`),
@@ -316,6 +317,7 @@ impl Emit {
             unstale_va: 0x3000,
             desc_read_va: 0x4000,
             load_seg_va: 0x5000,
+            write_cr3_va: 0x6000,
             page: None,
             moves: None,
             chains: Vec::new(),
@@ -3682,6 +3684,7 @@ fn compile_pass(
         unstale_va: rt_va + rt.unstale as u64,
         desc_read_va: rt_va + rt.desc_read as u64,
         load_seg_va: rt_va + rt.load_seg as u64,
+        write_cr3_va: rt_va + rt.write_cr3 as u64,
         page: chain.then_some(lin(eip) & !0xfff),
         moves: moves.then_some(eip & !0xfff),
         chains: emptied(&mut s.chains),

@@ -224,6 +224,8 @@ pub struct Stats {
     pub nonglobal_flushes: u64,
     /// MOV CR3 done in the VM.
     pub vm_cr3_switches: u64,
+    /// Shadow leaves that MOV CR3 in the VM put back instead of leaving them to the next fill.
+    pub leaves_kept: u64,
     pub flush_single_all: u64,
     pub flush_multi: u64,
     /// Several interpreter TLB ops taken in without a full flush.
@@ -325,8 +327,8 @@ pub struct Jit {
     chain_wanted: HashMap<u64, Sites>,
     /// Chain sites patched to jump straight into the block at a physical address.
     chain_in: HashMap<u64, Sites>,
-    /// Shadow leaf entries for non-global x86 mappings, cleared on CR3 loads.
-    /// Linear pages mapped writable in the shadow tables, by physical page.
+    /// Linear pages mapped writable in the shadow tables, by physical page, but
+    /// for the leaves in the list of an address space (see `listed`).
     writable: [HashMap<u32, Vec<u64>>; 2],
     /// Shadow leaf entries for physical addresses above RAM (the aperture
     /// among them), cleared when `Bus::aperture_epoch` changes.
@@ -641,6 +643,11 @@ const SEG_STRIDE: u32 = 1 << 13;
 /// A counted block's first EIP, entries, and exits as (target, taken).
 pub type BlockCount = (u32, u64, Vec<(u32, u64)>);
 
+fn state_in(mem: &GuestMemory) -> &State {
+    // SAFETY: the state is there from the start, and any bytes make a valid one.
+    unsafe { &*(mem.as_ptr().add(layout::STATE) as *const State) }
+}
+
 /// What loading `sel` with descriptor `d` puts into a segment register.
 fn segment(sel: u16, d: u64) -> x86::cpu::Segment {
     let base = (d >> 16) as u32 & 0xff_ffff | ((d >> 56) as u32) << 24;
@@ -783,7 +790,7 @@ impl Jit {
 
     /// Puts the runtime where `space` has it and points the vCPU there.
     fn set_up_space(&mut self) -> hvf::Result<()> {
-        const BOTH: u64 = 1 << 8 | 1 << 10 | 3 << 12 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 1 << 32;
+        const BOTH: u64 = 1 << 8 | 1 << 10 | 3 << 12 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 1 << 32 | 1 << 36;
         let (space, smp, ipa) = (self.space, self.shared.smp(), layout::ipa(self.cpu));
         let (code, entries) = runtime::build(smp, space);
         assert!(layout::VECTORS + code.len() * 4 <= layout::LONG_VECTORS);
@@ -802,7 +809,7 @@ impl Jit {
                 for (tree, top) in self.shadow.iter().zip(layout::TTBR0_L0) {
                     tree.link_top(self.mem.as_mut_slice(), top);
                 }
-                (16 | 16 << 16 | 1 << 36, layout::TTBR1_L0, runtime::STATE_AT as u64)
+                (16 | 16 << 16, layout::TTBR1_L0, runtime::STATE_AT as u64)
             }
         };
         let (vectors, ttbr1, far_at) = if long {
@@ -834,14 +841,16 @@ impl Jit {
         &self.shared
     }
 
-    /// TTBR0 for shadow tree `r`. Each tree of each CPU has its own ASID.
+    /// TTBR0 for shadow tree `r`. Each tree has its own ASID on each CPU and
+    /// in each of its address spaces.
     fn ttbr0(&self, r: usize) -> u64 {
         let root = match self.space {
             _ if self.long => layout::ipa(self.cpu) + layout::LONG_TOP[r] as u64,
             Space::Low32 => self.shadow[r].root_ipa(),
             Space::Full48 => layout::ipa(self.cpu) + layout::TTBR0_L0[r] as u64,
         };
-        root | ((2 * self.cpu + r + 1) as u64) << 48
+        let space = state_in(&self.mem).space as usize;
+        root | ((2 * (self.cpu * layout::SPACES + space) + r + 1) as u64) << 48
     }
 
     /// Compares every shadow mapping with the x86 page tables and reports
@@ -871,7 +880,7 @@ impl Jit {
                     (pte & 1 != 0).then_some((pte & !0xfff, pde & pte, pte))
                 };
                 if writable && self.code_pages.contains_key(&phys) {
-                    let listed = self.writable[r].get(&phys).is_some_and(|l| l.contains(&lin64));
+                    let listed = tracked.contains(&off) || self.writable[r].get(&phys).is_some_and(|l| l.contains(&lin64));
                     eprintln!("AUDIT writable code page: root {r} lin {lin:#010x} phys {phys:#x} listed {listed} x86 {want:x?}");
                 }
                 let want = want.map(|(p, perms, leaf)| (if p != phys { bus.aperture_page(p).unwrap_or(p) } else { p }, perms, leaf));
@@ -1235,6 +1244,7 @@ impl Jit {
         let afp = self.afp;
         let ttbr0 = [0, 1].map(|r| self.ttbr0(r));
         let roots = [0, 1].map(|r| self.shadow[r].root_va(self.space));
+        let va_base = self.space.va(layout::LEAF_LISTS);
         let s = self.state();
         let x87_fpcr = std::mem::take(&mut s.fpcr_x87) != 0;
         (s.x87_taint, s.fpsr_saved) = (0, 0);
@@ -1298,6 +1308,8 @@ impl Jit {
             s.walk_flags = f;
             s.walk_cr3 = cpu.cr3 as u32 & !0x1f;
         }
+        s.enter_space();
+        s.ng_list = [0, 1].map(|r| va_base + ((2 * s.space as usize + r) * layout::LEAF_LIST) as u64);
         load_fpu(s, cpu, afp);
         (s.fip, s.fdp) = (s.fip as u32 as u64, s.fdp as u32 as u64);
         let ts_em = x86::cpu::cr0::TS | x86::cpu::cr0::EM;
@@ -1645,11 +1657,11 @@ impl Jit {
     fn bump_epochs(&mut self, global: bool) {
         self.stats.vcache_bumps += 1;
         let (mut v, mut g) = if self.long { (self.state().vepoch, self.state().gepoch) } else { self.flat_epochs() };
-        v = v.wrapping_add(1);
         if global {
             g = g.wrapping_add(1);
         }
         if self.long {
+            v = v.wrapping_add(1);
             if Self::long_epochs_spent(v.max(g)) {
                 self.recycle_epochs();
                 (v, g) = (1, 1);
@@ -1658,30 +1670,51 @@ impl Jit {
             (s.vepoch, s.gepoch) = (v, g);
             return self.set_tags();
         }
-        if v.max(g) >= state::WINDOW_EPOCH {
+        let s = self.state();
+        if global {
+            s.space_epoch = [state::NO_EPOCH; layout::SPACES];
+        }
+        s.epoch_next += 1;
+        v = s.epoch_next;
+        if v.max(g) >= state::WINDOW_EPOCH / 2 {
             self.recycle_epochs();
+            let s = self.state();
+            (s.epoch_next, s.space_epoch) = (0, [state::NO_EPOCH; layout::SPACES]);
             (v, g) = (0, 0);
         }
         self.set_flat_epochs((v, g));
         self.forget_seg_epochs();
     }
 
-    /// Records a shadow leaf of a non-global x86 page in `layout::NONGLOBAL`.
-    fn track_nonglobal(&mut self, r: usize, leaf: usize) {
+    /// Where the list of non-global leaves of tree `r` is, and the size of an entry.
+    fn leaf_list(&mut self, r: usize) -> (usize, usize) {
+        if self.long {
+            return (layout::NONGLOBAL + r * layout::NONGLOBAL_ENTRIES * 4, 4);
+        }
+        (layout::LEAF_LISTS + (2 * self.state().space as usize + r) * layout::LEAF_LIST, state::leaf::BYTES)
+    }
+
+    /// Records a shadow leaf of a non-global x86 page.
+    fn track_nonglobal(&mut self, r: usize, lin: u64, leaf: usize) {
         let n = self.state().ng_count[r] as usize;
         if n >= layout::NONGLOBAL_ENTRIES {
             self.state().ng_count[r] = layout::NONGLOBAL_ENTRIES as u32 + 1;
             return;
         }
-        let at = layout::NONGLOBAL + (r * layout::NONGLOBAL_ENTRIES + n) * 4;
-        self.mem.as_mut_slice()[at..at + 4].copy_from_slice(&(leaf as u32).to_le_bytes());
+        let (list, size) = self.leaf_list(r);
+        let entry = &mut self.mem.as_mut_slice()[list + n * size..][..size];
+        entry[..4].copy_from_slice(&(leaf as u32).to_le_bytes());
+        if let Some(page) = entry.get_mut(state::leaf::PAGE as usize..state::leaf::PTE_AT as usize) {
+            page.copy_from_slice(&(lin as u32 & !0xfff).to_le_bytes());
+        }
         self.state().ng_count[r] = n as u32 + 1;
     }
 
     fn nonglobal_leaves(&mut self, r: usize) -> Vec<usize> {
         let n = (self.state().ng_count[r] as usize).min(layout::NONGLOBAL_ENTRIES);
-        let base = layout::NONGLOBAL + r * layout::NONGLOBAL_ENTRIES * 4;
-        (0..n).map(|i| u32::from_le_bytes(self.mem.as_slice()[base + 4 * i..base + 4 * i + 4].try_into().unwrap()) as usize).collect()
+        let (list, size) = self.leaf_list(r);
+        let entries = self.mem.as_slice()[list..list + n * size].chunks_exact(size);
+        entries.map(|e| u32::from_le_bytes(e[..4].try_into().unwrap()) as usize).collect()
     }
 
     fn disarm_apic(&mut self) {
@@ -1699,7 +1732,7 @@ impl Jit {
             self.writable[r].clear();
             self.aperture_leaves[r].clear();
         }
-        self.state().ng_count = [0; 2];
+        self.state().forget_spaces();
         self.state().ctl |= ctl::TLBI_ALL;
         self.stats.flushes += 1;
     }
@@ -1715,6 +1748,10 @@ impl Jit {
 
     fn follow_tlb<B: Bus>(&mut self, cpu: &mut Cpu, bus: &mut B) {
         self.check_aperture(bus);
+        let s = self.state();
+        if s.epoch_next.max(s.gepoch & !state::WINDOW_EPOCH) >= state::WINDOW_EPOCH / 2 && !self.long && self.seg.is_none() {
+            self.bump_vcache();
+        }
         let key = cpu.tlb.generation;
         let ops = cpu.tlb.take_ops();
         let paged = cpu.cr0 & x86::cpu::cr0::PG != 0;
@@ -1789,7 +1826,7 @@ impl Jit {
                 self.shadow[r].clear_leaf(self.mem.as_mut_slice(), off);
             }
         }
-        self.state().ng_count = [0; 2];
+        self.state().forget_spaces();
         self.state().ctl |= ctl::TLBI_ALL;
         self.stats.leaf_flushes += 1;
     }
@@ -1865,11 +1902,11 @@ impl Jit {
                 self.shadow[r].map(self.mem.as_mut_slice(), lin, phys, writable, global).expect("shadow pool smaller than one mapping")
             }
         };
-        if writable {
-            self.note_writable(r, phys & !0xfff, lin & !0xfff);
-        }
         if !global {
-            self.track_nonglobal(r, leaf);
+            self.track_nonglobal(r, lin, leaf);
+        }
+        if writable && !(self.listed(r) && !global) {
+            self.note_writable(r, phys & !0xfff, lin & !0xfff);
         }
         self.stats.shadow_fills += 1;
         leaf
@@ -2332,6 +2369,25 @@ impl Jit {
                     self.tlbi_page(lin);
                 }
             }
+            if !self.long {
+                self.protect_listed(r, page);
+            }
+        }
+    }
+
+    /// `protect_code_page` for the listed leaves of tree `r`.
+    fn protect_listed(&mut self, r: usize, page: u32) {
+        use state::leaf;
+        // While the runtime puts leaves back, only `space_count` knows how many there are.
+        let s = self.state();
+        let n = s.ng_count[r].max(s.space_count[s.space as usize][r]) as usize;
+        let (list, _) = self.leaf_list(r);
+        for i in 0..n.min(layout::NONGLOBAL_ENTRIES) {
+            let entry = self.mem.as_slice()[list + i * leaf::BYTES..].first_chunk::<8>().unwrap();
+            let (at, lin) = (u32::from_le_bytes(entry[..4].try_into().unwrap()), u32::from_le_bytes(entry[4..].try_into().unwrap()));
+            if self.shadow[r].protect_leaf(self.mem.as_mut_slice(), at as usize, page) {
+                self.tlbi_page(lin as u64);
+            }
         }
     }
 
@@ -2658,6 +2714,7 @@ impl Jit {
             bus.set_apic_tpr(self.state().tpr as u8);
             self.stats.tpr_fast = self.state().tpr_fast;
             self.stats.syscalls = self.state().syscalls;
+            self.stats.leaves_kept = self.state().leaves_kept;
             self.take_fill_log();
             if smp {
                 let dispatching = !mid_block && self.state().reason != reason::FAULT;
@@ -2918,19 +2975,28 @@ impl Jit {
         Some((key, site))
     }
 
+    /// Whether tree `r`'s list of non-global leaves has all of them, with what
+    /// `protect_listed` needs.
+    fn listed(&mut self, r: usize) -> bool {
+        !self.long && self.state().ng_count[r] as usize <= layout::NONGLOBAL_ENTRIES
+    }
+
     /// Remembers that shadow table `r` maps `lin` writable to `phys`. A list
-    /// about to grow first loses the pages that have moved elsewhere.
+    /// about to grow first loses what it has twice and the pages that have
+    /// moved elsewhere.
     fn note_writable(&mut self, r: usize, phys: u32, lin: u64) {
         // Most pages have one address.
         let list = self.writable[r].entry(phys).or_insert_with(|| Vec::with_capacity(1));
-        if let Some(i) = list.iter().position(|&l| l == lin) {
-            // The next search for it is shorter.
-            list.swap(i, i / 2);
+        if list.last() == Some(&lin) {
             return;
         }
         if list.len() == list.capacity() && list.len() >= WRITERS_PRUNE_MIN {
             let (shadow, mem) = (&self.shadow[r], self.mem.as_slice());
+            list.sort_unstable();
+            list.dedup();
             list.retain(|&l| shadow.phys(mem, l) == Some(phys));
+            // Room for as many again, so that this stays rare.
+            list.reserve(list.len());
         }
         list.push(lin);
     }
@@ -2938,6 +3004,7 @@ impl Jit {
     /// Takes in the shadow fills the runtime did inside the VM since the last exit.
     fn take_fill_log(&mut self) {
         let n = std::mem::take(&mut self.state().fill_count) as usize;
+        let listed = [0, 1].map(|r| self.listed(r));
         for i in 0..n {
             let off = layout::FILL_LOG + i * 32;
             let word = |j: usize| u32::from_le_bytes(self.mem.as_slice()[off + 4 * j..off + 4 * j + 4].try_into().unwrap());
@@ -2947,7 +3014,7 @@ impl Jit {
             }
             let phys = phys_flags & !0xfff;
             let r = (phys_flags & state::fill::USER != 0) as usize;
-            if phys_flags & state::fill::WRITABLE != 0 {
+            if phys_flags & state::fill::WRITABLE != 0 && (phys_flags & state::fill::GLOBAL != 0 || !listed[r]) {
                 self.note_writable(r, phys, lin & !0xfff);
             }
             self.stats.vm_fills += 1;

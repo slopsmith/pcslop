@@ -51,6 +51,7 @@ pub fn compile_region(
         unstale_va: rt_va + rt.unstale as u64,
         desc_read_va: rt_va + rt.desc_read as u64,
         load_seg_va: rt_va + rt.load_seg as u64,
+        write_cr3_va: rt_va + rt.write_cr3 as u64,
         page: Some(eip & !0xfff),
         moves: (user && runtime::moves(rt.space)).then_some(eip & !0xfff),
         chains: Vec::new(),

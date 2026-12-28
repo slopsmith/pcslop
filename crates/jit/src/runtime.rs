@@ -5,6 +5,7 @@ use a64::{Asm, Cond, Extend, Hidden, Label, Logic, Reg, Shift, Size, Width, ZR, 
 
 mod fault;
 pub mod long;
+mod cr3;
 pub mod seg;
 
 use crate::layout::{self, Space};
@@ -66,6 +67,7 @@ pub struct Entries {
     /// Called with BL in long mode with the current RIP in x0: INVLPG of the
     /// address in x7, and MOV CR3 of the value there. Both use x1 to x6 and
     /// leave for the interpreter instead of returning when they have to.
+    /// For MOV CR3 in 32-bit code see `cr3::load`.
     pub invlpg: usize,
     pub write_cr3: usize,
 }
@@ -552,18 +554,34 @@ fn map_leaf(a: &mut Asm, space: Space, fail: Label, smp: bool, long: bool) {
     a.str(Width::X, t7, leaf, 0);
 
     let (global_leaf, overflow, tracked) = (a.label(), a.label(), a.label());
-    let (list, n, at) = (pde_va, pte_va, write);
+    let (list, n, at) = (r(8), r(9), write);
     a.tbnz(t6, fill::GLOBAL.trailing_zeros(), global_leaf);
     a.add_shift(Size::X, at, STATE, user, Shift::Lsl, 2);
     a.ldr_at(Width::W, n, at, state::NG_COUNT as i32);
     a.cmp_imm(Size::W, n, layout::NONGLOBAL_ENTRIES as u32);
     a.b_cond(Cond::Hs, overflow);
-    a.mov_imm(Size::X, list, space.va(layout::NONGLOBAL));
-    a.add_shift(Size::X, list, list, user, Shift::Lsl, (layout::NONGLOBAL_ENTRIES * 4).trailing_zeros());
     a.mov_imm(Size::X, eff, space.runtime_va());
     a.sub(Size::X, eff, leaf, eff);
-    a.add_shift(Size::X, list, list, n, Shift::Lsl, 2);
-    a.str(Width::W, eff, list, 0);
+    if long {
+        a.mov_imm(Size::X, list, space.va(layout::NONGLOBAL));
+        a.add_shift(Size::X, list, list, user, Shift::Lsl, (layout::NONGLOBAL_ENTRIES * 4).trailing_zeros());
+        a.add_shift(Size::X, list, list, n, Shift::Lsl, 2);
+        a.str(Width::W, eff, list, 0);
+    } else {
+        use state::leaf as entry;
+        a.add_shift(Size::X, list, STATE, user, Shift::Lsl, 3);
+        a.ldr_at(Width::X, list, list, state::NG_LIST as i32);
+        a.add_shift(Size::X, list, list, n, Shift::Lsl, entry::BYTES.trailing_zeros());
+        logic(a, Logic::And, Size::W, t7, far, 0xffff_f000);
+        logic(a, Logic::Orr, Size::W, t7, t7, entry::RECORDED as u64);
+        a.stp(Size::W, eff, t7, list, entry::AT);
+        // Physical memory is mapped at a multiple of 4 GiB.
+        a.cmp_imm(Size::W, pte, 0);
+        a.csel(Size::W, eff, pde_va, pte_va, Cond::Eq);
+        a.csel(Size::W, t7, pde, pte, Cond::Eq);
+        a.stp(Size::W, eff, pde_va, list, entry::PTE_AT);
+        a.stp(Size::W, t7, pde, list, entry::PTE);
+    }
     a.add_imm(Size::W, n, n, 1);
     a.b(tracked);
     a.bind(overflow);
@@ -973,6 +991,9 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
     let load_seg_pos = a.pos();
     seg::load(&mut a, desc_read);
 
+    let write_cr3_pos = a.pos();
+    cr3::load(&mut a, space);
+
     let flush_pos = a.pos();
     a.pan(false);
     a.stp(Size::X, r(0), r(1), STATE, state::FLUSH_SAVED as i32);
@@ -995,7 +1016,7 @@ pub fn build(smp: bool, space: Space) -> (Vec<u32>, Entries) {
         space,
         syscall: 0,
         invlpg: 0,
-        write_cr3: 0,
+        write_cr3: write_cr3_pos * 4,
         sysret: 0,
         iret: 0,
     };

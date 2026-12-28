@@ -194,8 +194,8 @@ needs one `ISB`. A switch of `TTBR0` with an `ISB` took 12 ns.
   global in practice, so it gets a new empty root and a new ASID (there are
   65,536), and its tables go back to the pool as a whole. The upper half is
   almost all global and keeps today's list of leaves to clear.
-- **Trees for several CR3 values** are not worth it, for the reason in
-  jit-performance.md: x86 lets a guest edit tables freely before the load.
+- **Leaves of several CR3 values** are kept for 32-bit code only (see
+  [architecture.md](architecture.md)).
 - **INVLPG** costs a `TLBI`, `DSB` and `ISB`: 250 ns.
 
 A walk has four levels instead of three. Random loads over 128 MiB, where nearly
