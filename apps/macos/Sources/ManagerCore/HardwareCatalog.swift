@@ -85,8 +85,8 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
     // Cards that share the PCI slots with the network cards.
     public static let otherCards = [CardID.voodoo2, CardID.sblive]
 
-    // "lan" is the network chip on the board.
-    static func isNetworkSlot(_ id: String) -> Bool { id == "lan" || id.hasPrefix("pci") }
+    // "lan" is the network chip on the board, and "pcie1" is for graphics.
+    static func isNetworkSlot(_ id: String) -> Bool { id == "lan" || id.hasPrefix("pci") && !id.hasPrefix("pcie") }
 
     public func board(_ id: String) -> Board? { boards.first { $0.id == id } }
     public func cpuName(_ id: String) -> String { cpus.first { $0.id == id }?.name ?? id }

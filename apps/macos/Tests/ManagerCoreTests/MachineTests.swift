@@ -250,6 +250,16 @@ struct HardwareCatalogTests {
         #expect(config.networkSlots == ["pci1"] && config.hardware.slots["pci1"]?.card == CardID.rtl8139)
     }
 
+    @Test func aPCIExpressGraphicsCardIsNoNetworkCard() throws {
+        var board = try #require(Self.catalog.board("asus-p4b"))
+        board.slots[0] = .init(id: "pcie1", name: "PCI Express x16", cards: [CardID.stdvga, CardID.x1600])
+        var config = MachineConfig()
+        config.hardware.slots = ["pcie1": SlotCard(card: CardID.x1600)]
+        #expect(config.networkSlots.isEmpty && board.networkSlots.map(\.id) == ["pci1"])
+        config.move(to: try #require(Self.catalog.board("asus-p4b")))
+        #expect(config.hardware.slots.mapValues(\.card) == ["agp": CardID.stdvga])
+    }
+
     @Test func anIMacBringsItsOwnGraphicsAndTheNextBoardGetsAPlainCard() throws {
         var config = MachineConfig()
         config.hardware.drives["floppy-a"] = Drive(type: .floppy)
