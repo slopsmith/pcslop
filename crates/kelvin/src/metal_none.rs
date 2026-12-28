@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::context::Context;
 use crate::target::{Clear, Surface};
-use crate::{Copy2d, Fill2d, Memory, Stats, WrittenPages};
+use crate::{Chip, Copy2d, Fill2d, Memory, Stats, WrittenPages};
 
 pub(crate) enum Metal {}
 
@@ -18,7 +18,7 @@ impl Counted {
 }
 
 impl Metal {
-    pub fn new(_: &mut [u8]) -> Option<Metal> {
+    pub fn new(_: &mut [u8], _: Chip) -> Option<Metal> {
         None
     }
 

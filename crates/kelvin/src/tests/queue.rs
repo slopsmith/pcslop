@@ -141,6 +141,34 @@ fn only_memory_that_is_drawn_to_is_pending() {
 }
 
 #[test]
+fn an_xbox_may_change_vertices_once_a_draw_is_queued_and_its_gpu_may_write_them() {
+    let mut rig = Rig::new();
+    rig.engine = Engine::new(Chip::Nv2a);
+    let vram = unsafe { &mut *rig.mem.vram };
+    if !unsafe { rig.engine.start_metal(vram) } {
+        return;
+    }
+    let triangle = |x: f32| [[x, 0.0], [x + 8.0, 0.0], [x, 8.0]].map(|p: [f32; 2]| p.map(f32::to_le_bytes)).as_flattened().as_flattened().to_vec();
+    let put = |rig: &mut Rig, at: usize, bytes: &[u8]| rig.mem.vram()[at..at + bytes.len()].copy_from_slice(bytes);
+    let draw = |rig: &mut Rig| {
+        rig.begin(prim::TRIANGLES);
+        rig.m(DRAW_ARRAYS, 2 << 24);
+        rig.end();
+    };
+    put(&mut rig, VERTICES, &triangle(0.0));
+    put(&mut rig, at(0, 60), &triangle(16.0));
+    rig.color([1.0; 4]);
+    rig.m(SET_VERTEX_DATA_ARRAY_FORMAT, 8 << 8 | 0x22);
+    rig.m(SET_VERTEX_DATA_ARRAY_OFFSET, VERTICES as u32);
+    draw(&mut rig);
+    put(&mut rig, VERTICES, &[0; 24]);
+    assert!(rig.engine.copy(&Copy2d { src: at(0, 60), dst: VERTICES, src_pitch: 24, dst_pitch: 24, width: 24, rows: 1 }));
+    draw(&mut rig);
+    rig.engine.sync(&mut rig.mem);
+    assert_eq!([rig.pixel(1, 1), rig.pixel(17, 1), rig.pixel(33, 1)], [!0, !0, 0]);
+}
+
+#[test]
 fn arrays_and_textures_can_be_in_system_memory() {
     on_both(0, |rig| {
         let vertices = [[0.0f32, 0.0], [8.0, 0.0], [0.0, 8.0]].map(|p| p.map(f32::to_le_bytes));

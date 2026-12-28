@@ -333,7 +333,7 @@ impl Engine {
     /// owner of both must drop the engine first.
     pub unsafe fn start_metal(&mut self, vram: &mut [u8]) -> bool {
         self.stop_metal();
-        self.metal = Metal::new(vram);
+        self.metal = Metal::new(vram, self.chip);
         if let (Some(m), Some(pages)) = (&mut self.metal, &self.written) {
             m.note_written(pages.clone());
         }

@@ -35,7 +35,7 @@ use crate::texture::{Unit, swizzle_masks};
 use crate::vertex::{self, Array, arrays, inline_words, kind};
 use crate::vp::{self, Instr};
 use crate::vs::{Lights, VsState, point_size};
-use crate::{Copy2d, Fill2d, Memory, Stats, Target, WrittenPages};
+use crate::{Chip, Copy2d, Fill2d, Memory, Stats, Target, WrittenPages};
 
 pub(crate) type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub(crate) type MetalTexture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -494,6 +494,8 @@ pub(crate) struct Metal {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     vram: Buffer,
     vram_len: usize,
+    /// Vertices in VRAM are read when a draw is queued, not when it runs.
+    reads_vertices_early: bool,
     /// Reaches a batch's serial number when its work is done.
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     textures: Textures,
@@ -537,7 +539,7 @@ fn pool(device: &ProtocolObject<dyn MTLDevice>) -> Option<Arc<Pool>> {
 
 impl Metal {
     /// `vram` must be page aligned and stay where it is.
-    pub fn new(vram: &mut [u8]) -> Option<Metal> {
+    pub fn new(vram: &mut [u8], chip: Chip) -> Option<Metal> {
         let device = MTLCreateSystemDefaultDevice()?;
         if !device.supportsFamily(MTLGPUFamily::Apple7) {
             return None;
@@ -594,6 +596,7 @@ impl Metal {
             gpu_seconds: 0.0,
             waits: 0,
             vram_len: vram.len(),
+            reads_vertices_early: chip == Chip::Nv2a,
             vram: buffer,
             device,
             queue,
@@ -729,7 +732,7 @@ impl Metal {
         self.textures.written(start, end);
     }
 
-    pub fn writes_pending(&mut self, start: usize, end: usize) -> bool {
+    pub fn writes_pending(&self, start: usize, end: usize) -> bool {
         let done = self.finished();
         self.batch.as_ref().is_some_and(|b| b.writes_queued(start, end)) || self.running.iter().any(|r| r.serial > done && r.arena.writes(start, end))
     }
@@ -912,7 +915,11 @@ impl Metal {
             Visits::List(l) => l.iter().fold((u32::MAX, 0), |e, &i| (e.0.min(i), e.1.max(i))),
         };
         let read = msl::attributes_read(&b.vs, &b.instructions);
-        let vertices = Vertices::plan(ctx, mem, &b.arrays, read, ends, count, self.vram_len);
+        let mut vertices = Vertices::plan(ctx, mem, &b.arrays, read, ends, count, self.reads_vertices_early);
+        if self.reads_vertices_early && vertices.vram(ctx, mem).iter().any(|&(start, end)| self.writes_pending(start, end)) {
+            vertices = Vertices::plan(ctx, mem, &self.bound.arrays, read, ends, count, false);
+        }
+        let b = &self.bound;
         let system: usize = b.units.iter().flatten().map(|u| if mem.dma(u.image.dma).is_some_and(|d| d.target == Target::System) { u.image.bytes() } else { 0 }).sum();
         let thin = !polygons || fills != [Fill::Solid; 2];
         let need = (1 << 16) + 4 * a.words.len() + vertices.bytes() + count as usize * if thin { 160 } else { 12 } + system;
@@ -950,7 +957,7 @@ impl Metal {
             }
         }
 
-        let vertices = vertices.fetch(ctx, mem, batch)?;
+        let vertices = vertices.fetch(ctx, mem, batch, self.vram_len)?;
         let visits = if vertices.renumbered { Visits::Range(0, count) } else { visits };
         reads.extend(vertices.reads);
         let flat = ctx.reg(SET_SHADE_MODE) == 0x1d00;
@@ -1479,12 +1486,11 @@ struct Vertices {
     arrays: [Array; ATTRIBUTES],
     used: u16,
     ends: (u32, u32),
-    /// Pieces of system memory to copy: DMA object, offset and end.
+    /// Pieces of memory to copy: DMA object, offset and end.
     pieces: Vec<(usize, u32, u32)>,
     /// So few of many vertices are used that they are read one by one.
     sparse: bool,
     count: u32,
-    vram_len: usize,
 }
 
 struct Fetched {
@@ -1499,12 +1505,12 @@ struct Fetched {
 const VERTEX_DMA: [u32; 2] = [SET_CONTEXT_DMA_VERTEX_A, SET_CONTEXT_DMA_VERTEX_B];
 
 impl Vertices {
-    fn plan(ctx: &Context, mem: &mut dyn Memory, arrays: &[Array; ATTRIBUTES], read: u16, ends: (u32, u32), count: u32, vram_len: usize) -> Vertices {
+    fn plan(ctx: &Context, mem: &mut dyn Memory, arrays: &[Array; ATTRIBUTES], read: u16, ends: (u32, u32), count: u32, copy_vram: bool) -> Vertices {
         let mut used = 0;
         for (i, a) in arrays.iter().enumerate() {
             used |= ((a.size != 0 && read & 1 << i != 0) as u16) << i;
         }
-        let mut v = Vertices { arrays: *arrays, used, ends, pieces: Vec::new(), sparse: false, count, vram_len };
+        let mut v = Vertices { arrays: *arrays, used, ends, pieces: Vec::new(), sparse: false, count };
         if !matches!(ctx.assembly.source, Source::Arrays | Source::Elements) {
             return v;
         }
@@ -1512,7 +1518,7 @@ impl Vertices {
         for a in v.arrays() {
             let dma = a.1.second as usize;
             each += a.1.bytes();
-            if mem.dma(ctx.reg(VERTEX_DMA[dma])).is_some_and(|d| d.target == Target::System) {
+            if mem.dma(ctx.reg(VERTEX_DMA[dma])).is_some_and(|d| copy_vram || d.target == Target::System) {
                 let at = |i: u32| (a.1.offset as u64 + i as u64 * a.1.stride as u64).min(u32::MAX as u64) as u32;
                 v.pieces.push((dma, at(ends.0), at(ends.1).saturating_add(a.1.bytes() as u32)));
             }
@@ -1535,6 +1541,15 @@ impl Vertices {
         (0..ATTRIBUTES).filter(move |i| used & 1 << i != 0).map(move |i| (i, arrays[i]))
     }
 
+    /// The VRAM that `fetch` copies.
+    fn vram(&self, ctx: &Context, mem: &mut dyn Memory) -> Vec<(usize, usize)> {
+        let piece = |&(dma, start, end): &(usize, u32, u32)| {
+            let object = mem.dma(ctx.reg(VERTEX_DMA[dma])).filter(|d| d.target == Target::Vram)?;
+            Some((object.base as usize + start as usize, object.base as usize + end as usize))
+        };
+        self.pieces.iter().filter_map(piece).collect()
+    }
+
     /// Room for the copies in the arena.
     fn bytes(&self) -> usize {
         if self.sparse {
@@ -1543,7 +1558,7 @@ impl Vertices {
         self.pieces.iter().map(|p| (p.2 - p.1) as usize + 2 * ALIGN).sum()
     }
 
-    fn fetch(&self, ctx: &Context, mem: &mut dyn Memory, batch: &mut Batch) -> Option<Fetched> {
+    fn fetch(&self, ctx: &Context, mem: &mut dyn Memory, batch: &mut Batch, vram_len: usize) -> Option<Fetched> {
         let mut out = Fetched { inputs: Default::default(), table: Default::default(), reads: Vec::new(), renumbered: false };
         let a = &ctx.assembly;
         let float4 = Input { kind: kind::F, size: 4, aligned: true, arena: true };
@@ -1591,14 +1606,13 @@ impl Vertices {
                     let Some(object) = mem.dma(ctx.reg(VERTEX_DMA[dma])) else { continue };
                     let stride = array.stride as u32;
                     let start = (array.offset as u64 + self.ends.0 as u64 * stride as u64).min(u32::MAX as u64) as u32;
-                    let base = if object.target == Target::System {
-                        let n = self.pieces.iter().rposition(|p| p.0 == dma && p.1 <= start)?;
+                    let base = if let Some(n) = self.pieces.iter().rposition(|p| p.0 == dma && p.1 <= start) {
                         out.inputs[i].arena = true;
                         out.table[i].count = self.ends.1 + 1;
                         (copies[n] as u32 + (start - self.pieces[n].1)).wrapping_sub(self.ends.0.wrapping_mul(stride))
                     } else {
                         let base = object.base as u64 + array.offset as u64;
-                        let end = (object.base as u64 + object.limit as u64 + 1).min(self.vram_len as u64);
+                        let end = (object.base as u64 + object.limit as u64 + 1).min(vram_len as u64);
                         out.table[i].count = match end.checked_sub(base + bytes as u64) {
                             None => 0,
                             Some(_) if stride == 0 => u32::MAX,
