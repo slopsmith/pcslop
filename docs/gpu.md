@@ -343,6 +343,40 @@ Not tested: Windows 98, and Direct3D, for which 3dfx has only a Windows 9x drive
 
 Missing: SLI, the planar YUV command packet, the horizontal and vertical doubling of low resolutions, and fast access to the linear frame buffer and texture memory outside the command FIFO.
 
+## GeForce 3 (NV20): the 3D engine
+
+`crates/kelvin` runs class 0x0097, "Kelvin", the 3D engine of the GeForce 3. The Xbox's NV2A has the same one with a second vertex unit, so the crate knows nothing of a bus, a FIFO or interrupts: a card hands it methods and memory through `Engine::run` and the `Memory` trait. The doc comment at the top of `lib.rs` is the contract, above all for what the card must do to stay in order with queued drawing.
+
+- **State** (`context.rs`, `methods.rs`): a channel's registers are one flat array, indexed by method. A table says for each method what else it does and which groups of derived state it makes stale, so a draw rebuilds only those.
+- **CPU renderer** (`vs.rs`, `vp.rs`, `raster.rs`, `ps.rs`, `texture.rs`, `target.rs`): the reference. The meaning of a shader in `msl.rs` is that of the code here, and tests compare the two.
+- **Metal renderer** (`metal.rs`, `metal_tex.rs`, `msl.rs`, `msl/`): the default. Vertex programs, fixed-function lighting, texture shader stages and combiners become generated MSL, cached by state. Vertices are pulled from VRAM by the vertex shader. Linear surfaces are integer textures over VRAM itself, with blending, depth and stencil done in the fragment shader through programmable blending. Swizzled and other surfaces Metal cannot attach go through raster order groups. Textures are decoded by compute kernels.
+- **Order:** one queue holds draws, clears and the 2D engine's copies and fills. A texture that is a surface of the same batch sees what was drawn before. Occlusion counts come from the fragment shader, and reports wait for them without stopping the CPU.
+- **Textures** are hashed again only after the guest rang the doorbell or the engine wrote to them.
+
+### Checked against real hardware
+
+`cargo test -p kelvin` compares both renderers with each other and with known values, on fixed and on random method streams. `--include-ignored` runs many more random ones.
+
+The `golden` example compares with real hardware: abaire's [nxdk_pgraph_tests](https://github.com/abaire/nxdk_pgraph_tests) draw about 5,700 pictures, and [nxdk_pgraph_tests_golden_results](https://github.com/abaire/nxdk_pgraph_tests_golden_results) has them from an Xbox. `build.sh` compiles the original tests for the Mac, with a small stand-in for the Xbox's kernel and pbkit whose push buffer goes to the engine. Neither the tests nor the pictures are in this repository.
+
+```sh
+crates/kelvin/examples/golden/build.sh NXDK_PGRAPH_TESTS WORK   # needs SDL2 and SDL2_image
+cargo run --release -p kelvin --example golden -- WORK/libgolden.dylib NXDK_PGRAPH_TESTS/resources GOLDEN_RESULTS/results OUT [--cpu] [--part 0/6] [SUITE...]
+```
+
+Each line gives the pixels whose color is off by more than 2, 8 and 32 of 255, those whose alpha is off by more than 8, and the picture. With Metal, 3,789 of the 5,741 pictures (640x480) have no color off by more than 2, and 4,635 have at most 400 pixels off by more than 8. Of the 1,106 others, 260 are of the W buffering suite, many of which print or color the low bits of depths. Rules that came from the pictures are in `src/tests/hardware.rs`.
+
+`cargo run --release -p kelvin --example draws` measures the draw rate. On an M4 Pro, a draw of 100 indexed triangles takes 0.9 us of CPU time with the same state and 1.5 us with a new matrix, texture and blend state each time. The GPU is the limit there, with about 370,000 and 330,000 draws a second. Single inline quads reach about 1.1 million.
+
+### Missing
+
+- Line and polygon smoothing, edge flags, cylinder wrapping, and surfaces in system memory. The CPU renderer has no anisotropic filtering.
+- What a register or attribute holds that a vertex program never writes. The hardware shows leftovers of earlier vertices, we show the default.
+- Lighting behind a vertex program, the BRDF texture mode, and program constants that a vertex program writes and a later draw reads.
+- Vertices with a w of zero or infinity differ in places, and so do the depths of a float Z24 buffer below its normal numbers.
+- Specular light of point lights with the viewer at infinity is up to 24 of 255 too bright.
+- Unknown methods are stored, not reported as illegal.
+
 ## Open questions
 
 - **CCC.** Catalyst Control Center needs .NET 2.0. With it installed, check that CCC opens and lists the card's settings.
