@@ -1,0 +1,15 @@
+[package]
+name = "kelvin"
+description = "The 3D engine of NVIDIA's NV2x graphics chips (GeForce 3, Xbox)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+snapshot = { path = "../snapshot" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSArray"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLEvent", "MTLBlitCommandEncoder", "MTLBuffer", "MTLResource", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLLibrary", "MTLTypes", "MTLPixelFormat", "MTLAllocation", "MTLTexture", "MTLSampler", "MTLArgument", "MTLLinkedFunctions", "MTLFunctionHandle", "block2", "objc2-core-foundation"] }
