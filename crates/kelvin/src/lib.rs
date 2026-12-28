@@ -35,6 +35,21 @@
 
 mod context;
 pub mod methods;
+mod prims;
+mod ps;
+mod raster;
+mod target;
+#[cfg(test)]
+mod tests;
+mod texture;
+mod vertex;
+mod vp;
+mod vs;
+
+use std::collections::VecDeque;
+
+use context::{Op, Then};
+use target::{Clear, Surface};
 
 pub use context::Context;
 
@@ -249,12 +264,29 @@ pub struct Engine {
     zpass: u32,
     #[snap(skip)]
     stats: Stats,
+    #[snap(skip)]
+    deferred: VecDeque<Deferred>,
+}
+
+/// A semaphore, report or notifier that waits for the drawing before it.
+struct Deferred {
+    serial: u64,
+    to: Dma,
+    offset: u32,
+    what: Finish,
+}
+
+enum Finish {
+    Semaphore(u32),
+    /// The count of samples that passed.
+    Report(u32),
+    Notify { awaken: bool },
 }
 
 impl Engine {
     /// An engine that draws on the CPU.
     pub fn new(chip: Chip) -> Self {
-        Engine { chip, zpass: 0, stats: Stats::default() }
+        Engine { chip, zpass: 0, stats: Stats::default(), deferred: VecDeque::new() }
     }
 
     pub fn chip(&self) -> Chip {
@@ -285,8 +317,83 @@ impl Engine {
     ///
     /// The card handles SET_OBJECT and binds `ctx` itself.
     pub fn run(&mut self, ctx: &mut Context, method: u32, order: Order, data: &[u32], mem: &mut dyn Memory) -> Ran {
-        let _ = (ctx, method, order, mem);
+        let mut i = 0;
+        while i < data.len() {
+            let at = if order == Order::Fixed { method } else { method + 4 * i as u32 } & 0x1ffc;
+            if order == Order::Fixed && matches!(context::op(at), Op::Element16 | Op::Element32 | Op::DrawArrays | Op::InlineArray) {
+                while let Then::Draw = ctx.vertices(at, &data[i..]) {
+                    self.draw(ctx, mem);
+                }
+                break;
+            }
+            match ctx.apply(at, data[i]) {
+                Then::Nothing => {}
+                Then::Act => {
+                    if let Some(event) = self.act(ctx, at, data[i], mem) {
+                        return Ran { taken: i + 1, event: Some(event) };
+                    }
+                }
+                Then::Draw => {
+                    self.draw(ctx, mem);
+                    if at == methods::SET_BEGIN_END {
+                        ctx.assembly.prim = 0;
+                    } else {
+                        // The word starts the primitive's next part.
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
         Ran { taken: data.len(), event: None }
+    }
+
+    /// Methods that do something at once.
+    fn act(&mut self, ctx: &mut Context, method: u32, data: u32, mem: &mut dyn Memory) -> Option<Event> {
+        use methods::*;
+        let trap = |cause| Some(Event::Trap(Trap { cause, method, data }));
+        match method {
+            NO_OPERATION if data != 0 => return trap(Cause::Notification),
+            SET_FLIP_READ => ctx.flip.read = data,
+            SET_FLIP_WRITE => ctx.flip.write = data,
+            SET_FLIP_MODULO => ctx.flip.modulo = data,
+            FLIP_INCREMENT_WRITE => ctx.flip.advance_write(),
+            FLIP_STALL if ctx.flip.stalled() => {
+                self.flush();
+                return Some(Event::FlipStall);
+            }
+            FLIP_STALL | WAIT_FOR_IDLE => self.flush(),
+            CLEAR_REPORT_VALUE => self.zpass = 0,
+            CLEAR_SURFACE => self.clear(ctx, data, mem),
+            NOTIFY | BACK_END_WRITE_SEMAPHORE_RELEASE | GET_REPORT => {
+                let (object, offset, size, what) = match method {
+                    NOTIFY => (SET_CONTEXT_DMA_NOTIFIES, 0, 16, Finish::Notify { awaken: data == 1 }),
+                    GET_REPORT => (SET_CONTEXT_DMA_REPORT, data & 0xff_ffff, 16, Finish::Report(self.zpass)),
+                    _ => (SET_CONTEXT_DMA_SEMAPHORE, ctx.reg(SET_SEMAPHORE_OFFSET), 4, Finish::Semaphore(data)),
+                };
+                let to = mem.dma(ctx.reg(object)).filter(|d| offset as u64 + size - 1 <= d.limit as u64);
+                let Some(to) = to else { return trap(Cause::ProtectionError) };
+                let serial = self.fence();
+                self.deferred.push_back(Deferred { serial, to, offset, what });
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn draw(&mut self, ctx: &mut Context, mem: &mut dyn Memory) {
+        if ctx.assembly.source != context::Source::None {
+            self.stats.draws += 1;
+            self.zpass = self.zpass.wrapping_add(raster::draw(ctx, mem, &mut self.stats));
+        }
+        ctx.assembly.clear();
+    }
+
+    fn clear(&mut self, ctx: &Context, what: u32, mem: &mut dyn Memory) {
+        let surface = Surface::new(ctx, mem);
+        if let Some(clear) = Clear::new(ctx, &surface, what) {
+            raster::clear(&surface, &clear, mem.vram());
+        }
     }
 
     /// Runs one method.
@@ -319,14 +426,43 @@ impl Engine {
     /// it regularly while [`Engine::busy`], and before a guest read of a
     /// PGRAPH status register.
     pub fn poll(&mut self, mem: &mut dyn Memory) -> u32 {
-        let _ = mem;
-        0
+        let finished = self.finished();
+        let mut awaken = 0;
+        while let Some(d) = self.deferred.pop_front_if(|d| d.serial <= finished) {
+            let now = mem.now();
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&now.to_le_bytes());
+            let bytes = match d.what {
+                Finish::Semaphore(v) => {
+                    b[..4].copy_from_slice(&v.to_le_bytes());
+                    &b[..4]
+                }
+                Finish::Report(count) => {
+                    b[8..12].copy_from_slice(&count.to_le_bytes());
+                    &b[..]
+                }
+                Finish::Notify { awaken: wants } => {
+                    awaken += wants as u32;
+                    &b[..]
+                }
+            };
+            match d.to.target {
+                Target::System => mem.write(&d.to, d.offset, bytes),
+                Target::Vram => {
+                    let at = d.to.base as usize + d.offset as usize;
+                    if let Some(to) = mem.vram().get_mut(at..at + bytes.len()) {
+                        to.copy_from_slice(bytes);
+                    }
+                }
+            }
+        }
+        awaken
     }
 
     /// True while work is queued or running, or a semaphore, report or
     /// notifier has not been written.
     pub fn busy(&self) -> bool {
-        false
+        !self.deferred.is_empty()
     }
 
     /// Waits until everything is done and written; returns what `poll` does.
@@ -373,6 +509,7 @@ impl Engine {
     /// waits for the GPU, but drops semaphores, reports and notifiers.
     pub fn reset(&mut self) {
         self.zpass = 0;
+        self.deferred.clear();
     }
 
     pub fn stats(&self) -> Stats {
