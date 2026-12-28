@@ -37,6 +37,7 @@ struct Args {
     nvram: Option<PathBuf>,
     vgabios: Option<String>,
     vga_rom: Option<String>,
+    ghostscript: Option<PathBuf>,
     gpu_trace: Option<String>,
     gpu_3d_metal: bool,
     gpu_thread: bool,
@@ -160,6 +161,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         nvram: cli.nvram.or(own_nvram),
         vgabios: cli.vgabios,
         vga_rom: cli.vga_rom,
+        ghostscript: cli.ghostscript,
         gpu_trace: cli.gpu_trace,
         gpu_3d_metal: renderer.as_deref() != Some("cpu"),
         gpu_thread: !matches!(cli.gpu_thread.or_else(|| std::env::var("PCSLOP_GPU_THREAD").ok()).as_deref(), Some("off" | "0")),
@@ -562,6 +564,13 @@ fn emulate(mut args: Args, board_cfg: Config, events: Receiver<Event>, shared: A
             board.set_serial_output(out);
         } else if let Err(e) = board.add_serial_port(out) {
             eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some((model, folder)) = args.machine.printer.take() {
+        let output = printer::Folder::new(folder.into(), args.ghostscript.take());
+        if let Err(e) = board.plug_usb_printer(Box::new(printer::LaserJet::new(model, Box::new(output)))) {
+            eprintln!("cannot connect the printer: {e}");
             return ExitCode::FAILURE;
         }
     }

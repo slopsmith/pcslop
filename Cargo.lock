@@ -1152,6 +1152,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "pc",
  "png",
+ "printer",
  "serde",
  "serde_json",
  "serde_path_to_error",

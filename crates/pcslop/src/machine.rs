@@ -147,10 +147,24 @@ enum SerialPort {
     Tcp { address: String },
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "expected \"keyboard\" or a \"printer\" with its \"folder\"")]
 enum UsbDevice {
+    Named(UsbName),
+    Printer(PrinterConfig),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum UsbName {
     Keyboard,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrinterConfig {
+    printer: String,
+    folder: String,
 }
 
 #[derive(Deserialize)]
@@ -347,6 +361,8 @@ pub struct Machine {
     pub floppies: [Option<String>; 2],
     pub serial: Vec<SerialSpec>,
     pub usb_keyboard: bool,
+    /// The printer, and the folder that its PDFs go into.
+    pub printer: Option<(&'static printer::Model, String)>,
     pub clock: Option<i64>,
     pub renderer: Option<String>,
     pub capture_mouse: CaptureMode,
@@ -408,6 +424,13 @@ fn resolve_paths(value: &mut Value, folder: &Path) {
             {
                 *path = folder.join(&path).to_string_lossy().into_owned();
             }
+        }
+    }
+    for device in hardware.get_mut("usb").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(Value::String(path)) = device.get_mut("folder")
+            && !path.is_empty()
+        {
+            *path = folder.join(&path).to_string_lossy().into_owned();
         }
     }
 }
@@ -602,7 +625,11 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         set(r, "hardware.serial", ports.into())?;
     }
     if cli.usb_keyboard {
-        set(r, "hardware.usb", json!(["keyboard"]))?;
+        plug_usb(r, "keyboard".into(), |d| d == "keyboard")?;
+    }
+    if let Some(folder) = &cli.printer {
+        let printer = json!({ "printer": printer::COLOR_LASERJET_4550.id, "folder": absolute(folder) });
+        plug_usb(r, printer, |d| d.get("printer").is_some())?;
     }
     if let Some(start) = &cli.rtc_base {
         set(r, "hardware.clock.start", start.as_str().into())?;
@@ -645,6 +672,14 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
         resolve_paths(r, source.map_or(Path::new("."), |s| &s.folder));
     }
     Ok(root)
+}
+
+/// Adds a USB device in place of the ones that `same` picks.
+fn plug_usb(root: &mut Value, device: Value, same: impl Fn(&Value) -> bool) -> Result<(), String> {
+    let mut devices = root.pointer("/hardware/usb").and_then(Value::as_array).cloned().unwrap_or_default();
+    devices.retain(|d| !same(d));
+    devices.push(device);
+    set(root, "hardware.usb", devices.into())
 }
 
 fn serial_json(s: &SerialSpec) -> Value {
@@ -808,6 +843,28 @@ pub fn build(value: &Value) -> Result<Machine, String> {
             }
         };
     }
+    let mut usb_keyboard = false;
+    let mut printer = None;
+    for (n, device) in hw.usb.iter().enumerate() {
+        match device {
+            UsbDevice::Named(UsbName::Keyboard) => usb_keyboard = true,
+            UsbDevice::Printer(p) => {
+                let key = format!("hardware.usb[{n}]");
+                let model = printer::MODELS.iter().find(|m| m.id == p.printer);
+                let known = || list(printer::MODELS.iter().map(|m| m.id));
+                let model = *model.ok_or_else(|| format!("{key}.printer: unknown printer {:?}; expected {}", p.printer, known()))?;
+                if p.folder.is_empty() {
+                    return Err(format!("{key}.folder: the printer needs a folder for its PDFs"));
+                }
+                if printer.replace((model, p.folder.clone())).is_some() {
+                    return Err(format!("{key}: only one printer works at a time"));
+                }
+            }
+        }
+    }
+    if usb_keyboard && printer.is_some() && spec.free_usb_ports < 2 {
+        return Err(format!("hardware.usb: the {} has no port for both a USB keyboard and a printer", spec.name));
+    }
     let clock = hw.clock.map(|c| pc::rtc::parse_date(&c.start)).transpose().map_err(|e| format!("hardware.clock.start: {e}"))?;
     let renderer = file.host.renderer;
     if let Some(r) = renderer.as_deref().filter(|r| !["metal", "cpu"].contains(r)) {
@@ -842,7 +899,8 @@ pub fn build(value: &Value) -> Result<Machine, String> {
         cdrom: cdrom.filter(|p| !p.is_empty()),
         floppies: [fda, fdb],
         serial,
-        usb_keyboard: hw.usb.contains(&UsbDevice::Keyboard),
+        usb_keyboard,
+        printer,
         clock,
         renderer,
         capture_mouse: capture_mouse.map_err(|e| format!("host.captureMouse: {e}"))?.unwrap_or_default(),
@@ -911,6 +969,7 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
             "serial": COM_PORTS[..spec.serial_ports],
             "drives": drives,
             "options": options,
+            "freeUSBPorts": spec.free_usb_ports,
             "ownBIOS": b.vendor_bios(),
             "ownSound": spec.onboard_sound,
             "ownSMC": spec.apple(),
@@ -925,6 +984,7 @@ pub fn hardware(roms: &[PathBuf]) -> Value {
             Card::Radeon(chip) => json!({ "id": id, "name": name, "hasBIOS": pc::roms::find(roms, crate::video_bioses(chip)).is_some() }),
             _ => named((id, name)),
         }),
+        "printers": printer::MODELS.map(|m| named((m.id, m.name))),
         "drives": BAYS.iter().map(|b| json!({ "id": b.id, "name": b.name, "type": kind_id(b.kind) })).collect::<Vec<_>>(),
     })
 }
@@ -1050,6 +1110,10 @@ mod tests {
             ("hardware.serial.com5.type=stderr", "hardware.serial.com5"),
             ("hardware.serial.com1.type=lpt", "hardware.serial.com1.type"),
             ("hardware.clock.start=yesterday", "hardware.clock.start"),
+            ("hardware.usb=[\"mouse\"]", "hardware.usb[0]"),
+            ("hardware.usb=[{\"printer\":\"hp-color-laserjet-4550\"}]", "hardware.usb[0]"),
+            ("hardware.usb=[{\"printer\":\"hp-color-laserjet-4550\",\"folder\":\"\"}]", "hardware.usb[0].folder"),
+            ("hardware.usb=[\"keyboard\",{\"printer\":\"epson\",\"folder\":\"x\"}]", "hardware.usb[1].printer"),
             ("host.renderer=vulkan", "host.renderer"),
             ("host.captureMouse=no", "host.captureMouse"),
             ("host.jitCache=16", "host.jitCache"),
@@ -1117,6 +1181,18 @@ mod tests {
         assert_eq!(places(with(Some(&both), &["--no-audio"])), (None, None, vec![2]));
         assert!(with(Some(&both), &["--set", "hardware.slots.pci2.card=sblive"]).is_err());
         assert!(with(None, &["--board", "imac41", "--sound", "sblive"]).is_err(), "no PCI slot");
+    }
+
+    #[test]
+    fn a_printer_goes_beside_the_usb_keyboard_where_there_is_a_port() {
+        let folder = |m: Result<Machine, String>| m.map(|m| (m.usb_keyboard, m.printer.map(|p| p.1)));
+        let set = ["--set", r#"hardware.usb=["keyboard",{"printer":"hp-color-laserjet-4550","folder":"Prints"}]"#];
+        assert_eq!(folder(with(Some(&file(XP)), &["--printer", "/out"])), Ok((false, Some("/out".into()))));
+        assert_eq!(folder(with(Some(&file(XP)), &[&["--board", "p4p800", "--cpu", "p4", "--ram", "512", "--no-net", "--no-audio", "--set", "hardware.board.battery=null", "--set", "hardware.board.boot=null"], &set[..]].concat())), Ok((true, Some("/vms/xp/Prints".into()))), "relative to the file");
+        assert_eq!(folder(with(None, &["--board", "k8n51gmf", "--usb-keyboard", "--printer", "/out"])), Ok((true, Some("/out".into()))));
+        assert_eq!(folder(with(None, &["--board", "imac41", "--printer", "/out"])), Ok((false, Some("/out".into()))));
+        assert!(with(Some(&file(XP)), &set).is_err(), "a PIIX has two ports, and the tablet is in one");
+        assert!(with(None, &["--board", "p3bf", "--usb-keyboard", "--printer", "/out"]).is_err());
     }
 
     #[test]

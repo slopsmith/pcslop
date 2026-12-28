@@ -179,6 +179,13 @@ pub struct Cli {
     ]))]
     pub capture_mouse: Option<String>,
 
+    /// Connect an HP Color LaserJet 4550 by USB, which prints PDFs into DIR
+    #[arg(long, help_heading = "Printer", value_name = "DIR")]
+    pub printer: Option<String>,
+    /// Ghostscript, which makes the PDFs [default: the installed gs]
+    #[arg(long, help_heading = "Printer", value_name = "FILE")]
+    pub ghostscript: Option<PathBuf>,
+
     /// Folder with ROM images, recognized by their contents; may repeat
     ///
     /// PCSLOP_ROMS and ~/Library/Application Support/pcslop/roms are searched too.
