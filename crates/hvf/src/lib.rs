@@ -149,63 +149,37 @@ impl Drop for Vm {
     }
 }
 
-/// Page-aligned anonymous memory suitable for `Vm::map`.
-pub struct GuestMemory {
-    ptr: *mut u8,
-    len: usize,
-}
-
-unsafe impl Send for GuestMemory {}
-
-unsafe extern "C" {
-    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
-    fn munmap(addr: *mut c_void, len: usize) -> i32;
-}
+/// Page-aligned memory suitable for `Vm::map`.
+pub struct GuestMemory(hostmem::HostMemory);
 
 impl GuestMemory {
     pub fn new(len: usize) -> std::io::Result<Self> {
-        const PROT_READ: i32 = 1;
-        const PROT_WRITE: i32 = 2;
-        const MAP_PRIVATE: i32 = 0x2;
-        const MAP_ANON: i32 = 0x1000;
-        let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) };
-        if p as isize == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(GuestMemory { ptr: p as *mut u8, len })
+        hostmem::HostMemory::new(len).map(GuestMemory)
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
-        self.ptr
+        self.0.as_ptr()
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.0.is_empty()
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        &self.0
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        &mut self.0
     }
 
     pub fn write_words(&mut self, offset: usize, words: &[u32]) {
         for (i, w) in words.iter().enumerate() {
             self.as_mut_slice()[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-    }
-}
-
-impl Drop for GuestMemory {
-    fn drop(&mut self) {
-        unsafe {
-            munmap(self.ptr as *mut c_void, self.len);
         }
     }
 }

@@ -7,4 +7,5 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hostmem = { path = "../hostmem" }
 snapshot = { path = "../snapshot" }

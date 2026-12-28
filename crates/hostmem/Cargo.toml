@@ -1,0 +1,9 @@
+[package]
+name = "hostmem"
+description = "Page-aligned host memory that virtual machines can map"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

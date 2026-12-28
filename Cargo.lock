@@ -537,10 +537,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hostmem"
+version = "0.1.0"
+
+[[package]]
 name = "hvf"
 version = "0.1.0"
 dependencies = [
  "a64",
+ "hostmem",
 ]
 
 [[package]]
@@ -1121,6 +1126,7 @@ dependencies = [
  "ac97",
  "emu10k1",
  "hda",
+ "hostmem",
  "ide",
  "net",
  "parallel",
@@ -1664,6 +1670,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vga"
 version = "0.1.0"
 dependencies = [
+ "hostmem",
  "snapshot",
 ]
 

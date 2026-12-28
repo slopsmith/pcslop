@@ -9,11 +9,12 @@
 //! mode. The CRTC applies byte/word/doubleword addressing when scanning out,
 //! as the real hardware does, so plane offsets match the IBM VGA.
 
+use hostmem::HostMemory;
+
 mod memory;
 mod render;
 mod timing;
 pub mod vbe;
-mod vram;
 
 #[cfg(test)]
 mod tests;
@@ -37,7 +38,7 @@ pub struct BankWindow {
 #[derive(snapshot::Snap)]
 pub struct Vga {
     #[snap(skip)]
-    vram: vram::Vram,
+    vram: HostMemory,
     ext_window: Option<BankWindow>,
     misc: u8,
     feature: u8,
@@ -88,7 +89,7 @@ impl Vga {
     /// A VGA with `vram_size` bytes of VRAM, and the Bochs VBE registers only if `dispi` is set.
     pub fn with_vram(vram_size: usize, dispi: bool) -> Self {
         Vga {
-            vram: vram::Vram::new(vram_size),
+            vram: HostMemory::new(vram_size).expect("out of memory for VRAM"),
             ext_window: None,
             misc: 0,
             feature: 0,

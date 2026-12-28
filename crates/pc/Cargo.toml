@@ -11,6 +11,7 @@ snapshot = { path = "../snapshot" }
 ac97 = { path = "../ac97" }
 sound = { path = "../sound" }
 emu10k1 = { path = "../emu10k1" }
+hostmem = { path = "../hostmem" }
 hda = { path = "../hda" }
 ide = { path = "../ide" }
 radeon = { path = "../radeon" }
