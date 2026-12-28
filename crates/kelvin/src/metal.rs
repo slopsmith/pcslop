@@ -29,7 +29,7 @@ use crate::metal_tex::{FastMap, Fx, Gpu, LINEAR_ALIGN, Textures, UnitTable, func
 use crate::msl::{self, Access, FragmentKey, Input, Thin, VertexKey};
 use crate::prims::{self, Fill};
 use crate::ps::{PsState, PsValues};
-use crate::raster::{culled, front_clockwise, is_polygon, line_width};
+use crate::raster::{culled, front_clockwise, is_polygon, line_width, perspective};
 use crate::target::{Clear, Plane, RopState, RopValues, Surface, WindowClip};
 use crate::texture::{Unit, swizzle_masks};
 use crate::vertex::{self, Array, arrays, inline_words, kind};
@@ -985,7 +985,7 @@ impl Metal {
         if b.dirty & dirty::LIGHTS != 0 {
             b.places.lights = batch.put(bytes_of(&Lights::new(ctx)))?;
         }
-        if b.dirty & dirty::ATTRS != 0 {
+        if b.dirty & (dirty::ATTRS | dirty::ARRAYS) != 0 {
             let mut attrs = ctx.attrs;
             attrs[0][3] = 1f32.to_bits();
             b.places.attrs = batch.put(bytes_of(&attrs))?;
@@ -1043,7 +1043,7 @@ impl Metal {
                 }
                 b.vertex = (vertex_key, id);
             }
-            let fragment_key = FragmentKey { ps: ps.clone(), rop: b.rop, access, flat, thin: fill.is_some() };
+            let fragment_key = FragmentKey { ps: ps.clone(), rop: b.rop, access, flat, perspective: perspective(ctx), thin: fill.is_some() };
             if b.fragment.as_ref().is_none_or(|f| f.0 != fragment_key) {
                 let next = self.built.len() as u32;
                 let id = *self.fragment_functions.entry(fragment_key.clone()).or_insert(next);
@@ -1399,7 +1399,7 @@ fn solid(batch: &mut Batch, kind: u32, visits: &Visits, flat: bool, first: bool)
     }
     let mut count = 0;
     let (at, to) = batch.space(12 * n as usize)?;
-    prims::triangles(kind, n, first, |t| {
+    prims::triangles(kind, n, flat, first, |t| {
         for i in t {
             to[4 * count..4 * count + 4].copy_from_slice(&visits.at(i).to_le_bytes());
             count += 1;

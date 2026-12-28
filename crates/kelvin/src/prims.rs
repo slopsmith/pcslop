@@ -21,8 +21,21 @@ impl Fill {
     }
 }
 
-/// Triangles with the vertex that gives a flat color first.
-pub(crate) fn triangles(kind: u32, n: u32, first: bool, mut out: impl FnMut([u32; 3])) {
+/// Triangles, with the vertex that gives the color first if shading is flat.
+///
+/// The chip cuts quads from the first to the third corner. Flat ones are cut
+/// the other way, so that both halves have the last corner, whose color counts.
+pub(crate) fn triangles(kind: u32, n: u32, flat: bool, first: bool, mut out: impl FnMut([u32; 3])) {
+    let mut quad = |v: [u32; 4]| {
+        let [a, b, c, d] = v;
+        if flat {
+            out([d, a, b]);
+            out([d, b, c]);
+        } else {
+            out([a, b, c]);
+            out([a, c, d]);
+        }
+    };
     match kind {
         prim::TRIANGLES => {
             for i in (0..n / 3).map(|i| 3 * i) {
@@ -51,14 +64,12 @@ pub(crate) fn triangles(kind: u32, n: u32, first: bool, mut out: impl FnMut([u32
         }
         prim::QUADS => {
             for i in (0..n / 4).map(|i| 4 * i) {
-                out([i + 3, i, i + 1]);
-                out([i + 3, i + 1, i + 2]);
+                quad([i, i + 1, i + 2, i + 3]);
             }
         }
         prim::QUAD_STRIP => {
             for i in (0..(n / 2).saturating_sub(1)).map(|i| 2 * i) {
-                out([i + 3, i + 2, i]);
-                out([i + 3, i, i + 1]);
+                quad([i + 2, i, i + 1, i + 3]);
             }
         }
         _ => {}
@@ -94,7 +105,11 @@ pub(crate) fn thin(kind: u32, n: u32, first: bool, fill: Fill, mut out: impl FnM
             polygon(&[2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2], 2 * i + 3, fill, &mut out);
         }),
         prim::POLYGON if n > 2 => polygon(&(0..n).collect::<Vec<_>>(), 0, fill, &mut out),
-        _ => triangles(kind, n, first, |t| polygon(&t, t[0], fill, &mut out)),
+        // The side between the first two corners comes last.
+        _ => triangles(kind, n, true, first, |t| {
+            let v = if first { [t[1], t[2], t[0]] } else { [t[2], t[0], t[1]] };
+            polygon(&v, t[0], fill, &mut out)
+        }),
     }
 }
 
@@ -112,7 +127,7 @@ mod tests {
 
     fn list(kind: u32, n: u32, first: bool) -> Vec<[u32; 3]> {
         let mut out = Vec::new();
-        triangles(kind, n, first, |t| out.push(t));
+        triangles(kind, n, true, first, |t| out.push(t));
         out
     }
 

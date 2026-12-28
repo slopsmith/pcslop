@@ -123,6 +123,61 @@ pub(crate) fn read(mem: &mut dyn Memory, dma: &Dma, offset: u32, buf: &mut [u8])
 
 pub(crate) type Attributes = [[f32; 4]; ATTRIBUTES];
 
+/// One vertex of INLINE_ARRAY words.
+fn unpack(arrays: &[Array; ATTRIBUTES], words: &[u32], v: &mut Attributes) {
+    let mut at = 0;
+    for (i, array) in arrays.iter().enumerate().filter(|a| a.1.size != 0) {
+        let n = array.bytes().div_ceil(4);
+        let mut b = [0; 16];
+        for (b, w) in b.as_chunks_mut().0.iter_mut().zip(&words[at..at + n]) {
+            *b = w.to_le_bytes();
+        }
+        v[i] = decode(array.kind, array.size, &b);
+        at += n;
+    }
+}
+
+/// One vertex of the arrays in memory.
+fn fetch(arrays: &[Array; ATTRIBUTES], dmas: &[Option<Dma>; 2], index: u32, mem: &mut dyn Memory, v: &mut Attributes) {
+    for (i, array) in arrays.iter().enumerate().filter(|a| a.1.size != 0) {
+        let mut b = [0; 16];
+        if let Some(dma) = &dmas[array.second as usize] {
+            let at = array.offset as u64 + index as u64 * array.stride as u64;
+            read(mem, dma, at.min(u32::MAX as u64) as u32, &mut b[..array.bytes()]);
+        }
+        v[i] = decode(array.kind, array.size, &b);
+    }
+}
+
+fn vertex_dmas(ctx: &Context, mem: &mut dyn Memory) -> [Option<Dma>; 2] {
+    [SET_CONTEXT_DMA_VERTEX_A, SET_CONTEXT_DMA_VERTEX_B].map(|m| mem.dma(ctx.reg(m)))
+}
+
+/// Attributes from arrays keep the value of the last vertex drawn, for later
+/// draws without those arrays.
+pub(crate) fn carry(ctx: &mut Context, mem: &mut dyn Memory) {
+    let a = &ctx.assembly;
+    let last = match a.source {
+        Source::None | Source::Immediate => return,
+        Source::Inline => None,
+        _ => match (a.words.last(), a.runs.last()) {
+            (Some(&index), _) => Some(index),
+            (_, Some(&(start, count))) => Some(start + count - 1),
+            _ => return,
+        },
+    };
+    let arrays = arrays(ctx);
+    let mut v: Attributes = ctx.attrs.map(|a| a.map(f32::from_bits));
+    if let Some(index) = last {
+        fetch(&arrays, &vertex_dmas(ctx, mem), index, mem, &mut v);
+    } else {
+        let stride = inline_words(&arrays);
+        let Some(words) = a.words.chunks_exact(stride.max(1)).last() else { return };
+        unpack(&arrays, words, &mut v);
+    }
+    ctx.attrs = v.map(|a| a.map(f32::to_bits));
+}
+
 /// The attributes of all vertices of a primitive.
 pub(crate) fn assemble(ctx: &Context, mem: &mut dyn Memory, limit: usize) -> Vec<Attributes> {
     let arrays = arrays(ctx);
@@ -148,33 +203,16 @@ pub(crate) fn assemble(ctx: &Context, mem: &mut dyn Memory, limit: usize) -> Vec
             let stride = inline_words(&arrays);
             for words in a.words.chunks_exact(stride.max(1)).take(limit) {
                 let mut v = current;
-                let mut at = 0;
-                for (i, array) in arrays.iter().enumerate().filter(|a| a.1.size != 0) {
-                    let n = array.bytes().div_ceil(4);
-                    let mut b = [0; 16];
-                    for (b, w) in b.as_chunks_mut().0.iter_mut().zip(&words[at..at + n]) {
-                        *b = w.to_le_bytes();
-                    }
-                    v[i] = decode(array.kind, array.size, &b);
-                    at += n;
-                }
+                unpack(&arrays, words, &mut v);
                 out.push(v);
             }
         }
         Source::Arrays | Source::Elements => {
-            let dmas = [SET_CONTEXT_DMA_VERTEX_A, SET_CONTEXT_DMA_VERTEX_B].map(|m| mem.dma(ctx.reg(m)));
+            let dmas = vertex_dmas(ctx, mem);
             let runs = a.runs.iter().flat_map(|&(start, count)| start..start + count);
             for index in runs.chain(a.words.iter().copied()).take(limit) {
                 let mut v = current;
-                for (i, array) in arrays.iter().enumerate().filter(|a| a.1.size != 0) {
-                    let mut b = [0; 16];
-                    if let Some(dma) = &dmas[array.second as usize] {
-                        let at = array.offset as u64 + index as u64 * array.stride as u64;
-                        let at = at.min(u32::MAX as u64) as u32;
-                        read(mem, dma, at, &mut b[..array.bytes()]);
-                    }
-                    v[i] = decode(array.kind, array.size, &b);
-                }
+                fetch(&arrays, &dmas, index, mem, &mut v);
                 out.push(v);
             }
         }

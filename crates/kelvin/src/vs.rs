@@ -8,7 +8,7 @@
 use crate::context::{Context, attr, xfctx};
 use crate::methods::*;
 use crate::vertex::Attributes;
-use crate::vp::{self, V4, away_from_zero, dot, out};
+use crate::vp::{self, V4, away_from_zero, dot, mul, out};
 
 /// Everything that selects vertex code. Part of a pipeline's key.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -18,21 +18,10 @@ pub(crate) struct VsState {
     pub separate_specular: bool,
     /// Specular alpha comes from the vertex instead of being 1.
     pub specular_alpha: bool,
-    pub fog: bool,
-    pub fog_mode: FogMode,
-    pub fog_abs: bool,
     pub point_params: bool,
     pub two_side: bool,
     /// Zero for programs.
     pub ff: Ff,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub(crate) enum FogMode {
-    #[default]
-    Linear,
-    Exp,
-    Exp2,
 }
 
 /// Where a material color comes from.
@@ -87,14 +76,6 @@ impl VsState {
         let program = ctx.reg(SET_TRANSFORM_EXECUTION_MODE) & 3 == 2;
         let control = ctx.reg(SET_LIGHT_CONTROL);
         let fog = ctx.flag(SET_FOG_ENABLE);
-        let (fog_mode, fog_abs) = match ctx.reg(SET_FOG_MODE) {
-            0x800 => (FogMode::Exp, false),
-            0x801 => (FogMode::Exp2, false),
-            0x802 => (FogMode::Exp, true),
-            0x803 => (FogMode::Exp2, true),
-            0x804 => (FogMode::Linear, true),
-            _ => (FogMode::Linear, false),
-        };
         let lighting = ctx.flag(SET_LIGHTING_ENABLE);
         let ff = if program { Ff::default() } else { Ff::new(ctx, control, lighting, fog) };
         VsState {
@@ -102,9 +83,6 @@ impl VsState {
             specular: ctx.flag(SET_SPECULAR_ENABLE),
             separate_specular: control & 1 != 0,
             specular_alpha: control & 1 << 17 != 0,
-            fog,
-            fog_mode: if fog { fog_mode } else { FogMode::Linear },
-            fog_abs: fog && fog_abs,
             point_params: ctx.flag(SET_POINT_PARAMS_ENABLE),
             two_side: ctx.flag(SET_TWO_SIDED_LIGHT_EN),
             ff,
@@ -181,7 +159,6 @@ pub(crate) struct Lights {
     pub back_emission: V4,
     pub specular: V4,
     pub back_specular: V4,
-    pub fog: V4,
     pub point: [V4; 2],
 }
 
@@ -216,11 +193,15 @@ impl Lights {
             back_emission: v3(SET_BACK_MATERIAL_EMISSION, ctx.regf(SET_BACK_MATERIAL_ALPHA)),
             specular: v3(SET_SPECULAR_PARAMS, 0.0),
             back_specular: v3(SET_SPECULAR_PARAMS_BACK, 0.0),
-            fog: v3(SET_FOG_PARAMS, 0.0),
             point: [v4(SET_POINT_PARAMS), v4(SET_POINT_PARAMS + 16)],
         }
     }
 }
+
+/// Fog distances that stand for infinity and NaN, so that they reach the
+/// pixels of all primitives with such a corner.
+pub(crate) const FOG_INFINITE: f32 = 1e30;
+pub(crate) const FOG_NAN: f32 = 1e36;
 
 /// A vertex ready for the rasterizer.
 #[derive(Clone, Copy, Debug, Default)]
@@ -301,7 +282,9 @@ impl Processor {
         if !self.state.point_params {
             o[out::PTS][0] = self.point_size;
         }
-        let color = |v: V4| v.map(|x| if x.is_nan() { 1.0 } else { x.clamp(0.0, 1.0) });
+        o[out::PTS][0] = o[out::PTS][0].min(63.875);
+        // Colors are bytes before they are interpolated.
+        let color = |v: V4| v.map(|x| if x.is_nan() { 1.0 } else { (x.clamp(0.0, 1.0) * 255.0 - 0.5).ceil() / 255.0 });
         let second = |v: V4| {
             if !self.state.specular {
                 return [0.0, 0.0, 0.0, 1.0];
@@ -318,34 +301,9 @@ impl Processor {
             d1: second(o[out::D1]),
             b0: color(o[out::B0]),
             b1: second(o[out::B1]),
-            fog: self.fog_factor(fog),
+            fog: if fog.is_nan() { FOG_NAN } else { fog.clamp(-FOG_INFINITE, FOG_INFINITE) },
             point: o[out::PTS][0],
             t: std::array::from_fn(|t| o[out::T0 + t]),
-        }
-    }
-
-    fn fog_factor(&self, d: f32) -> f32 {
-        if !self.state.fog {
-            return 1.0;
-        }
-        let p = self.lights.fog;
-        let f = match self.state.fog_mode {
-            FogMode::Linear => p[0] + d * p[1] - 1.0,
-            FogMode::Exp => p[0] + (d * p[1] * 16.0).exp2() - 1.5,
-            FogMode::Exp2 => p[0] + (-d * d * p[1] * p[1] * 32.0).exp2() - 1.5,
-        };
-        let (infinite, nan) = match self.state.fog_mode {
-            FogMode::Linear => (1.0, 1.0),
-            FogMode::Exp if !self.state.fog_abs => (1.0, 1.0),
-            _ => (0.0, 0.0),
-        };
-        let f = if self.state.fog_abs { f.abs() } else { f };
-        if d.is_infinite() {
-            infinite
-        } else if f.is_nan() {
-            nan
-        } else {
-            f.clamp(-f32::MAX, f32::MAX)
         }
     }
 
@@ -396,7 +354,7 @@ impl Processor {
             o[out::B0] = v[attr::BACK_DIFFUSE];
             o[out::B1] = v[attr::BACK_SPECULAR];
         }
-        if s.specular && !s.separate_specular {
+        if !(s.specular && s.separate_specular) {
             if ff.lighting {
                 for (to, from) in [(out::D0, out::D1), (out::B0, out::B1)] {
                     let add = o[from];
@@ -412,11 +370,12 @@ impl Processor {
         }
 
         let plane = c[xfctx::FOG_PLANE];
+        let from = [eye[0] / eye[3], eye[1] / eye[3], eye[2] / eye[3]];
         *fog = match ff.foggen {
             foggen::SPEC_ALPHA => specular[3].clamp(0.0, 1.0),
-            foggen::RADIAL => dot(&eye[..3], &eye[..3]).sqrt(),
-            foggen::PLANAR => dot(&plane[..3], &eye[..3]) + plane[3],
-            foggen::ABS_PLANAR => (dot(&plane[..3], &eye[..3]) + plane[3]).abs(),
+            foggen::RADIAL => dot(&from, &from).sqrt(),
+            foggen::PLANAR => dot(&plane[..3], &from) + plane[3],
+            foggen::ABS_PLANAR => (dot(&plane[..3], &from) + plane[3]).abs(),
             _ => v[attr::FOG][0],
         };
 
@@ -508,7 +467,7 @@ impl Processor {
                     fade = 1.0 / (light.attenuation[0] + light.attenuation[1] * d + light.attenuation[2] * d * d);
                 }
                 if kind == light::SPOT {
-                    fade *= spot(dot(&light.spot[..3], &to_light) + light.spot[3], light.falloff);
+                    fade = mul(fade, spot(dot(&light.spot[..3], &to_light) + light.spot[3], light.falloff));
                 }
                 let (nl, nh) = (dot(&normal, &to_light).max(0.0), dot(&normal, &half).max(0.0));
                 let shine = shine(nh, nl > 0.0, params);
@@ -519,8 +478,8 @@ impl Processor {
                 };
                 let (a, d, s) = (pick(ambient), pick(shade), pick(shine_source));
                 for i in 0..3 {
-                    first[i] += a[i] * (colors[0][i] * fade) + d[i] * (colors[1][i] * fade * nl);
-                    second[i] += s[i] * (colors[2][i] * fade * shine);
+                    first[i] += mul(a[i], mul(colors[0][i], fade)) + mul(d[i], mul(mul(colors[1][i], fade), nl));
+                    second[i] += mul(s[i], mul(mul(colors[2][i], fade), shine));
                 }
             }
             let alpha = match shade {
@@ -536,17 +495,15 @@ impl Processor {
 }
 
 fn spot(s: f32, falloff: V4) -> f32 {
+    let s = s.min(1.0);
     if s <= 0.0 || s <= -falloff[0] {
         return 0.0;
     }
-    if s >= 1.0 {
-        return 1.0;
-    }
     let d = falloff[1] * s + falloff[2];
     if d == 0.0 {
-        1.0
+        10000.0
     } else if d > 0.0 {
-        ((s + falloff[0]) / d).clamp(0.0, 1.0)
+        ((s + falloff[0]) / d).clamp(0.0, 10000.0)
     } else {
         0.0
     }
@@ -554,8 +511,5 @@ fn spot(s: f32, falloff: V4) -> f32 {
 
 /// Pixels, from the register's eighths.
 pub(crate) fn point_size(ctx: &Context) -> f32 {
-    match ctx.reg(SET_POINT_SIZE) & 0x1ff {
-        0 => 1.0,
-        n => n as f32 / 8.0,
-    }
+    ctx.reg(SET_POINT_SIZE) as f32 / 8.0
 }

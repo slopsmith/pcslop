@@ -4,6 +4,7 @@ use crate::methods::*;
 use crate::vp::asm::{S, W, X, XYZW, Y, Z, end, op};
 use crate::*;
 
+mod hardware;
 mod pixels;
 mod random;
 mod state;
@@ -104,6 +105,7 @@ impl Rig {
         rig.m(SET_FRONT_POLYGON_MODE, 0x1b02);
         rig.m(SET_BACK_POLYGON_MODE, 0x1b02);
         rig.m(SET_SHADE_MODE, 0x1d01);
+        rig.m(SET_CONTROL0, 1 << 20);
         rig.final_combiner(PASS_V0);
         rig.pass_through();
         rig

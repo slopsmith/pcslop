@@ -34,7 +34,6 @@ struct Lights {
     Light lights[8];
     float4 scene_ambient, emission, back_scene_ambient, back_emission;
     float4 specular, back_specular;
-    float4 fog;
     float4 point[2];
 };
 
@@ -127,10 +126,10 @@ static float shine(float x, bool lit, float4 p) {
 }
 
 static float spot(float s, float4 falloff) {
+    s = isnan(s) ? 1.0 : min(s, 1.0);
     if (s <= 0.0 || s <= -falloff.x) return 0.0;
-    if (s >= 1.0) return 1.0;
     float d = falloff.y * s + falloff.z;
-    return d == 0.0 ? 1.0 : d > 0.0 ? clamp((s + falloff.x) / d, 0.0, 1.0) : 0.0;
+    return d == 0.0 ? 10000.0 : d > 0.0 ? clamp((s + falloff.x) / d, 0.0, 10000.0) : 0.0;
 }
 
 static float3 pick(uint source, float4 diffuse, float4 specular) {
@@ -186,14 +185,14 @@ static void light(thread Raw &o, thread const Vertices &in, float4 eye, float3 n
                 half_vector = unit(to_light + viewer);
                 fade = 1.0 / (li.attenuation.x + li.attenuation.y * d + li.attenuation.z * d * d);
             }
-            if (kind == 3) fade *= spot(dot(li.spot.xyz, to_light) + li.spot.w, li.falloff);
+            if (kind == 3) fade = mul(fade, spot(dot(li.spot.xyz, to_light) + li.spot.w, li.falloff));
             float nl = max(dot(n, to_light), 0.0), nh = max(dot(n, half_vector), 0.0);
             float s = shine(nh, nl > 0.0, params);
             float3 a = back ? li.back_ambient.xyz : li.ambient.xyz;
             float3 d = back ? li.back_diffuse.xyz : li.diffuse.xyz;
             float3 h = back ? li.back_specular.xyz : li.specular.xyz;
-            first += pick(ambient, diffuse, specular) * (a * fade) + pick(shaded, diffuse, specular) * (d * fade * nl);
-            second += pick(shiny, diffuse, specular) * (h * fade * s);
+            first += mul(pick(ambient, diffuse, specular), mul(a, fade)) + mul(pick(shaded, diffuse, specular), mul(mul(d, fade), nl));
+            second += mul(pick(shiny, diffuse, specular), mul(mul(h, fade), s));
         }
         float alpha = shaded == 0 ? glow.w : shaded == 1 ? diffuse.w : specular.w;
         if (back) {
@@ -244,7 +243,7 @@ static Raw fixed_function(thread const Vertices &in, thread const float4 *v) {
         o.b0 = v[7];
         o.b1 = v[8];
     }
-    if (SPECULAR && !SEPARATE_SPECULAR) {
+    if (!(SPECULAR && SEPARATE_SPECULAR)) {
         if (LIGHTING) {
             o.d0.xyz += o.d1.xyz;
             o.b0.xyz += o.b1.xyz;
@@ -258,11 +257,12 @@ static Raw fixed_function(thread const Vertices &in, thread const float4 *v) {
     }
 
     float4 plane = c[0x39];
+    float3 from = eye.xyz / eye.w;
     switch (FOGGEN) {
     case 0: o.fog = clamp(specular.w, 0.0, 1.0); break;
-    case 1: o.fog = length3(eye.xyz); break;
-    case 2: o.fog = dot(plane.xyz, eye.xyz) + plane.w; break;
-    case 3: o.fog = abs(dot(plane.xyz, eye.xyz) + plane.w); break;
+    case 1: o.fog = length3(from); break;
+    case 2: o.fog = dot3(plane, float4(from, 0.0)) + plane.w; break;
+    case 3: o.fog = abs(dot3(plane, float4(from, 0.0)) + plane.w); break;
     default: o.fog = v[5].x;
     }
 
@@ -280,24 +280,10 @@ static Raw fixed_function(thread const Vertices &in, thread const float4 *v) {
     return o;
 }
 
-static float fog_factor(float d, float4 p) {
-    if (!FOG) return 1.0;
-    float f, infinite = 1.0;
-    if (FOG_MODE == 0) {
-        f = p.x + d * p.y - 1.0;
-    } else if (FOG_MODE == 1) {
-        f = p.x + exp2(d * p.y * 16.0) - 1.5;
-        if (FOG_ABS) infinite = 0.0;
-    } else {
-        f = p.x + exp2(-d * d * p.y * p.y * 32.0) - 1.5;
-        infinite = 0.0;
-    }
-    if (FOG_ABS) f = abs(f);
-    if (isinf(d) || isnan(f)) return infinite;
-    return clamp(f, -FLT_MAX, FLT_MAX);
+// Colors are bytes before they are interpolated.
+static float4 first_color(float4 v) {
+    return select(ceil(clamp(v, 0.0, 1.0) * 255.0 - 0.5) / 255.0, float4(1.0), isnan(v));
 }
-
-static float4 first_color(float4 v) { return select(clamp(v, 0.0, 1.0), float4(1.0), isnan(v)); }
 
 static float4 second_color(float4 v) {
     if (!SPECULAR) return float4(0.0, 0.0, 0.0, 1.0);
@@ -311,11 +297,12 @@ static Raw shade(thread const Vertices &in, uint index) {
     Raw o = shade_vertex(in, index);
     o.pos.xy = trunc(o.pos.xy * 16.0) / 16.0;
     if (!POINT_PARAMS) o.point = in.u.point_size;
+    o.point = min(o.point, 63.875);
     o.d0 = first_color(o.d0);
     o.d1 = second_color(o.d1);
     o.b0 = first_color(o.b0);
     o.b1 = second_color(o.b1);
-    o.fog = fog_factor(o.fog, in.l.fog);
+    o.fog = isnan(o.fog) ? 1e36 : clamp(o.fog, -1e30, 1e30);
     // Samples, times w as the rasterizer wants it.
     o.pos.xy *= in.u.samples;
     o.pos.xyz *= o.pos.w;
@@ -421,12 +408,14 @@ vertex Varyings vs(uint id [[vertex_id]], const device Thin *list [[buffer(6)]],
     } else {
         Raw b = shade(in, thin.ends.y);
         float wa = a.pos.w, wb = b.pos.w;
-        if (wa < NEAR && wb < NEAR) return nothing;
+        if ((wa < NEAR && wb < NEAR) || u.line_width == 0.0) return nothing;
         if (wa < NEAR) a = mix_raw(a, b, (NEAR - wa) / (wb - wa));
         else if (wb < NEAR) b = mix_raw(b, a, (NEAR - wb) / (wa - wb));
-        float2 d = abs(b.pos.xy / b.pos.w - a.pos.xy / a.pos.w);
+        float2 d = (b.pos.xy / b.pos.w - a.pos.xy / a.pos.w) / u.samples;
         if (d.x == 0.0 && d.y == 0.0) return nothing;
-        float2 side = u.line_width * u.samples / 2.0 * (d.x >= d.y ? float2(0.0, 1.0) : float2(1.0, 0.0));
+        float2 across = u.line_width > 1.0 ? float2(-d.y, d.x) / sqrt(d.x * d.x + d.y * d.y)
+            : abs(d.x) >= abs(d.y) ? float2(0.0, 1.0) : float2(1.0, 0.0);
+        float2 side = u.line_width / 2.0 * across * u.samples;
         if (corner.x) a = b;
         a.pos.xy += side * (corner.y ? 1.0 : -1.0) * a.pos.w;
     }

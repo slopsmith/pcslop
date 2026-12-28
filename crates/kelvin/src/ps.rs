@@ -7,7 +7,7 @@
 
 use crate::context::Context;
 use crate::methods::*;
-use crate::texture::{Shape, Texture, Unit, Wrap, cube_face};
+use crate::texture::{Shape, Texel, Texture, Unit, Wrap, cube_face, texel};
 use crate::vp::{V4, dot};
 
 /// Texture shader modes.
@@ -21,6 +21,7 @@ pub(crate) mod mode {
     pub const BUMP: u8 = 6;
     pub const BUMP_LUMINANCE: u8 = 7;
     pub const DOT_ST: u8 = 9;
+    pub const DOT_ZW: u8 = 0xa;
     pub const DOT_REFLECT_DIFFUSE: u8 = 0xb;
     pub const DOT_REFLECT_SPECULAR: u8 = 0xc;
     pub const DOT_STR_3D: u8 = 0xd;
@@ -61,10 +62,13 @@ pub(crate) struct Sampled {
     pub bordered: bool,
     /// Texels beyond the edge have a color that is not black.
     pub border: bool,
-    pub kernel: bool,
+    /// As in [`crate::texture::Sampler`].
+    pub kernel: u8,
     pub alpha_kill: bool,
     pub color_key: u8,
     pub signed: u8,
+    /// Two numbers of 16 bits, or one.
+    pub wide: Option<Texel>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -87,6 +91,17 @@ pub(crate) struct Combiner {
     pub alpha_out: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub(crate) enum Fog {
+    #[default]
+    Off,
+    Linear,
+    LinearAbs,
+    Exp,
+    ExpAbs,
+    Exp2,
+}
+
 /// Everything that selects fragment code before the framebuffer. Part of a
 /// pipeline's key.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -100,6 +115,7 @@ pub(crate) struct PsState {
     /// 0 to 7 as in GL; 7 without a test.
     pub alpha_func: u8,
     pub shadow_func: u8,
+    pub fog: Fog,
     pub two_side: bool,
     pub point_sprite: bool,
 }
@@ -109,6 +125,11 @@ pub(crate) fn func(gl: u32) -> u8 {
 }
 
 impl PsState {
+    /// The stage that makes the fragment's depth.
+    pub fn depth_stage(&self) -> Option<usize> {
+        (1..4).find(|&i| self.stages[i].mode == mode::DOT_ZW)
+    }
+
     pub fn new(ctx: &Context, units: &[Option<Unit>; 4], points: bool) -> Self {
         let control = ctx.reg(SET_COMBINER_CONTROL);
         let program = ctx.reg(SET_SHADER_STAGE_PROGRAM);
@@ -134,10 +155,11 @@ impl PsState {
                     smooth_depth: u.image.depth_format() && u.sampler.mag_linear,
                     bordered: u.bordered.is_some(),
                     border: u.sampler.wrap.contains(&Wrap::Border) && u.sampler.border != 0,
-                    kernel: u.sampler.kernel != 0,
+                    kernel: u.sampler.kernel,
                     alpha_kill: u.alpha_kill,
                     color_key: u.color_key,
                     signed: u.image.signed,
+                    wide: Some(u.image.texel).filter(|t| t.wide()),
                 }),
             }
         });
@@ -158,6 +180,14 @@ impl PsState {
             unique: [control >> 12 & 1 != 0, control >> 16 & 1 != 0],
             alpha_func: if ctx.flag(SET_ALPHA_TEST_ENABLE) { func(ctx.reg(SET_ALPHA_FUNC)) } else { 7 },
             shadow_func: if shadows { func(ctx.reg(SET_SHADOW_COMPARE_FUNC)) } else { 0 },
+            fog: match ctx.reg(SET_FOG_MODE) {
+                _ if !ctx.flag(SET_FOG_ENABLE) => Fog::Off,
+                0x800 => Fog::Exp,
+                0x801 | 0x803 => Fog::Exp2,
+                0x802 => Fog::ExpAbs,
+                0x804 => Fog::LinearAbs,
+                _ => Fog::Linear,
+            },
             two_side: ctx.flag(SET_TWO_SIDED_LIGHT_EN),
             point_sprite: points && ctx.flag(SET_POINT_SMOOTH_ENABLE),
         }
@@ -184,7 +214,9 @@ pub(crate) struct PsValues {
     pub key_mask: [u32; 4],
     pub eye: V4,
     pub alpha_ref: f32,
-    pub pad: [f32; 3],
+    /// Bias and factor.
+    pub fog: [f32; 2],
+    pub pad: f32,
 }
 
 fn argb(v: u32) -> V4 {
@@ -223,9 +255,27 @@ impl PsValues {
         }
         let eye = ctx.reg3(0x181c);
         v.eye = [eye[0], eye[1], eye[2], 0.0];
+        v.fog = [ctx.regf(SET_FOG_PARAMS), ctx.regf(SET_FOG_PARAMS + 4)];
         v.alpha_ref = (ctx.reg(SET_ALPHA_REF) & 0xff) as f32;
         v
     }
+}
+
+/// How much of a color fog leaves, from the interpolated distance.
+fn fog_factor(mode: Fog, d: f32, [bias, factor]: [f32; 2]) -> f32 {
+    let (endless, nan) = (d.abs() > 1e20, d.abs() > 1e33);
+    let d = if endless && factor == 0.0 { 0.0 } else { d };
+    let x = bias - 1.5 + d * factor;
+    let (f, unknown) = match mode {
+        Fog::Off => return 1.0,
+        Fog::Linear => (bias - 1.0 + d * factor, 1.0),
+        Fog::LinearAbs => (bias - 1.0 + d.abs() * factor, 1.0),
+        Fog::Exp => ((16.0 * x).exp2(), 1.0),
+        Fog::ExpAbs => ((-16.0 * x.abs()).exp2(), 0.0),
+        Fog::Exp2 => ((-32.0 * x * x).exp2(), 0.0),
+    };
+    let linear = matches!(mode, Fog::Linear | Fog::LinearAbs);
+    if nan || endless && (linear || factor != 0.0) { unknown } else { f.clamp(0.0, 1.0) }
 }
 
 /// What the rasterizer gives for one pixel.
@@ -253,7 +303,12 @@ pub(crate) fn compare(func: u8, a: f32, b: f32) -> bool {
 /// Bytes as two's complement.
 fn sign3(x: f32) -> f32 {
     let x = x * 255.0;
-    if x >= 128.0 { (x - 256.0) / 127.0 } else { x / 127.0 }
+    if x >= 127.5 { (x - 256.0) / 127.0 } else { x / 127.0 }
+}
+
+/// The depth of a quotient, in depth units.
+fn divided_depth(q: f32) -> f32 {
+    if q < 0.0 { 16777215.0 } else { q.min(16777215.0) }
 }
 
 fn map_dot(mapping: u8, t: V4) -> [f32; 3] {
@@ -310,12 +365,18 @@ impl Shader<'_> {
     /// Colors of a 2x2 block of pixels; None where one was killed. The
     /// block's pixels must all have valid inputs, covered or not, because
     /// mipmap levels come from their differences.
-    pub fn run(&self, f: &Quad<Fragment>) -> Quad<Option<V4>> {
+    /// Depths too, if a texture shader makes them.
+    pub fn run(&self, f: &Quad<Fragment>, depth: &mut Quad<f32>) -> Quad<Option<V4>> {
         let mut t = [[[0.0, 0.0, 0.0, 1.0f32]; 4]; 4];
+        // The same as bytes, which later stages read whatever their signs.
+        let mut raw = t;
         let mut dots = [[0.0f32; 4]; 4];
         let mut dead = [false; 4];
         for (i, stage) in self.state.stages.iter().enumerate() {
-            self.stage(i, stage, f, &mut t, &mut dots, &mut dead);
+            self.stage(i, stage, f, [&mut t, &mut raw], &mut dots, &mut dead);
+            if stage.mode == mode::DOT_ZW && i > 0 {
+                *depth = std::array::from_fn(|p| divided_depth(dots[i - 1][p] / dots[i][p]));
+            }
         }
         std::array::from_fn(|p| {
             if dead[p] {
@@ -327,14 +388,14 @@ impl Shader<'_> {
         })
     }
 
-    fn stage(&self, i: usize, s: &Stage, f: &Quad<Fragment>, t: &mut [Quad<V4>; 4], dots: &mut [[f32; 4]; 4], dead: &mut [bool; 4]) {
+    fn stage(&self, i: usize, s: &Stage, f: &Quad<Fragment>, [t, raw]: [&mut [Quad<V4>; 4]; 2], dots: &mut [[f32; 4]; 4], dead: &mut [bool; 4]) {
         let from = s.input as usize;
         let mut coords = [[0.0f32; 4]; 4];
         let mut luminance = [1.0f32; 4];
         for p in 0..4 {
             let c = f[p].t[i];
             let xyz = [c[0], c[1], c[2]];
-            let texel = t[from][p];
+            let texel = raw[from][p];
             if matches!(s.mode, mode::DOT_ST..=mode::DOT_STR_CUBE | mode::DOT_PRODUCT | mode::DOT_REFLECT_CONST) {
                 dots[i][p] = dot(&xyz, &map_dot(s.mapping, texel));
             }
@@ -346,20 +407,19 @@ impl Shader<'_> {
                 }
                 mode::PASS_THROUGH => {
                     t[i][p] = c.map(|x| x.clamp(0.0, 1.0));
+                    raw[i][p] = t[i][p];
                     continue;
                 }
                 mode::CLIP_PLANE => {
                     dead[p] |= (0..4).any(|n| if s.compare & 1 << n != 0 { c[n] >= 0.0 } else { c[n] < 0.0 });
-                    t[i][p] = [0.0; 4];
+                    (t[i][p], raw[i][p]) = ([0.0; 4], [0.0; 4]);
                     continue;
                 }
                 mode::PROJECT_2D => [c[0] / c[3], c[1] / c[3], 0.0, 0.0],
                 mode::PROJECT_3D => [c[0] / c[3], c[1] / c[3], c[2] / c[3], c[2] / c[3]],
                 mode::CUBE => c,
                 mode::BUMP | mode::BUMP_LUMINANCE => {
-                    let signed = self.state.stages[from].unit.map_or(0, |u| u.signed);
-                    let part = |n: usize| if signed & 1 << n != 0 { texel[n] } else { sign3(texel[n]) };
-                    let (ds, dt) = (part(2), part(1));
+                    let (ds, dt) = (sign3(texel[2]), sign3(texel[1]));
                     let m = self.values.bump[i];
                     luminance[p] = texel[0];
                     [c[0] + m[0] * ds + m[2] * dt, c[1] + m[1] * ds + m[3] * dt, c[2], 0.0]
@@ -368,7 +428,7 @@ impl Shader<'_> {
                 mode::DOT_REFLECT_DIFFUSE if i == 2 => {
                     let next = &self.state.stages[3];
                     let c3 = f[p].t[3];
-                    let last = dot(&c3[..3], &map_dot(next.mapping, t[next.input as usize][p]));
+                    let last = dot(&c3[..3], &map_dot(next.mapping, raw[next.input as usize][p]));
                     [d(1), d(2), last, 0.0]
                 }
                 mode::DOT_STR_3D | mode::DOT_STR_CUBE if i == 3 => [d(1), d(2), d(3), 0.0],
@@ -385,7 +445,7 @@ impl Shader<'_> {
                 mode::DEPENDENT_AR => [texel[3], texel[0], 0.0, 0.0],
                 mode::DEPENDENT_GB => [texel[1], texel[2], 0.0, 0.0],
                 _ => {
-                    t[i][p] = [0.0; 4];
+                    (t[i][p], raw[i][p]) = ([0.0; 4], [0.0; 4]);
                     continue;
                 }
             };
@@ -412,6 +472,10 @@ impl Shader<'_> {
                     c = [1.0, c[1], -c[0]];
                 }
                 (faces[p], at[p]) = cube_face(c);
+                if sampled.bordered {
+                    let (inside, texel) = (self.values.inside[i], self.values.texel[i]);
+                    at[p] = std::array::from_fn(|n| if n < 2 { (at[p][n] * inside[n] + 4.0) * texel[n] } else { 0.0 });
+                }
                 continue;
             }
             if wants_cube {
@@ -438,25 +502,25 @@ impl Shader<'_> {
             if sampled.shape == Shape::Cube {
                 sampler.wrap = [Wrap::Edge; 3];
             }
-            t[i][p] = if sampled.depth {
+            [raw[i][p], t[i][p]] = if sampled.depth {
                 let max = self.values.luminance[i][2];
                 let z = if s.mode == mode::PROJECT_3D { coords[p][3].clamp(0.0, max) } else { 0.0 };
                 let func = self.state.shadow_func;
                 sampler.min_linear = sampler.mag_linear;
-                texture.sample(faces[p], at[p], 0.0, &sampler, &|v| [compare(func, v[0], z) as u32 as f32; 4])
+                [texture.sample(faces[p], at[p], 0.0, &sampler, &|v| [compare(func, v[0], z) as u32 as f32; 4]); 2]
             } else {
-                texture.sample(faces[p], at[p], lod, &sampler, &|v| v)
+                texel(texture.sample(faces[p], at[p], lod, &sampler, &|v| v), unit.image.texel, unit.image.signed)
             };
-            let c = &mut t[i][p];
             if s.mode == mode::BUMP_LUMINANCE {
                 let [scale, offset, ..] = self.values.luminance[i];
-                for c in &mut c[..3] {
+                for c in t[i][p][..3].iter_mut().chain(&mut raw[i][p][..3]) {
                     *c *= scale * luminance[p] + offset;
                 }
             }
+            let c = &mut t[i][p];
             dead[p] |= sampled.alpha_kill && c[3] == 0.0;
             if sampled.color_key != 0 {
-                let b = c.map(|x| (x * 255.0 + 0.5) as u32);
+                let b = raw[i][p].map(|x| (x * 255.0 + 0.5) as u32);
                 let color = b[3] << 24 | b[0] << 16 | b[1] << 8 | b[2];
                 if (color ^ self.values.key[i]) & self.values.key_mask[i] == 0 {
                     match sampled.color_key {
@@ -473,7 +537,7 @@ impl Shader<'_> {
         let (state, values) = (self.state, self.values);
         let mut r = [[0.0f32; 4]; 16];
         let fog = values.fog_color;
-        r[reg::FOG as usize] = [fog[0], fog[1], fog[2], f.fog.clamp(0.0, 1.0)];
+        r[reg::FOG as usize] = [fog[0], fog[1], fog[2], fog_factor(self.state.fog, f.fog, values.fog)];
         r[reg::V0 as usize] = f.v0;
         r[reg::V1 as usize] = f.v1;
         r[reg::T0 as usize..reg::T0 as usize + 4].copy_from_slice(t);
@@ -494,7 +558,7 @@ impl Shader<'_> {
         if w0 | w1 == 0 {
             return r[reg::R0 as usize];
         }
-        let flip = |v: V4, on: bool| if on { v.map(|x| 1.0 - x) } else { v };
+        let flip = |v: V4, on: bool| v.map(|x| if on { 1.0 - x.max(0.0) } else { x.max(0.0) });
         let (v1, r0) = (flip(r[reg::V1 as usize], w1 & 0x40 != 0), flip(r[reg::R0 as usize], w1 & 0x20 != 0));
         for i in 0..3 {
             let sum = v1[i] + r0[i];
@@ -531,6 +595,13 @@ fn input(r: &[V4; 16], byte: u32, alpha: bool) -> V4 {
     })
 }
 
+/// When the sum goes to a register that a product also goes to, the register
+/// gets the second product, even if that one goes nowhere itself.
+pub(crate) fn shares_target(word: u32) -> bool {
+    let to = word >> 8 & 15;
+    to == word >> 4 & 15 || to == word & 15
+}
+
 fn portion(r: &mut [V4; 16], before: &[V4; 16], inputs: u32, word: u32, second: bool, alpha: bool) {
     let [a, b, c, d] = [24, 16, 8, 0].map(|s| input(before, inputs >> s, alpha));
     let flags = word >> 12;
@@ -556,6 +627,7 @@ fn portion(r: &mut [V4; 16], before: &[V4; 16], inputs: u32, word: u32, second: 
             x.clamp(-1.0, 1.0)
         })
     };
+    let sum = if shares_target(word) { cd } else { sum };
     for (to, v, blue_to_alpha) in [(word >> 4, ab, flags & 0x80 != 0), (word, cd, flags & 0x40 != 0), (word >> 8, sum, false)] {
         let to = (to & 15) as u8;
         if !matches!(to, reg::V0 | reg::V1 | reg::T0..=reg::R1) {

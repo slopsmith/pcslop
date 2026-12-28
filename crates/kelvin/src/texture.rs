@@ -58,14 +58,21 @@ pub(crate) enum Texel {
     A8b8g8r8 = 21,
     B8g8r8a8 = 22,
     R8g8b8a8 = 23,
+    /// Two numbers of 16 bits: alpha and red, green and blue.
+    Hilo = 24,
 }
 
 impl Texel {
+    /// Filtered as numbers of 16 bits.
+    pub fn wide(self) -> bool {
+        matches!(self, Texel::Y16 | Texel::Hilo)
+    }
+
     pub fn bytes(self) -> usize {
         use Texel::*;
         match self {
             Y8 | Ay8 | I8 | A8 => 1,
-            A8r8g8b8 | X8r8g8b8 | Depth24 | Depth24Float | A8b8g8r8 | B8g8r8a8 | R8g8b8a8 => 4,
+            A8r8g8b8 | X8r8g8b8 | Depth24 | Depth24Float | A8b8g8r8 | B8g8r8a8 | R8g8b8a8 | Hilo => 4,
             _ => 2,
         }
     }
@@ -126,9 +133,9 @@ fn format(code: u32) -> Option<(Texel, Layout)> {
         0x30 => (Depth16, Linear),
         0x31 => (Depth16Float, Linear),
         0x32 => (Y16, Swizzled),
-        0x33 => (A8r8g8b8, Swizzled),
+        0x33 => (Hilo, Swizzled),
         0x35 => (Y16, Linear),
-        0x36 => (A8r8g8b8, Linear),
+        0x36 => (Hilo, Linear),
         0x3a => (A8b8g8r8, Swizzled),
         0x3b => (B8g8r8a8, Swizzled),
         0x3c => (R8g8b8a8, Swizzled),
@@ -256,6 +263,10 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
+    pub fn nudge(&self) -> [f32; 3] {
+        nudge(&self.sampler, [self.image.width, self.image.height, self.image.depth].map(|n| n as f32))
+    }
+
     pub fn new(ctx: &Context, unit: usize) -> Option<Unit> {
         let reg = |method: u32| ctx.reg(method + UNIT * unit as u32);
         let control = reg(SET_TEXTURE_CONTROL0);
@@ -432,7 +443,8 @@ fn color(texel: Texel, b: &[u8]) -> V4 {
         A8y8 => [f(0, 8), f(0, 8), f(0, 8), f(8, 8)],
         R6g5b5 => [f(10, 6), f(5, 5), f(0, 5), 1.0],
         R8b8 => [f(8, 8), f(0, 8), f(0, 8), f(8, 8)],
-        Y16 => [1.0, f(8, 8), f(0, 8), 1.0],
+        Y16 => [0.0, f(0, 16), 0.0, 0.0],
+        Hilo => [f(16, 16), f(0, 16), 0.0, 0.0],
         Depth16 => [w as f32; 4],
         Depth16Float => [float_depth16(w); 4],
         Depth24 => [(w >> 8) as f32; 4],
@@ -572,7 +584,11 @@ impl Texture {
     /// Reads at `coord`, normalized to the first level's size. `lod` is log2
     /// of the texels per pixel.
     pub fn sample(&self, face: usize, coord: [f32; 3], lod: f32, s: &Sampler, pick: &dyn Fn(V4) -> V4) -> V4 {
-        let coord = coord.map(|c| if c.is_finite() { c } else { 0.0 });
+        let mut coord = coord.map(|c| if c.is_finite() { c } else { 0.0 });
+        if self.levels.len() == self.per_face {
+            let nudge = nudge(s, self.levels[0].size.map(|n| n as f32));
+            coord = std::array::from_fn(|i| coord[i] + nudge[i]);
+        }
         if s.kernel != 0 {
             return self.convolve(coord, s, pick);
         }
@@ -594,17 +610,17 @@ impl Texture {
         }
     }
 
+    /// The kernels do not move between texels: they lie on the one that has
+    /// the point.
     fn convolve(&self, coord: [f32; 3], s: &Sampler, pick: &dyn Fn(V4) -> V4) -> V4 {
-        let size = self.levels[0].size;
+        const QUINCUNX: [([f32; 2], f32); 5] = [([0.0, 0.0], 0.5), ([-1.0, 0.0], 0.125), ([1.0, 0.0], 0.125), ([-1.0, 1.0], 0.125), ([1.0, 1.0], 0.125)];
+        const GAUSSIAN: [([f32; 2], f32); 4] = [([-0.5, -0.5], 0.25), ([0.5, -0.5], 0.25), ([-0.5, 0.5], 0.25), ([0.5, 0.5], 0.25)];
+        let size = self.size();
         let mut sum = [0.0; 4];
-        for (i, weight) in [1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0].iter().enumerate() {
-            let at = [
-                coord[0] + (i % 3) as f32 / size[0] as f32 - 1.0 / size[0] as f32,
-                coord[1] + (i / 3) as f32 / size[1] as f32 - 1.0 / size[1] as f32,
-                coord[2],
-            ];
-            let t = self.level(0, 0, at, true, s, pick);
-            sum = std::array::from_fn(|c| sum[c] + t[c] * (weight / 16.0));
+        for (off, weight) in if s.kernel == 1 { &QUINCUNX[..] } else { &GAUSSIAN[..] } {
+            let on = |i: usize| ((coord[i] * size[i]).floor() + 0.5 + off[i]) / size[i];
+            let t = self.level(0, 0, [on(0), on(1), coord[2]], true, s, pick);
+            sum = std::array::from_fn(|c| sum[c] + t[c] * weight);
         }
         sum
     }
@@ -650,23 +666,46 @@ fn level(image: &Image, level: u32, bytes: &[u8], palette: &[V4; 256]) -> Level 
                         }
                     }
                 };
-                texels.push(signed(c, image.signed));
+                texels.push(biased(c, image));
             }
         }
     }
     Level { size: [w as i32, h as i32, d as i32], texels }
 }
 
-fn signed(c: V4, mask: u8) -> V4 {
-    if mask == 0 {
-        return c;
-    }
+/// Signed components move up by half their range, which is how the chip
+/// filters them. [`texel`] undoes it.
+fn biased(c: V4, image: &Image) -> V4 {
+    let (signs, half) = if image.texel.wide() { ([image.signed >> 3 & 1, image.signed >> 1 & 1, 0, 0], 32768.0) } else { (std::array::from_fn(|i| image.signed >> i & 1), 128.0) };
     std::array::from_fn(|i| {
-        if mask & 1 << i == 0 {
+        if signs[i] == 0 {
             return c[i];
         }
-        ((c[i] * 255.0 + 0.5) as u8 as i8 as f32 / 127.0).max(-1.0)
+        let max = 2.0 * half - 1.0;
+        ((c[i] * max).round() + half) % (max + 1.0) / max
     })
+}
+
+/// The bytes a filtered texel has for the chip, over 255, and the numbers
+/// they stand for.
+pub(crate) fn texel(c: V4, texel: Texel, signed: u8) -> [V4; 2] {
+    let raw: V4 = if texel.wide() {
+        let n = |x: f32, sign: u8| (x * 65535.0).round_ties_even() as u16 ^ (sign as u16 & 1) << 15;
+        let [rh, rl] = n(c[0], signed >> 3).to_be_bytes();
+        let [gh, gl] = n(c[1], signed >> 1).to_be_bytes();
+        let ends = if texel == Texel::Y16 { [255; 2] } else { [rl, rh] };
+        [ends[0], gh, gl, ends[1]].map(|b| b as f32 / 255.0)
+    } else {
+        std::array::from_fn(|i| ((c[i] * 255.0).round_ties_even() as u8 ^ (signed >> i & 1) << 7) as f32 / 255.0)
+    };
+    let value = std::array::from_fn(|i| if signed >> i & 1 != 0 { (raw[i] * 255.0).round() as u8 as i8 as f32 / 127.0 } else { raw[i] });
+    [raw, value]
+}
+
+/// The chip rounds coordinates to 1/256 of a texel. Without filtering that
+/// decides which texel a coordinate on an edge gets.
+fn nudge(s: &Sampler, size: [f32; 3]) -> [f32; 3] {
+    if s.mag_linear && s.kernel == 0 { [0.0; 3] } else { size.map(|n| 1.0 / 512.0 / n) }
 }
 
 /// The face a direction points to, and where on it, both 0 to 1.

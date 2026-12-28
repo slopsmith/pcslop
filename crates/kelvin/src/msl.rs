@@ -5,12 +5,12 @@
 use std::fmt::Write;
 
 use crate::context::ATTRIBUTES;
-use crate::ps::{PsState, Sampled, Stage, mode, reg};
+use crate::ps::{shares_target, PsState, Sampled, Stage, mode, reg};
 use crate::target::{RopState, WindowClip, Zeta};
-use crate::texture::Shape;
+use crate::texture::{Shape, Texel};
 use crate::vertex::kind;
 use crate::vp::{Bank, Dest, Ilu, Instr, Mac, Src};
-use crate::vs::{FogMode, VsState};
+use crate::vs::VsState;
 
 const COMMON: &str = include_str!("msl/common.metal");
 const VERTEX: &str = include_str!("msl/vertex.metal");
@@ -75,8 +75,6 @@ pub(crate) fn vertex(key: &VertexKey, instructions: &[Instr]) -> String {
     flag("SPECULAR", s.specular);
     flag("SEPARATE_SPECULAR", s.separate_specular);
     flag("SPECULAR_ALPHA", s.specular_alpha);
-    flag("FOG", s.fog);
-    flag("FOG_ABS", s.fog_abs);
     flag("POINT_PARAMS", s.point_params);
     flag("TWO_SIDE", s.two_side);
     flag("LAST_WEIGHT", ff.last_weight);
@@ -87,15 +85,9 @@ pub(crate) fn vertex(key: &VertexKey, instructions: &[Instr]) -> String {
     flag("POLYGONS", thin.polygons);
     flag("FLAT", thin.flat);
     flag("POINT_SPRITE", thin.sprite);
-    let fog_mode = match s.fog_mode {
-        FogMode::Linear => 0,
-        FogMode::Exp => 1,
-        FogMode::Exp2 => 2,
-    };
     write!(
         out,
-        "constant uint FOG_MODE = {fog_mode};
-constant uint MATRICES = {};
+        "constant uint MATRICES = {};
 constant uint FOGGEN = {};
 constant uint MATERIALS[8] = {{{}}};
 constant uint LIGHTS[8] = {{{}}};
@@ -262,6 +254,7 @@ pub(crate) struct FragmentKey {
     pub rop: RopState,
     pub access: Access,
     pub flat: bool,
+    pub perspective: bool,
     /// The facing comes from the vertex function.
     pub thin: bool,
 }
@@ -280,7 +273,7 @@ fn texture_function(u: &Sampled) -> &'static str {
         (Shape::Cube, _) => "tex_cube",
         (Shape::Volume, false) => "tex_volume",
         (Shape::Volume, true) => "tex_volume_border",
-        _ if u.kernel => "tex_convolve",
+        _ if u.kernel != 0 => "tex_convolve",
         (Shape::Flat, false) => "tex_flat",
         (Shape::Flat, true) => "tex_flat_border",
     }
@@ -289,13 +282,15 @@ fn texture_function(u: &Sampled) -> &'static str {
 pub(crate) fn fragment(key: &FragmentKey) -> String {
     let (ps, rop) = (&key.ps, &key.rop);
     let mut out = String::from(COMMON);
-    out.push_str(if key.flat { "#define COLOR_FLAT , flat\n" } else { "#define COLOR_FLAT\n" });
+    writeln!(out, "constant uint FOG = {};", ps.fog as u8).unwrap();
+    let look = if key.perspective { "center_perspective" } else { "center_no_perspective" };
+    writeln!(out, "#define LOOK {look}\n#define COLOR_LOOK {}", if key.flat { "flat" } else { look }).unwrap();
     out.push_str(PIXEL);
     let color_bytes = rop.color_format.bytes();
     let zeta_bytes = rop.zeta_format.bytes();
     let writes_color = rop.color_mask != 0;
     let tile = matches!(key.access, Access::Tile);
-    let whole = rop.color_format.write_mask(rop.color_mask) == full(color_bytes);
+    let whole = rop.color_format.write_mask(rop.color_mask) | rop.color_format.padding().0 == full(color_bytes);
     // An attachment keeps its value where stencil alone changes only if the
     // shader hands it back.
     let reads_color = writes_color && (rop.blend.is_some() || rop.logic.is_some() || !whole || tile && rop.stencil.is_some());
@@ -350,6 +345,16 @@ pub(crate) fn fragment(key: &FragmentKey) -> String {
         )
         .unwrap();
     }
+    let [w, h] = rop.samples;
+    if rop.stipple && !key.thin {
+        writeln!(out, "    live = live && stippled(rop, xy / uint2({w}, {h}));").unwrap();
+    }
+    if rop.sample_mask || rop.alpha_coverage {
+        writeln!(out, "    uint sample = xy.x % {w} + xy.y % {h} * {w}, block = (xy.x / {w} & 1) + (xy.y / {h} & 1) * 2;").unwrap();
+    }
+    if rop.sample_mask {
+        out.push_str("    live = live && (rop.sample_mask >> (4 * block + sample) & 1) != 0;\n");
+    }
     if let Access::Memory { swizzled } = key.access {
         if writes_color {
             writeln!(out, "    uint color_at = place<{color_bytes}, {swizzled}>(u.color, xy);\n    live = live && color_at != ~0u;").unwrap();
@@ -359,14 +364,34 @@ pub(crate) fn fragment(key: &FragmentKey) -> String {
             writeln!(out, "    uint old_zeta = live ? load<{zeta_bytes}>(vram, zeta_at) : 0;").unwrap();
         }
     }
-    depth(&mut out, rop);
+    let early = ps.depth_stage().is_none();
+    if !early {
+        pixel(&mut out, ps);
+    }
+    depth(&mut out, rop, early);
 
     // Without a stencil operation nothing happens where depth fails, so a
     // block of four pixels that all fail need not be shaded.
     if rop.stencil.is_none() {
         writeln!(out, "    live = live && passes;\n    if (!quad_any(live)) {{ discard_fragment(); {done} }}").unwrap();
     }
-    pixel(&mut out, ps);
+    if early {
+        pixel(&mut out, ps);
+    }
+    if rop.alpha_coverage {
+        let n = w * h;
+        writeln!(
+            out,
+            "    constexpr uint ranks[4] = {{0, 2, 3, 1}};
+    live = live && uint(clamp(c.w, 0.0, 1.0) * {}.0 + 0.5) > ({} - sample) * 4 + ranks[block];",
+            4 * n,
+            n - 1
+        )
+        .unwrap();
+    }
+    if rop.alpha_opaque {
+        out.push_str("    c.w = 1.0;\n");
+    }
     writeln!(out, "    if (!live) {{ discard_fragment(); {done} }}").unwrap();
 
     let memory = !tile;
@@ -404,8 +429,10 @@ fn full(bytes: usize) -> u32 {
 }
 
 /// `passes`, `goes_on`, `new_z` and `new_s` from the depth and stencil state.
-fn depth(out: &mut String, rop: &RopState) {
-    out.push_str(if rop.w_buffer {
+fn depth(out: &mut String, rop: &RopState, interpolated: bool) {
+    out.push_str(if !interpolated {
+        "    float z = new_depth, slope_of = 0.0;\n"
+    } else if rop.w_buffer {
         "    float z = 1.0 / in.pos.w, slope_of = in.pos.w;\n"
     } else {
         "    float z = in.pos.z * u.depth_scale, slope_of = z;\n"
@@ -479,8 +506,10 @@ fn color_output(out: &mut String, rop: &RopState, reads: bool) {
     }
     let mut parts = vec![format!("{}u", format.padding().1)];
     for (axis, (at, n)) in AXES.iter().zip(format.fields()) {
-        if n != 0 {
-            parts.push(format!("uint(clamp(c.{axis}, 0.0, 1.0) * {}.0 + 0.5) << {at}", (1 << n) - 1));
+        match n {
+            0 => {}
+            7 => parts.push(format!("uint(clamp(c.{axis}, 0.0, 1.0) * 255.0 + 0.5) >> 1 << {at}")),
+            _ => parts.push(format!("uint(clamp(c.{axis}, 0.0, 1.0) * {}.0 + 0.5) << {at}", (1 << n) - 1)),
         }
     }
     writeln!(out, "    uint value = {};", parts.join(" | ")).unwrap();
@@ -503,9 +532,10 @@ fn color_output(out: &mut String, rop: &RopState, reads: bool) {
             14 => "~(value & old_color)",
             _ => "~0u",
         };
-        writeln!(out, "    value = {value};").unwrap();
+        let (padding, filling) = format.padding();
+        writeln!(out, "    value = (({value}) & {}u) | {filling}u;", !padding).unwrap();
     }
-    let mask = format.write_mask(rop.color_mask);
+    let mask = format.write_mask(rop.color_mask) | format.padding().0;
     if reads {
         writeln!(out, "    value = (old_color & {}u) | (value & {mask}u);", full(format.bytes()) & !mask).unwrap();
     }
@@ -550,7 +580,8 @@ fn is_dot(mode: u8) -> bool {
 }
 
 fn stage(out: &mut String, ps: &PsState, i: usize, s: &Stage) {
-    let from = format!("t{}", s.input);
+    let raw = |n: usize| if ps.stages[n].unit.is_some_and(|u| u.signed != 0) { format!("raw{n}") } else { format!("t{n}") };
+    let from = raw(s.input as usize);
     if is_dot(s.mode) {
         writeln!(out, "    float dot{i} = dot(in.t{i}.xyz, map_dot({}, {from}));", s.mapping).unwrap();
     }
@@ -569,18 +600,13 @@ fn stage(out: &mut String, ps: &PsState, i: usize, s: &Stage) {
         mode::PROJECT_3D => format!("in.t{i}.xyz / in.t{i}.w"),
         mode::CUBE => format!("in.t{i}.xyz"),
         mode::BUMP | mode::BUMP_LUMINANCE => {
-            let signed = ps.stages[s.input as usize].unit.map_or(0, |u| u.signed);
-            let part = |n: usize| {
-                let axis = AXES[n];
-                if signed & 1 << n != 0 { format!("{from}.{axis}") } else { format!("sign3({from}.xyz).{axis}") }
-            };
-            writeln!(out, "    float2 bump{i} = float2({}, {});", part(2), part(1)).unwrap();
+            writeln!(out, "    float2 bump{i} = sign3({from}.xyz).zy;").unwrap();
             format!("float3(in.t{i}.xy + p.bump[{i}].xy * bump{i}.x + p.bump[{i}].zw * bump{i}.y, in.t{i}.z)")
         }
         mode::DOT_ST if i > 0 => format!("float3({}, {}, 0.0)", dots(i - 1), dots(i)),
         mode::DOT_REFLECT_DIFFUSE if i == 2 => {
             let next = &ps.stages[3];
-            let texel = if next.input == 2 { "float4(0.0, 0.0, 0.0, 1.0)".into() } else { format!("t{}", next.input) };
+            let texel = if next.input == 2 { "float4(0.0, 0.0, 0.0, 1.0)".into() } else { raw(next.input as usize) };
             format!("float3({}, {}, dot(in.t3.xyz, map_dot({}, {texel})))", dots(1), dots(2), next.mapping)
         }
         mode::DOT_STR_3D | mode::DOT_STR_CUBE if i == 3 => format!("float3({}, {}, {})", dots(1), dots(2), dots(3)),
@@ -591,11 +617,15 @@ fn stage(out: &mut String, ps: &PsState, i: usize, s: &Stage) {
         }
         mode::DEPENDENT_AR => format!("float3({from}.wx, 0.0)"),
         mode::DEPENDENT_GB => format!("float3({from}.yz, 0.0)"),
+        mode::DOT_ZW if i > 0 => {
+            return writeln!(out, "    float4 t{i} = 0.0;\n    float new_depth = divided_depth({} / {});", dots(i - 1), dots(i)).unwrap();
+        }
         _ => return writeln!(out, "    float4 t{i} = 0.0;").unwrap(),
     };
     let Some(u) = &s.unit else {
         return writeln!(out, "    float4 t{i} = float4(0.0, 0.0, 0.0, 1.0);").unwrap();
     };
+    let signs = std::array::from_fn::<_, 4, _>(|n| (u.signed >> n & 1).to_string()).join(", ");
     writeln!(out, "    float3 at{i} = {at};").unwrap();
     if u.depth && s.mode == mode::PROJECT_3D {
         writeln!(out, "    float z{i} = clamp(at{i}.z, 0.0, p.luminance[{i}].z);").unwrap();
@@ -609,6 +639,9 @@ fn stage(out: &mut String, ps: &PsState, i: usize, s: &Stage) {
     if u.shape == Shape::Cube {
         if !wants_cube {
             writeln!(out, "    at{i} = float3(1.0, at{i}.y, -at{i}.x);").unwrap();
+        }
+        if u.bordered {
+            writeln!(out, "    at{i} = inside_border(at{i}, p.inside[{i}].xy, p.texel[{i}].xy);").unwrap();
         }
     } else {
         if wants_cube {
@@ -628,10 +661,27 @@ fn stage(out: &mut String, ps: &PsState, i: usize, s: &Stage) {
     if u.depth {
         writeln!(out, "    float4 t{i} = {name}({unit}, at{i}, z{i}, {}, {});", ps.shadow_func, u.smooth_depth).unwrap();
     } else {
-        writeln!(out, "    float4 t{i} = {name}({unit}, at{i});").unwrap();
+        let kernel = match u.kernel {
+            0 => "",
+            1 => ", true",
+            _ => ", false",
+        };
+        let place = if u.signed != 0 { "raw" } else { "t" };
+        let bytes = match u.wide {
+            None if u.signed == 0 => format!("rint({name}({unit}, at{i}{kernel}) * 255.0) / 255.0"),
+            None => format!("raw_bytes({name}({unit}, at{i}{kernel}), bool4({signs}))"),
+            Some(texel) => format!("raw_words({name}({unit}, at{i}{kernel}), bool4({signs}), {})", texel == Texel::Y16),
+        };
+        writeln!(out, "    float4 {place}{i} = {bytes};").unwrap();
+        if u.signed != 0 {
+            writeln!(out, "    float4 t{i} = with_signs(raw{i}, bool4({signs}));").unwrap();
+        }
     }
     if s.mode == mode::BUMP_LUMINANCE {
-        writeln!(out, "    t{i}.xyz *= p.luminance[{i}].x * {from}.x + p.luminance[{i}].y;").unwrap();
+        writeln!(out, "    float light{i} = p.luminance[{i}].x * {from}.x + p.luminance[{i}].y;\n    t{i}.xyz *= light{i};").unwrap();
+        if u.signed != 0 && !u.depth {
+            writeln!(out, "    raw{i}.xyz *= light{i};").unwrap();
+        }
     }
     if u.alpha_kill {
         writeln!(out, "    live = live && t{i}.w != 0.0;").unwrap();
@@ -642,7 +692,7 @@ fn stage(out: &mut String, ps: &PsState, i: usize, s: &Stage) {
             2 => format!("t{i} = 0.0"),
             _ => "live = false".into(),
         };
-        writeln!(out, "    if (((color_bytes(t{i}) ^ p.key[{i}]) & p.key_mask[{i}]) == 0) {hit};").unwrap();
+        writeln!(out, "    if (((color_bytes({}) ^ p.key[{i}]) & p.key_mask[{i}]) == 0) {hit};", raw(i)).unwrap();
     }
 }
 
@@ -694,7 +744,7 @@ fn input(byte: u32, alpha: bool) -> String {
 
 fn combiners(out: &mut String, ps: &PsState) {
     out.push_str(
-        "    float4 fog = float4(p.fog_color.xyz, clamp(in.fog, 0.0, 1.0));
+        "    float4 fog = float4(p.fog_color.xyz, fog_factor(in.fog, p.fog));
     float4 r0 = float4(0.0, 0.0, 0.0, t0.w), r1 = 0.0, k0 = 0.0, k1 = 0.0, sum = 0.0, product = 0.0;
 ",
     );
@@ -716,7 +766,7 @@ fn combiners(out: &mut String, ps: &PsState) {
         return;
     }
     out.push_str("    k0 = p.c0[8];\n    k1 = p.c1[8];\n");
-    let flip = |name: &str, on: bool| if on { format!("(1.0 - {name}.xyz)") } else { format!("{name}.xyz") };
+    let flip = |name: &str, on: bool| if on { format!("(1.0 - max({name}.xyz, 0.0))") } else { format!("max({name}.xyz, 0.0)") };
     let sum = format!("{} + {}", flip("v1", w1 & 0x40 != 0), flip("r0", w1 & 0x20 != 0));
     let sum = if w1 & 0x80 != 0 { format!("clamp({sum}, 0.0, 1.0)") } else { sum };
     writeln!(out, "    sum = float4({sum}, 0.0);").unwrap();
@@ -730,7 +780,7 @@ fn combiners(out: &mut String, ps: &PsState) {
 /// must come after both halves have read their inputs.
 fn portion(out: &mut String, inputs: u32, word: u32, alpha: bool) -> String {
     let flags = word >> 12;
-    let targets = [(word >> 4 & 15, "ab", flags & 0x80 != 0), (word & 15, "cd", flags & 0x40 != 0), (word >> 8 & 15, "ms", false)];
+    let targets = [(word >> 4 & 15, "ab", flags & 0x80 != 0), (word & 15, "cd", flags & 0x40 != 0), (word >> 8 & 15, if shares_target(word) { "cd" } else { "ms" }, false)];
     let writable = |to: u32| matches!(to as u8, reg::V0 | reg::V1 | reg::T0..=reg::R1);
     if !targets.iter().any(|t| writable(t.0)) {
         return String::new();

@@ -55,7 +55,7 @@ fn blending_uses_the_factors_and_the_equation() {
         rig.clear(0x8040_4040, 0);
         rig.m(SET_BLEND_ENABLE, 1);
         rig.many(SET_BLEND_FUNC_SFACTOR, &[0x302, 0x303]);
-        rig.color([1.0, 0.0, 0.5, 0.5]);
+        rig.color([1.0, 0.0, 128.0 / 255.0, 128.0 / 255.0]);
         rig.rect([0.0, 0.0, 8.0, 8.0], 0.0, 1.0);
         assert!(near(rig.pixel(1, 1), 0x80a0_2060), "{:#x}", rig.pixel(1, 1));
         rig.m(SET_BLEND_EQUATION, 0xf005);
@@ -452,7 +452,7 @@ fn a_w_buffer_stores_distance() {
     on_both(0, |rig| {
         rig.clear(0, 0xffff_ff00);
         rig.m(SET_DEPTH_TEST_ENABLE, 1);
-        rig.m(SET_CONTROL0, 1 << 16);
+        rig.m(SET_CONTROL0, 1 << 20 | 1 << 16);
         rig.begin(prim::QUADS);
         for (x, y) in [(0.0, 0.0), (64.0, 0.0), (64.0, 64.0), (0.0, 64.0)] {
             rig.f(SET_VERTEX4F, &[x, y, 7.0, 1000.5]);

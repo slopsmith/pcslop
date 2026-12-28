@@ -226,8 +226,13 @@ impl Default for Context {
         let mut attrs = [[0, 0, 0, one]; ATTRIBUTES];
         attrs[attr::DIFFUSE] = [one; 4];
         attrs[attr::BACK_DIFFUSE] = [one; 4];
+        let mut regs = vec![0; METHODS];
+        // Every sample may be written until a driver says otherwise.
+        regs[(SET_ANTI_ALIASING_CONTROL / 4) as usize] = 0xffff_0000;
+        regs[(SET_POINT_SIZE / 4) as usize] = 8;
+        regs[(SET_LINE_WIDTH / 4) as usize] = 8;
         Context {
-            regs: vec![0; METHODS],
+            regs,
             flip: Flip::default(),
             attrs,
             constants: vec![[0; 4]; CONSTANTS],
@@ -322,7 +327,7 @@ fn op_of(method: u32) -> Op {
             let n = (method - SET_TEXGEN_PLANE) / 4;
             Constant((xfctx::TEXGEN_PLANE as u32 + n / 16 * 8 + n % 16 / 4) as u8, (n % 4) as u8)
         }
-        SET_FOG_PARAMS..0x09cc => State(d::LIGHTS),
+        SET_FOG_PARAMS..0x09cc => State(d::PIXEL),
         SET_FOG_PLANE..0x09e0 => Constant(xfctx::FOG_PLANE as u8, col(SET_FOG_PLANE)),
         SET_SPECULAR_PARAMS..0x09f8 => State(d::LIGHTS),
         SET_SCENE_AMBIENT_COLOR..0x0a1c => State(d::LIGHTS),
@@ -335,6 +340,7 @@ fn op_of(method: u32) -> Op {
         SET_TRANSFORM_CONSTANT..0x0c00 => ConstantUpload(col(SET_TRANSFORM_CONSTANT)),
         SET_BACK_LIGHT..0x0e00 | SET_LIGHT..0x1400 => State(d::LIGHTS),
 
+        SET_STIPPLE_ENABLE..0x1500 => State(d::RASTER),
         SET_VERTEX3F..0x150c => float(attr::POSITION, SET_VERTEX3F, 3),
         SET_VERTEX4F..0x1528 => float(attr::POSITION, SET_VERTEX4F, 4),
         SET_VERTEX4S..0x1530 => Short4(attr::POSITION as u8, col(SET_VERTEX4S)),
@@ -411,6 +417,24 @@ pub(crate) fn op(method: u32) -> Op {
     TABLE.get_or_init(|| (0..METHODS as u32).map(|m| op_of(m * 4)).collect())[(method as usize / 4) % METHODS]
 }
 
+/// Whether a method takes this value. The chip keeps the last one in place of
+/// numbers it does not know.
+fn accepts(method: u32, v: u32) -> bool {
+    match method {
+        SET_ALPHA_FUNC | SET_DEPTH_FUNC | SET_STENCIL_FUNC => matches!(v, 0x200..=0x207),
+        SET_BLEND_FUNC_SFACTOR | SET_BLEND_FUNC_DFACTOR => matches!(v, 0 | 1 | 0x300..=0x308 | 0x8001..=0x8004),
+        SET_BLEND_EQUATION => matches!(v, 0x8006..=0x8008 | 0x800a | 0x800b | 0xf005 | 0xf006),
+        SET_STENCIL_OP_FAIL | SET_STENCIL_OP_ZFAIL | SET_STENCIL_OP_ZPASS => matches!(v, 0 | 0x1e00..=0x1e03 | 0x150a | 0x8507 | 0x8508),
+        SET_LOGIC_OP => matches!(v, 0x1500..=0x150f),
+        SET_SHADE_MODE => matches!(v, 0x1d00 | 0x1d01),
+        SET_FRONT_POLYGON_MODE | SET_BACK_POLYGON_MODE => matches!(v, 0x1b00..=0x1b02),
+        SET_CULL_FACE => matches!(v, 0x404 | 0x405 | 0x408),
+        SET_FRONT_FACE => matches!(v, 0x900 | 0x901),
+        SET_POINT_SIZE | SET_LINE_WIDTH => v < 0x200,
+        _ => true,
+    }
+}
+
 /// What a method leaves for the engine to do.
 pub(crate) enum Then {
     Nothing,
@@ -446,7 +470,7 @@ impl Context {
         let at = (method as usize / 4) % METHODS;
         match op(method) {
             Op::State(groups) => {
-                if self.regs[at] != data {
+                if self.regs[at] != data && accepts(method, data) && (method != SET_POINT_SIZE || self.assembly.prim == 0) {
                     self.regs[at] = data;
                     self.dirty.0 |= groups;
                 }

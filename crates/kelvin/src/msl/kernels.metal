@@ -55,10 +55,11 @@ static float4 color(uint texel, uint w) {
     case 17: return float4(w == 0 ? 0.0 : as_type<float>((w << 11) + 0x3c000000));
     case 18: return float4(float(w >> 8));
     case 19: return float4(as_type<float>(w >> 8 << 7));
-    case 20: return float4(1.0, h, y, 1.0);
+    case 20: return float4(0.0, float(w) / 65535.0, 0.0, 0.0);
     case 21: return argb(w).zyxw;
     case 22: return argb((w >> 24) | ((w >> 8) & 0xff00) | ((w << 8) & 0xff0000) | (w << 24));
     case 23: return argb(w).wxyz;
+    case 24: return float4(float(w >> 16) / 65535.0, float(w & 0xffff) / 65535.0, 0.0, 0.0);
     default: return argb(w);
     }
 }
@@ -109,9 +110,11 @@ static float4 texel_at(const device uchar *memory, const device uchar *arena, co
         c = d.texel == 8 ? argb(((const device uint *)(arena + d.palette))[w]) : color(d.texel, w);
     }
     if (d.signs != 0) {
-        float4 b = floor(c * 255.0 + 0.5);
-        b = max(select(b, b - 256.0, b >= 128.0) / 127.0, -1.0);
-        c = select(c, b, bool4(d.signs & 1, d.signs & 2, d.signs & 4, d.signs & 8));
+        // Half the range up, as `biased` in texture.rs.
+        bool wide = d.texel == 20 || d.texel == 24;
+        float most = wide ? 65535.0 : 255.0;
+        float4 b = fmod(rint(c * most) + (wide ? 32768.0 : 128.0), most + 1.0) / most;
+        c = select(c, b, wide ? bool4(d.signs & 8, d.signs & 2, 0, 0) : bool4(d.signs & 1, d.signs & 2, d.signs & 4, d.signs & 8));
     }
     return c;
 }

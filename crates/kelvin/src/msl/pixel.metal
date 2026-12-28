@@ -10,7 +10,8 @@ struct PsValues {
     uint4 key, key_mask;
     float4 eye;
     float alpha_ref;
-    float pad[3];
+    float fog[2];
+    float pad;
 };
 
 struct RopValues {
@@ -19,7 +20,8 @@ struct RopValues {
     float clip_min, clip_max;
     float offset_scale, offset_bias;
     uint reference, stencil_mask, stencil_write;
-    uint pad;
+    uint sample_mask;
+    packed_uint4 stipple[8];
 };
 
 // A surface in VRAM, for the pipelines that address it themselves.
@@ -68,7 +70,7 @@ static void store(device uchar *vram, uint at, uint v) {
 // unit, coordinates from 0 to 1, and the level of detail's bias.
 [[visible]] extern float4 tex_flat(const device uchar *unit, float3 at);
 [[visible]] extern float4 tex_flat_border(const device uchar *unit, float3 at);
-[[visible]] extern float4 tex_convolve(const device uchar *unit, float3 at);
+[[visible]] extern float4 tex_convolve(const device uchar *unit, float3 at, bool quincunx);
 [[visible]] extern float4 tex_cube(const device uchar *unit, float3 at);
 [[visible]] extern float4 tex_volume(const device uchar *unit, float3 at);
 [[visible]] extern float4 tex_volume_border(const device uchar *unit, float3 at);
@@ -78,8 +80,37 @@ constant uint UNIT_BYTES = 64;
 
 static float3 sign3(float3 x) {
     x *= 255.0;
-    return select(x, x - 256.0, x >= 128.0) / 127.0;
+    return select(x, x - 256.0, x >= 127.5) / 127.0;
 }
+
+// `texel` in texture.rs: a filtered texel as bytes, over 255.
+static float4 raw_bytes(float4 c, bool4 signs) {
+    float4 b = rint(c * 255.0);
+    return select(b, select(b - 128.0, b + 128.0, b < 127.5), signs) / 255.0;
+}
+
+static float4 raw_words(float4 c, bool4 signs, bool one) {
+    uint2 n = uint2(rint(c.xy * 65535.0)) ^ select(uint2(0), uint2(0x8000), signs.wy);
+    float4 b = float4(uint4(n.x & 255, n.y >> 8, n.y & 255, n.x >> 8)) / 255.0;
+    return one ? float4(1.0, b.yz, 1.0) : b;
+}
+
+static float4 with_signs(float4 raw, bool4 signs) {
+    float4 b = raw * 255.0;
+    return select(raw, select(b, b - 256.0, b >= 127.5) / 127.0, signs);
+}
+
+// A direction to the same place on the inner part of a cube's faces.
+static float3 inside_border(float3 d, float2 inside, float2 texel) {
+    float3 a = abs(d);
+    uint axis = a.x >= a.y && a.x >= a.z ? 0 : a.y >= a.z ? 1 : 2;
+    float m = a[axis], side = d[axis] >= 0.0 ? 1.0 : -1.0;
+    float2 on = axis == 0 ? float2(-d.z * side, -d.y) : axis == 1 ? float2(d.x, d.z * side) : float2(d.x * side, -d.y);
+    on = (((on / m + 1.0) / 2.0) * inside + 4.0) * texel * 2.0 - 1.0;
+    return axis == 0 ? float3(side, -on.y, -on.x * side) : axis == 1 ? float3(on.x, side, on.y * side) : float3(on.x * side, -on.y, side);
+}
+
+static float divided_depth(float q) { return q < 0.0 ? 16777215.0 : min(q, 16777215.0); }
 
 static float3 map_dot(uint mapping, float4 t) {
     float3 x = t.xyz * 255.0;
@@ -127,7 +158,7 @@ static uint apply_stencil(uint op, uint old, uint reference) {
 
 static float4 signed_bytes(float4 x) {
     x = floor(x * 255.0 + 0.5);
-    return select(x, x - 256.0, x >= 128.0) / 255.0;
+    return select(x, x - 256.0, x >= 127.5) / 255.0;
 }
 
 static uint encode_z16_float(float z) {
@@ -136,16 +167,38 @@ static uint encode_z16_float(float z) {
 }
 static uint encode_z24_float(float z) { return as_type<uint>(clamp(z, 0.0, 1e30)) >> 7; }
 
+static float fog_factor(float d, constant float *fog) {
+    // Larger values stand for infinity and NaN.
+    bool endless = abs(d) > 1e20 && (FOG < 3 || fog[1] != 0.0), nan = abs(d) > 1e33;
+    if (abs(d) > 1e20) d = 0.0;
+    float x = fog[0] - 1.5 + d * fog[1];
+    float f = 1.0, unknown = FOG < 4 ? 1.0 : 0.0;
+    switch (FOG) {
+    case 0: return 1.0;
+    case 1: f = fog[0] - 1.0 + d * fog[1]; break;
+    case 2: f = fog[0] - 1.0 + abs(d) * fog[1]; break;
+    case 3: f = exp2(16.0 * x); break;
+    case 4: f = exp2(-16.0 * abs(x)); break;
+    default: f = exp2(-32.0 * x * x); break;
+    }
+    return endless || nan ? unknown : clamp(f, 0.0, 1.0);
+}
+
+static bool stippled(constant RopValues &rop, uint2 xy) {
+    uint row = 31 - (xy.y & 31);
+    return rop.stipple[row / 4][row % 4] >> (xy.x & 24) >> (7 - (xy.x & 7)) & 1;
+}
+
 struct Fragment {
     float4 pos [[position]];
-    float4 d0 [[user(d0) COLOR_FLAT]];
-    float4 d1 [[user(d1) COLOR_FLAT]];
-    float4 b0 [[user(b0) COLOR_FLAT]];
-    float4 b1 [[user(b1) COLOR_FLAT]];
-    float fog [[user(fog)]];
-    float4 t0 [[user(t0)]];
-    float4 t1 [[user(t1)]];
-    float4 t2 [[user(t2)]];
-    float4 t3 [[user(t3)]];
+    float4 d0 [[user(d0), COLOR_LOOK]];
+    float4 d1 [[user(d1), COLOR_LOOK]];
+    float4 b0 [[user(b0), COLOR_LOOK]];
+    float4 b1 [[user(b1), COLOR_LOOK]];
+    float fog [[user(fog), LOOK]];
+    float4 t0 [[user(t0), LOOK]];
+    float4 t1 [[user(t1), LOOK]];
+    float4 t2 [[user(t2), LOOK]];
+    float4 t3 [[user(t3), LOOK]];
     float face [[user(face), flat]];
 };

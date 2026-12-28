@@ -13,7 +13,8 @@ struct Unit {
     float bias;
     // Wrap modes for the lookups that apply them here, a byte for each axis.
     uint wrap;
-    uint pad[7];
+    float nudge[3];
+    uint pad[4];
 };
 
 static float4 edge_color(uint c) {
@@ -22,9 +23,12 @@ static float4 edge_color(uint c) {
 
 static float3 finite(float3 at) { return select(float3(0.0), at, isfinite(at)); }
 
+template <typename T>
+static float3 place(const device Unit<T> &u, float3 at) { return finite(at) + float3(u.nudge[0], u.nudge[1], u.nudge[2]); }
+
 [[visible]] float4 tex_flat(const device uchar *unit, float3 at) {
     const device auto &u = *(const device Unit<texture2d<float>> *)unit;
-    return u.image.sample(u.s, finite(at).xy, bias(u.bias));
+    return u.image.sample(u.s, place(u, at).xy, bias(u.bias));
 }
 
 // The border is black in one sampler and white in the other, so their
@@ -36,16 +40,18 @@ static float4 with_border(const device Unit<T> &u, C at) {
 }
 
 [[visible]] float4 tex_flat_border(const device uchar *unit, float3 at) {
-    return with_border(*(const device Unit<texture2d<float>> *)unit, finite(at).xy);
+    const device auto &u = *(const device Unit<texture2d<float>> *)unit;
+    return with_border(u, place(u, at).xy);
 }
 
 [[visible]] float4 tex_volume(const device uchar *unit, float3 at) {
     const device auto &u = *(const device Unit<texture3d<float>> *)unit;
-    return u.image.sample(u.s, finite(at), bias(u.bias));
+    return u.image.sample(u.s, place(u, at), bias(u.bias));
 }
 
 [[visible]] float4 tex_volume_border(const device uchar *unit, float3 at) {
-    return with_border(*(const device Unit<texture3d<float>> *)unit, finite(at));
+    const device auto &u = *(const device Unit<texture3d<float>> *)unit;
+    return with_border(u, place(u, at));
 }
 
 [[visible]] float4 tex_cube(const device uchar *unit, float3 at) {
@@ -53,21 +59,22 @@ static float4 with_border(const device Unit<T> &u, C at) {
     return u.image.sample(u.s, at, bias(u.bias));
 }
 
-// The quincunx and gaussian filters, as xemu does them.
-[[visible]] float4 tex_convolve(const device uchar *unit, float3 at) {
+// Kernels lie on the texel that has the point: `convolve` in texture.rs.
+[[visible]] float4 tex_convolve(const device uchar *unit, float3 at, bool quincunx) {
+    constexpr float3 five[5] = {{0.0, 0.0, 0.5}, {-1.0, 0.0, 0.125}, {1.0, 0.0, 0.125}, {-1.0, 1.0, 0.125}, {1.0, 1.0, 0.125}};
+    constexpr float3 four[4] = {{-0.5, -0.5, 0.25}, {0.5, -0.5, 0.25}, {-0.5, 0.5, 0.25}, {0.5, 0.5, 0.25}};
     const device auto &u = *(const device Unit<texture2d<float>> *)unit;
-    float2 texel = 1.0 / float2(u.image.get_width(), u.image.get_height());
-    float2 from = finite(at).xy - texel;
+    float2 size = float2(u.image.get_width(), u.image.get_height());
+    float2 on = floor(place(u, at).xy * size) + 0.5;
     float4 sum = 0.0;
-    for (uint i = 0; i < 9; i++) {
-        uint2 n = uint2(i % 3, i / 3);
-        float weight = (n.x == 1 ? 2.0 : 1.0) * (n.y == 1 ? 2.0 : 1.0) / 16.0;
-        float2 p = from + float2(n) * texel;
+    for (int i = 0; i < (quincunx ? 5 : 4); i++) {
+        float3 tap = quincunx ? five[i] : four[i];
+        float2 p = (on + tap.xy) / size;
         float4 t = u.image.sample(u.s, p, level(0));
         if (u.wrap >> 24) {
             t += (u.image.sample(u.white, p, level(0)) - t) * edge_color(u.border);
         }
-        sum += t * weight;
+        sum += t * tap.z;
     }
     return sum;
 }
@@ -102,7 +109,7 @@ static bool passes(uint func, float a, float b) {
 [[visible]] float4 tex_shadow(const device uchar *unit, float3 at, float z, uint func, bool smooth) {
     const device auto &u = *(const device Unit<texture2d<float>> *)unit;
     int2 size = int2(u.image.get_width(), u.image.get_height());
-    float2 p = finite(at).xy * float2(size) - (smooth ? 0.5 : 0.0);
+    float2 p = place(u, at).xy * float2(size) - (smooth ? 0.5 : 0.0);
     float2 base = floor(p), part = smooth ? p - base : float2(0.0);
     float sum = 0.0;
     for (int i = 0; i < (smooth ? 4 : 1); i++) {

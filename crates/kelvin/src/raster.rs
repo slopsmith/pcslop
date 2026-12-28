@@ -30,10 +30,13 @@ struct Draw<'a> {
     values: RopValues,
     shader: Shader<'a>,
     flat: bool,
+    perspective: bool,
     two_side: bool,
     /// Which facings are dropped: front, back.
     cull: [bool; 2],
     front_clockwise: bool,
+    /// Drawing filled polygons.
+    solid: bool,
     passed: u32,
 }
 
@@ -55,11 +58,13 @@ pub(crate) fn front_clockwise(ctx: &Context) -> bool {
     ctx.reg(SET_FRONT_FACE) == 0x900
 }
 
+/// Whether colors, fog and coordinates follow perspective.
+pub(crate) fn perspective(ctx: &Context) -> bool {
+    ctx.reg(SET_CONTROL0) & 1 << 20 != 0
+}
+
 pub(crate) fn line_width(ctx: &Context) -> f32 {
-    match ctx.reg(SET_LINE_WIDTH) & 0x1ff {
-        0 => 1.0,
-        n => n as f32 / 8.0,
-    }
+    ctx.reg(SET_LINE_WIDTH) as f32 / 8.0
 }
 
 pub(crate) fn is_polygon(kind: u32) -> bool {
@@ -99,9 +104,11 @@ pub(crate) fn draw(ctx: &Context, mem: &mut dyn Memory, stats: &mut Stats) -> u3
         values: RopValues::new(ctx, &surface, fills[0], polygons),
         shader: Shader { state: &state, values: &ps_values, units: textures },
         flat: ctx.reg(SET_SHADE_MODE) == 0x1d00,
+        perspective: perspective(ctx),
         two_side: state.two_side,
         cull: if polygons { culled(ctx) } else { [false; 2] },
         front_clockwise: front_clockwise(ctx),
+        solid: polygons,
         passed: 0,
     };
     let vram = mem.vram();
@@ -114,7 +121,7 @@ pub(crate) fn draw(ctx: &Context, mem: &mut dyn Memory, stats: &mut Stats) -> u3
     };
     let mut thin: Vec<prims::Thin> = Vec::new();
     if polygons {
-        prims::triangles(a.prim, n, first, |t| {
+        prims::triangles(a.prim, n, draw.flat, first, |t| {
             let area = area(&t);
             if area == 0.0 {
                 return;
@@ -127,6 +134,7 @@ pub(crate) fn draw(ctx: &Context, mem: &mut dyn Memory, stats: &mut Stats) -> u3
             draw.polygon(&corners, vram);
         });
     }
+    draw.solid = false;
     let modes: &[Fill] = if fills[0] == fills[1] { &fills[..1] } else { &fills };
     for &fill in modes.iter().filter(|&&f| !polygons || f != Fill::Solid) {
         prims::thin(a.prim, n, first, fill, |t| {
@@ -218,20 +226,28 @@ impl Draw<'_> {
 
     fn line(&mut self, [a, b]: [Corner; 2], width: f32, vram: &mut [u8]) {
         let (wa, wb) = (a.pos[3], b.pos[3]);
-        if wa < NEAR && wb < NEAR {
+        if wa < NEAR && wb < NEAR || width == 0.0 {
             return;
         }
         let cut = |a: &Corner, b: &Corner| if a.pos[3] < NEAR { mix(a, b, (NEAR - a.pos[3]) / (b.pos[3] - a.pos[3])) } else { *a };
         let (a, b) = (cut(&a, &b), cut(&b, &a));
         let screen = |c: &Corner| [c.pos[0] / c.pos[3], c.pos[1] / c.pos[3]];
         let (pa, pb) = (screen(&a), screen(&b));
-        let (dx, dy) = ((pb[0] - pa[0]).abs(), (pb[1] - pa[1]).abs());
+        // Pixels are square, samples may not be.
+        let [sx, sy] = self.surface.samples.map(|s| s as f32);
+        let (dx, dy) = ((pb[0] - pa[0]) / sx, (pb[1] - pa[1]) / sy);
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        // Wide along the minor axis, as Bresenham's algorithm draws.
-        let [sx, sy] = self.surface.samples.map(|s| s as f32);
-        let side = if dx >= dy { [0.0, width * sy / 2.0] } else { [width * sx / 2.0, 0.0] };
+        // Thin lines have one pixel on each step along the major axis.
+        let side = if width > 1.0 {
+            let half = width / 2.0 / (dx * dx + dy * dy).sqrt();
+            [-dy * half * sx, dx * half * sy]
+        } else if dx.abs() >= dy.abs() {
+            [0.0, width * sy / 2.0]
+        } else {
+            [width * sx / 2.0, 0.0]
+        };
         let moved = |c: &Corner, s: f32| {
             let mut c = *c;
             c.pos[0] += side[0] * s * c.pos[3];
@@ -295,7 +311,7 @@ impl Draw<'_> {
                         (x0..x1).contains(&px) && (y0..y1).contains(&py) && (0..3).all(|n| e[n] + bias[n] >= 0);
                     let b = e.map(|e| e as f64 / area.abs() as f64);
                     let over_w: f64 = (0..3).map(|n| b[n] * one_over_w[n]).sum();
-                    let part: [f64; 3] = std::array::from_fn(|n| b[n] * one_over_w[n] / over_w);
+                    let part: [f64; 3] = std::array::from_fn(|n| if self.perspective { b[n] * one_over_w[n] / over_w } else { b[n] });
                     let v: [f32; VARYINGS] =
                         std::array::from_fn(|k| (0..3).map(|n| part[n] * corners[n].v[k] as f64).sum::<f64>() as f32);
                     let four = |at: usize| [v[at], v[at + 1], v[at + 2], v[at + 3]];
@@ -318,7 +334,8 @@ impl Draw<'_> {
     }
 
     fn quad(&mut self, x: u32, y: u32, inside: [bool; 4], f: &[Fragment; 4], depth: &[f32; 4], vram: &mut [u8]) {
-        let colors = self.shader.run(f);
+        let mut depth = *depth;
+        let colors = self.shader.run(f, &mut depth);
         for i in 0..4 {
             if let (true, Some(color)) = (inside[i], colors[i]) {
                 self.pixel(x + (i as u32 & 1), y + (i as u32 >> 1), depth[i], color, vram);
@@ -326,13 +343,24 @@ impl Draw<'_> {
         }
     }
 
-    fn pixel(&mut self, x: u32, y: u32, z: f32, color: V4, vram: &mut [u8]) {
+    fn pixel(&mut self, x: u32, y: u32, z: f32, mut color: V4, vram: &mut [u8]) {
         let (r, v, s) = (&self.rop, &self.values, &self.surface);
         if r.window_clip != WindowClip::Open {
             let hit = v.windows.iter().any(|w| x >= w[0] && y >= w[1] && x < w[2] && y < w[3]);
             if hit != (r.window_clip == WindowClip::Inside) {
                 return;
             }
+        }
+        let (sample, block) = sample_of(r.samples, x, y);
+        if r.stipple && self.solid && !stippled(&v.stipple, [x / r.samples[0] as u32, y / r.samples[1] as u32])
+            || r.sample_mask && v.sample_mask >> (4 * block + sample) & 1 == 0
+            || r.alpha_coverage
+                && (color[3].clamp(0.0, 1.0) * 4.0 * r.samples.map(f32::from).iter().product::<f32>()).round() as u32 <= coverage_rank(r.samples, sample, block)
+        {
+            return;
+        }
+        if r.alpha_opaque {
+            color[3] = 1.0;
         }
         if !r.depth_clamp && (z < v.clip_min || z > v.clip_max) {
             return;
@@ -372,12 +400,13 @@ impl Draw<'_> {
             let format = s.color_format;
             let Some(at) = s.at(plane, format.bytes(), x, y) else { return };
             let old = load(vram, at, format.bytes());
+            let (padding, filling) = format.padding();
             let new = match (r.blend, r.logic) {
                 (Some(b), _) => format.pack(blend(b, color, format.unpack(old), v.blend_color)),
-                (_, Some(op)) => logic(op, format.pack(color), old),
+                (_, Some(op)) => logic(op, format.pack(color), old) & !padding | filling,
                 _ => format.pack(color),
             };
-            let mask = format.write_mask(r.color_mask);
+            let mask = format.write_mask(r.color_mask) | padding;
             store(vram, at, format.bytes(), old & !mask | new & mask);
         }
     }

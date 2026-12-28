@@ -59,7 +59,7 @@ impl Color {
     }
 
     /// Bits that belong to no component, and their value in a drawn pixel.
-    /// They are written with alpha.
+    /// Drawing always writes them, clears do with alpha.
     pub fn padding(self) -> (u32, u32) {
         match self {
             Color::X1r5g5b5Zero => (0x8000, 0),
@@ -79,16 +79,19 @@ impl Color {
     pub fn pack(self, c: V4) -> u32 {
         let mut w = self.padding().1;
         for (c, (at, n)) in c.iter().zip(self.fields()) {
-            if n != 0 {
-                w |= ((c.clamp(0.0, 1.0) * ((1 << n) - 1) as f32 + 0.5) as u32) << at;
-            }
+            let c = c.clamp(0.0, 1.0);
+            w |= match n {
+                0 => 0,
+                7 => (c * 255.0 + 0.5) as u32 >> 1,
+                _ => (c * ((1 << n) - 1) as f32 + 0.5) as u32,
+            } << at;
         }
         w
     }
 
     /// The bits a mask of components lets through, red in bit 0.
     pub fn write_mask(self, mask: u8) -> u32 {
-        let mut w = if mask & 8 != 0 { self.padding().0 } else { 0 };
+        let mut w = 0;
         for (i, (at, n)) in self.fields().into_iter().enumerate() {
             if mask & 1 << i != 0 {
                 w |= ((1u32 << n) - 1) << at;
@@ -301,6 +304,16 @@ pub(crate) struct RopState {
     pub stencil: Option<Stencil>,
     pub count: bool,
     pub window_clip: WindowClip,
+    /// Filled polygons have a pattern of holes.
+    pub stipple: bool,
+    /// Some samples are never written.
+    pub sample_mask: bool,
+    /// Alpha decides how many samples are written.
+    pub alpha_coverage: bool,
+    /// Alpha is 1 from then on.
+    pub alpha_opaque: bool,
+    /// Samples of a pixel, where the four above need them.
+    pub samples: [u8; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -332,6 +345,11 @@ impl RopState {
                 blend_equation(ctx.reg(SET_BLEND_EQUATION)),
             )
         });
+        let smoothing = ctx.reg(SET_ANTI_ALIASING_CONTROL);
+        let all = (1 << (surface.samples[0] * surface.samples[1])) - 1;
+        let sample_mask = (0..4).any(|i| smoothing >> (16 + 4 * i) & all != all);
+        let (stipple, alpha_coverage) = (ctx.flag(SET_STIPPLE_ENABLE), smoothing >> 4 & 15 != 0);
+        let samples = if stipple || sample_mask || alpha_coverage { surface.samples } else { [1, 1] };
         RopState {
             blend: blend.filter(|_| color_mask != 0),
             logic: logic.filter(|_| color_mask != 0),
@@ -351,6 +369,11 @@ impl RopState {
             }),
             count: ctx.flag(SET_ZPASS_PIXEL_COUNT_ENABLE),
             window_clip: window_clip(ctx, surface),
+            stipple,
+            sample_mask,
+            alpha_coverage,
+            alpha_opaque: smoothing >> 8 & 15 != 0,
+            samples: samples.map(|n| n as u8),
         }
     }
 
@@ -399,7 +422,10 @@ pub(crate) struct RopValues {
     pub reference: u32,
     pub stencil_mask: u32,
     pub stencil_write: u32,
-    pub pad: u32,
+    /// Samples to write: four bits for each pixel of a block of 2x2.
+    pub sample_mask: u32,
+    /// Rows from the bottom up, eight pixels in a byte from its top bit.
+    pub stipple: [u32; 32],
 }
 
 impl RopValues {
@@ -421,9 +447,26 @@ impl RopValues {
             reference: ctx.reg(SET_STENCIL_FUNC_REF) & 255,
             stencil_mask: ctx.reg(SET_STENCIL_FUNC_MASK) & 255,
             stencil_write: ctx.reg(SET_STENCIL_MASK) & 255,
-            pad: 0,
+            sample_mask: ctx.reg(SET_ANTI_ALIASING_CONTROL) >> 16,
+            stipple: std::array::from_fn(|i| ctx.reg(SET_STIPPLE_PATTERN + 4 * i as u32)),
         }
     }
+}
+
+/// Whether the polygon stipple lets a pixel through.
+pub(crate) fn stippled(pattern: &[u32; 32], [x, y]: [u32; 2]) -> bool {
+    pattern[31 - (y & 31) as usize].to_be_bytes()[3 - (x >> 3 & 3) as usize] >> (7 - (x & 7)) & 1 != 0
+}
+
+/// A sample's place in its pixel, and the pixel's in its block of 2x2.
+pub(crate) fn sample_of(samples: [u8; 2], x: u32, y: u32) -> (u32, u32) {
+    let [w, h] = samples.map(u32::from);
+    (x % w + y % h * w, (x / w) % 2 + (y / h) % 2 * 2)
+}
+
+/// How much alpha, in parts of all samples of a block, a sample needs.
+pub(crate) fn coverage_rank(samples: [u8; 2], sample: u32, pixel: u32) -> u32 {
+    ((samples[0] * samples[1]) as u32 - 1 - sample) * 4 + [0, 2, 3, 1][pixel as usize]
 }
 
 /// Depth units as they are stored.
@@ -534,7 +577,11 @@ impl Clear {
             (((h >> 16) + 1) * s.samples[0]).min(s.clip[2]),
             (((v >> 16) + 1) * s.samples[1]).min(s.clip[3]),
         ];
-        let color_mask = if s.color.is_some() { s.color_format.write_mask((what >> 4 & 15) as u8) } else { 0 };
+        let (padding, filling) = s.color_format.padding();
+        let color_mask = match (what >> 4 & 15) as u8 {
+            _ if s.color.is_none() => 0,
+            m => s.color_format.write_mask(m) | if m & 8 != 0 { padding } else { 0 },
+        };
         let zeta_mask = match (s.zeta, s.zeta_format) {
             (None, _) => 0,
             (_, Zeta::Z16) => (what & 1) * 0xffff,
@@ -542,7 +589,7 @@ impl Clear {
         };
         let clear = Clear {
             rect,
-            color: ctx.reg(SET_COLOR_CLEAR_VALUE),
+            color: ctx.reg(SET_COLOR_CLEAR_VALUE) & !padding | filling,
             color_mask,
             zeta: ctx.reg(SET_ZSTENCIL_CLEAR_VALUE),
             zeta_mask,

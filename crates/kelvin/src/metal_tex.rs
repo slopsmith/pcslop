@@ -198,7 +198,8 @@ pub(crate) struct UnitTable {
     border: u32,
     bias: f32,
     wrap: u32,
-    pad: [u32; 7],
+    nudge: [f32; 3],
+    pad: [u32; 4],
 }
 
 /// `Decode` in kernels.metal.
@@ -361,7 +362,7 @@ impl Textures {
         let sampler = self.sampler(device, s, false)?;
         let white = if border { self.sampler(device, s, true)? } else { sampler };
         let wrap = wrap_code(s.wrap[0]) | wrap_code(s.wrap[1]) << 8 | (border as u32) << 24;
-        Some((UnitTable { texture: id, sampler, white, border: s.border, bias: s.bias as f32 / 256.0, wrap, pad: [0; 7] }, direct))
+        Some((UnitTable { texture: id, sampler, white, border: s.border, bias: s.bias as f32 / 256.0, wrap, nudge: unit.nudge(), pad: [0; 4] }, direct))
     }
 
     fn texture(&mut self, gpu: &mut Gpu, unit: &Unit, border: bool, mem: &mut dyn Memory) -> Option<(u64, Option<(usize, usize)>)> {
@@ -420,6 +421,7 @@ impl Textures {
             && !border
             && image.layout == Layout::Linear
             && image.signed == 0
+            && !image.texel.wide()
             && start.is_multiple_of(LINEAR_ALIGN)
             && (image.pitch as usize).is_multiple_of(LINEAR_ALIGN)
             && image.pitch as usize >= image.width as usize * image.texel.bytes()
@@ -587,14 +589,13 @@ fn use_texture(e: &mut Entry, batch: &mut Batch) -> u64 {
 
 fn new_texture(device: &ProtocolObject<dyn MTLDevice>, unit: &Unit) -> Option<MetalTexture> {
     let image = &unit.image;
-    let format = match (image.layout, image.signed) {
+    let format = match image.layout {
         _ if image.depth_format() => MTLPixelFormat::R32Float,
-        (Layout::Dxt1, _) if blits(unit) => MTLPixelFormat::BC1_RGBA,
-        (Layout::Dxt3, _) if blits(unit) => MTLPixelFormat::BC2_RGBA,
-        (Layout::Dxt5, _) if blits(unit) => MTLPixelFormat::BC3_RGBA,
-        (_, 0) => MTLPixelFormat::RGBA8Unorm,
-        (_, 15) => MTLPixelFormat::RGBA8Snorm,
-        _ => MTLPixelFormat::RGBA16Float,
+        Layout::Dxt1 if blits(unit) => MTLPixelFormat::BC1_RGBA,
+        Layout::Dxt3 if blits(unit) => MTLPixelFormat::BC2_RGBA,
+        Layout::Dxt5 if blits(unit) => MTLPixelFormat::BC3_RGBA,
+        _ if image.texel.wide() => MTLPixelFormat::RG16Unorm,
+        _ => MTLPixelFormat::RGBA8Unorm,
     };
     let d = MTLTextureDescriptor::new();
     d.setTextureType(match unit.shape {

@@ -435,6 +435,7 @@ impl Engine {
                 self.zpass = self.zpass.wrapping_add(raster::draw(ctx, mem, &mut self.stats));
                 self.surface_written(&Surface::new(ctx, mem));
             }
+            vertex::carry(ctx, mem);
         }
         ctx.assembly.clear();
     }
