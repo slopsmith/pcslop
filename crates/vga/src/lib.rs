@@ -187,6 +187,11 @@ impl Vga {
         self.crtc[index as usize]
     }
 
+    /// Sequencer register `index`.
+    pub fn seq(&self, index: u8) -> u8 {
+        self.seq[index as usize & 7]
+    }
+
     pub fn crtc_index(&self) -> u8 {
         self.crtc_index
     }

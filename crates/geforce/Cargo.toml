@@ -1,0 +1,12 @@
+[package]
+name = "geforce"
+description = "NVIDIA GeForce 3 (NV20) display adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kelvin = { path = "../kelvin" }
+snapshot = { path = "../snapshot" }
+vga = { path = "../vga" }
