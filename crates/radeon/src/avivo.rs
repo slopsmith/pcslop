@@ -264,7 +264,7 @@ impl Radeon {
 
     /// The last frame whose interrupts software has acknowledged at every enabled source.
     pub(crate) fn vblank_irq_acked(&self) -> u64 {
-        if self.chip == Chip::R300 {
+        if self.chip != Chip::Rv530 {
             return self.vblank_acked[1];
         }
         let vblank = (self.reg(DXMODE_INT_MASK) & (D1_VBLANK_INT | D2_VBLANK_INT) != 0).then_some(self.vblank_acked[1]);
@@ -276,7 +276,7 @@ impl Radeon {
     pub(crate) fn irq_enable(&self) -> u32 {
         let cntl = self.reg(GEN_INT_CNTL);
         match self.chip {
-            Chip::R300 => cntl,
+            Chip::R300 | Chip::Rv370 => cntl,
             Chip::Rv530 => {
                 let vblank = self.reg(DXMODE_INT_MASK) & (D1_VBLANK_INT | D2_VBLANK_INT) != 0 || (0..2).any(|h| self.trigger_interrupts(h));
                 cntl & !(CRTC_VBLANK_STAT | VSYNC_INT) | (vblank as u32 * CRTC_VBLANK_STAT)

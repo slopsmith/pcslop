@@ -380,11 +380,12 @@ pub fn radeon(rom_len: usize) -> ConfigSpace {
     c
 }
 
-/// The Radeon X1600's function, with the ID in the PCI data structure of its
+/// The function of a PCI Express Radeon, with the ID in the PCI data structure of its
 /// `rom` and the capabilities where AMD's M56 manual puts them.
-pub fn radeon_x1600(rom: &[u8]) -> ConfigSpace {
+pub fn radeon_express(chip: radeon::Chip, rom: &[u8]) -> ConfigSpace {
     let half = |at: usize| rom.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
     let device = match half(half(0x18) as usize + 6) {
+        0 if chip == radeon::Chip::Rv370 => radeon::PCI_DEVICE_X300,
         0 => radeon::PCI_DEVICE_X1600,
         id => id,
     };
@@ -393,7 +394,7 @@ pub fn radeon_x1600(rom: &[u8]) -> ConfigSpace {
     c.set16(0x2e, device);
     c.writable[0x04] |= 0x04;
     c.data[INTERRUPT_PIN] = 1;
-    c.add_bar(0, BarKind::MemPrefetch, radeon::Chip::Rv530.vram_size() as u32);
+    c.add_bar(0, BarKind::MemPrefetch, chip.vram_size() as u32);
     c.add_bar(1, BarKind::Io, radeon::IO_SIZE);
     c.add_bar(2, BarKind::Mem, radeon::MMIO_SIZE);
     c.add_rom_bar((rom.len() as u32).next_power_of_two().max(0x2_0000));

@@ -27,7 +27,7 @@ impl Radeon {
     /// True while the CRTC scans out from its own registers instead of the VGA's.
     pub fn extended(&self) -> bool {
         match self.chip {
-            Chip::R300 => self.reg(CRTC_GEN_CNTL) & CRTC_EXT_DISP_EN != 0,
+            Chip::R300 | Chip::Rv370 => self.reg(CRTC_GEN_CNTL) & CRTC_EXT_DISP_EN != 0,
             Chip::Rv530 => self.avivo_extended(),
         }
     }
@@ -35,7 +35,7 @@ impl Radeon {
     /// The register that holds the address of the picture on screen.
     pub(crate) fn flip_reg(&self) -> u32 {
         match self.chip {
-            Chip::R300 => CRTC_OFFSET,
+            Chip::R300 | Chip::Rv370 => CRTC_OFFSET,
             Chip::Rv530 => self.avivo_flip_reg(),
         }
     }
@@ -81,7 +81,7 @@ impl Radeon {
     /// Scanline the CRTC is on now, from its vertical total and a 60 Hz frame.
     pub(crate) fn vline(&self) -> u32 {
         let total = match self.chip {
-            Chip::R300 => (self.reg(CRTC_V_TOTAL_DISP) & 0x7ff) + 1,
+            Chip::R300 | Chip::Rv370 => (self.reg(CRTC_V_TOTAL_DISP) & 0x7ff) + 1,
             Chip::Rv530 => self.avivo_v_total(),
         };
         ((self.now_ns % FRAME_NS) * total as u64 / FRAME_NS) as u32
@@ -107,7 +107,7 @@ impl Radeon {
     /// false and queued Metal work still draws into it.
     pub(crate) fn render_extended(&mut self, out: &mut Vec<u32>, wait: bool) -> Option<Option<(u32, u32)>> {
         let blanked = match self.chip {
-            Chip::R300 => self.reg(CRTC_GEN_CNTL) & CRTC_EN == 0 || self.reg(CRTC_EXT_CNTL) & CRTC_DISPLAY_DIS != 0,
+            Chip::R300 | Chip::Rv370 => self.reg(CRTC_GEN_CNTL) & CRTC_EN == 0 || self.reg(CRTC_EXT_CNTL) & CRTC_DISPLAY_DIS != 0,
             Chip::Rv530 => self.avivo_blanked(),
         };
         if blanked {
@@ -122,7 +122,7 @@ impl Radeon {
             self.gpu_sync();
         }
         let pal = match (m.bits, self.chip) {
-            (8, Chip::R300) => self.vga.palette256(),
+            (8, Chip::R300 | Chip::Rv370) => self.vga.palette256(),
             (8, Chip::Rv530) => self.avivo_palette(),
             _ => [0; 256],
         };
@@ -151,7 +151,7 @@ impl Radeon {
             convert_row(m.bits, src, row, &pal);
         }
         let cursor = match self.chip {
-            Chip::R300 => self.crtc_cursor(),
+            Chip::R300 | Chip::Rv370 => self.crtc_cursor(),
             Chip::Rv530 => self.avivo_cursor(),
         };
         if let Some(c) = cursor {

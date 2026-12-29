@@ -208,9 +208,10 @@ enum Card {
     Live,
 }
 
-const CARDS: [(&str, &str, Card); 14] = [
+const CARDS: [(&str, &str, Card); 15] = [
     ("stdvga", "Standard VGA", Card::StdVga),
     ("radeon-9700-pro", "ATI Radeon 9700 Pro", Card::Gpu(GpuModel::Radeon9700)),
+    ("radeon-x300", "ATI Radeon X300", Card::Gpu(GpuModel::RadeonX300)),
     ("radeon-x1600", "ATI Radeon X1600", Card::Gpu(GpuModel::RadeonX1600)),
     ("geforce3", "NVIDIA GeForce 3", Card::Gpu(GpuModel::GeForce3)),
     ("nv2a", "NVIDIA NV2A", Card::Gpu(GpuModel::Nv2a)),
@@ -530,7 +531,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
             let set = cli.set.iter().rev().find(|(k, _)| k == "hardware.board.model").and_then(|(_, v)| v.as_str()).map(board_by_id).transpose()?;
             let board = set.or(cli.board).unwrap_or(match cli.gpu.as_deref() {
                 Some("radeon" | "geforce3") => BoardModel::VirtualI440bx,
-                Some("x1600") => BoardModel::AopenI945GTmVhl,
+                Some("x300" | "x1600") => BoardModel::AopenI945GTmVhl,
                 _ => BoardModel::VirtualI440fx,
             });
             defaults(board.spec(), snapshot_mib.unwrap_or(DEFAULT_MEMORY_MIB))
@@ -568,6 +569,7 @@ pub fn describe(source: Option<&Source>, cli: &Cli, snapshot_mib: Option<u32>) -
             "radeon" => ("agp", Card::Gpu(GpuModel::Radeon9700)),
             "geforce3" => ("agp", Card::Gpu(GpuModel::GeForce3)),
             "x1600" if board.has(SlotKind::BuiltInX1600) => (board.display_slot().id, Card::Gpu(GpuModel::RadeonX1600)),
+            "x300" => ("pcie1", Card::Gpu(GpuModel::RadeonX300)),
             "x1600" => ("pcie1", Card::Gpu(GpuModel::RadeonX1600)),
             _ => (board.display_slot().id, Card::StdVga),
         };
@@ -1243,6 +1245,10 @@ mod tests {
         let x1600 = with(None, &["--gpu", "x1600"]).unwrap();
         assert!(x1600.board == BoardModel::AopenI945GTmVhl && x1600.gpu == Some(GpuModel::RadeonX1600));
         assert!(with(None, &["--gpu", "x1600", "--board", "p4b"]).is_err());
+        let x300 = with(None, &["--gpu", "x300", "--board", "k8n51gmf", "--cpu", "athlon64"]).unwrap();
+        assert!(x300.board == BoardModel::GigabyteK8n51Gmf && x300.gpu == Some(GpuModel::RadeonX300));
+        assert!(with(None, &["--gpu", "x300", "--board", "bx"]).is_err());
+        assert!(with(None, &["--gpu", "x300", "--board", "imac41"]).is_err());
         let imac = with(None, &["--board", "imac41"]).unwrap();
         assert!(imac.gpu == Some(GpuModel::RadeonX1600));
         assert_eq!(imac.nics.iter().map(|(slot, n)| (*slot, n.model)).collect::<Vec<_>>(), [(0, pc::nic::Model::Yukon2)]);
@@ -1273,7 +1279,7 @@ mod tests {
         assert_eq!(p4b["slots"][0]["cards"], json!(["stdvga", "radeon-9700-pro", "geforce3"]));
         assert_eq!(listed["boards"][1]["slots"][0]["cards"], json!(["radeon-9700-pro", "geforce3"]));
         let cards: Vec<_> = listed["cards"].as_array().unwrap().iter().filter_map(|c| Some((c["id"].as_str()?, c["hasBIOS"].as_bool()?))).collect();
-        assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x1600", false), ("geforce3", false)]);
+        assert_eq!(cards, [("radeon-9700-pro", false), ("radeon-x300", false), ("radeon-x1600", false), ("geforce3", false)]);
         assert_eq!((&p4b["drives"][0], &p4b["options"]), (&json!("floppy-a"), &json!(["usbKeyboard"])));
         let xbox = listed["boards"].as_array().unwrap().iter().find(|b| b["console"] == true).unwrap();
         assert_eq!((&xbox["drives"], &xbox["options"]), (&json!(["primary-master", "secondary-master"]), &json!([])));

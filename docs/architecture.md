@@ -234,7 +234,7 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 
 ### AOpen i945GTm-VHL
 
-`--board i945gtm` is a desktop board for the Core Duo, with an Intel 945GT (82945GT GMCH, ICH7-M DH) and DDR2 memory, running AOpen's Award BIOS 1.05 unmodified. Hard disks are on Serial ATA and the CD-ROM drive is on the one parallel ATA channel. The VGA or a [Radeon X1600](gpu.md#radeon-x1600-rv530) sits in the PCI Express x16 slot. The chipset's own graphics, the network chips and FireWire are left out.
+`--board i945gtm` is a desktop board for the Core Duo, with an Intel 945GT (82945GT GMCH, ICH7-M DH) and DDR2 memory, running AOpen's Award BIOS 1.05 unmodified. Hard disks are on Serial ATA and the CD-ROM drive is on the one parallel ATA channel. The VGA, a [Radeon X300](gpu.md#radeon-x300-rv370) or a [Radeon X1600](gpu.md#radeon-x1600-rv530) sits in the PCI Express x16 slot. The chipset's own graphics, the network chips and FireWire are left out.
 
 - **PCI Express** (`pci_bus.rs`): PCIEXBAR puts the configuration space of all functions, 4 KB each, into a window in memory. The six root ports of the ICH7 have nothing on their links.
 - **Memory controller** (`chipset/i945.rs`): the BIOS looks for the edges of the data strobes by moving the receive enable signal in small steps, so the MCH works out from the delay registers what the strobes look like at that moment. `PCSLOP_MCH_TRACE=1` logs its registers.
@@ -247,7 +247,7 @@ The window runs on the main thread, as AppKit requires; the emulation thread pub
 
 ### Gigabyte GA-K8N51GMF
 
-`--board k8n51gmf` is a Socket 754 board with NVIDIA's GeForce 6100 (C51) and nForce 410 (MCP51), DDR memory and a 1.6 GHz Sempron 2800+ whose core has no AMD64, or a 2.2 GHz Athlon 64 3200+ with `--cpu athlon64` (see [amd64.md](amd64.md)), running Gigabyte's Award BIOS F9 unmodified. Hard disks are on Serial ATA and the CD-ROM drive is on the first of two parallel ATA channels. The VGA or a Radeon X1600 sits in the PCI Express x16 slot. The chipset's own graphics, its network controller and FireWire are left out. NVIDIA published no manual, so what the chipset does comes from the BIOS's code and ACPI tables, from dumps of real boards and from Linux's drivers.
+`--board k8n51gmf` is a Socket 754 board with NVIDIA's GeForce 6100 (C51) and nForce 410 (MCP51), DDR memory and a 1.6 GHz Sempron 2800+ whose core has no AMD64, or a 2.2 GHz Athlon 64 3200+ with `--cpu athlon64` (see [amd64.md](amd64.md)), running Gigabyte's Award BIOS F9 unmodified. Hard disks are on Serial ATA and the CD-ROM drive is on the first of two parallel ATA channels. The VGA, a Radeon X300 or a Radeon X1600 sits in the PCI Express x16 slot. The chipset's own graphics, its network controller and FireWire are left out. NVIDIA published no manual, so what the chipset does comes from the BIOS's code and ACPI tables, from dumps of real boards and from Linux's drivers.
 
 - **Processor** (`chipset/k8.rs`): a K8 brings its own northbridge, four PCI functions on device 18h with the HyperTransport links, the address map and the DRAM controller. Memory is in one piece from 0 on whatever the BIOS programs, except for the hole below 4 GB.
 - **HyperTransport** (`chipset/hypertransport.rs`): both NVIDIA chips are on one chain, and the BIOS moves them to other device numbers through their capabilities.
@@ -399,7 +399,7 @@ These are the starting decisions for phase 3.
 3. **HVF runtime:** EL1 runtime, shadow paging, block translator for 32-bit flat code; the interpreter covers everything else.
 4. Finish the XP install. **Benchmark** boot time against QEMU TCG.
 5. Optimise: traces, flag liveness, in-VM device fast paths, ACPI HAL. Several CPUs with TSO.
-6. **GPU:** an emulated ATI Radeon 9700 Pro or X1600 that draws with Metal, running the stock radeon drivers on Linux and Catalyst on XP. See [gpu.md](gpu.md).
+6. **GPU:** an emulated ATI Radeon 9700 Pro, X300 or X1600 that draws with Metal, running the stock radeon drivers on Linux and Catalyst on XP. See [gpu.md](gpu.md).
 
 ## Open questions
 

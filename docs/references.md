@@ -84,6 +84,7 @@ Nothing listed here is committed. Run `scripts/fetch-references.sh` (add `--test
 | GPU | AMD [M56 Register Reference Guide](https://www.x.org/docs/AMD/old/RRG-216M56-03oOEM.pdf) (`r500/m56-rrg.pdf`) | The Radeon X1600's registers: display, memory controller, PCI Express, I2C |
 | GPU | ATI R3xx databook (`ati-r300/r3xx_databook.pdf`) | Shared privately; no public source found yet, so it stays local |
 | GPU | Radeon 9700 Pro video BIOS (`ati-r300/ATI.9700NP.128.Infineon.021216.rom`) | ATI's copyrighted firmware, COMBIOS, PCI ID `1002:4E44`. Never committed or shipped |
+| GPU | Radeon X300 video BIOS, 128 MB, 2005-08-08 (`references/bios/ati-x300/13105.rom`), from [TechPowerUp](https://www.techpowerup.com/vgabios/13105/13105) | ATI's copyrighted firmware, COMBIOS, PCI ID `1002:5B60`. Never committed or shipped |
 | GPU | Radeon X1600 video BIOSes: Sapphire X1600 Pro (`references/bios/sapphire-x1600-pro/`) and the iMac4,1's (`references/bios/apple-imac41/video/`) | ATI's copyrighted firmware, ATOM BIOS, PCI IDs `1002:71C2` and `1002:71C5`. Never committed here or shipped |
 | GPU | Linux 2.6.24 `include/video/radeon.h`, by Ani Joshi, Benjamin Herrenschmidt and others | GPL-2.0. The name of `DP_SRC_ENDIAN`, which AMD's guides leave out |
 | GPU | OpenGL `ARB_vertex_program`, `ARB_fragment_program` specs ([Khronos registry](https://registry.khronos.org/OpenGL/index_gl.php)) | The semantics R300's shader units were designed around |

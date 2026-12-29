@@ -1,6 +1,7 @@
 //! The memory controller's address space as the command processor sees it:
-//! VRAM at MC_FB_LOCATION, the AGP aperture at MC_AGP_LOCATION, the PCI GART
-//! between AIC_LO_ADDR and AIC_HI_ADDR, and the system bus everywhere else.
+//! VRAM at MC_FB_LOCATION, the PCI Express GART (`pcie`), the AGP aperture at
+//! MC_AGP_LOCATION, the PCI GART between AIC_LO_ADDR and AIC_HI_ADDR, and the
+//! system bus everywhere else.
 
 use crate::regs::*;
 use crate::{Chip, Radeon};
@@ -39,25 +40,41 @@ pub(crate) fn location(v: u32) -> (u32, u32) {
 impl Radeon {
     /// Where the memory controller sends `addr`.
     pub(crate) fn mc_place(&self, mem: &mut dyn BusMemory, addr: u32) -> Place {
-        if self.chip == Chip::Rv530 {
-            return self.rv530_place(addr);
-        }
-        let (fb, fb_end) = location(self.reg(MC_FB_LOCATION));
+        let (fb, fb_end) = location(self.fb_location());
         if (fb..=fb_end).contains(&addr) {
             return Place::Vram((addr - fb) as usize % self.vram_size());
         }
-        let (agp, agp_end) = location(self.reg(MC_AGP_LOCATION));
-        if (agp..=agp_end).contains(&addr) {
-            return Place::Bus(self.reg(AGP_BASE).wrapping_add(addr - agp));
+        if let Some(p) = self.gart_place(addr) {
+            return p;
         }
-        let (lo, hi) = (self.reg(AIC_LO_ADDR), self.reg(AIC_HI_ADDR));
-        if self.reg(AIC_CNTL) & PCIGART_TRANSLATE_EN != 0 && (lo..=hi).contains(&addr) {
-            let entry_addr = (self.reg(AIC_PT_BASE) & !0xfff).wrapping_add((addr - lo) / PAGE * 4);
+        let (range, base) = self.agp();
+        let (agp, agp_end) = location(range);
+        if (agp..=agp_end).contains(&addr) {
+            return Place::Bus(base.wrapping_add(addr - agp));
+        }
+        if let Some(pages) = self.pci_gart()
+            && pages.contains(&addr)
+        {
+            let entry_addr = (self.reg(AIC_PT_BASE) & !0xfff).wrapping_add((addr - pages.start()) / PAGE * 4);
             let mut entry = [0; 4];
             mem.read(entry_addr, &mut entry);
             return Place::Bus((u32::from_le_bytes(entry) & !0xfff) | (addr & 0xfff));
         }
         Place::Bus(addr)
+    }
+
+    /// The addresses that the PCI GART of the older cards translates.
+    fn pci_gart(&self) -> Option<std::ops::RangeInclusive<u32>> {
+        let on = self.chip != Chip::Rv530 && self.reg(AIC_CNTL) & PCIGART_TRANSLATE_EN != 0;
+        on.then(|| self.reg(AIC_LO_ADDR)..=self.reg(AIC_HI_ADDR))
+    }
+
+    /// The AGP aperture's range, and where on the bus it starts.
+    fn agp(&self) -> (u32, u32) {
+        match self.chip {
+            Chip::R300 | Chip::Rv370 => (self.reg(MC_AGP_LOCATION), self.reg(AGP_BASE)),
+            Chip::Rv530 => self.rv530_agp(),
+        }
     }
 
     /// Reads what the draws and blits queued so far leave at `addr`.
@@ -129,23 +146,20 @@ impl Radeon {
     }
 
     /// VRAM offset of a surface at `mc`, or None if the memory controller
-    /// sends it to system memory through the AGP aperture or the PCI GART.
+    /// sends it to system memory through the AGP aperture or a GART.
     pub(crate) fn surface_vram(&self, mc: u32) -> Option<usize> {
-        if self.chip == Chip::Rv530 {
-            return (!self.rv530_in_system(mc)).then(|| self.vram_of(mc));
-        }
-        let (agp, agp_end) = location(self.reg(MC_AGP_LOCATION));
-        let (lo, hi) = (self.reg(AIC_LO_ADDR), self.reg(AIC_HI_ADDR));
-        let gart = self.reg(AIC_CNTL) & PCIGART_TRANSLATE_EN != 0 && (lo..=hi).contains(&mc);
-        let (fb, fb_end) = location(self.reg(MC_FB_LOCATION));
-        let in_fb = (fb..=fb_end).contains(&mc);
-        (in_fb || !((agp..=agp_end).contains(&mc) || gart)).then(|| self.vram_of(mc))
+        let within = |v: u32| {
+            let (start, end) = location(v);
+            (start..=end).contains(&mc)
+        };
+        let gart = [self.gart_range(), self.pci_gart()].into_iter().flatten().any(|r| r.contains(&mc));
+        (within(self.fb_location()) || !(within(self.agp().0) || gart)).then(|| self.vram_of(mc))
     }
 
     /// Where VRAM sits in the memory controller's space.
     pub(crate) fn fb_location(&self) -> u32 {
         match self.chip {
-            Chip::R300 => self.reg(MC_FB_LOCATION),
+            Chip::R300 | Chip::Rv370 => self.reg(MC_FB_LOCATION),
             Chip::Rv530 => self.rv530_fb_location(),
         }
     }

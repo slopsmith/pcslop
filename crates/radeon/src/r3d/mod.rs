@@ -762,7 +762,7 @@ impl Radeon {
         let ops = self.reg(VAP_PVS_FLOW_CNTL_OPC);
         let decode = |i: u32| {
             let (lw, uw) = match self.chip {
-                Chip::R300 => {
+                Chip::R300 | Chip::Rv370 => {
                     let a = self.reg(VAP_PVS_FLOW_CNTL_ADDRS_0 + 4 * i);
                     (bits(a, 0, 8) | bits(a, 8, 8) << 16, bits(a, 16, 8) | bits(a, 24, 8) << 16)
                 }
@@ -782,7 +782,7 @@ impl Radeon {
 
     fn pvs(&self) -> pvs::Layout {
         match self.chip {
-            Chip::R300 => pvs::Layout { code: 256, consts: 512, ucp: PVS_UCP_START },
+            Chip::R300 | Chip::Rv370 => pvs::Layout { code: 256, consts: 512, ucp: PVS_UCP_START },
             Chip::Rv530 => pvs::Layout { code: 1024, consts: 1024, ucp: R500_PVS_UCP_START },
         }
     }

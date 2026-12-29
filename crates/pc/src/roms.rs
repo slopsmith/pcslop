@@ -21,6 +21,13 @@ pub const RADEON_9700_PRO: &[Rom] = &[Rom {
     sha256: "b5f2cc06a65df77736deabc7a4266c40aaf45b8cf5eb9730945ed347f2c6d514",
 }];
 
+/// The Radeon X300 video BIOSes the display works with.
+pub const RADEON_X300: &[Rom] = &[Rom {
+    name: "ATI X300 128 MB, 2005-08-08",
+    len: 53248,
+    sha256: "37570861fa2a334839a7e8cc7dedf972f910a11452ee5dd802abb27d9b46992b",
+}];
+
 /// The Radeon X1600 video BIOSes the display works with.
 pub const RADEON_X1600: &[Rom] = &[
     Rom {

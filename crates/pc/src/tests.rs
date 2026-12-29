@@ -1341,9 +1341,19 @@ fn the_x1600_needs_a_pci_express_slot_and_takes_its_id_from_its_rom() {
     let gpu = || Gpu::Card(crate::VideoCard { model: crate::GpuModel::RadeonX1600, rom: rom.clone(), trace: None, metal: false });
     assert!(Board::new(Config { gpu: gpu(), ..p4b_config() }).is_err());
     assert!(Board::new(Config { gpu: gpu(), ..i945gtm_config() }).is_ok());
-    let id = |rom: &[u8]| u16::from_le_bytes(pci::radeon_x1600(rom).data[2..4].try_into().unwrap());
+    let id = |rom: &[u8]| u16::from_le_bytes(pci::radeon_express(radeon::Chip::Rv530, rom).data[2..4].try_into().unwrap());
     assert_eq!(id(&rom), 0x71c5);
     assert_eq!(id(&[0x55, 0xaa]), radeon::PCI_DEVICE_X1600);
+}
+
+#[test]
+fn the_x300_needs_a_pci_express_slot_and_sends_messages() {
+    let gpu = || Gpu::Card(crate::VideoCard { model: crate::GpuModel::RadeonX300, rom: vec![0x55, 0xaa], trace: None, metal: false });
+    assert!(Board::new(Config { gpu: gpu(), ..p4b_config() }).is_err());
+    assert!(Board::new(Config { gpu: gpu(), ..i945gtm_config() }).is_ok());
+    let c = pci::radeon_express(radeon::Chip::Rv370, &[0x55, 0xaa]);
+    assert_eq!(c.data[2..4], radeon::PCI_DEVICE_X300.to_le_bytes());
+    assert_eq!([0x50, 0x58, 0x80].map(|at: usize| c.data[at]), [0x01, 0x10, 0x05], "power management, PCI Express and MSI");
 }
 
 #[test]

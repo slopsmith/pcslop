@@ -1,4 +1,6 @@
 use super::*;
+use crate::mem::Place;
+use crate::pcie::*;
 use crate::regs::{CLOCK_CNTL_DATA, CLOCK_CNTL_INDEX, PLL_CHIP_ID, WAIT_2D_3D_IDLE, WAIT_UNTIL};
 use crate::{Chip, NoBus};
 
@@ -35,7 +37,7 @@ fn the_gart_maps_pages_through_its_table_in_vram() {
     pcie(&mut r, PCIE_TX_GART_START_LO, 0x2000_0000);
     pcie(&mut r, PCIE_TX_GART_END_LO, 0x2000_3000);
     r.vram_mut()[0x10_0008..0x10_000c].copy_from_slice(&(0x0765_4000u32 >> 8 | 0xc).to_le_bytes());
-    let bus = |r: &Radeon, addr| match r.rv530_place(addr) {
+    let bus = |r: &Radeon, addr| match r.mc_place(&mut NoBus, addr) {
         Place::Bus(a) => Some(a),
         _ => None,
     };
@@ -43,8 +45,8 @@ fn the_gart_maps_pages_through_its_table_in_vram() {
     pcie(&mut r, PCIE_TX_GART_CNTL, GART_EN | GART_INVALIDATE);
     assert_eq!(r.mmio_read(PCIE_DATA, 4), GART_EN, "an invalidation must end at once");
     assert_eq!(bus(&r, 0x2000_2123), Some(0x0765_4123));
-    assert!(r.rv530_in_system(0x2000_3fff) && !r.rv530_in_system(0x2000_4000));
-    assert!(matches!(r.rv530_place(0x1010_0008), Place::Vram(0x10_0008)));
+    assert!(r.surface_vram(0x2000_3fff).is_none() && r.surface_vram(0x2000_4000).is_some());
+    assert!(matches!(r.mc_place(&mut NoBus, 0x1010_0008), Place::Vram(0x10_0008)));
 }
 
 #[test]
@@ -65,7 +67,7 @@ fn a_gart_that_ends_at_4_gib_reaches_up_to_the_last_page() {
     pcie(&mut r, PCIE_TX_GART_END_HI, 1);
     pcie(&mut r, PCIE_TX_GART_CNTL, GART_EN);
     r.vram_mut()[0x0fff_fffc..].copy_from_slice(&(0x0765_4000u32 >> 8 | 0xc).to_le_bytes());
-    assert_eq!(r.rv530_place(0xffff_f123), Place::Bus(0x0765_4123));
-    assert!(r.rv530_in_system(0xd000_0000));
+    assert_eq!(r.mc_place(&mut NoBus, 0xffff_f123), Place::Bus(0x0765_4123));
+    assert!(r.surface_vram(0xd000_0000).is_none());
     assert_eq!(r.gart_table(), Some((0x0ff4_0000, 0x1000_0000)));
 }

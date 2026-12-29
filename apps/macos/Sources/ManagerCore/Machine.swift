@@ -46,6 +46,7 @@ public enum BoardID {
 public enum CardID {
     public static let stdvga = "stdvga"
     public static let radeon = "radeon-9700-pro"
+    public static let x300 = "radeon-x300"
     public static let x1600 = "radeon-x1600"
     public static let geforce3 = "geforce3"
     public static let nv2a = "nv2a"

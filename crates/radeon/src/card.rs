@@ -659,7 +659,8 @@ impl snapshot::Snap for Card {
 fn drains_on_write(chip: Chip, reg: u32) -> bool {
     match reg {
         MMIO_CONFIG_R500..=0x7fff if chip == Chip::Rv530 => false,
-        crate::rv530::MC_IND_DATA | crate::rv530::PCIE_DATA if chip == Chip::Rv530 => true,
+        crate::rv530::MC_IND_DATA if chip == Chip::Rv530 => true,
+        crate::pcie::PCIE_DATA if chip.express() => true,
         CP_RB_WPTR | 0x0f00..=0x0fff => false,
         RBBM_SOFT_RESET | MC_FB_LOCATION | MC_AGP_LOCATION | AGP_BASE => true,
         AIC_CNTL..=AIC_HI_ADDR => true,

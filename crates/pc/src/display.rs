@@ -25,6 +25,7 @@ pub enum Gpu {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GpuModel {
     Radeon9700,
+    RadeonX300,
     RadeonX1600,
     GeForce3,
     /// The Xbox's, which is part of its board.
@@ -35,6 +36,7 @@ impl GpuModel {
     pub fn name(self) -> &'static str {
         match self {
             GpuModel::Radeon9700 => "Radeon 9700 Pro",
+            GpuModel::RadeonX300 => "Radeon X300",
             GpuModel::RadeonX1600 => "Radeon X1600",
             GpuModel::GeForce3 => "GeForce 3",
             GpuModel::Nv2a => "NV2A",
@@ -45,6 +47,7 @@ impl GpuModel {
     pub fn roms(self) -> &'static [Rom] {
         match self {
             GpuModel::Radeon9700 => roms::RADEON_9700_PRO,
+            GpuModel::RadeonX300 => roms::RADEON_X300,
             GpuModel::RadeonX1600 => roms::RADEON_X1600,
             GpuModel::GeForce3 => roms::GEFORCE3,
             GpuModel::Nv2a => &[],
@@ -54,6 +57,7 @@ impl GpuModel {
     pub fn fits(self, slot: SlotKind) -> bool {
         match self {
             GpuModel::Radeon9700 | GpuModel::GeForce3 => slot == SlotKind::Agp,
+            GpuModel::RadeonX300 => slot == SlotKind::PciExpress,
             GpuModel::RadeonX1600 => matches!(slot, SlotKind::PciExpress | SlotKind::BuiltInX1600),
             GpuModel::Nv2a => slot == SlotKind::BuiltInNv2a,
         }
@@ -143,7 +147,8 @@ pub(crate) fn card(card: VideoCard) -> (ConfigSpace, impl FnOnce(usize) -> Displ
     };
     let (cfg, card) = match model {
         GpuModel::Radeon9700 => (pci::radeon(rom.len()), radeon(radeon::Chip::R300, rom, trace)),
-        GpuModel::RadeonX1600 => (pci::radeon_x1600(&rom), radeon(radeon::Chip::Rv530, rom, trace)),
+        GpuModel::RadeonX300 => (pci::radeon_express(radeon::Chip::Rv370, &rom), radeon(radeon::Chip::Rv370, rom, trace)),
+        GpuModel::RadeonX1600 => (pci::radeon_express(radeon::Chip::Rv530, &rom), radeon(radeon::Chip::Rv530, rom, trace)),
         GpuModel::Nv2a => unreachable!("the Xbox's board has its own"),
         GpuModel::GeForce3 => {
             let cfg = pci::geforce3(&rom);

@@ -2,7 +2,7 @@
 
 Plan for 2D and 3D acceleration. Built so far: the 440BX board with AGP, the card's PCI function, the real video BIOS's POST, VGA and VBE modes, DDC with our EDID, the primary CRTC with its cursor, the command processor, the 2D engine, and the 3D engine drawing with Metal or on the CPU (see [3D engine](#3d-engine)). Run it with `--gpu radeon --vga-rom ROM`, and add `--gpu-trace PATH` to log every register access.
 
-A second card, the [Radeon X1600](#radeon-x1600-rv530), shares most of the code. The sections before it are about the 9700 Pro. A [3dfx Voodoo 2](#3dfx-voodoo-2) can sit next to any of the display cards. The [GeForce 3](#geforce-3-nv20-the-card) is a GPU family of its own.
+Two PCI Express cards, the [Radeon X300](#radeon-x300-rv370) and the [Radeon X1600](#radeon-x1600-rv530), share most of the code. The sections before it are about the 9700 Pro. A [3dfx Voodoo 2](#3dfx-voodoo-2) can sit next to any of the display cards. The [GeForce 3](#geforce-3-nv20-the-card) is a GPU family of its own.
 
 ## Target: ATI Radeon 9700 Pro (R300)
 
@@ -287,9 +287,30 @@ The command processor runs on a worker thread (`radeon-cp`), so the vCPU never e
 - **Measured** (same save states, baseline vs thread): Half-Life's tram ride on Catalyst went from about 3,580 to 4,100 3D draws per second, with MMIO handling falling from 27% to 16% of the vCPU thread's host time; Catalyst's last guest hotspot, its `CP_RB_WPTR` write, left the PC samples. dxdiag's cubes (about 620, 750 and 750 flips per second for D3D 7, 8 and 9), 3D Pipes (vblank-paced) and glxgears (about 1,450 draws per second) stayed within a few percent, as their rings are light; glxgears made a third fewer MMIO exits.
 - **Debugging:** `--gpu-thread off` (or `PCSLOP_GPU_THREAD=off`) runs the ring on the emulation thread during the `CP_RB_WPTR` exit, as before. Unit tests use that mode, except `card_tests.rs`, which checks the thread's ordering and status bits. With `--gpu-trace`, every access takes the lock so the trace stays complete.
 
+## Radeon X300 (RV370)
+
+`--gpu x300` is a PCI Express card with 128 MiB. It has the 9700's 2D engine, 3D engine and legacy display, so all that is said about those applies to it, too. It runs its own video BIOS, unmodified: ATI's for a card with VGA, DVI and TV outputs, whose PCI ID is `5B60`.
+
+It is here for 64-bit Windows. The driver on Windows XP x64-era CDs (`ati2mtag.sys` 6.14.10.6509) knows the X300 but not the X1600, and the 9700 Pro needs an AGP board, none of which takes a CPU with AMD64.
+
+What differs from the 9700:
+
+- **PCI Express block and GART** (`pcie.rs`): registers behind an index and data pair at 30h and 34h, and a GART whose table is in VRAM. The X1600 has the same block. VRAM's place comes from the 9700's `MC_FB_LOCATION`.
+- **Interrupts:** the card can send messages (MSI), with the X1600's re-arm register.
+- **VRAM:** BAR0 reaches all 128 MiB, where the 9700 shows half.
+- **Pipes:** one pipe for four pixels and two vertex units, where the 9700 has two and four. This only matters for the Z mask: a dword covers 16x16 pixels, or 32x32 with the 8x8 tiles that `GB_Z_PEQ_CONFIG` turns on.
+
+Tested on the [GA-K8N51GMF](architecture.md#gigabyte-ga-k8n51gmf) with `--cpu athlon64`, all drawn with Metal:
+
+- **Ubuntu 10.10** sets the monitor's mode with kernel mode setting, uses the GART and MSI, and runs Compiz and an OpenGL screen saver.
+- **Windows XP SP3** (32-bit): Catalyst 10.2 installs as "ATI Radeon X300/X550/X1050 Series", and a Direct3D screen saver draws correctly.
+- **An AMD64 Windows of the XP x64 era:** Setup installs the 6.14.10.6509 driver from the CD, and a desktop compositor that needs Direct3D 9 with pixel shader 2.0 runs at 1440x900.
+
+Not there: the card's second PCI function (`5B70`) and a second monitor. The DVI and TV outputs report that nothing is connected.
+
 ## Radeon X1600 (RV530)
 
-`--gpu x1600` is a PCI Express card with 256 MiB, for the slot of the [AOpen i945GTm-VHL](architecture.md#aopen-i945gtm-vhl). It runs its own video BIOS, unmodified: a Sapphire X1600 Pro's, or the one in the iMac4,1's firmware, whose PCI ID (`71C2` or `71C5`) the card then takes. `Chip` in `crates/radeon/src/lib.rs` tells the two cards apart; the command processor, the 2D engine, the Metal backend and the worker thread are the same code.
+`--gpu x1600` is a PCI Express card with 256 MiB, for the slot of the [AOpen i945GTm-VHL](architecture.md#aopen-i945gtm-vhl). It runs its own video BIOS, unmodified: a Sapphire X1600 Pro's, or the one in the iMac4,1's firmware, whose PCI ID (`71C2` or `71C5`) the card then takes. `Chip` in `crates/radeon/src/lib.rs` tells the cards apart; the command processor, the 2D engine, the Metal backend and the worker thread are the same code.
 
 What the X1600 has of its own:
 

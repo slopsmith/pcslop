@@ -80,7 +80,7 @@ public struct HardwareCatalog: Sendable, Hashable, Decodable {
     public var printers: [Named]
 
     public static let empty = HardwareCatalog(boards: [], cpus: [], cards: [], drives: [], printers: [])
-    public static let displayCards = [CardID.stdvga, CardID.radeon, CardID.geforce3, CardID.x1600, CardID.nv2a]
+    public static let displayCards = [CardID.stdvga, CardID.radeon, CardID.geforce3, CardID.x300, CardID.x1600, CardID.nv2a]
 
     // Cards that share the PCI slots with the network cards.
     public static let otherCards = [CardID.voodoo2, CardID.sblive]

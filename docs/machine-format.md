@@ -70,7 +70,7 @@ A slot holds `{ "card": ... }`:
 | Slot | Cards |
 | --- | --- |
 | `agp` (440BX and the real boards without PCI Express) | `radeon-9700-pro`, `geforce3`, and on the real boards `stdvga` |
-| `pcie1` (`aopen-i945gtm-vhl`, `gigabyte-ga-k8n51gmf`) | `radeon-x1600`, `stdvga` |
+| `pcie1` (`aopen-i945gtm-vhl`, `gigabyte-ga-k8n51gmf`) | `radeon-x300`, `radeon-x1600`, `stdvga` |
 | `graphics` (`apple-imac41`, `microsoft-xbox`) | `radeon-x1600` and `nv2a`, which are built in |
 | `video` (virtual boards) | `stdvga` |
 | `sound` (virtual boards) | `ac97-ich`, `ac97-ich2`, `hda-ich7` |
