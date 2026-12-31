@@ -310,6 +310,10 @@ fn differing(a: &mut Rig, b: &mut Rig, small: bool) -> (usize, usize) {
 }
 
 fn compare_seeds<S: Fn(&mut Rig)>(scene: impl Fn(u64) -> S, seeds: std::ops::Range<u64>) {
+    if !has_metal() {
+        eprintln!("no GPU for the Metal renderer; skipping");
+        return;
+    }
     let mut bad = Vec::new();
     for seed in seeds {
         let run = |metal: bool| {

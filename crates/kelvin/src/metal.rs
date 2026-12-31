@@ -537,13 +537,15 @@ fn pool(device: &ProtocolObject<dyn MTLDevice>) -> Option<Arc<Pool>> {
     Some(Arc::new(Pool(device.newBufferWithLength_options(4 * COUNTERS, MTLResourceOptions::StorageModeShared)?)))
 }
 
+/// The GPU, if it can run the renderer. The one in a macOS VM cannot.
+pub(crate) fn device() -> Option<Retained<ProtocolObject<dyn MTLDevice>>> {
+    MTLCreateSystemDefaultDevice().filter(|d| d.supportsFamily(MTLGPUFamily::Apple7))
+}
+
 impl Metal {
     /// `vram` must be page aligned and stay where it is.
     pub fn new(vram: &mut [u8], chip: Chip) -> Option<Metal> {
-        let device = MTLCreateSystemDefaultDevice()?;
-        if !device.supportsFamily(MTLGPUFamily::Apple7) {
-            return None;
-        }
+        let device = device()?;
         let queue = device.newCommandQueue()?;
         let start = NonNull::new(vram.as_mut_ptr().cast::<c_void>())?;
         let buffer =

@@ -243,8 +243,15 @@ impl Rig {
     }
 }
 
-/// Runs a test on the CPU and with Metal, in a card's memory and in shared
-/// memory. The pictures may differ by `tolerance` in each byte.
+fn has_metal() -> bool {
+    #[cfg(target_os = "macos")]
+    return metal::device().is_some();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Runs a test on the CPU and, if the GPU can, with Metal in a card's memory
+/// and in shared memory. `tolerance` is per byte.
 fn on_both(tolerance: u8, test: impl Fn(&mut Rig)) {
     let mut cpu = Rig::new();
     test(&mut cpu);
@@ -257,7 +264,7 @@ fn on_both(tolerance: u8, test: impl Fn(&mut Rig)) {
         }
         let vram = unsafe { &mut *gpu.mem.vram };
         let started = unsafe { gpu.engine.start_metal(vram) };
-        assert_eq!(started, cfg!(target_os = "macos"), "Metal did not start");
+        assert_eq!(started, has_metal(), "Metal did not start");
         if !started {
             return;
         }
