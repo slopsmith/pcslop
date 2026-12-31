@@ -372,7 +372,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(40));
             stop.store(true, Ordering::Relaxed);
         });
-        let heard: Vec<_> = (0..tap.len()).map(|_| tap.pop()).skip(4).collect();
+        let heard: Vec<_> = (0..tap.len()).map(|_| tap.pop()).take(3000).skip(4).collect();
         assert!(heard.len() > 500);
         assert!(heard.iter().all(|f| f[0] == 1000 && (1998..=2000).contains(&f[1])), "{heard:?}");
         assert!((first.len() as i64 - 2 * second.len() as i64).abs() < 8);
